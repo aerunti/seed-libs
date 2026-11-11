@@ -15,7 +15,7 @@ enums, `List`/`Map[string,int]`/`Buf`/`bytes`, `file`, `Result`/`Option`,
 seed-lib/
   text/src/text.sd     string helpers (lines, trim, join, split, parse int)
   cli/src/cli.sd       argv scanning (flags, options, positionals)
-  fs/src/fs.sd         recoverable text write/append, fatal read, lines
+  fs/src/fs.sd         recoverable text read/write/append, fatal wrappers, lines
   */tests/*.sd         self-checking programs, one `ok` line on success
   run-tests.sh         build the compiler from ../seed-core and run the tests
 ```
@@ -40,8 +40,8 @@ They also drove `List` returns: `text_lines`, `text_split_once`,
 `cli_positionals` and `fs_read_lines` return `List[string]` naturally, and the
 compiler now gives the callee's descriptor to the caller's let.
 
-Recoverable reading is the next gap: `fs_read_text` still uses the fatal
-`read_file` until a `read(f, n)`/`try_read_file` builtin exists.
+They also drove `try_read_file`: `fs_try_read_text` is the recoverable read,
+while `fs_read_text` remains the fatal convenience wrapper.
 
 ## Running
 
