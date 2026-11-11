@@ -1,0 +1,53 @@
+import "../src/cli.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("cli test failed");
+  }
+}
+
+fn main() {
+  let a = List[string]();
+  push(ref a, "--verbose");
+  push(ref a, "--out");
+  push(ref a, "file.txt");
+  push(ref a, "input.txt");
+
+  check(cli_has(a, "-v", "--verbose"), "flag");
+  check(!cli_has(a, "-q", "--quiet"), "flag no");
+
+  match cli_value(a, "-o", "--out") {
+    Option.Some(v) => { check(v == "file.txt", "option value"); }
+    Option.None => { check(false, "option missing"); }
+  }
+  let pos = List[string]();
+  cli_positionals_into(a, ref pos);
+  check(len(pos) == 1, "positional count");
+  check(get(ref pos, 0) == "input.txt", "positional value");
+
+  match cli_require(a, "-o", "--out") {
+    Result.Ok(v) => { check(v == "file.txt", "require"); }
+    Result.Err(e) => { check(false, e); }
+  }
+  match cli_require(a, "-n", "--count") {
+    Result.Ok(v) => { check(false, "require missing accepted"); }
+    Result.Err(e) => { check(e == "missing option --count", "require error"); }
+  }
+
+  let b = List[string]();
+  push(ref b, "--count=3");
+  match cli_int_value(b, "-n", "--count") {
+    Option.Some(v) => { check(v == 3, "int option"); }
+    Option.None => { check(false, "int option missing"); }
+  }
+  let c = List[string]();
+  push(ref c, "--count=3x");
+  match cli_int_value(c, "-n", "--count") {
+    Option.Some(v) => { check(false, "bad int accepted"); }
+    Option.None => { }
+  }
+  check(cli_usage("prog", "[--out FILE]") == "usage: prog [--out FILE]\n",
+        "usage");
+  print("ok");
+}

@@ -1,0 +1,77 @@
+// fs.sd — file helpers for CLI programs on the seed-core subset.
+//
+// Writing is recoverable: `try_open`/`try_close` carry the failure and the
+// handle is closed on every path. Reading uses `read_file`, which is still
+// fatal; recoverable reading waits for a `read(f, n)`/`try_read_file` builtin.
+
+fn fs_split_lines_into(s: string, ref out: List[string]) {
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 {
+      push(ref out, s[start..i]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(s) {
+    push(ref out, s[start..len(s)]);
+  }
+}
+
+fn fs_join_lines(lines: List[string], sep: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(lines) {
+    if i > 0 {
+      out = out + sep;
+    }
+    out = out + get(ref lines, i);
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn fs_write_text(path: string, text: string) -> Result[int, string] {
+  match try_open(path, "w") {
+    Result.Ok(f) => {
+      let n = write(f, text);
+      let closed = try_close(f)?;
+      return Result.Ok(n);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+pub fn fs_append_text(path: string, text: string) -> Result[int, string] {
+  match try_open(path, "a") {
+    Result.Ok(f) => {
+      let n = write(f, text);
+      let closed = try_close(f)?;
+      return Result.Ok(n);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+pub fn fs_read_text(path: string) -> string {
+  return read_file(path);
+}
+
+// A List return is not in the subset yet, so the caller owns the output.
+pub fn fs_read_lines_into(path: string, ref out: List[string]) {
+  fs_split_lines_into(read_file(path), ref out);
+}
+
+pub fn fs_write_lines(path: string,
+                      lines: List[string]) -> Result[int, string] {
+  let text = "";
+  if len(lines) > 0 {
+    text = fs_join_lines(lines, "\n") + "\n";
+  }
+  return fs_write_text(path, text);
+}
+
+pub fn fs_copy_text(src: string, dst: string) -> Result[int, string] {
+  return fs_write_text(dst, read_file(src));
+}

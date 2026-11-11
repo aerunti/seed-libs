@@ -1,0 +1,50 @@
+import "../src/text.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("text test failed");
+  }
+}
+
+fn main() {
+  check(text_starts_with("hello world", "hello"), "starts");
+  check(!text_starts_with("hi", "hello"), "starts no");
+  check(text_ends_with("hello world", "world"), "ends");
+  check(!text_ends_with("hi", "world"), "ends no");
+  check(text_contains("hello world", "lo wo"), "contains");
+  check(!text_contains("hello", "xyz"), "contains no");
+  check(text_find("abcabc", "cab") == 2, "find");
+  check(text_find("abc", "z") == -1, "find no");
+  check(text_trim("  hi \t\n") == "hi", "trim");
+
+  let lines = List[string]();
+  text_lines_into("um\ndois\ntres\n", ref lines);
+  check(len(lines) == 3, "lines count");
+  check(get(ref lines, 0) == "um", "line 0");
+  check(get(ref lines, 2) == "tres", "line 2");
+  check(text_join(lines, "-") == "um-dois-tres", "join");
+
+  let parts = List[string]();
+  text_split_into("key=value", "=", ref parts);
+  check(len(parts) == 2, "split count");
+  check(get(ref parts, 0) == "key", "split key");
+  check(get(ref parts, 1) == "value", "split value");
+  let none = List[string]();
+  text_split_into("key", "=", ref none);
+  check(len(none) == 1 && get(ref none, 0) == "key", "split no");
+
+  match text_to_int(" 42 ") {
+    Option.Some(v) => { check(v == 42, "int"); }
+    Option.None => { check(false, "int none"); }
+  }
+  match text_to_int("-7") {
+    Option.Some(v) => { check(v == -7, "int negative"); }
+    Option.None => { check(false, "int negative none"); }
+  }
+  match text_to_int("4x") {
+    Option.Some(v) => { check(false, "int bad accepted"); }
+    Option.None => { }
+  }
+  print("ok");
+}

@@ -1,0 +1,136 @@
+// cli.sd — argv scanning for small CLI programs on the seed-core subset.
+// The policy is deliberately simple: long/short flags, `--name value` and
+// `--name=value`, and positionals. Option values are borrowed from argv.
+
+fn cli_find_byte(s: string, c: int) -> int {
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == c {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn cli_match_at(s: string, start: int, prefix: string) -> bool {
+  let j = 0;
+  while j < len(prefix) {
+    if byte_at(s, start + j) != byte_at(prefix, j) {
+      return false;
+    }
+    j = j + 1;
+  }
+  return true;
+}
+
+fn cli_starts_with(s: string, prefix: string) -> bool {
+  if len(prefix) > len(s) {
+    return false;
+  }
+  return cli_match_at(s, 0, prefix);
+}
+
+fn cli_to_int(s: string) -> Option[int] {
+  if len(s) == 0 {
+    return Option.None;
+  }
+  let i = 0;
+  let negative = false;
+  if byte_at(s, 0) == 45 {
+    negative = true;
+    i = 1;
+  }
+  if i == len(s) {
+    return Option.None;
+  }
+  let value = 0;
+  let j = i;
+  while j < len(s) {
+    let c = byte_at(s, j);
+    if c < 48 || c > 57 {
+      return Option.None;
+    }
+    value = value * 10 + (c - 48);
+    j = j + 1;
+  }
+  if negative {
+    value = 0 - value;
+  }
+  return Option.Some(value);
+}
+
+pub fn cli_has(args: List[string], short: string, long: string) -> bool {
+  let i = 0;
+  while i < len(args) {
+    let a = get(ref args, i);
+    if a == short || a == long {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn cli_value(args: List[string], short: string,
+                 long: string) -> Option[string] {
+  let i = 0;
+  while i < len(args) {
+    let a = get(ref args, i);
+    if a == short || a == long {
+      if i + 1 < len(args) {
+        return Option.Some(get(ref args, i + 1));
+      }
+      return Option.None;
+    }
+    if len(long) > 0 && cli_starts_with(a, long) && len(a) > len(long) &&
+       byte_at(a, len(long)) == 61 {
+      return Option.Some(a[len(long) + 1..len(a)]);
+    }
+    i = i + 1;
+  }
+  return Option.None;
+}
+
+pub fn cli_int_value(args: List[string], short: string,
+                     long: string) -> Option[int] {
+  match cli_value(args, short, long) {
+    Option.Some(v) => { return cli_to_int(v); }
+    Option.None => { return Option.None; }
+  }
+}
+
+// A List return is not in the subset yet, so the caller owns the output.
+pub fn cli_positionals_into(args: List[string], ref out: List[string]) {
+  let i = 0;
+  while i < len(args) {
+    let a = get(ref args, i);
+    if len(a) > 0 && byte_at(a, 0) == 45 {
+      // Options consume a following non-option argument unless it is
+      // `--name=value` or a flag. This is a heuristic, not a schema.
+      if cli_find_byte(a, 61) < 0 && i + 1 < len(args) {
+        let next = get(ref args, i + 1);
+        if len(next) == 0 || byte_at(next, 0) != 45 {
+          i = i + 1;
+        }
+      }
+    } else {
+      push(ref out, a);
+    }
+    i = i + 1;
+  }
+}
+
+pub fn cli_require(args: List[string], short: string,
+                   long: string) -> Result[string, string] {
+  match cli_value(args, short, long) {
+    Option.Some(v) => { return Result.Ok(v); }
+    Option.None => {
+      return Result.Err("missing option " + long);
+    }
+  }
+}
+
+pub fn cli_usage(program: string, spec: string) -> string {
+  return "usage: " + program + " " + spec + "\n";
+}

@@ -1,0 +1,134 @@
+// text.sd — string helpers for CLI programs on the seed-core subset.
+// Slices and concatenation use the arena; nothing here hides a file or a
+// container, so the value has no destructor.
+
+fn text_is_space(c: int) -> bool {
+  return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+fn text_match_at(s: string, start: int, needle: string) -> bool {
+  let j = 0;
+  while j < len(needle) {
+    if byte_at(s, start + j) != byte_at(needle, j) {
+      return false;
+    }
+    j = j + 1;
+  }
+  return true;
+}
+
+pub fn text_starts_with(s: string, prefix: string) -> bool {
+  if len(prefix) > len(s) {
+    return false;
+  }
+  return text_match_at(s, 0, prefix);
+}
+
+pub fn text_ends_with(s: string, suffix: string) -> bool {
+  if len(suffix) > len(s) {
+    return false;
+  }
+  return text_match_at(s, len(s) - len(suffix), suffix);
+}
+
+pub fn text_contains(s: string, needle: string) -> bool {
+  return text_find(s, needle) >= 0;
+}
+
+pub fn text_find(s: string, needle: string) -> int {
+  if len(needle) == 0 {
+    return 0;
+  }
+  if len(needle) > len(s) {
+    return -1;
+  }
+  let i = 0;
+  while i <= len(s) - len(needle) {
+    if text_match_at(s, i, needle) {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+pub fn text_trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && text_is_space(byte_at(s, a)) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && text_is_space(byte_at(s, b - 1)) {
+    b = b - 1;
+  }
+  return s[a..b];
+}
+
+// A List return is not in the subset yet, so the caller owns the output.
+pub fn text_lines_into(s: string, ref out: List[string]) {
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 {
+      push(ref out, s[start..i]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(s) {
+    push(ref out, s[start..len(s)]);
+  }
+}
+
+pub fn text_join(lines: List[string], sep: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(lines) {
+    if i > 0 {
+      out = out + sep;
+    }
+    out = out + get(ref lines, i);
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn text_split_into(s: string, sep: string, ref out: List[string]) {
+  let at = text_find(s, sep);
+  if at < 0 {
+    push(ref out, s);
+    return;
+  }
+  push(ref out, s[0..at]);
+  push(ref out, s[at + len(sep)..len(s)]);
+}
+
+pub fn text_to_int(s: string) -> Option[int] {
+  let t = text_trim(s);
+  if len(t) == 0 {
+    return Option.None;
+  }
+  let i = 0;
+  let negative = false;
+  if byte_at(t, 0) == 45 {
+    negative = true;
+    i = 1;
+  }
+  if i == len(t) {
+    return Option.None;
+  }
+  let value = 0;
+  let j = i;
+  while j < len(t) {
+    let c = byte_at(t, j);
+    if c < 48 || c > 57 {
+      return Option.None;
+    }
+    value = value * 10 + (c - 48);
+    j = j + 1;
+  }
+  if negative {
+    value = 0 - value;
+  }
+  return Option.Some(value);
+}
