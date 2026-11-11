@@ -68,6 +68,16 @@ pub fn fs_read_lines(path: string) -> List[string] {
   return fs_split_lines(read_file(path));
 }
 
+pub fn fs_try_read_lines(path: string) -> Result[List[string], string] {
+  match try_read_file(path) {
+    Result.Ok(s) => {
+      let lines = fs_split_lines(s);
+      return Result.Ok(lines);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
 pub fn fs_write_lines(path: string,
                       lines: List[string]) -> Result[int, string] {
   let text = "";

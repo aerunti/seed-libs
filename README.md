@@ -40,8 +40,9 @@ They also drove `List` returns: `text_lines`, `text_split_once`,
 `cli_positionals` and `fs_read_lines` return `List[string]` naturally, and the
 compiler now gives the callee's descriptor to the caller's let.
 
-They also drove `try_read_file`: `fs_try_read_text` is the recoverable read,
-while `fs_read_text` remains the fatal convenience wrapper.
+They also drove `try_read_file` and List payloads: `fs_try_read_text` is the
+recoverable read, `fs_try_read_lines` returns `Result[List[string], string]`,
+while `fs_read_text`/`fs_read_lines` remain fatal convenience wrappers.
 
 ## Running
 
