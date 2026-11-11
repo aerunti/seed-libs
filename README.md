@@ -36,11 +36,12 @@ compiler:
   payload;
 - a `return` of another function's enum did the same.
 
-The first libraries also shape the next compiler slice: functions cannot return
-`List[T]` yet, so the output-taking APIs use an explicit `ref out: List[string]`
-(`text_lines_into`, `cli_positionals_into`, `fs_read_lines_into`). Recoverable
-reading is the other gap: `fs_read_text` still uses the fatal `read_file` until
-a `read(f, n)`/`try_read_file` builtin exists.
+They also drove `List` returns: `text_lines`, `text_split_once`,
+`cli_positionals` and `fs_read_lines` return `List[string]` naturally, and the
+compiler now gives the callee's descriptor to the caller's let.
+
+Recoverable reading is the next gap: `fs_read_text` still uses the fatal
+`read_file` until a `read(f, n)`/`try_read_file` builtin exists.
 
 ## Running
 

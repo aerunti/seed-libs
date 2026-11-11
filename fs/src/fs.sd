@@ -4,7 +4,8 @@
 // handle is closed on every path. Reading uses `read_file`, which is still
 // fatal; recoverable reading waits for a `read(f, n)`/`try_read_file` builtin.
 
-fn fs_split_lines_into(s: string, ref out: List[string]) {
+fn fs_split_lines(s: string) -> List[string] {
+  let out = List[string]();
   let start = 0;
   let i = 0;
   while i < len(s) {
@@ -17,6 +18,7 @@ fn fs_split_lines_into(s: string, ref out: List[string]) {
   if start < len(s) {
     push(ref out, s[start..len(s)]);
   }
+  return out;
 }
 
 fn fs_join_lines(lines: List[string], sep: string) -> string {
@@ -58,9 +60,8 @@ pub fn fs_read_text(path: string) -> string {
   return read_file(path);
 }
 
-// A List return is not in the subset yet, so the caller owns the output.
-pub fn fs_read_lines_into(path: string, ref out: List[string]) {
-  fs_split_lines_into(read_file(path), ref out);
+pub fn fs_read_lines(path: string) -> List[string] {
+  return fs_split_lines(read_file(path));
 }
 
 pub fn fs_write_lines(path: string,

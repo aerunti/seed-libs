@@ -64,8 +64,8 @@ pub fn text_trim(s: string) -> string {
   return s[a..b];
 }
 
-// A List return is not in the subset yet, so the caller owns the output.
-pub fn text_lines_into(s: string, ref out: List[string]) {
+pub fn text_lines(s: string) -> List[string] {
+  let out = List[string]();
   let start = 0;
   let i = 0;
   while i < len(s) {
@@ -78,6 +78,7 @@ pub fn text_lines_into(s: string, ref out: List[string]) {
   if start < len(s) {
     push(ref out, s[start..len(s)]);
   }
+  return out;
 }
 
 pub fn text_join(lines: List[string], sep: string) -> string {
@@ -93,14 +94,16 @@ pub fn text_join(lines: List[string], sep: string) -> string {
   return out;
 }
 
-pub fn text_split_into(s: string, sep: string, ref out: List[string]) {
+pub fn text_split_once(s: string, sep: string) -> List[string] {
+  let out = List[string]();
   let at = text_find(s, sep);
   if at < 0 {
     push(ref out, s);
-    return;
+    return out;
   }
   push(ref out, s[0..at]);
   push(ref out, s[at + len(sep)..len(s)]);
+  return out;
 }
 
 pub fn text_to_int(s: string) -> Option[int] {

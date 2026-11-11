@@ -18,20 +18,17 @@ fn main() {
   check(text_find("abc", "z") == -1, "find no");
   check(text_trim("  hi \t\n") == "hi", "trim");
 
-  let lines = List[string]();
-  text_lines_into("um\ndois\ntres\n", ref lines);
+  let lines = text_lines("um\ndois\ntres\n");
   check(len(lines) == 3, "lines count");
   check(get(ref lines, 0) == "um", "line 0");
   check(get(ref lines, 2) == "tres", "line 2");
   check(text_join(lines, "-") == "um-dois-tres", "join");
 
-  let parts = List[string]();
-  text_split_into("key=value", "=", ref parts);
+  let parts = text_split_once("key=value", "=");
   check(len(parts) == 2, "split count");
   check(get(ref parts, 0) == "key", "split key");
   check(get(ref parts, 1) == "value", "split value");
-  let none = List[string]();
-  text_split_into("key", "=", ref none);
+  let none = text_split_once("key", "=");
   check(len(none) == 1 && get(ref none, 0) == "key", "split no");
 
   match text_to_int(" 42 ") {
