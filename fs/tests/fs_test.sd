@@ -69,7 +69,11 @@ fn main() {
       Result.Ok(lines) => { check(false, "missing lines accepted"); }
       Result.Err(e) => { check(e == "not found", "lines error"); }
     }
+
+    let out = fs_out_open("seed_lib_out.txt");
+    check(fs_out_write(ref out, "hi") == 2, "out write");
   }
+  check(fs_read_text("seed_lib_out.txt") == "hi", "out content");
   check(mem_live() == 0, "resource leak");
   print("ok");
 }

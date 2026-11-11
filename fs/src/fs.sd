@@ -4,6 +4,19 @@
 // handle is closed on every path. Reading uses `read_file`, which is still
 // fatal; recoverable reading waits for a `read(f, n)`/`try_read_file` builtin.
 
+// A scope-owned output file: the generated drop closes it.
+resource FsOut {
+  f: file;
+}
+
+pub fn fs_out_open(path: string) -> FsOut {
+  return FsOut { f: open(path, "w") };
+}
+
+pub fn fs_out_write(ref o: FsOut, s: string) -> int {
+  return write(o.f, s);
+}
+
 fn fs_split_lines(s: string) -> List[string] {
   let out = List[string]();
   let start = 0;
