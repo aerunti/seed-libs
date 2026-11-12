@@ -53,8 +53,9 @@ generated drop closes it (`fs_out_open`/`fs_out_write`). `fs_read_text` and
 ```
 
 It builds `seedc` once with `../seed-core/tools/seedbuild.sh`, then compiles and
-runs every test directly (no artifact cache, because the cache key does not yet
-include imported files).
+runs every test directly (the artifact cache does cover the transitive import
+closure -- `tests/seedbuild.sh` step 5b/5c in seed-core pins it -- but compiling
+directly keeps the test run independent of any cached entry).
 
 ## Using a library
 
