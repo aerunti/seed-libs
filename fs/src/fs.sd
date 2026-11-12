@@ -120,3 +120,11 @@ pub fn fs_read_lines_with(path: string, extra: string) -> Result[List[string], s
   push(ref lines, extra);
   return Result.Ok(lines);
 }
+
+// A recoverable output file with one line already written, composed with `?`:
+// the FsOut payload moves out of the Result and the local owns it.
+pub fn fs_try_out_open_with(path: string, line: string) -> Result[FsOut, string] {
+  let o = fs_try_out_open(path)?;
+  write(o.f, line);
+  return Result.Ok(o);
+}
