@@ -58,5 +58,17 @@ fn main() {
   let lines = text_lines("a\nb\nc\n");
   check(len(lines) == 3, "lines again");
   check(mem_live() == base + 40, "lines allocates 16 + 3*8");
+  // text_cmp: byte order, and the empty/prefix cases.
+  check(text_cmp("abc", "abd") == 0 - 1, "cmp lt");
+  check(text_cmp("abd", "abc") == 1, "cmp gt");
+  check(text_cmp("abc", "abc") == 0, "cmp eq");
+  check(text_cmp("ab", "abc") == 0 - 1, "cmp prefix");
+  check(text_cmp("", "") == 0, "cmp empty");
+
+  // text_split_all: consecutive separators give empty pieces.
+  let parts = text_split_all("a  b c", " ");
+  check(len(parts) == 4, "split_all count");
+  check(get(ref parts, 1) == "", "split_all empty piece");
+  check(get(ref parts, 3) == "c", "split_all last");
   print("ok");
 }

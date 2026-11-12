@@ -84,6 +84,7 @@ else
   sf_case "missing" 3 "sortfield: /nope: not found" /nope
   sf_case "no-args" 2 "sortfield: expected exactly one FILE"
   sf_case "bad-field" 2 "sortfield: --field needs a number" --field x sf_in.txt
+  sf_case "help" 0 "usage: sortfield [--field N] FILE" -h
   echo "ok sortfield"
 fi
 
