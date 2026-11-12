@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the seed-core compiler and run every seed-lib test.
-# Tests are compiled directly (not through the artifact cache): the cache key
-# does not yet include imported files.
+# Tests are compiled directly (not through the artifact cache) to keep the test
+# run independent of any cached entry; the cache key itself does cover the
+# transitive import closure (pinned by seed-core tests/seedbuild.sh step 5b).
 set -u
 set -o pipefail
 
