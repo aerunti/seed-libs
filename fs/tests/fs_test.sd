@@ -72,8 +72,24 @@ fn main() {
 
     let out = fs_out_open("seed_lib_out.txt");
     check(fs_out_write(ref out, "hi") == 2, "out write");
+
   }
   check(fs_read_text("seed_lib_out.txt") == "hi", "out content");
+
+  check(mem_live() == 0, "resource leak before try_out");
+  match fs_try_out_open("seed_lib_try_out.txt") {
+    Result.Ok(o) => {
+      check(fs_out_write(ref o, "ok") == 2, "try_out write");
+      check(mem_live() == 1, "try_out owns one handle");
+    }
+    Result.Err(e) => { check(false, e); }
+  }
+  check(mem_live() == 0, "try_out leak");
+  match fs_try_out_open("/no/such/dir/seed_lib.txt") {
+    Result.Ok(o) => { check(false, "try_out accepted a bad path"); }
+    Result.Err(e) => { check(e == "not found", "try_out error"); }
+  }
+  check(mem_live() == 0, "try_out error leak");
   check(mem_live() == 0, "resource leak");
   print("ok");
 }

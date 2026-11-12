@@ -103,3 +103,12 @@ pub fn fs_write_lines(path: string,
 pub fn fs_copy_text(src: string, dst: string) -> Result[int, string] {
   return fs_write_text(dst, read_file(src));
 }
+
+// A recoverable output file: the caller sees the failure, and the arm that
+// matches owns the wrapper (the generated drop closes it at the arm's end).
+pub fn fs_try_out_open(path: string) -> Result[FsOut, string] {
+  match try_open(path, "w") {
+    Result.Ok(f) => { return Result.Ok(FsOut { f: f }); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
