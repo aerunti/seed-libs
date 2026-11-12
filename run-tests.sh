@@ -55,6 +55,25 @@ for name in text cli fs; do
   pass=$((pass + 1))
 done
 
+# The N7a CLI consumer, built twice through seedbuild: the first build must be a
+# miss and the second a hit, which is ROADMAP item 14's "cached build of a
+# library consumer" with a real consumer (the imports are text/, cli/ and fs/).
+echo "seed-lib: packaging path — sortfield through seedbuild"
+sf_first="$(bash "$CORE/tools/seedbuild.sh" build "$ROOT/sortfield.sd" \
+             --out "$TMP/sf_pkg" --cache "$TMP/cache" 2>&1)"
+case "$sf_first" in
+  *"miss"*) pass=$((pass + 1)) ;;
+  *) echo "FAIL sortfield packaging: first build was not a miss: $sf_first"
+     fail=$((fail + 1)) ;;
+esac
+sf_second="$(bash "$CORE/tools/seedbuild.sh" build "$ROOT/sortfield.sd" \
+              --out "$TMP/sf_pkg" --cache "$TMP/cache" 2>&1)"
+case "$sf_second" in
+  *"hit"*) pass=$((pass + 1)) ;;
+  *) echo "FAIL sortfield packaging: second build was not a hit: $sf_second"
+     fail=$((fail + 1)) ;;
+esac
+
 # The N7a CLI consumer: build it once and check its behaviour at the shell
 # level, because exit codes and argv handling are what a tool promises.
 echo "seed-lib: building sortfield (the file/text tool)"
