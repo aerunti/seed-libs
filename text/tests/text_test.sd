@@ -43,5 +43,20 @@ fn main() {
     Option.Some(v) => { check(false, "int bad accepted"); }
     Option.None => { }
   }
+  // N4 baseline for this consumer (docs/COST_N4.md in seed-core): the counted
+  // bytes each helper adds must not drift. mem_live is logical bytes only.
+  let base = mem_live();
+  check(text_trim("  hi  ") == "hi", "trim again");
+  check(mem_live() == base, "trim allocates nothing");
+  check(text_find("abcdef", "cd") == 2, "find again");
+  check(mem_live() == base, "find allocates nothing");
+  match text_to_int(" 42 ") {
+    Option.Some(v) => { check(v == 42, "to_int again"); }
+    Option.None => { check(false, "to_int lost 42"); }
+  }
+  check(mem_live() == base, "to_int allocates nothing");
+  let lines = text_lines("a\nb\nc\n");
+  check(len(lines) == 3, "lines again");
+  check(mem_live() == base + 40, "lines allocates 16 + 3*8");
   print("ok");
 }
