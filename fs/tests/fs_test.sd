@@ -90,6 +90,19 @@ fn main() {
     Result.Err(e) => { check(e == "not found", "try_out error"); }
   }
   check(mem_live() == 0, "try_out error leak");
+
+  match fs_read_lines_with("seed_lib_out.txt", "extra") {
+    Result.Ok(lines) => {
+      check(len(lines) == 2, "lines_with count");
+      check(get(ref lines, 1) == "extra", "lines_with marker");
+    }
+    Result.Err(e) => { check(false, e); }
+  }
+  match fs_read_lines_with("/no/such/dir/seed_lib.txt", "x") {
+    Result.Ok(lines) => { check(false, "lines_with accepted a bad path"); }
+    Result.Err(e) => { check(e == "not found", "lines_with error"); }
+  }
+  check(mem_live() == 0, "lines_with leak");
   check(mem_live() == 0, "resource leak");
   print("ok");
 }

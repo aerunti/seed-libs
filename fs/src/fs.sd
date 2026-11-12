@@ -112,3 +112,11 @@ pub fn fs_try_out_open(path: string) -> Result[FsOut, string] {
     Result.Err(e) => { return Result.Err(e); }
   }
 }
+
+// Lines of a file plus one extra marker line, composed with `?`: the List
+// payload moves out of the Result and the local owns it from there.
+pub fn fs_read_lines_with(path: string, extra: string) -> Result[List[string], string] {
+  let lines = fs_try_read_lines(path)?;
+  push(ref lines, extra);
+  return Result.Ok(lines);
+}
