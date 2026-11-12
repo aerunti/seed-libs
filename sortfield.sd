@@ -29,8 +29,9 @@ pub fn sf_sort(lines: List[string], field: int) -> List[string] {
     let j = len(out);
     while j > 0 {
       let pk = get(ref keys, j - 1);
-      let c = text_cmp(pk, key);
-      if c > 0 || (c == 0 && text_cmp(get(ref out, j - 1), line) > 0) {
+      // The language's `<` on strings is byte order (the same rule text_cmp
+      // used), so the sort reads directly.
+      if pk > key || (pk == key && get(ref out, j - 1) > line) {
         j = j - 1;
       } else {
         break;
