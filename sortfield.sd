@@ -1,0 +1,109 @@
+// sortfield.sd — the N7a CLI consumer: a small text tool with recoverable
+// errors and field ordering. `sortfield [--field N] FILE` sorts the lines of
+// FILE by their N-th space-separated field (default 0).
+//
+// It sits at the package root so its imports stay inside the tree (seedbuild
+// refuses a path with '..'): text/, cli/ and fs/ are declared in seed.toml.
+import "cli/src/cli.sd";
+import "fs/src/fs.sd";
+import "text/src/text.sd";
+
+// The N-th field of a line, or the whole line when it has fewer fields.
+pub fn sf_key(line: string, field: int) -> string {
+  let parts = text_split_all(line, " ");
+  if field < 0 || field >= len(parts) {
+    return line;
+  }
+  return get(ref parts, field);
+}
+
+// Insertion sort: key first, then the line, so equal keys keep a fixed order
+// without a comparator parameter in the public surface.
+pub fn sf_sort(lines: List[string], field: int) -> List[string] {
+  let keys = List[string]();
+  let out = List[string]();
+  let i = 0;
+  while i < len(lines) {
+    let line = get(ref lines, i);
+    let key = sf_key(line, field);
+    let j = len(out);
+    while j > 0 {
+      let pk = get(ref keys, j - 1);
+      let c = text_cmp(pk, key);
+      if c > 0 || (c == 0 && text_cmp(get(ref out, j - 1), line) > 0) {
+        j = j - 1;
+      } else {
+        break;
+      }
+    }
+    let next_lines = List[string]();
+    let next_keys = List[string]();
+    let k = 0;
+    while k < j {
+      push(ref next_lines, get(ref out, k));
+      push(ref next_keys, get(ref keys, k));
+      k = k + 1;
+    }
+    push(ref next_lines, line);
+    push(ref next_keys, key);
+    k = j;
+    while k < len(out) {
+      push(ref next_lines, get(ref out, k));
+      push(ref next_keys, get(ref keys, k));
+      k = k + 1;
+    }
+    out = next_lines;
+    keys = next_keys;
+    i = i + 1;
+  }
+  return out;
+}
+
+// The tool: an exit code, so main stays two lines.
+pub fn sf_run(args: List[string]) -> int {
+  if cli_has(args, "-h", "--help") {
+    print(cli_usage("sortfield", "sortfield [--field N] FILE"));
+    return 0;
+  }
+  let field = 0;
+  if cli_has(args, "-f", "--field") {
+    match cli_int_value(args, "-f", "--field") {
+      Option.Some(n) => {
+        field = n;
+        if field < 0 {
+          print("sortfield: --field needs a non-negative number");
+          return 2;
+        }
+      }
+      Option.None => {
+        print("sortfield: --field needs a number");
+        return 2;
+      }
+    }
+  }
+  let pos = cli_positionals(args);
+  if len(pos) != 1 {
+    print("sortfield: expected exactly one FILE");
+    return 2;
+  }
+  let path = get(ref pos, 0);
+  match fs_try_read_lines(path) {
+    Result.Ok(lines) => {
+      let sorted = sf_sort(lines, field);
+      let i = 0;
+      while i < len(sorted) {
+        print(get(ref sorted, i));
+        i = i + 1;
+      }
+      return 0;
+    }
+    Result.Err(e) => {
+      print("sortfield: " + path + ": " + e);
+      return 3;
+    }
+  }
+}
+
+fn main() {
+  exit(sf_run(args()));
+}

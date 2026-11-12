@@ -135,3 +135,54 @@ pub fn text_to_int(s: string) -> Option[int] {
   }
   return Option.Some(value);
 }
+
+// Every piece of `s` between occurrences of `sep` (consecutive separators give
+// empty pieces, like a plain split).
+pub fn text_split_all(s: string, sep: string) -> List[string] {
+  let out = List[string]();
+  if len(sep) == 0 {
+    push(ref out, s);
+    return out;
+  }
+  let start = 0;
+  let at = text_find(s, sep);
+  while at >= 0 {
+    push(ref out, s[start..at]);
+    start = at + len(sep);
+    at = text_find(s[start..len(s)], sep);
+    if at >= 0 {
+      at = at + start;
+    }
+  }
+  push(ref out, s[start..len(s)]);
+  return out;
+}
+
+// Lexicographic byte order: -1 when a < b, 0 when equal, 1 when a > b. The
+// language has equality for strings but no ordering operator (LANGUAGE §6.1),
+// so a sort needs this.
+pub fn text_cmp(a: string, b: string) -> int {
+  let i = 0;
+  let n = len(a);
+  if len(b) < n {
+    n = len(b);
+  }
+  while i < n {
+    let ca = byte_at(a, i);
+    let cb = byte_at(b, i);
+    if ca < cb {
+      return 0 - 1;
+    }
+    if ca > cb {
+      return 1;
+    }
+    i = i + 1;
+  }
+  if len(a) < len(b) {
+    return 0 - 1;
+  }
+  if len(a) > len(b) {
+    return 1;
+  }
+  return 0;
+}

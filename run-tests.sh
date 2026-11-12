@@ -55,5 +55,37 @@ for name in text cli fs; do
   pass=$((pass + 1))
 done
 
+# The N7a CLI consumer: build it once and check its behaviour at the shell
+# level, because exit codes and argv handling are what a tool promises.
+echo "seed-lib: building sortfield (the file/text tool)"
+if ! "$TMP/seedc" "$ROOT/sortfield.sd" "$TMP/sortfield" 2>"$TMP/sf.err"; then
+  echo "FAIL sortfield (compile)"
+  sed 's/^/  /' "$TMP/sf.err"
+  fail=$((fail + 1))
+else
+  chmod +x "$TMP/sortfield"
+  printf 'b 2\na 9\nc 1\n' > "$TMP/sf_in.txt"
+  sf_case() { # sf_case NAME EXPECTED_RC EXPECTED_OUT ARGS...
+    local name="$1" want_rc="$2" want_out="$3"; shift 3
+    local rc=0 out
+    out="$(cd "$TMP" && ./sortfield "$@" 2>&1)" || rc=$?
+    if [ "$rc" != "$want_rc" ]; then
+      echo "FAIL sortfield/$name: exit $rc, want $want_rc"
+      fail=$((fail + 1)); return
+    fi
+    if [ "$out" != "$want_out" ]; then
+      echo "FAIL sortfield/$name: output [$out], want [$want_out]"
+      fail=$((fail + 1)); return
+    fi
+    pass=$((pass + 1))
+  }
+  sf_case "field0" 0 "$(printf 'a 9\nb 2\nc 1')" sf_in.txt
+  sf_case "field1" 0 "$(printf 'c 1\nb 2\na 9')" --field 1 sf_in.txt
+  sf_case "missing" 3 "sortfield: /nope: not found" /nope
+  sf_case "no-args" 2 "sortfield: expected exactly one FILE"
+  sf_case "bad-field" 2 "sortfield: --field needs a number" --field x sf_in.txt
+  echo "ok sortfield"
+fi
+
 echo "seed-lib: pass=$pass fail=$fail"
 [ "$fail" -eq 0 ] || exit 1
