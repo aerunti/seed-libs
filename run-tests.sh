@@ -103,7 +103,9 @@ else
   sf_case "missing" 3 "sortfield: /nope: not found" /nope
   sf_case "no-args" 2 "sortfield: expected exactly one FILE"
   sf_case "bad-field" 2 "sortfield: --field needs a number" --field x sf_in.txt
-  sf_case "help" 0 "usage: sortfield [--field N] FILE" -h
+  sf_case "help" 0 "usage: sortfield [--field N] [--count] FILE" -h
+  printf 'a 1\nb 2\na 3\n' > "$TMP/sf_c.txt"
+  sf_case "count" 0 "$(printf '2 a\n1 b')" --count --field 0 sf_c.txt
   echo "ok sortfield"
 fi
 
