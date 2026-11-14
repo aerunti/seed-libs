@@ -1,0 +1,57 @@
+// scan_test — the views must (a) agree with the copying twin and (b) allocate
+// nothing. The second is the point: a scanner that copies every field is the
+// reason other languages grow views.
+import "../src/scan.sd";
+
+fn append_text(ref b: Buf, s: string) {
+  append_bytes(ref b, s);
+}
+
+fn main() {
+  // 4 rows x 3 columns; the interesting column is 1 (0,1,2,3).
+  let b = Buf();
+  append_text(ref b, "a 0 x\n");
+  append_text(ref b, "b 1 y\n");
+  append_text(ref b, "c 2 z\n");
+  append_text(ref b, "d 3 w\n");
+  let data = bytes(b);
+
+  let with_views = scan_column_sum(ref data, 1);
+  let with_copies = scan_column_sum_copying(ref data, 1);
+  let lines = scan_count_lines(ref data);
+
+  // The zero-copy claim, measured: the same scan again must not move mem_live.
+  let before = mem_live();
+  let again = scan_column_sum(ref data, 1);
+  let after = mem_live();
+
+  // A bigger buffer, so a per-field copy would be visible in mem_live.
+  let big = Buf();
+  let row = 0;
+  while row < 1000 {
+    append_text(ref big, "col 7 pad\n");
+    row = row + 1;
+  }
+  let bigdata = bytes(big);
+  let b_before = mem_live();
+  let b_sum = scan_column_sum(ref bigdata, 1);
+  let b_after = mem_live();
+  let b_lines = scan_count_lines(ref bigdata);
+
+  if with_views == 6 && with_copies == 6 && lines == 4 &&
+     before == after && again == 6 &&
+     b_sum == 7000 && b_lines == 1000 && b_before == b_after {
+    print("ok");
+  } else {
+    print("fail");
+    print(with_views);
+    print(with_copies);
+    print(lines);
+    print(before);
+    print(after);
+    print(b_sum);
+    print(b_lines);
+    print(b_before);
+    print(b_after);
+  }
+}

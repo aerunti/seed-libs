@@ -30,7 +30,7 @@ chmod +x "$TMP/seedc"
 
 pass=0
 fail=0
-for name in text cli fs; do
+for name in text cli fs scan; do
   src="$ROOT/$name/tests/${name}_test.sd"
   elf="$TMP/${name}_test"
   if ! "$TMP/seedc" "$src" "$elf" 2>"$TMP/$name.err"; then

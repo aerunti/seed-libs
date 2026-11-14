@@ -1,0 +1,102 @@
+// scan.sd — parsing a text buffer without copying it.
+//
+// The use case is the one every language grows a view for: a tokenizer or column
+// scanner over a buffer that is already in memory.
+//   Rust    str::split yields &str sub-slices of the original buffer
+//   Go      bufio.Scanner hands out []byte sub-slices of its internal buffer
+//   Swift   Substring/ArraySlice are views; the parent stays alive by ARC
+//   Python  memoryview (and csv over it) avoids per-field copies
+//   C       strsep/strtok return pointers into the caller's buffer
+//   Erlang  sub-binaries
+//
+// In Seed a slice of a *borrowed* buffer is a view (B3): it points into the
+// caller's memory, allocates nothing and cannot be stored. That is exactly what
+// these functions need — each field is handed to a parser and forgotten.
+fn scan_is_digit(c: int) -> bool {
+  return c >= 48 && c <= 57;
+}
+
+// Parses the non-negative integer a field holds, ignoring any non-digit bytes
+// (a header word, a trailing comma). The field arrives as a view.
+fn scan_field_int(ref v: bytes) -> int {
+  let n = 0;
+  let i = 0;
+  while i < len(v) {
+    let c = v[i];
+    if scan_is_digit(c) {
+      n = n * 10 + (c - 48);
+    }
+    i = i + 1;
+  }
+  return n;
+}
+
+// Sums one column of a "field field field\n" text, column 0 being the first.
+// Every field is a view: the whole scan allocates nothing.
+pub fn scan_column_sum(ref data: bytes, column: int) -> int {
+  let total = 0;
+  let field = 0;
+  let start = 0;
+  let i = 0;
+  let n = len(data);
+  while i <= n {
+    let c = 10;
+    if i < n {
+      c = data[i];
+    }
+    if c == 32 || c == 10 || i == n {
+      if field == column {
+        total = total + scan_field_int(ref data[start..i]);
+      }
+      field = field + 1;
+      if c == 10 {
+        field = 0;
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return total;
+}
+
+// Counts lines without copying any of them.
+pub fn scan_count_lines(ref data: bytes) -> int {
+  let n = 0;
+  let i = 0;
+  while i < len(data) {
+    if data[i] == 10 {
+      n = n + 1;
+    }
+    i = i + 1;
+  }
+  return n;
+}
+
+// The copy-based twin, kept so a test can prove the two agree. It stores each
+// field, which is what a view forbids and what costs a copy per field.
+pub fn scan_column_sum_copying(ref data: bytes, column: int) -> int {
+  let total = 0;
+  let field = 0;
+  let start = 0;
+  let i = 0;
+  let n = len(data);
+  while i <= n {
+    let c = 10;
+    if i < n {
+      c = data[i];
+    }
+    if c == 32 || c == 10 || i == n {
+      if field == column {
+        let f = clone(data[start..i]);   // the copy is explicit, never silent
+        total = total + scan_field_int(ref f);
+      }
+      field = field + 1;
+      if c == 10 {
+        field = 0;
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return total;
+}
