@@ -1,0 +1,40 @@
+import "../src/json.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("json test failed");
+  }
+}
+
+fn main() {
+  let input = "{\"a\":1,\"b\":[true,false,null,\"x\\n\"],\"c\":{\"n\":-2},\"e\":{},\"f\":[]}";
+  let d = json_new();
+  json_parse_into(ref d, input);
+
+  check(json_kind(ref d, 0) == 6, "root object");
+  check(json_object_len(ref d, 0) == 5, "object count");
+
+  let a = json_object_get(ref d, 0, "a");
+  check(a >= 0 && json_kind(ref d, a) == 3, "a is number");
+  check(json_int(ref d, a) == 1, "a value");
+
+  let b = json_object_get(ref d, 0, "b");
+  check(b >= 0 && json_kind(ref d, b) == 5, "b is array");
+  check(json_array_len(ref d, b) == 4, "b length");
+  check(json_kind(ref d, json_array_at(ref d, b, 0)) == 2, "b true");
+  check(json_kind(ref d, json_array_at(ref d, b, 1)) == 1, "b false");
+  check(json_kind(ref d, json_array_at(ref d, b, 2)) == 0, "b null");
+  check(json_string(ref d, json_array_at(ref d, b, 3)) == "x\n", "b string escape");
+
+  let c = json_object_get(ref d, 0, "c");
+  check(c >= 0 && json_kind(ref d, c) == 6, "c object");
+  check(json_int(ref d, json_object_get(ref d, c, "n")) == -2, "c n");
+
+  check(json_object_len(ref d, json_object_get(ref d, 0, "e")) == 0, "empty object");
+  check(json_array_len(ref d, json_object_get(ref d, 0, "f")) == 0, "empty array");
+
+  let out = json_serialize(ref d);
+  check(out == input, "round trip");
+  print("ok");
+}

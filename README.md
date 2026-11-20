@@ -16,6 +16,7 @@ seed-lib/
   text/src/text.sd     string helpers (lines, trim, join, split, parse int)
   cli/src/cli.sd       argv scanning (flags, options, positionals)
   fs/src/fs.sd         recoverable text read/write/append, fatal wrappers, lines
+  json/src/json.sd     flat JSON DOM (arena), parser and serializer
   */tests/*.sd         self-checking programs, one `ok` line on success
   run-tests.sh         build the compiler from ../seed-core and run the tests
 ```
@@ -39,6 +40,17 @@ compiler:
 They also drove `List` returns: `text_lines`, `text_split_once`,
 `cli_positionals` and `fs_read_lines` return `List[string]` naturally, and the
 compiler now gives the callee's descriptor to the caller's let.
+
+Writing `json` surfaced a compiler aliasing bug: a `List` field reached through
+a struct `ref` reports a stale length after `push`, and a `ref List` parameter
+does not see a caller's push when it computes a new index. The JSON builder
+passes explicit `ref int` counters and assembles the document from local lists;
+the compiler bug remains open and is recorded here rather than hidden.
+
+The JSON DOM is flat (`List[JsonNode]` plus string/member arrays, `ref` readers)
+because a recursive value enum would copy the subtree at every pass; see the
+comment at the top of `json/src/json.sd`. `json_parse_into` is the API; malformed
+input dies for now, and a `Result` form is a later slice.
 
 They also drove `try_read_file`, List payloads and user resources:
 `fs_try_read_text` is the recoverable read, `fs_try_read_lines` returns
