@@ -41,11 +41,13 @@ They also drove `List` returns: `text_lines`, `text_split_once`,
 `cli_positionals` and `fs_read_lines` return `List[string]` naturally, and the
 compiler now gives the callee's descriptor to the caller's let.
 
-Writing `json` surfaced a compiler aliasing bug: a `List` field reached through
-a struct `ref` reports a stale length after `push`, and a `ref List` parameter
-does not see a caller's push when it computes a new index. The JSON builder
-passes explicit `ref int` counters and assembles the document from local lists;
-the compiler bug remains open and is recorded here rather than hidden.
+`len` of a `List` field reached through a struct `ref` used to read the address
+of the ref slot instead of the pointed-to descriptor and report a stale length;
+`json` exposed it and it is fixed in `seed-core` (`list_field_len_ref`
+intersection test). A `ref List` parameter itself is sound. The parser still
+buffers each container's member indices, because a flat DOM needs each
+container's member region contiguous and a child writing into the shared array
+would interleave with its parent.
 
 The JSON DOM is flat (`List[JsonNode]` plus string/member arrays, `ref` readers)
 because a recursive value enum would copy the subtree at every pass; see the

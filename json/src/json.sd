@@ -5,10 +5,11 @@
 // three arrays and passes the document by `ref` to readers, so a 10 MB
 // document is not copied at every node.
 //
-// The parser takes the three lists as `ref` parameters, not as fields of a
-// `ref JsonDoc`: a List field reached through a struct `ref` reports a stale
-// length after push in this compiler. The document is assembled once, at the
-// end.
+// The parser fills the three lists as `ref` parameters and hands them to the
+// document once, at the end, so no node owns a subtree and nothing is copied
+// per value. Each container buffers its own member indices and appends them
+// when it closes: a flat DOM needs each container's region contiguous, and a
+// child that starts writing before its parent would interleave the two.
 //
 // Kinds: 0 null, 1 false, 2 true, 3 number (text), 4 string, 5 array, 6 object.
 // A node uses `a`/`b` as follows: number/string -> string index in `a`;
@@ -27,16 +28,14 @@ struct JsonDoc {
   members: List[int];
 }
 
-fn jnew(ref nodes: List[JsonNode], ref node_count: int, kind: int, a: int, b: int) -> int {
-  let idx = node_count;
-  node_count = node_count + 1;
+fn jnew(ref nodes: List[JsonNode], kind: int, a: int, b: int) -> int {
+  let idx = len(nodes);
   push(ref nodes, JsonNode { kind: kind, a: a, b: b });
   return idx;
 }
 
-fn jstr(ref strings: List[string], ref string_count: int, s: string) -> int {
-  let idx = string_count;
-  string_count = string_count + 1;
+fn jstr(ref strings: List[string], s: string) -> int {
+  let idx = len(strings);
   push(ref strings, s);
   return idx;
 }
@@ -101,14 +100,14 @@ fn jappend_utf8(ref b: Buf, cp: int) {
   }
 }
 
-fn jparse_string_raw(ref strings: List[string], ref string_count: int, s: string, ref p: int) -> int {
+fn jparse_string_raw(ref strings: List[string], s: string, ref p: int) -> int {
   p = p + 1;
   let b = Buf();
   while p < len(s) {
     let c = byte_at(s, p);
     if c == 34 {
       p = p + 1;
-      return jstr(ref strings, ref string_count, str(bytes(b)));
+      return jstr(ref strings, str(bytes(b)));
     }
     if c == 92 {
       p = p + 1;
@@ -153,15 +152,15 @@ fn jparse_string_raw(ref strings: List[string], ref string_count: int, s: string
   return 0;
 }
 
-fn jparse_string(ref nodes: List[JsonNode], ref node_count: int,
-                 ref strings: List[string], ref string_count: int,
+fn jparse_string(ref nodes: List[JsonNode],
+                 ref strings: List[string],
                  s: string, ref p: int) -> int {
-  let si = jparse_string_raw(ref strings, ref string_count, s, ref p);
-  return jnew(ref nodes, ref node_count, 4, si, 0);
+  let si = jparse_string_raw(ref strings, s, ref p);
+  return jnew(ref nodes, 4, si, 0);
 }
 
-fn jparse_number(ref nodes: List[JsonNode], ref node_count: int,
-                 ref strings: List[string], ref string_count: int,
+fn jparse_number(ref nodes: List[JsonNode],
+                 ref strings: List[string],
                  s: string, ref p: int) -> int {
   let start = p;
   if p < len(s) {
@@ -228,15 +227,15 @@ fn jparse_number(ref nodes: List[JsonNode], ref node_count: int,
     append_u8(ref b, byte_at(s, i));
     i = i + 1;
   }
-  let si = jstr(ref strings, ref string_count, str(bytes(b)));
-  return jnew(ref nodes, ref node_count, 3, si, 0);
+  let si = jstr(ref strings, str(bytes(b)));
+  return jnew(ref nodes, 3, si, 0);
 }
 
-fn jparse_array(ref nodes: List[JsonNode], ref node_count: int,
-                ref strings: List[string], ref string_count: int,
-                ref members: List[int], ref member_count: int,
+fn jparse_array(ref nodes: List[JsonNode],
+                ref strings: List[string],
+                ref members: List[int],
                 s: string, ref p: int) -> int {
-  let idx = jnew(ref nodes, ref node_count, 5, 0, 0);
+  let idx = jnew(ref nodes, 5, 0, 0);
   let values = List[int]();
   let count = 0;
   p = p + 1;
@@ -244,12 +243,12 @@ fn jparse_array(ref nodes: List[JsonNode], ref node_count: int,
   if p < len(s) {
     if byte_at(s, p) == 93 {
       p = p + 1;
-      set(ref nodes, idx, JsonNode { kind: 5, a: member_count, b: 0 });
+      set(ref nodes, idx, JsonNode { kind: 5, a: len(members), b: 0 });
       return idx;
     }
   }
   while true {
-    let v = jparse_value(ref nodes, ref node_count, ref strings, ref string_count, ref members, ref member_count, s, ref p);
+    let v = jparse_value(ref nodes, ref strings, ref members, s, ref p);
     push(ref values, v);
     count = count + 1;
     jws(s, ref p);
@@ -266,22 +265,22 @@ fn jparse_array(ref nodes: List[JsonNode], ref node_count: int,
       die("json: expected , or ]");
     }
   }
-  let start = member_count;
+  let start = len(members);
   let vi = 0;
   while vi < count {
     push(ref members, get(ref values, vi));
-    member_count = member_count + 1;
+    
     vi = vi + 1;
   }
   set(ref nodes, idx, JsonNode { kind: 5, a: start, b: count });
   return idx;
 }
 
-fn jparse_object(ref nodes: List[JsonNode], ref node_count: int,
-                 ref strings: List[string], ref string_count: int,
-                 ref members: List[int], ref member_count: int,
+fn jparse_object(ref nodes: List[JsonNode],
+                 ref strings: List[string],
+                 ref members: List[int],
                  s: string, ref p: int) -> int {
-  let idx = jnew(ref nodes, ref node_count, 6, 0, 0);
+  let idx = jnew(ref nodes, 6, 0, 0);
   let pairs = List[int]();
   let count = 0;
   p = p + 1;
@@ -289,7 +288,7 @@ fn jparse_object(ref nodes: List[JsonNode], ref node_count: int,
   if p < len(s) {
     if byte_at(s, p) == 125 {
       p = p + 1;
-      set(ref nodes, idx, JsonNode { kind: 6, a: member_count, b: 0 });
+      set(ref nodes, idx, JsonNode { kind: 6, a: len(members), b: 0 });
       return idx;
     }
   }
@@ -301,13 +300,13 @@ fn jparse_object(ref nodes: List[JsonNode], ref node_count: int,
     if byte_at(s, p) != 34 {
       die("json: object key is not a string");
     }
-    let key = jparse_string_raw(ref strings, ref string_count, s, ref p);
+    let key = jparse_string_raw(ref strings, s, ref p);
     jws(s, ref p);
     if p >= len(s) || byte_at(s, p) != 58 {
       die("json: expected :");
     }
     p = p + 1;
-    let v = jparse_value(ref nodes, ref node_count, ref strings, ref string_count, ref members, ref member_count, s, ref p);
+    let v = jparse_value(ref nodes, ref strings, ref members, s, ref p);
     push(ref pairs, key);
     push(ref pairs, v);
     count = count + 1;
@@ -325,20 +324,20 @@ fn jparse_object(ref nodes: List[JsonNode], ref node_count: int,
       die("json: expected , or }");
     }
   }
-  let start = member_count;
+  let start = len(members);
   let pi = 0;
   while pi < len(pairs) {
     push(ref members, get(ref pairs, pi));
-    member_count = member_count + 1;
+    
     pi = pi + 1;
   }
   set(ref nodes, idx, JsonNode { kind: 6, a: start, b: count });
   return idx;
 }
 
-fn jparse_value(ref nodes: List[JsonNode], ref node_count: int,
-                ref strings: List[string], ref string_count: int,
-                ref members: List[int], ref member_count: int,
+fn jparse_value(ref nodes: List[JsonNode],
+                ref strings: List[string],
+                ref members: List[int],
                 s: string, ref p: int) -> int {
   jws(s, ref p);
   if p >= len(s) {
@@ -346,36 +345,36 @@ fn jparse_value(ref nodes: List[JsonNode], ref node_count: int,
   }
   let c = byte_at(s, p);
   if c == 34 {
-    return jparse_string(ref nodes, ref node_count, ref strings, ref string_count, s, ref p);
+    return jparse_string(ref nodes, ref strings, s, ref p);
   }
   if c == 123 {
-    return jparse_object(ref nodes, ref node_count, ref strings, ref string_count, ref members, ref member_count, s, ref p);
+    return jparse_object(ref nodes, ref strings, ref members, s, ref p);
   }
   if c == 91 {
-    return jparse_array(ref nodes, ref node_count, ref strings, ref string_count, ref members, ref member_count, s, ref p);
+    return jparse_array(ref nodes, ref strings, ref members, s, ref p);
   }
   if c == 116 {
     if !jmatch(s, p, "true") {
       die("json: bad literal");
     }
     p = p + 4;
-    return jnew(ref nodes, ref node_count, 2, 0, 0);
+    return jnew(ref nodes, 2, 0, 0);
   }
   if c == 102 {
     if !jmatch(s, p, "false") {
       die("json: bad literal");
     }
     p = p + 5;
-    return jnew(ref nodes, ref node_count, 1, 0, 0);
+    return jnew(ref nodes, 1, 0, 0);
   }
   if c == 110 {
     if !jmatch(s, p, "null") {
       die("json: bad literal");
     }
     p = p + 4;
-    return jnew(ref nodes, ref node_count, 0, 0, 0);
+    return jnew(ref nodes, 0, 0, 0);
   }
-  return jparse_number(ref nodes, ref node_count, ref strings, ref string_count, s, ref p);
+  return jparse_number(ref nodes, ref strings, s, ref p);
 }
 
 pub fn json_new() -> JsonDoc {
@@ -390,15 +389,12 @@ pub fn json_parse_into(ref d: JsonDoc, text: string) {
   let nodes = List[JsonNode]();
   let strings = List[string]();
   let members = List[int]();
-  let node_count = 0;
-  let string_count = 0;
-  let member_count = 0;
   let p = 0;
   jws(text, ref p);
   if p >= len(text) {
     die("json: empty document");
   }
-  let root = jparse_value(ref nodes, ref node_count, ref strings, ref string_count, ref members, ref member_count, text, ref p);
+  let root = jparse_value(ref nodes, ref strings, ref members, text, ref p);
   jws(text, ref p);
   if p != len(text) {
     die("json: trailing data");
