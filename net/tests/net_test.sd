@@ -1,0 +1,30 @@
+import "../src/net.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("net test failed: " + msg); }
+}
+
+fn main() {
+  match net_ipv4_parse("192.168.1.24") {
+    Result.Ok(address) => {
+      check(net_ipv4_octet(address, 0) == 192 &&
+            net_ipv4_octet(address, 1) == 168 &&
+            net_ipv4_octet(address, 2) == 1 &&
+            net_ipv4_octet(address, 3) == 24, "octet order");
+    }
+    Result.Err(message) => { die(message); }
+  }
+  match net_ipv4_parse("256.0.0.1") {
+    Result.Ok(address) => { die("accepted an out-of-range octet"); }
+    Result.Err(message) => { check(message != "", "range error detail"); }
+  }
+  match net_ipv4_parse("127.0.0") {
+    Result.Ok(address) => { die("accepted a short address"); }
+    Result.Err(message) => { check(message != "", "shape error detail"); }
+  }
+  match net_ipv4_parse("127.0.0.1x") {
+    Result.Ok(address) => { die("accepted a non-decimal character"); }
+    Result.Err(message) => { check(message != "", "character error detail"); }
+  }
+  print("ok");
+}

@@ -1,0 +1,70 @@
+import "../src/http.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("http test failed: " + msg); }
+}
+
+fn wire_request(line: string, headers: string, body: string) -> string {
+  let crlf = str(rune(13)) + "\n";
+  return line + crlf + headers + crlf + crlf + body;
+}
+
+fn wire_response(line: string, headers: string, body: string) -> string {
+  let crlf = str(rune(13)) + "\n";
+  return line + crlf + headers + crlf + crlf + body;
+}
+
+fn main() {
+  let request = http_parse_request(wire_request("GET /items HTTP/1.1", "Host: example.test", ""));
+  check(http_request_ok(request), "valid request");
+  check(request.method == "GET", "method");
+  check(request.target == "/items", "target");
+  check(request.version == "HTTP/1.1", "version");
+  check(request.headers == "Host: example.test", "headers");
+  check(request.body == "", "empty body");
+  request = http_parse_request(wire_request("POST /echo HTTP/1.0", "Content-Length: 4", "data"));
+  check(http_request_ok(request) && request.body == "data", "body");
+  request = http_parse_request(wire_request("GET / HTTP/2.0", "", ""));
+  check(!http_request_ok(request) && request.target != "", "version error");
+  request = http_parse_request(wire_request("GET / HTTP/1.1", " Bad: fold", ""));
+  check(!http_request_ok(request) && request.target != "", "fold error");
+  request = http_parse_request(wire_request("POST / HTTP/1.1", "Content-Length: 9", "data"));
+  check(!http_request_ok(request), "content length mismatch");
+  request = http_parse_request(wire_request("GET / HTTP/1.1", "", ""));
+  check(!http_request_ok(request) && request.target == "HTTP/1.1 requires one Host header", "required Host");
+  request = http_parse_request(wire_request("POST / HTTP/1.1", "Host: local" + str(rune(13)) + "\ncontent-length: 4", "data"));
+  check(http_request_ok(request) && request.body == "data", "case-insensitive header names");
+  request = http_parse_request(wire_request("POST / HTTP/1.1", "Host: local" + str(rune(13)) + "\nContent-Length: 0" + str(rune(13)) + "\ncontent-length: 0", ""));
+  check(!http_request_ok(request), "duplicate Content-Length");
+  request = http_parse_request(wire_request("POST / HTTP/1.1", "Transfer-Encoding: chunked", "0" + str(rune(13)) + "\n" + str(rune(13)) + "\n"));
+  check(!http_request_ok(request), "chunked rejection");
+  request = http_parse_request(wire_request("GET /health HTTP/1.1", "Host: localhost", ""));
+  check(http_route_text(request.method, request.target, "", "/health", "ready") == http_response(200, "OK", "ready"), "route hit");
+  request = http_parse_request(wire_request("POST /health HTTP/1.1", "Host: localhost", ""));
+  check(http_route_text(request.method, request.target, "", "/health", "ready") == http_response(405, "Method Not Allowed", "method not allowed"), "method route");
+  request = http_parse_request(wire_request("GET /missing HTTP/1.1", "Host: localhost", ""));
+  check(http_route_text(request.method, request.target, "", "/health", "ready") == http_response(404, "Not Found", "not found"), "route miss");
+  let routes = http_routes();
+  http_routes_add(ref routes, "/", "home");
+  http_routes_add(ref routes, "/health", "ready");
+  http_routes_add(ref routes, "/health", "updated");
+  request = http_parse_request(wire_request("GET /health HTTP/1.1", "Host: localhost", ""));
+  check(http_route_table_response(request.method, request.target, "",
+        ref routes) == http_response(200, "OK", "updated"), "route table and override");
+  check(http_route_table_response("GET", "/absent", "", ref routes) ==
+        http_response(404, "Not Found", "not found"), "route table miss");
+  let response = http_response(200, "OK", "hello");
+  check(response == wire_response("HTTP/1.1 200 OK",
+        "Content-Length: 5" + str(rune(13)) + "\nConnection: close" +
+        str(rune(13)) + "\nContent-Type: text/plain; charset=utf-8", "hello"), "response");
+  let wire = wire_response("HTTP/1.1 201 Created", "Content-Length: 5", "hello");
+  let parsed = http_parse_response(wire);
+  check(http_response_ok(parsed) && parsed.status == 201 && parsed.reason == "Created" && parsed.body == "hello", "parse response");
+  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Content-Length: 9" + str(rune(13)) + "\nConnection: close", "remote-ok"));
+  check(http_response_ok(parsed) && parsed.status == 200 && parsed.body == "remote-ok", "parse close response");
+  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Content-Length: 8", "short"));
+  check(!http_response_ok(parsed) && parsed.error == "incomplete HTTP body", "partial response");
+  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Transfer-Encoding: chunked", "0" + str(rune(13)) + "\n" + str(rune(13)) + "\n"));
+  check(!http_response_ok(parsed), "chunked response rejection");
+  print("ok");
+}

@@ -1,0 +1,13 @@
+import "../src/web.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("web test failed: " + message); }
+}
+
+fn main() {
+  let links = web_extract_links("<a href=\"/one\">1</a><A HREF = '/two?q=1'>2</A><a href=\"https://outside.test/x\">x</a><a href=\"//outside.test/y\">y</a><a href=plain>p</a><div data-href=\"/not-a-link\"></div><a href=\"/one\">again</a>");
+  check(len(links) == 2, "same-host links and dedupe");
+  check(get(ref links, 0) == "/one", "first path");
+  check(get(ref links, 1) == "/two?q=1", "single-quoted query path");
+  print("ok");
+}

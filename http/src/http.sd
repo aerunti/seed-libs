@@ -1,0 +1,503 @@
+// Bounded HTTP/1.x request and response helpers for the Seed Core net layer.
+import "../../net/src/net.sd";
+const HTTP_MAX_HEAD = 65536;
+const HTTP_MAX_BODY = 1048576;
+
+fn http_crlf() -> string { return str(rune(13)) + "\n"; }
+
+struct HttpRequest {
+  method: string;
+  target: string;
+  version: string;
+  headers: string;
+  body: string;
+}
+
+struct HttpResponse {
+  status: int;
+  reason: string;
+  headers: string;
+  body: string;
+  error: string;
+}
+
+struct HttpRoutes {
+  paths: List[string];
+  bodies: List[string];
+}
+
+fn http_find(s: string, needle: string, from: int) -> int {
+  if len(needle) == 0 { return from; }
+  let i = from;
+  while i + len(needle) <= len(s) {
+    let j = 0;
+    let equal = true;
+    while j < len(needle) {
+      if byte_at(s, i + j) != byte_at(needle, j) { equal = false; j = len(needle); }
+      else { j = j + 1; }
+    }
+    if equal { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn http_trim_end(s: string, start: int, stop: int) -> int {
+  let end = stop;
+  while end > start && (byte_at(s, end - 1) == 32 || byte_at(s, end - 1) == 9) {
+    end = end - 1;
+  }
+  return end;
+}
+
+fn http_ascii_lower(c: int) -> int {
+  if c >= 65 && c <= 90 { return c + 32; }
+  return c;
+}
+
+fn http_header_eq(s: string, start: int, stop: int, name: string) -> bool {
+  if stop - start != len(name) { return false; }
+  let i = 0;
+  while i < len(name) {
+    if http_ascii_lower(byte_at(s, start + i)) != byte_at(name, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn http_header_token(c: int) -> bool {
+  if c >= 48 && c <= 57 { return true; }
+  if c >= 65 && c <= 90 { return true; }
+  if c >= 97 && c <= 122 { return true; }
+  return c == 33 || c == 35 || c == 36 || c == 37 || c == 38 ||
+         c == 39 || c == 42 || c == 43 || c == 45 || c == 46 ||
+         c == 94 || c == 95 || c == 96 || c == 124 || c == 126;
+}
+
+fn http_valid_header_name(s: string, start: int, stop: int) -> bool {
+  if start >= stop { return false; }
+  let i = start;
+  while i < stop {
+    if !http_header_token(byte_at(s, i)) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn http_header_eq_bytes(ref raw: bytes, start: int, stop: int,
+                        name: string) -> bool {
+  if stop - start != len(name) { return false; }
+  let i = 0;
+  while i < len(name) {
+    if http_ascii_lower(raw[start + i]) != byte_at(name, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn http_header_name_bytes(ref raw: bytes, start: int, stop: int) -> bool {
+  if start >= stop { return false; }
+  let i = start;
+  while i < stop {
+    if !http_header_token(raw[i]) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn http_has_line_break(s: string) -> bool {
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 10 || c == 13 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn http_error(message: string) -> HttpRequest {
+  return HttpRequest { method: "", target: message, version: "", headers: "", body: "" };
+}
+
+fn http_response_error(message: string) -> HttpResponse {
+  return HttpResponse { status: 0, reason: "", headers: "", body: "", error: message };
+}
+
+// Parse one complete HTTP/1.x request. `raw` must contain exactly the head
+// and declared body; chunked transfer encoding and pipelining are rejected.
+pub fn http_parse_request(raw: string) -> HttpRequest {
+  if len(raw) > HTTP_MAX_HEAD + HTTP_MAX_BODY { return HttpRequest { method: "", target: "HTTP request exceeds limit", version: "", headers: "", body: "" }; }
+  let crlf = http_crlf();
+  let split = http_find(raw, crlf + crlf, 0);
+  if split < 0 { return HttpRequest { method: "", target: "incomplete HTTP headers", version: "", headers: "", body: "" }; }
+  if split > HTTP_MAX_HEAD { return HttpRequest { method: "", target: "HTTP headers exceed limit", version: "", headers: "", body: "" }; }
+  let line_end = http_find(raw, crlf, 0);
+  if line_end < 0 || line_end == 0 { return HttpRequest { method: "", target: "invalid HTTP request line", version: "", headers: "", body: "" }; }
+  let first = http_find(raw, " ", 0);
+  if first <= 0 || first >= line_end { return HttpRequest { method: "", target: "invalid HTTP method", version: "", headers: "", body: "" }; }
+  let second = http_find(raw, " ", first + 1);
+  if second <= first + 1 || second >= line_end { return HttpRequest { method: "", target: "invalid HTTP target", version: "", headers: "", body: "" }; }
+  let method = raw[0..first];
+  let target = raw[first + 1..second];
+  let version = raw[second + 1..line_end];
+  if version != "HTTP/1.1" && version != "HTTP/1.0" { return HttpRequest { method: "", target: "unsupported HTTP version", version: "", headers: "", body: "" }; }
+  let headers = "";
+  if line_end + len(crlf) < split { headers = raw[line_end + len(crlf)..split]; }
+  let content_length = -1;
+  let host_count = 0;
+  let cursor = line_end + len(crlf);
+  let header_count = 0;
+  while cursor < split {
+    let end = http_find(raw, crlf, cursor);
+    let stop = end;
+    if stop < 0 || stop > split { stop = split; }
+    if stop == cursor { return HttpRequest { method: "", target: "invalid empty HTTP header", version: "", headers: "", body: "" }; }
+    if byte_at(raw, cursor) == 32 || byte_at(raw, cursor) == 9 { return HttpRequest { method: "", target: "folded HTTP headers are unsupported", version: "", headers: "", body: "" }; }
+    let colon = http_find(raw, ":", cursor);
+    if colon <= cursor || colon >= stop || !http_valid_header_name(raw, cursor, colon) { return HttpRequest { method: "", target: "invalid HTTP header", version: "", headers: "", body: "" }; }
+    if http_header_eq(raw, cursor, colon, "transfer-encoding") { return HttpRequest { method: "", target: "chunked transfer encoding is unsupported", version: "", headers: "", body: "" }; }
+    if http_header_eq(raw, cursor, colon, "host") {
+      host_count = host_count + 1;
+      if host_count > 1 || colon + 1 == stop { return http_error("invalid Host header"); }
+    }
+    if http_header_eq(raw, cursor, colon, "content-length") {
+      if content_length >= 0 { return HttpRequest { method: "", target: "duplicate Content-Length", version: "", headers: "", body: "" }; }
+      content_length = 0;
+      let value_start = colon + 1;
+      let value_end = http_trim_end(raw, value_start, stop);
+      let p = value_start;
+      while p < value_end && (byte_at(raw, p) == 32 || byte_at(raw, p) == 9) { p = p + 1; }
+      if p == value_end { return HttpRequest { method: "", target: "invalid Content-Length", version: "", headers: "", body: "" }; }
+      while p < value_end {
+        let digit = byte_at(raw, p) - 48;
+        if digit < 0 || digit > 9 { return HttpRequest { method: "", target: "invalid Content-Length", version: "", headers: "", body: "" }; }
+        content_length = content_length * 10 + digit;
+        if content_length > HTTP_MAX_BODY { return HttpRequest { method: "", target: "HTTP body exceeds limit", version: "", headers: "", body: "" }; }
+        p = p + 1;
+      }
+    }
+    header_count = header_count + 1;
+    if header_count > 128 { return HttpRequest { method: "", target: "too many HTTP headers", version: "", headers: "", body: "" }; }
+    if stop < split { cursor = stop + len(crlf); } else { cursor = split; }
+  }
+  if version == "HTTP/1.1" && host_count != 1 { return http_error("HTTP/1.1 requires one Host header"); }
+  let body = raw[split + len(crlf) * 2..len(raw)];
+  if len(body) > HTTP_MAX_BODY { return HttpRequest { method: "", target: "HTTP body exceeds limit", version: "", headers: "", body: "" }; }
+  if content_length < 0 && len(body) != 0 { return HttpRequest { method: "", target: "body requires Content-Length", version: "", headers: "", body: "" }; }
+  if content_length >= 0 && len(body) < content_length { return http_error("incomplete HTTP body"); }
+  if content_length >= 0 && len(body) > content_length { return http_error("bytes after HTTP request"); }
+  // The caller should use net_read to obtain a complete message before
+  // passing it here; this parser accepts exactly one request and no pipeline.
+  return HttpRequest { method: method, target: target,
+    version: version, headers: headers, body: body };
+}
+
+pub fn http_request_ok(request: HttpRequest) -> bool { return request.method != ""; }
+
+// Read exactly one request from a connected socket. The runtime's net_read
+// performs one blocking read, so this accumulates chunks until the head and
+// Content-Length body are complete. EOF or malformed input is returned as an
+// invalid HttpRequest, including recoverable socket read errors.
+pub fn http_read_request(ref socket: file) -> HttpRequest {
+  let raw = "";
+  while len(raw) <= HTTP_MAX_HEAD + HTTP_MAX_BODY {
+    let request = http_parse_request(raw);
+    if http_request_ok(request) { return request; }
+    if request.target != "incomplete HTTP headers" &&
+       request.target != "incomplete HTTP body" {
+      return request;
+    }
+    match net_try_read(socket, 4096) {
+      Result.Ok(chunk) => {
+        if len(chunk) == 0 { return http_error("unexpected EOF in HTTP request"); }
+        raw = raw + chunk;
+      }
+      Result.Err(error) => { return http_error("socket read failed: " + error); }
+    }
+  }
+  return http_error("HTTP request exceeds limit");
+}
+
+// A minimal exact-path text route. Applications can accept a socket, call
+// http_read_request, pass the result here, write the response and close it.
+pub fn http_route_text(method: string, target: string, error: string,
+                       path: string, body: string) -> string {
+  if method == "" { return http_response(400, "Bad Request", error); }
+  if method != "GET" { return http_response(405, "Method Not Allowed", "method not allowed"); }
+  if target != path { return http_response(404, "Not Found", "not found"); }
+  return http_response(200, "OK", body);
+}
+
+pub fn http_routes() -> HttpRoutes {
+  return HttpRoutes { paths: List[string](), bodies: List[string]() };
+}
+
+pub fn http_routes_add(ref routes: HttpRoutes, path: string, body: string) {
+  if len(routes.paths) >= 256 { die("HTTP route limit exceeded"); }
+  push(ref routes.paths, path);
+  push(ref routes.bodies, body);
+}
+
+pub fn http_route_table_response(method: string, target: string, error: string,
+                                 ref routes: HttpRoutes) -> string {
+  if method == "" { return http_response(400, "Bad Request", error); }
+  if method != "GET" { return http_response(405, "Method Not Allowed", "method not allowed"); }
+  let found = -1;
+  let i = 0;
+  while i < len(routes.paths) {
+    if get(ref routes.paths, i) == target { found = i; }
+    i = i + 1;
+  }
+  if found < 0 { return http_response(404, "Not Found", "not found"); }
+  return http_response(200, "OK", get(ref routes.bodies, found));
+}
+
+// Handle and close one accepted connection using a single exact-path text
+// route. A server loop can call this after each successful net_accept.
+pub fn http_serve_text_once(socket: file, path: string, body: string) -> int {
+  let request = http_read_request(ref socket);
+  let response = http_route_text(request.method, request.target,
+                                 request.target, path, body);
+  let sent = write(socket, response);
+  close(socket);
+  return sent;
+}
+
+pub fn http_serve_routes_once(socket: file, ref routes: HttpRoutes) -> int {
+  let request = http_read_request(ref socket);
+  let response = http_route_table_response(request.method, request.target,
+                                            request.target, ref routes);
+  let sent = write(socket, response);
+  close(socket);
+  return sent;
+}
+
+// Serve a UTF-8/text file beneath `root` for a GET request. Query strings are
+// ignored; traversal markers and backslashes are rejected. Directories map to
+// index.html. This deliberately does not decode percent escapes or infer MIME
+// types, so deployments should expose only files intended as plain text.
+pub fn http_serve_static_text_once(socket: file, root: string) -> int {
+  let request = http_read_request(ref socket);
+  let response = "";
+  if !http_request_ok(request) {
+    response = http_response(400, "Bad Request", request.target);
+  } else if request.method != "GET" {
+    response = http_response(405, "Method Not Allowed", "method not allowed");
+  } else if len(request.target) == 0 || byte_at(request.target, 0) != 47 {
+    response = http_response(400, "Bad Request", "origin-form path required");
+  } else {
+    let end = http_find(request.target, "?", 0);
+    if end < 0 { end = len(request.target); }
+    let relative = "";
+    if end > 1 { relative = request.target[1..end]; }
+    if http_find(relative, "..", 0) >= 0 || http_find(relative, "\\", 0) >= 0 {
+      response = http_response(400, "Bad Request", "invalid path");
+    } else {
+      if len(relative) == 0 || byte_at(relative, len(relative) - 1) == 47 {
+        relative = relative + "index.html";
+      }
+      match try_read_file(root + "/" + relative) {
+        Result.Ok(content) => { response = http_response(200, "OK", content); }
+        Result.Err(error) => { response = http_response(404, "Not Found", "not found"); }
+      }
+    }
+  }
+  let sent = write(socket, response);
+  close(socket);
+  return sent;
+}
+
+// Parse one complete HTTP/1.x response with a required Content-Length for a
+// non-empty body. Transfer-Encoding and extra bytes (including pipelining)
+// are rejected.
+pub fn http_parse_response(raw: string) -> HttpResponse {
+  if len(raw) > HTTP_MAX_HEAD + HTTP_MAX_BODY { return http_response_error("HTTP response exceeds limit"); }
+  let data = bytes(raw);
+  let split = -1;
+  let scan = 0;
+  while scan + 3 < len(raw) {
+    if data[scan] == 13 && data[scan + 1] == 10 &&
+       data[scan + 2] == 13 && data[scan + 3] == 10 {
+      split = scan;
+      scan = len(raw);
+    } else { scan = scan + 1; }
+  }
+  if split < 0 { return http_response_error("incomplete HTTP headers"); }
+  if split > HTTP_MAX_HEAD { return http_response_error("HTTP headers exceed limit"); }
+  let line_end = -1;
+  scan = 0;
+  while scan + 1 < split {
+    if data[scan] == 13 && data[scan + 1] == 10 { line_end = scan; scan = split; }
+    else { scan = scan + 1; }
+  }
+  if line_end < 0 { return http_response_error("invalid HTTP status line"); }
+  let first = -1;
+  scan = 0;
+  while scan < line_end {
+    if data[scan] == 32 { first = scan; scan = line_end; }
+    else { scan = scan + 1; }
+  }
+  if first <= 0 || first >= line_end { return http_response_error("invalid HTTP version"); }
+  let second = -1;
+  scan = first + 1;
+  while scan < line_end {
+    if data[scan] == 32 { second = scan; scan = line_end; }
+    else { scan = scan + 1; }
+  }
+  if second <= first + 1 || second >= line_end { return http_response_error("invalid HTTP status code"); }
+  let version = raw[0..first];
+  if version != "HTTP/1.1" && version != "HTTP/1.0" { return http_response_error("unsupported HTTP version"); }
+  let status = 0;
+  let i = first + 1;
+  while i < second {
+    let digit = byte_at(raw, i) - 48;
+    if digit < 0 || digit > 9 { return http_response_error("invalid HTTP status code"); }
+    status = status * 10 + digit;
+    i = i + 1;
+  }
+  if i - first != 4 || status < 100 || status > 599 { return http_response_error("invalid HTTP status code"); }
+  let reason = raw[second + 1..line_end];
+  let headers = "";
+  let crlf_len = 2;
+  if line_end + crlf_len < split { headers = raw[line_end + crlf_len..split]; }
+  let content_length = -1;
+  let cursor = line_end + crlf_len;
+  let count = 0;
+  while cursor < split {
+    let stop = cursor;
+    while stop + 1 <= split && !(data[stop] == 13 && data[stop + 1] == 10) { stop = stop + 1; }
+    if stop == cursor || data[cursor] == 32 || data[cursor] == 9 { return http_response_error("invalid or folded HTTP header"); }
+    let colon = cursor;
+    while colon < stop && data[colon] != 58 { colon = colon + 1; }
+    if colon <= cursor || colon >= stop || !http_header_name_bytes(ref data, cursor, colon) { return http_response_error("invalid HTTP header"); }
+    if http_header_eq_bytes(ref data, cursor, colon, "transfer-encoding") { return http_response_error("transfer encoding is unsupported"); }
+    if http_header_eq_bytes(ref data, cursor, colon, "content-length") {
+      if content_length >= 0 { return http_response_error("duplicate Content-Length"); }
+      content_length = 0;
+      let p = colon + 1;
+      let end_value = stop;
+      while end_value > p && (data[end_value - 1] == 32 || data[end_value - 1] == 9) { end_value = end_value - 1; }
+      while p < end_value && (data[p] == 32 || data[p] == 9) { p = p + 1; }
+      if p == end_value { return http_response_error("invalid Content-Length"); }
+      while p < end_value {
+        let digit = data[p] - 48;
+        if digit < 0 || digit > 9 { return http_response_error("invalid Content-Length"); }
+        content_length = content_length * 10 + digit;
+        if content_length > HTTP_MAX_BODY { return http_response_error("HTTP body exceeds limit"); }
+        p = p + 1;
+      }
+    }
+    count = count + 1;
+    if count > 128 { return http_response_error("too many HTTP headers"); }
+    if stop < split { cursor = stop + crlf_len; } else { cursor = split; }
+  }
+  let body = raw[split + crlf_len * 2..len(raw)];
+  if len(body) > HTTP_MAX_BODY { return http_response_error("HTTP body exceeds limit"); }
+  if content_length < 0 && len(body) != 0 { return http_response_error("body requires Content-Length"); }
+  if content_length >= 0 && len(body) < content_length { return http_response_error("incomplete HTTP body"); }
+  if content_length >= 0 && len(body) > content_length { return http_response_error("bytes after HTTP response"); }
+  return HttpResponse { status: status, reason: reason, headers: headers,
+                        body: body, error: "" };
+}
+
+pub fn http_response_ok(response: HttpResponse) -> bool { return response.status != 0; }
+
+fn http_read_response_inner(ref socket: file) -> HttpResponse {
+  let raw = "";
+  while len(raw) <= HTTP_MAX_HEAD + HTTP_MAX_BODY {
+    let response = http_parse_response(raw);
+    if http_response_ok(response) { return response; }
+    if response.error != "incomplete HTTP headers" &&
+       response.error != "incomplete HTTP body" {
+      return response;
+    }
+    match net_try_read(socket, 4096) {
+      Result.Ok(chunk) => {
+        if len(chunk) == 0 { return http_response_error("unexpected EOF in HTTP response"); }
+        raw = raw + chunk;
+      }
+      Result.Err(error) => { return http_response_error("socket read failed: " + error); }
+    }
+  }
+  return http_response_error("HTTP response exceeds limit");
+}
+
+// Own and close the response socket; connection reuse is not supported.
+pub fn http_read_response(socket: file) -> HttpResponse {
+  let response = http_read_response_inner(ref socket);
+  close(socket);
+  return response;
+}
+
+// Fetch one HTTP/1.x response from a numeric IPv4 address. DNS, redirects,
+// TLS, chunked responses and connection reuse are outside this first client.
+pub fn http_get_ipv4(address: bytes, port: int, host: string,
+                     path: string) -> HttpResponse {
+  if len(path) == 0 { return http_response_error("empty HTTP path"); }
+  if byte_at(path, 0) != 47 { return http_response_error("HTTP path must start with /"); }
+  if http_has_line_break(path) || http_has_line_break(host) {
+    return http_response_error("HTTP host or path contains a line break");
+  }
+  match net_connect(address, port) {
+    Result.Ok(socket) => {
+      let crlf = http_crlf();
+      let request = "GET " + path + " HTTP/1.1" + crlf + "Host: " + host +
+                    crlf + "Connection: close" + crlf + crlf;
+      write(socket, request);
+      let raw = "";
+      let response = http_response_error("incomplete HTTP response");
+      while len(raw) <= HTTP_MAX_HEAD + HTTP_MAX_BODY {
+        response = http_parse_response(raw);
+        if http_response_ok(response) { break; }
+        if response.error != "incomplete HTTP headers" &&
+           response.error != "incomplete HTTP body" { break; }
+        match net_try_read(socket, 4096) {
+          Result.Ok(chunk) => {
+            if len(chunk) == 0 {
+              response = http_response_error("unexpected EOF in HTTP response");
+              break;
+            }
+            raw = raw + chunk;
+          }
+          Result.Err(error) => {
+            response = http_response_error("socket read failed: " + error);
+            break;
+          }
+        }
+      }
+      close(socket);
+      return response;
+    }
+    Result.Err(error) => { return http_response_error("connect failed: " + error); }
+  }
+}
+
+// Resolve an IPv4 A record through the caller-selected DNS server, then make
+// the same bounded one-shot HTTP request as http_get_ipv4.
+pub fn http_get_host(host: string, port: int, path: string,
+                     resolver: bytes, dns_port: int) -> HttpResponse {
+  match net_dns_ipv4(host, resolver, dns_port) {
+    Result.Ok(ip) => {
+      let address = buffer(4);
+      address[0] = net_ipv4_octet(ip, 0);
+      address[1] = net_ipv4_octet(ip, 1);
+      address[2] = net_ipv4_octet(ip, 2);
+      address[3] = net_ipv4_octet(ip, 3);
+      let host_header = host;
+      if port != 80 { host_header = host + ":" + str(port); }
+      return http_get_ipv4(address, port, host_header, path);
+    }
+    Result.Err(error) => {
+      return http_response_error("DNS lookup failed: " + error);
+    }
+  }
+}
+
+pub fn http_response(status: int, reason: string, body: string) -> string {
+  if status < 100 || status > 599 { die("HTTP status out of range"); }
+  if len(body) > HTTP_MAX_BODY { die("HTTP response body exceeds limit"); }
+  let crlf = http_crlf();
+  return "HTTP/1.1 " + str(status) + " " + reason + crlf + "Content-Length: " +
+    str(len(body)) + crlf + "Connection: close" + crlf +
+    "Content-Type: text/plain; charset=utf-8" + crlf + crlf + body;
+}

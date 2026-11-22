@@ -1,0 +1,146 @@
+// Same-host bounded HTML crawling over the Seed Core IPv4 HTTP client.
+import "../../http/src/http.sd";
+
+const WEB_MAX_PAGES = 64;
+
+struct WebPage {
+  path: string;
+  status: int;
+  body: string;
+}
+
+fn web_lower(c: int) -> int {
+  if c >= 65 && c <= 90 { return c + 32; }
+  return c;
+}
+
+fn web_find_ci(s: string, needle: string, from: int) -> int {
+  let i = from;
+  while i + len(needle) <= len(s) {
+    let j = 0;
+    let equal = true;
+    while j < len(needle) {
+      if web_lower(byte_at(s, i + j)) != byte_at(needle, j) {
+        equal = false;
+        j = len(needle);
+      } else { j = j + 1; }
+    }
+    if equal { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn web_space(c: int) -> bool { return c == 32 || c == 9 || c == 10 || c == 13; }
+
+fn web_attr_name_char(c: int) -> bool {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+         (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 58;
+}
+
+fn web_has(ref values: List[string], value: string) -> bool {
+  let i = 0;
+  while i < len(values) {
+    if get(ref values, i) == value { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// Extract quoted href attributes whose values are origin-relative paths.
+// External URLs, protocol-relative URLs, fragments and unquoted attributes
+// are ignored; no HTML or JavaScript execution is performed.
+pub fn web_extract_links(html: string) -> List[string] {
+  let links = List[string]();
+  let cursor = 0;
+  while cursor + 4 <= len(html) {
+    let at = web_find_ci(html, "href", cursor);
+    if at < 0 { cursor = len(html); }
+    else {
+      if at > 0 && web_attr_name_char(byte_at(html, at - 1)) {
+        cursor = at + 4;
+      } else {
+        let p = at + 4;
+        while p < len(html) && web_space(byte_at(html, p)) { p = p + 1; }
+        if p >= len(html) || byte_at(html, p) != 61 {
+          cursor = at + 4;
+        } else {
+          p = p + 1;
+          while p < len(html) && web_space(byte_at(html, p)) { p = p + 1; }
+          if p >= len(html) || (byte_at(html, p) != 34 && byte_at(html, p) != 39) {
+            cursor = p;
+          } else {
+            let quote = byte_at(html, p);
+            p = p + 1;
+            let start = p;
+            while p < len(html) && byte_at(html, p) != quote { p = p + 1; }
+            if p >= len(html) { cursor = len(html); }
+            else {
+              let href = html[start..p];
+              if len(href) > 0 && byte_at(href, 0) == 47 &&
+                 (len(href) == 1 || byte_at(href, 1) != 47) &&
+                 !web_has(ref links, href) {
+                push(ref links, href);
+              }
+              cursor = p + 1;
+            }
+          }
+        }
+      }
+    }
+  }
+  return links;
+}
+
+// Breadth-first crawl of one IPv4 host. Pages with status 200 are retained;
+// only quoted origin-relative hrefs are queued. max_pages must be 1..64.
+pub fn web_crawl_ipv4(address: bytes, port: int, host: string,
+                      start_path: string, max_pages: int) -> List[WebPage] {
+  if max_pages < 1 || max_pages > WEB_MAX_PAGES {
+    die("web crawl page limit must be 1..64");
+  }
+  let queue = List[string]();
+  let seen = List[string]();
+  let pages = List[WebPage]();
+  push(ref queue, start_path);
+  push(ref seen, start_path);
+  let cursor = 0;
+  while cursor < len(queue) && len(pages) < max_pages {
+    let path = get(ref queue, cursor);
+    cursor = cursor + 1;
+    let response = http_get_ipv4(address, port, host, path);
+    if http_response_ok(response) && response.status == 200 {
+      push(ref pages, WebPage { path: path, status: response.status,
+                               body: response.body });
+      let links = web_extract_links(response.body);
+      let i = 0;
+      while i < len(links) {
+        let link = get(ref links, i);
+        if !web_has(ref seen, link) && len(seen) < WEB_MAX_PAGES * 8 {
+          push(ref seen, link);
+          push(ref queue, link);
+        }
+        i = i + 1;
+      }
+    }
+  }
+  return pages;
+}
+
+// Resolve one IPv4 address, then run the same bounded same-host crawl.
+pub fn web_crawl_host(host: string, port: int, start_path: string,
+                      max_pages: int, resolver: bytes,
+                      dns_port: int) -> Result[List[WebPage], string] {
+  match net_dns_ipv4(host, resolver, dns_port) {
+    Result.Ok(ip) => {
+      let address = buffer(4);
+      address[0] = net_ipv4_octet(ip, 0);
+      address[1] = net_ipv4_octet(ip, 1);
+      address[2] = net_ipv4_octet(ip, 2);
+      address[3] = net_ipv4_octet(ip, 3);
+      return Result.Ok(web_crawl_ipv4(address, port, host, start_path,
+                                      max_pages));
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}

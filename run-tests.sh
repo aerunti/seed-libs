@@ -91,7 +91,7 @@ unset SEED_STORE XDG_CACHE_HOME
 
 pass=1
 fail=0
-for name in text cli fs scan json; do
+for name in text cli fs scan json net http web; do
   src="$ROOT/$name/tests/${name}_test.sd"
   elf="$TMP/${name}_test"
   if ! "$TMP/seedc" "$src" "$elf" 2>"$TMP/$name.err"; then

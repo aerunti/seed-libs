@@ -1,0 +1,155 @@
+// IPv4 helpers for Seed Core TCP primitives. The packed integer stores the
+// address in network order: 127.0.0.1 is 2130706433.
+pub fn net_ipv4_parse(text: string) -> Result[int, string] {
+  let packed = 0;
+  let part = 0;
+  let value = 0;
+  let digits = 0;
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c >= 48 && c <= 57 {
+      if digits == 3 { return Result.Err("IPv4 octet has more than three digits"); }
+      value = value * 10 + c - 48;
+      if value > 255 { return Result.Err("IPv4 octet exceeds 255"); }
+      digits = digits + 1;
+    } else if c == 46 {
+      if digits == 0 || part >= 3 { return Result.Err("IPv4 address must contain four octets"); }
+      packed = packed * 256 + value;
+      part = part + 1;
+      value = 0;
+      digits = 0;
+    } else {
+      return Result.Err("IPv4 address contains a non-decimal character");
+    }
+    i = i + 1;
+  }
+  if part != 3 || digits == 0 { return Result.Err("IPv4 address must contain four octets"); }
+  return Result.Ok(packed * 256 + value);
+}
+
+pub fn net_ipv4_octet(address: int, index: int) -> int {
+  if index < 0 || index > 3 { die("IPv4 octet index out of range"); }
+  let divisor = 1;
+  let i = index;
+  while i < 3 { divisor = divisor * 256; i = i + 1; }
+  return (address / divisor) % 256;
+}
+
+fn net_dns_skip_name(raw: string, start: int) -> int {
+  let at = start;
+  while at < len(raw) {
+    let size = byte_at(raw, at);
+    if (size & 192) == 192 {
+      if at + 1 >= len(raw) { return -1; }
+      return at + 2;
+    }
+    if (size & 192) != 0 || size > 63 { return -1; }
+    at = at + 1;
+    if size == 0 { return at; }
+    if at + size > len(raw) { return -1; }
+    at = at + size;
+  }
+  return -1;
+}
+
+// Query one configured IPv4 DNS resolver for an A record. DNS packets are
+// binary strings internally; callers should treat the result as an integer IP.
+pub fn net_dns_ipv4(name: string, resolver: bytes,
+                    port: int) -> Result[int, string] {
+  if len(name) == 0 || len(name) > 253 {
+    return Result.Err("DNS name must contain 1..253 bytes");
+  }
+  let query = Buf();
+  append_u8(ref query, 83);
+  append_u8(ref query, 68);
+  append_u8(ref query, 1);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 1);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  let start = 0;
+  let i = 0;
+  while i <= len(name) {
+    if i == len(name) || byte_at(name, i) == 46 {
+      let width = i - start;
+      if i == len(name) && width == 0 && i > 0 && byte_at(name, i - 1) == 46 {
+        // A single final dot is the DNS root terminator, not an empty label.
+      } else {
+        if width == 0 || width > 63 {
+          return Result.Err("DNS name has an empty or oversized label");
+        }
+        append_u8(ref query, width);
+        let j = start;
+        while j < i {
+          let c = byte_at(name, j);
+          if c < 33 || c > 126 {
+            return Result.Err("DNS name must use visible ASCII labels");
+          }
+          append_u8(ref query, c);
+          j = j + 1;
+        }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 1);
+  append_u8(ref query, 0);
+  append_u8(ref query, 1);
+  let packet = bytes(query);
+  match net_udp_exchange(resolver, port, packet, 4096) {
+    Result.Ok(raw) => {
+      if len(raw) < 12 || byte_at(raw, 0) != 83 || byte_at(raw, 1) != 68 {
+        return Result.Err("invalid DNS response header");
+      }
+      let flags_hi = byte_at(raw, 2);
+      let flags_lo = byte_at(raw, 3);
+      if (flags_hi & 128) == 0 { return Result.Err("DNS response lacks QR flag"); }
+      if (flags_lo & 15) != 0 { return Result.Err("DNS resolver returned an error"); }
+      let questions = byte_at(raw, 4) * 256 + byte_at(raw, 5);
+      let answers = byte_at(raw, 6) * 256 + byte_at(raw, 7);
+      if questions != 1 { return Result.Err("DNS response question count mismatch"); }
+      let cursor = net_dns_skip_name(raw, 12);
+      if cursor < 0 || cursor + 4 > len(raw) {
+        return Result.Err("truncated DNS question");
+      }
+      let question_type = byte_at(raw, cursor) * 256 + byte_at(raw, cursor + 1);
+      let question_class = byte_at(raw, cursor + 2) * 256 + byte_at(raw, cursor + 3);
+      if question_type != 1 || question_class != 1 {
+        return Result.Err("DNS response question is not A/IN");
+      }
+      cursor = cursor + 4;
+      let answer = 0;
+      while answer < answers {
+        cursor = net_dns_skip_name(raw, cursor);
+        if cursor < 0 || cursor + 10 > len(raw) {
+          return Result.Err("truncated DNS answer");
+        }
+        let kind = byte_at(raw, cursor) * 256 + byte_at(raw, cursor + 1);
+        let class = byte_at(raw, cursor + 2) * 256 + byte_at(raw, cursor + 3);
+        let size = byte_at(raw, cursor + 8) * 256 + byte_at(raw, cursor + 9);
+        cursor = cursor + 10;
+        if cursor + size > len(raw) { return Result.Err("truncated DNS data"); }
+        if kind == 1 && class == 1 && size == 4 {
+          let address = byte_at(raw, cursor) * 16777216 +
+                        byte_at(raw, cursor + 1) * 65536 +
+                        byte_at(raw, cursor + 2) * 256 +
+                        byte_at(raw, cursor + 3);
+          return Result.Ok(address);
+        }
+        cursor = cursor + size;
+        answer = answer + 1;
+      }
+      return Result.Err("DNS response has no IPv4 A answer");
+    }
+    Result.Err(error) => { return Result.Err("DNS exchange failed: " + error); }
+  }
+}
