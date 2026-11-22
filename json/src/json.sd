@@ -2,62 +2,68 @@
 //
 // A recursive `enum Json { Arr(List[Json]); ... }` is syntactically legal but
 // copies the subtree on every pass and return. This module keeps the tree in
-// three arrays and passes the document by `ref` to readers, so a 10 MB
-// document is not copied at every node.
+// flat node, string-span, array-member and object-entry tables and passes the
+// document by `ref` to readers, so a 10 MB document is not copied per node.
 //
-// The parser fills the three lists as `ref` parameters and hands them to the
-// document once, at the end, so no node owns a subtree and nothing is copied
-// per value. Each container buffers its own member indices and appends them
-// when it closes: a flat DOM needs each container's region contiguous, and a
-// child that starts writing before its parent would interleave the two.
+// Arrays retain contiguous member regions. Object edges live in a separate
+// linked table so object fields can be appended as they parse without adding
+// key and next-link words to every scalar and array node.
 //
 // Kinds: 0 null, 1 false, 2 true, 3 number (text), 4 string, 5 array, 6 object.
-// A node uses `a`/`b` as follows: number/string -> string index in `a`;
-// array -> start and length in `members`; object -> start and pair count in
-// `members` (key string index, value node index).
+// Each node is two words: `a` plus `meta`, which packs the kind in bits 60..62
+// and the old `b` value in bits 0..59. Thus number stores source start/end;
+// string stores its string index in `a`; array stores member start/count; object
+// stores first object-entry/count. Offsets and counts must stay below 2^60.
+// An object entry stores key, value and next; unescaped strings are source spans.
 
 struct JsonNode {
-  kind: int;
   a: int;
-  b: int;
+  meta: int;
+}
+
+struct JsonEntry {
+  key: int;
+  value: int;
+  next: int;
+}
+
+struct JsonString {
+  start: int;
+  len: int;
 }
 
 struct JsonDoc {
   nodes: List[JsonNode];
-  strings: List[string];
+  strings: List[JsonString];
+  owned_strings: List[string];
   members: List[int];
+  object_entries: List[JsonEntry];
+  source: string;
 }
 
-fn jnew(ref nodes: List[JsonNode], kind: int, a: int, b: int) -> int {
-  let idx = len(nodes);
-  push(ref nodes, JsonNode { kind: kind, a: a, b: b });
-  return idx;
-}
-
-fn jstr(ref strings: List[string], s: string) -> int {
+fn jstr_span(ref strings: List[JsonString], start: int, width: int) -> int {
+  // Keep the retained source as the string storage. This avoids one backing
+  // allocation and descriptor allocation for every unescaped value or key.
   let idx = len(strings);
-  push(ref strings, s);
+  push(ref strings, JsonString { start: start, len: width });
   return idx;
 }
 
-fn jws(s: string, ref p: int) {
-  while p < len(s) {
-    let c = byte_at(s, p);
-    if c == 32 || c == 9 || c == 10 || c == 13 {
-      p = p + 1;
-    } else {
-      break;
-    }
-  }
+fn jstr_owned(ref strings: List[JsonString], ref owned: List[string], s: string) -> int {
+  let owned_idx = len(owned);
+  push(ref owned, s);
+  let idx = len(strings);
+  push(ref strings, JsonString { start: 0 - owned_idx - 1, len: len(s) });
+  return idx;
 }
 
-fn jmatch(s: string, at: int, lit: string) -> bool {
+fn jmatch(s: string, ref raw: bytes, at: int, lit: string) -> bool {
   if at + len(lit) > len(s) {
     return false;
   }
   let i = 0;
   while i < len(lit) {
-    if byte_at(s, at + i) != byte_at(lit, i) {
+    if raw[at + i] != byte_at(lit, i) {
       return false;
     }
     i = i + 1;
@@ -100,21 +106,27 @@ fn jappend_utf8(ref b: Buf, cp: int) {
   }
 }
 
-fn jparse_string_raw(ref strings: List[string], s: string, ref p: int) -> int {
-  p = p + 1;
+fn jparse_escaped_string(ref strings: List[JsonString], ref owned: List[string],
+                         s: string, ref raw: bytes, ref p: int,
+                         start: int) -> int {
   let b = Buf();
+  let prefix = start;
+  while prefix < p {
+    append_u8(ref b, raw[prefix]);
+    prefix = prefix + 1;
+  }
   while p < len(s) {
-    let c = byte_at(s, p);
+    let c = raw[p];
     if c == 34 {
       p = p + 1;
-      return jstr(ref strings, str(bytes(b)));
+      return jstr_owned(ref strings, ref owned, str(bytes(b)));
     }
     if c == 92 {
       p = p + 1;
       if p >= len(s) {
         die("json: dangling escape");
       }
-      let e = byte_at(s, p);
+      let e = raw[p];
       if e == 34 || e == 92 || e == 47 {
         append_u8(ref b, e);
       } else if e == 98 {
@@ -135,7 +147,7 @@ fn jparse_string_raw(ref strings: List[string], s: string, ref p: int) -> int {
           if p >= len(s) {
             die("json: bad \\u escape");
           }
-          cp = cp * 16 + jhex(byte_at(s, p));
+          cp = cp * 16 + jhex(raw[p]);
           k = k + 1;
         }
         jappend_utf8(ref b, cp);
@@ -152,114 +164,159 @@ fn jparse_string_raw(ref strings: List[string], s: string, ref p: int) -> int {
   return 0;
 }
 
-fn jparse_string(ref nodes: List[JsonNode],
-                 ref strings: List[string],
-                 s: string, ref p: int) -> int {
-  let si = jparse_string_raw(ref strings, s, ref p);
-  return jnew(ref nodes, 4, si, 0);
+fn jparse_string_raw(ref strings: List[JsonString], ref owned: List[string],
+                     s: string, ref raw: bytes, ref p: int) -> int {
+  let i = p + 1;
+  let start = i;
+  while i < len(raw) {
+    let c = raw[i];
+    if c == 34 {
+      let end = i;
+      p = i + 1;
+      return jstr_span(ref strings, start, end - start);
+    }
+    if c == 92 {
+      p = i;
+      return jparse_escaped_string(ref strings, ref owned, s, ref raw, ref p, start);
+    }
+    i = i + 1;
+  }
+  die("json: unterminated string");
+  return 0;
+}
+
+fn jcount_string_starts(ref raw: bytes) -> int {
+  // A quote outside a string starts exactly one parsed string. Skip escaped
+  // bytes while inside strings so escaped quotes do not inflate the hint.
+  let count = 0;
+  let inside = 0;
+  let i = 0;
+  while i < len(raw) {
+    let c = raw[i];
+    if inside == 1 {
+      if c == 92 {
+        i = i + 2;
+      } else {
+        if c == 34 {
+          inside = 0;
+        }
+        i = i + 1;
+      }
+    } else {
+      if c == 34 {
+        count = count + 1;
+        inside = 1;
+      }
+      i = i + 1;
+    }
+  }
+  return count;
 }
 
 fn jparse_number(ref nodes: List[JsonNode],
-                 ref strings: List[string],
-                 s: string, ref p: int) -> int {
-  let start = p;
-  if p < len(s) {
-    if byte_at(s, p) == 45 {
-      p = p + 1;
+                 s: string, ref raw: bytes, ref p: int) -> int {
+  let i = p;
+  let start = i;
+  if i < len(raw) {
+    if raw[i] == 45 {
+      i = i + 1;
     }
   }
-  while p < len(s) {
-    let c = byte_at(s, p);
-    if c >= 48 {
-      if c <= 57 {
-        p = p + 1;
-      } else {
-        break;
-      }
+  while i < len(raw) {
+    let c = raw[i];
+    if c >= 48 && c <= 57 {
+      i = i + 1;
     } else {
       break;
     }
   }
-  if p < len(s) {
-    if byte_at(s, p) == 46 {
-      p = p + 1;
-      while p < len(s) {
-        let c = byte_at(s, p);
-        if c >= 48 {
-          if c <= 57 {
-            p = p + 1;
-          } else {
-            break;
-          }
+  if i < len(raw) {
+    if raw[i] == 46 {
+      i = i + 1;
+      while i < len(raw) {
+        let c = raw[i];
+        if c >= 48 && c <= 57 {
+          i = i + 1;
         } else {
           break;
         }
       }
     }
   }
-  if p < len(s) {
-    let e = byte_at(s, p);
+  if i < len(raw) {
+    let e = raw[i];
     if e == 101 || e == 69 {
-      p = p + 1;
-      if p < len(s) {
-        let sign = byte_at(s, p);
+      i = i + 1;
+      if i < len(raw) {
+        let sign = raw[i];
         if sign == 43 || sign == 45 {
-          p = p + 1;
+          i = i + 1;
         }
       }
-      while p < len(s) {
-        let c = byte_at(s, p);
-        if c >= 48 {
-          if c <= 57 {
-            p = p + 1;
-          } else {
-            break;
-          }
+      while i < len(raw) {
+        let c = raw[i];
+        if c >= 48 && c <= 57 {
+          i = i + 1;
         } else {
           break;
         }
       }
     }
   }
-  let b = Buf();
-  let i = start;
-  while i < p {
-    append_u8(ref b, byte_at(s, i));
-    i = i + 1;
-  }
-  let si = jstr(ref strings, str(bytes(b)));
-  return jnew(ref nodes, 3, si, 0);
+  p = i;
+  let idx = len(nodes);
+  push(ref nodes, JsonNode { a: start, meta: (i) | (3 << 60) });
+  return idx;
 }
 
 fn jparse_array(ref nodes: List[JsonNode],
-                ref strings: List[string],
-                ref members: List[int],
-                s: string, ref p: int) -> int {
-  let idx = jnew(ref nodes, 5, 0, 0);
+                 ref strings: List[JsonString],
+                 ref owned: List[string],
+                 ref members: List[int],
+                 ref object_entries: List[JsonEntry],
+                 s: string, ref raw: bytes, ref p: int) -> int {
+  let i = p;
+  let idx = len(nodes);
+  push(ref nodes, JsonNode { a: 0, meta: (0) | (5 << 60) });
   let values = List[int]();
   let count = 0;
-  p = p + 1;
-  jws(s, ref p);
-  if p < len(s) {
-    if byte_at(s, p) == 93 {
-      p = p + 1;
-      set(ref nodes, idx, JsonNode { kind: 5, a: len(members), b: 0 });
+  i = i + 1;
+  while i < len(s) {
+    let cws1 = raw[i];
+    if cws1 == 32 || cws1 == 9 || cws1 == 10 || cws1 == 13 {
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+  if i < len(s) {
+    if raw[i] == 93 {
+      i = i + 1;
+      p = i;
       return idx;
     }
   }
   while true {
-    let v = jparse_value(ref nodes, ref strings, ref members, s, ref p);
+    let v = jparse_value(ref nodes, ref strings, ref owned, ref members,
+                         ref object_entries, s, ref raw, ref i);
     push(ref values, v);
     count = count + 1;
-    jws(s, ref p);
-    if p >= len(s) {
+    while i < len(s) {
+    let cws2 = raw[i];
+    if cws2 == 32 || cws2 == 9 || cws2 == 10 || cws2 == 13 {
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+    if i >= len(s) {
       die("json: unterminated array");
     }
-    let c = byte_at(s, p);
+    let c = raw[i];
     if c == 44 {
-      p = p + 1;
+      i = i + 1;
     } else if c == 93 {
-      p = p + 1;
+      i = i + 1;
       break;
     } else {
       die("json: expected , or ]");
@@ -269,133 +326,229 @@ fn jparse_array(ref nodes: List[JsonNode],
   let vi = 0;
   while vi < count {
     push(ref members, get(ref values, vi));
-    
     vi = vi + 1;
   }
-  set(ref nodes, idx, JsonNode { kind: 5, a: start, b: count });
-  return idx;
+  set(ref nodes, idx, JsonNode { a: start, meta: (count) | (5 << 60) });
+  p = i;
+      return idx;
 }
 
 fn jparse_object(ref nodes: List[JsonNode],
-                 ref strings: List[string],
+                 ref strings: List[JsonString],
+                 ref owned: List[string],
                  ref members: List[int],
-                 s: string, ref p: int) -> int {
-  let idx = jnew(ref nodes, 6, 0, 0);
-  let pairs = List[int]();
+                 ref object_entries: List[JsonEntry],
+                 s: string, ref raw: bytes, ref p: int) -> int {
+  let i = p;
+  let idx = len(nodes);
+  push(ref nodes, JsonNode { a: -1, meta: (0) | (6 << 60) });
+  let first = -1;
+  let prev = -1;
   let count = 0;
-  p = p + 1;
-  jws(s, ref p);
-  if p < len(s) {
-    if byte_at(s, p) == 125 {
-      p = p + 1;
-      set(ref nodes, idx, JsonNode { kind: 6, a: len(members), b: 0 });
+  i = i + 1;
+  while i < len(s) {
+    let cws3 = raw[i];
+    if cws3 == 32 || cws3 == 9 || cws3 == 10 || cws3 == 13 {
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+  if i < len(s) {
+    if raw[i] == 125 {
+      i = i + 1;
+      p = i;
       return idx;
     }
   }
   while true {
-    jws(s, ref p);
-    if p >= len(s) {
+    while i < len(s) {
+    let cws4 = raw[i];
+    if cws4 == 32 || cws4 == 9 || cws4 == 10 || cws4 == 13 {
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+    if i >= len(s) {
       die("json: unterminated object");
     }
-    if byte_at(s, p) != 34 {
+    if raw[i] != 34 {
       die("json: object key is not a string");
     }
-    let key = jparse_string_raw(ref strings, s, ref p);
-    jws(s, ref p);
-    if p >= len(s) || byte_at(s, p) != 58 {
+    let key = jparse_string_raw(ref strings, ref owned, s, ref raw, ref i);
+    while i < len(s) {
+    let cws5 = raw[i];
+    if cws5 == 32 || cws5 == 9 || cws5 == 10 || cws5 == 13 {
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+    if i >= len(s) || raw[i] != 58 {
       die("json: expected :");
     }
-    p = p + 1;
-    let v = jparse_value(ref nodes, ref strings, ref members, s, ref p);
-    push(ref pairs, key);
-    push(ref pairs, v);
+    i = i + 1;
+    let v = jparse_value(ref nodes, ref strings, ref owned, ref members,
+                         ref object_entries, s, ref raw, ref i);
+    let entry = len(object_entries);
+    push(ref object_entries, JsonEntry { key: key, value: v, next: -1 });
+    if prev >= 0 {
+      let previous_entry = get(ref object_entries, prev);
+      previous_entry.next = entry;
+      set(ref object_entries, prev, previous_entry);
+    }
+    if first < 0 { first = entry; }
+    prev = entry;
     count = count + 1;
-    jws(s, ref p);
-    if p >= len(s) {
+    while i < len(s) {
+    let cws6 = raw[i];
+    if cws6 == 32 || cws6 == 9 || cws6 == 10 || cws6 == 13 {
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+    if i >= len(s) {
       die("json: unterminated object");
     }
-    let c = byte_at(s, p);
+    let c = raw[i];
     if c == 44 {
-      p = p + 1;
+      i = i + 1;
     } else if c == 125 {
-      p = p + 1;
+      i = i + 1;
       break;
     } else {
       die("json: expected , or }");
     }
   }
-  let start = len(members);
-  let pi = 0;
-  while pi < len(pairs) {
-    push(ref members, get(ref pairs, pi));
-    
-    pi = pi + 1;
-  }
-  set(ref nodes, idx, JsonNode { kind: 6, a: start, b: count });
-  return idx;
+  set(ref nodes, idx, JsonNode { a: first, meta: (count) | (6 << 60) });
+  p = i;
+      return idx;
 }
 
 fn jparse_value(ref nodes: List[JsonNode],
-                ref strings: List[string],
+                 ref strings: List[JsonString],
+                 ref owned: List[string],
                 ref members: List[int],
-                s: string, ref p: int) -> int {
-  jws(s, ref p);
+                ref object_entries: List[JsonEntry],
+                s: string, ref raw: bytes, ref p: int) -> int {
+  while p < len(s) {
+    let cws7 = raw[p];
+    if cws7 == 32 || cws7 == 9 || cws7 == 10 || cws7 == 13 {
+      p = p + 1;
+    } else {
+      break;
+    }
+  }
   if p >= len(s) {
     die("json: unexpected end");
   }
-  let c = byte_at(s, p);
+  let c = raw[p];
   if c == 34 {
-    return jparse_string(ref nodes, ref strings, s, ref p);
+    let i = p + 1;
+    let start = i;
+    while i < len(raw) {
+      let sc = raw[i];
+      if sc == 34 {
+        let end = i;
+        p = i + 1;
+        let si = len(strings);
+        push(ref strings, JsonString { start: start, len: end - start });
+        let idx = len(nodes);
+        push(ref nodes, JsonNode { a: si, meta: (0) | (4 << 60) });
+        return idx;
+      }
+      if sc == 92 {
+        p = i;
+        let si = jparse_escaped_string(ref strings, ref owned, s, ref raw, ref p, start);
+        let idx = len(nodes);
+        push(ref nodes, JsonNode { a: si, meta: (0) | (4 << 60) });
+        return idx;
+      }
+      i = i + 1;
+    }
+    die("json: unterminated string");
+    return 0;
   }
   if c == 123 {
-    return jparse_object(ref nodes, ref strings, ref members, s, ref p);
+    return jparse_object(ref nodes, ref strings, ref owned, ref members,
+                         ref object_entries, s, ref raw, ref p);
   }
   if c == 91 {
-    return jparse_array(ref nodes, ref strings, ref members, s, ref p);
+    return jparse_array(ref nodes, ref strings, ref owned, ref members,
+                        ref object_entries, s, ref raw, ref p);
   }
   if c == 116 {
-    if !jmatch(s, p, "true") {
+    if !jmatch(s, ref raw, p, "true") {
       die("json: bad literal");
     }
     p = p + 4;
-    return jnew(ref nodes, 2, 0, 0);
+    let idx = len(nodes);
+    push(ref nodes, JsonNode { a: 0, meta: (0) | (2 << 60) });
+    return idx;
   }
   if c == 102 {
-    if !jmatch(s, p, "false") {
+    if !jmatch(s, ref raw, p, "false") {
       die("json: bad literal");
     }
     p = p + 5;
-    return jnew(ref nodes, 1, 0, 0);
+    let idx = len(nodes);
+    push(ref nodes, JsonNode { a: 0, meta: (0) | (1 << 60) });
+    return idx;
   }
   if c == 110 {
-    if !jmatch(s, p, "null") {
+    if !jmatch(s, ref raw, p, "null") {
       die("json: bad literal");
     }
     p = p + 4;
-    return jnew(ref nodes, 0, 0, 0);
+    let idx = len(nodes);
+    push(ref nodes, JsonNode { a: 0, meta: (0) | (0 << 60) });
+    return idx;
   }
-  return jparse_number(ref nodes, ref strings, s, ref p);
+  return jparse_number(ref nodes, s, ref raw, ref p);
 }
 
 pub fn json_new() -> JsonDoc {
   return JsonDoc {
     nodes: List[JsonNode](),
-    strings: List[string](),
-    members: List[int]()
+    strings: List[JsonString](),
+    owned_strings: List[string](),
+    members: List[int](),
+    object_entries: List[JsonEntry](),
+    source: ""
   };
 }
 
 pub fn json_parse_into(ref d: JsonDoc, text: string) {
+  let raw = bytes(text);
   let nodes = List[JsonNode]();
-  let strings = List[string]();
+  let strings = List[JsonString](jcount_string_starts(ref raw));
+  let owned = List[string]();
   let members = List[int]();
+  let object_entries = List[JsonEntry]();
   let p = 0;
-  jws(text, ref p);
+  while p < len(text) {
+    let cws8 = raw[p];
+    if cws8 == 32 || cws8 == 9 || cws8 == 10 || cws8 == 13 {
+      p = p + 1;
+    } else {
+      break;
+    }
+  }
   if p >= len(text) {
     die("json: empty document");
   }
-  let root = jparse_value(ref nodes, ref strings, ref members, text, ref p);
-  jws(text, ref p);
+  let root = jparse_value(ref nodes, ref strings, ref owned, ref members,
+                          ref object_entries, text, ref raw, ref p);
+  while p < len(text) {
+    let cws9 = raw[p];
+    if cws9 == 32 || cws9 == 9 || cws9 == 10 || cws9 == 13 {
+      p = p + 1;
+    } else {
+      break;
+    }
+  }
   if p != len(text) {
     die("json: trailing data");
   }
@@ -404,31 +557,35 @@ pub fn json_parse_into(ref d: JsonDoc, text: string) {
   }
   d.nodes = nodes;
   d.strings = strings;
+  d.owned_strings = owned;
   d.members = members;
+  d.object_entries = object_entries;
+  d.source = text;
 }
 
 pub fn json_kind(ref d: JsonDoc, idx: int) -> int {
   let n = get(ref d.nodes, idx);
-  return n.kind;
+  return (n.meta >> 60);
 }
 
 pub fn json_number_text(ref d: JsonDoc, idx: int) -> string {
   let n = get(ref d.nodes, idx);
-  return get(ref d.strings, n.a);
+  return d.source[n.a..(n.meta & ((1 << 60) - 1))];
 }
 
 pub fn json_int(ref d: JsonDoc, idx: int) -> int {
-  let s = json_number_text(ref d, idx);
+  let n = get(ref d.nodes, idx);
+  let s = d.source;
   let v = 0;
-  let i = 0;
+  let i = n.a;
   let neg = false;
-  if len(s) > 0 {
-    if byte_at(s, 0) == 45 {
+  if i < (n.meta & ((1 << 60) - 1)) {
+    if byte_at(s, i) == 45 {
       neg = true;
-      i = 1;
+      i = i + 1;
     }
   }
-  while i < len(s) {
+  while i < (n.meta & ((1 << 60) - 1)) {
     let c = byte_at(s, i);
     if c < 48 || c > 57 {
       break;
@@ -442,14 +599,55 @@ pub fn json_int(ref d: JsonDoc, idx: int) -> int {
   return v;
 }
 
+fn jstring_value(ref d: JsonDoc, idx: int) -> string {
+  let value = get(ref d.strings, idx);
+  if value.start >= 0 {
+    return d.source[value.start..value.start + value.len];
+  }
+  return get(ref d.owned_strings, 0 - value.start - 1);
+}
+
+fn jstring_byte(ref d: JsonDoc, idx: int, at: int) -> int {
+  let value = get(ref d.strings, idx);
+  if value.start >= 0 {
+    return byte_at(d.source, value.start + at);
+  }
+  return byte_at(get(ref d.owned_strings, 0 - value.start - 1), at);
+}
+
+fn jstring_eq(ref d: JsonDoc, idx: int, s: string) -> bool {
+  let value = get(ref d.strings, idx);
+  if value.len != len(s) {
+    return false;
+  }
+  let i = 0;
+  if value.start >= 0 {
+    while i < value.len {
+      if byte_at(d.source, value.start + i) != byte_at(s, i) {
+        return false;
+      }
+      i = i + 1;
+    }
+  } else {
+    let owned = get(ref d.owned_strings, 0 - value.start - 1);
+    while i < value.len {
+      if byte_at(owned, i) != byte_at(s, i) {
+        return false;
+      }
+      i = i + 1;
+    }
+  }
+  return true;
+}
+
 pub fn json_string(ref d: JsonDoc, idx: int) -> string {
   let n = get(ref d.nodes, idx);
-  return get(ref d.strings, n.a);
+  return jstring_value(ref d, n.a);
 }
 
 pub fn json_array_len(ref d: JsonDoc, idx: int) -> int {
   let n = get(ref d.nodes, idx);
-  return n.b;
+  return (n.meta & ((1 << 60) - 1));
 }
 
 pub fn json_array_at(ref d: JsonDoc, idx: int, at: int) -> int {
@@ -459,27 +657,41 @@ pub fn json_array_at(ref d: JsonDoc, idx: int, at: int) -> int {
 
 pub fn json_object_len(ref d: JsonDoc, idx: int) -> int {
   let n = get(ref d.nodes, idx);
-  return n.b;
+  return (n.meta & ((1 << 60) - 1));
 }
 
 pub fn json_object_key(ref d: JsonDoc, idx: int, at: int) -> string {
   let n = get(ref d.nodes, idx);
-  return get(ref d.strings, get(ref d.members, n.a + at * 2));
+  let entry_idx = n.a;
+  let i = 0;
+  while i < at {
+    entry_idx = get(ref d.object_entries, entry_idx).next;
+    i = i + 1;
+  }
+  return jstring_value(ref d, get(ref d.object_entries, entry_idx).key);
 }
 
 pub fn json_object_at(ref d: JsonDoc, idx: int, at: int) -> int {
   let n = get(ref d.nodes, idx);
-  return get(ref d.members, n.a + at * 2 + 1);
+  let entry_idx = n.a;
+  let i = 0;
+  while i < at {
+    entry_idx = get(ref d.object_entries, entry_idx).next;
+    i = i + 1;
+  }
+  return get(ref d.object_entries, entry_idx).value;
 }
 
 pub fn json_object_get(ref d: JsonDoc, idx: int, key: string) -> int {
   let n = get(ref d.nodes, idx);
+  let entry_idx = n.a;
   let i = 0;
-  while i < n.b {
-    let k = get(ref d.strings, get(ref d.members, n.a + i * 2));
-    if k == key {
-      return get(ref d.members, n.a + i * 2 + 1);
+  while i < (n.meta & ((1 << 60) - 1)) {
+    let entry = get(ref d.object_entries, entry_idx);
+    if jstring_eq(ref d, entry.key, key) {
+      return entry.value;
     }
+    entry_idx = entry.next;
     i = i + 1;
   }
   return -1;
@@ -509,37 +721,37 @@ fn jser_string(ref out: Buf, s: string) {
 
 fn jser(ref d: JsonDoc, idx: int, ref out: Buf) {
   let n = get(ref d.nodes, idx);
-  if n.kind == 0 {
+  if (n.meta >> 60) == 0 {
     append_bytes(ref out, "null");
-  } else if n.kind == 1 {
+  } else if (n.meta >> 60) == 1 {
     append_bytes(ref out, "false");
-  } else if n.kind == 2 {
+  } else if (n.meta >> 60) == 2 {
     append_bytes(ref out, "true");
-  } else if n.kind == 3 {
-    append_bytes(ref out, get(ref d.strings, n.a));
-  } else if n.kind == 4 {
-    jser_string(ref out, get(ref d.strings, n.a));
-  } else if n.kind == 5 {
+  } else if (n.meta >> 60) == 3 {
+    append_bytes(ref out, json_number_text(ref d, idx));
+  } else if (n.meta >> 60) == 4 {
+    jser_string(ref out, jstring_value(ref d, n.a));
+  } else if (n.meta >> 60) == 5 {
     append_u8(ref out, 91);
     let i = 0;
-    while i < n.b {
+    while i < (n.meta & ((1 << 60) - 1)) {
       if i > 0 {
         append_u8(ref out, 44);
       }
-      jser(ref d, get(ref d.members, n.a + i), ref out);
+      jser(ref d, json_array_at(ref d, idx, i), ref out);
       i = i + 1;
     }
     append_u8(ref out, 93);
   } else {
     append_u8(ref out, 123);
     let i = 0;
-    while i < n.b {
+    while i < (n.meta & ((1 << 60) - 1)) {
       if i > 0 {
         append_u8(ref out, 44);
       }
-      jser_string(ref out, get(ref d.strings, get(ref d.members, n.a + i * 2)));
+      jser_string(ref out, json_object_key(ref d, idx, i));
       append_u8(ref out, 58);
-      jser(ref d, get(ref d.members, n.a + i * 2 + 1), ref out);
+      jser(ref d, json_object_at(ref d, idx, i), ref out);
       i = i + 1;
     }
     append_u8(ref out, 125);

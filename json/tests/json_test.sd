@@ -7,17 +7,23 @@ fn check(ok: bool, msg: string) {
   }
 }
 
+fn parse_local(ref d: JsonDoc) {
+  let text = "{\"\":\"\",\"n\":-42,\"a\\nb\":\"x\\ty\"}" + " ";
+  json_parse_into(ref d, text);
+}
+
 fn main() {
-  let input = "{\"a\":1,\"b\":[true,false,null,\"x\\n\"],\"c\":{\"n\":-2},\"e\":{},\"f\":[]}";
+  let input = "{\"a\":1.25e+2,\"b\":[true,false,null,\"x\\n\"],\"c\":{\"n\":-2},\"e\":{},\"f\":[],\"k\\u0065y\":\"plain\"}";
   let d = json_new();
   json_parse_into(ref d, input);
 
   check(json_kind(ref d, 0) == 6, "root object");
-  check(json_object_len(ref d, 0) == 5, "object count");
+  check(json_object_len(ref d, 0) == 6, "object count");
 
   let a = json_object_get(ref d, 0, "a");
   check(a >= 0 && json_kind(ref d, a) == 3, "a is number");
   check(json_int(ref d, a) == 1, "a value");
+  check(json_number_text(ref d, a) == "1.25e+2", "number text");
 
   let b = json_object_get(ref d, 0, "b");
   check(b >= 0 && json_kind(ref d, b) == 5, "b is array");
@@ -33,8 +39,15 @@ fn main() {
 
   check(json_object_len(ref d, json_object_get(ref d, 0, "e")) == 0, "empty object");
   check(json_array_len(ref d, json_object_get(ref d, 0, "f")) == 0, "empty array");
+  check(json_string(ref d, json_object_get(ref d, 0, "key")) == "plain", "escaped key and borrowed string");
 
   let out = json_serialize(ref d);
-  check(out == input, "round trip");
+  check(out == "{\"a\":1.25e+2,\"b\":[true,false,null,\"x\\n\"],\"c\":{\"n\":-2},\"e\":{},\"f\":[],\"key\":\"plain\"}", "round trip");
+  parse_local(ref d);
+  check(json_object_key(ref d, 0, 0) == "", "empty key");
+  check(json_string(ref d, json_object_get(ref d, 0, "")) == "", "empty string");
+  check(json_int(ref d, json_object_get(ref d, 0, "n")) == -42, "local source number");
+  check(json_string(ref d, json_object_get(ref d, 0, "a\nb")) == "x\ty", "local source escapes");
+  check(json_serialize(ref d) == "{\"\":\"\",\"n\":-42,\"a\\nb\":\"x\\ty\"}", "reparse round trip");
   print("ok");
 }
