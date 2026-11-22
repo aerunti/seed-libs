@@ -20,7 +20,7 @@ fi
 trap 'if [ "${KEEP_SEEDLIB_TMP:-0}" = 1 ]; then echo "seed-lib: preserved $TMP"; else rm -rf "$TMP"; fi' EXIT
 
 echo "seed-lib: building seedc from $CORE"
-if ! bash "$CORE/tools/seedbuild.sh" build "$CORE/experiments/r8/seedc.sd" \
+if ! bash "$CORE/tools/seedbuild.sh" build "$CORE/compiler/seedc.sd" \
      --out "$TMP/seedc" --cache "$TMP/cache" >"$TMP/build.out" 2>"$TMP/build.err"; then
   echo "seed-lib: compiler build failed" >&2
   cat "$TMP/build.err" >&2
