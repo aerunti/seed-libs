@@ -17,7 +17,7 @@ if ! TMP="$(mktemp -d)"; then
   echo "seed-lib: failed to create a temporary directory" >&2
   exit 1
 fi
-trap 'rm -rf "$TMP"' EXIT
+trap 'if [ "${KEEP_SEEDLIB_TMP:-0}" = 1 ]; then echo "seed-lib: preserved $TMP"; else rm -rf "$TMP"; fi' EXIT
 
 echo "seed-lib: building seedc from $CORE"
 if ! bash "$CORE/tools/seedbuild.sh" build "$CORE/experiments/r8/seedc.sd" \
@@ -28,7 +28,68 @@ if ! bash "$CORE/tools/seedbuild.sh" build "$CORE/experiments/r8/seedc.sd" \
 fi
 chmod +x "$TMP/seedc"
 
-pass=0
+# Exercise the same libraries through the installed project workflow. Vendor
+# the three declared local dependencies under src/ so source imports and
+# seed.toml dependency paths resolve inside the project boundary.
+echo "seed-lib: installed project consumer — sortfield (text + cli + fs)"
+if ! bash "$CORE/tools/seed_install.sh" "$TMP/prefix" --cache "$TMP/cache" \
+     >"$TMP/install.out" 2>"$TMP/install.err"; then
+  echo "FAIL installed toolchain (install)"
+  cat "$TMP/install.err" >&2
+  exit 1
+fi
+PROJECT="$TMP/sortfield-project"
+if ! "$TMP/prefix/bin/seed" new sortfield_app "$PROJECT" >"$TMP/new.out" 2>"$TMP/new.err"; then
+  echo "FAIL installed seed new"
+  cat "$TMP/new.out" "$TMP/new.err" >&2
+  exit 1
+fi
+cp -R "$ROOT/cli" "$PROJECT/src/cli"
+cp -R "$ROOT/fs" "$PROJECT/src/fs"
+cp -R "$ROOT/text" "$PROJECT/src/text"
+cp "$ROOT/sortfield.sd" "$PROJECT/src/main.sd"
+cat > "$PROJECT/seed.toml" <<'EOF'
+[package]
+name = "sortfield_app"
+version = "0.1.0"
+
+[dependencies]
+cli = "src/cli"
+fs = "src/fs"
+text = "src/text"
+EOF
+cat > "$PROJECT/tests/smoke.sd" <<'EOF'
+fn main() { print("installed library consumer ok"); }
+EOF
+printf 'b 2\na 9\nc 1\n' > "$PROJECT/input.txt"
+export SEED_STORE="$TMP/project-store"
+export XDG_CACHE_HOME="$TMP/project-cache"
+SEED="$TMP/prefix/bin/seed"
+if ! (cd "$PROJECT" && "$SEED" pkg resolve && "$SEED" pkg install &&
+      "$SEED" pkg verify && "$SEED" check && "$SEED" build && "$SEED" test) \
+      >"$TMP/project.out" 2>"$TMP/project.err"; then
+  echo "FAIL installed sortfield project workflow"
+  cat "$TMP/project.out" "$TMP/project.err" >&2
+  exit 1
+fi
+if ! sf_project_out="$(cd "$PROJECT" && "$SEED" run -- --field 1 input.txt 2>"$TMP/project.run.err")"; then
+  echo "FAIL installed sortfield run"
+  cat "$TMP/project.run.err" >&2
+  exit 1
+fi
+if [ "$sf_project_out" != "$(printf 'c 1\nb 2\na 9')" ]; then
+  echo "FAIL installed sortfield output: [$sf_project_out]"
+  cat "$TMP/project.run.err" >&2
+  exit 1
+fi
+if [ ! -x "$PROJECT/build/sortfield_app" ]; then
+  echo "FAIL installed sortfield did not publish its project executable" >&2
+  exit 1
+fi
+echo "ok installed sortfield project (new/resolve/install/verify/check/build/test/run)"
+unset SEED_STORE XDG_CACHE_HOME
+
+pass=1
 fail=0
 for name in text cli fs scan json; do
   src="$ROOT/$name/tests/${name}_test.sd"
@@ -56,8 +117,8 @@ for name in text cli fs scan json; do
 done
 
 # The N7a CLI consumer, built twice through seedbuild: the first build must be a
-# miss and the second a hit, which is ROADMAP item 14's "cached build of a
-# library consumer" with a real consumer (the imports are text/, cli/ and fs/).
+# miss and the second a hit. It is also exercised through installed `seed`
+# above, with local path dependencies and forwarded argv.
 echo "seed-lib: packaging path — sortfield through seedbuild"
 sf_first="$(bash "$CORE/tools/seedbuild.sh" build "$ROOT/sortfield.sd" \
              --out "$TMP/sf_pkg" --cache "$TMP/cache" 2>&1)"

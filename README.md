@@ -4,10 +4,11 @@ Ordinary Seed libraries for the current `seed-core` subset. They exist to be a
 **consumer** of the resource and error surfaces: if a library cannot be written
 without a language feature, that feature is the next compiler slice.
 
-The reference APIs come from `../../seed-a` (the operational Seed tree), but the
-source here targets the smaller `seed-core` subset: free functions, structs,
-enums, `List`/`Map[string,int]`/`Buf`/`bytes`, `file`, `Result`/`Option`,
-`match` and `?`. No methods, generics, views, or user resources yet.
+Some API shapes were inspired by the operational Seed tree in `seed-a`; it is
+not a build or runtime dependency, and its roadmaps are only a source of ideas.
+The source here targets the smaller `seed-core` subset: free functions,
+structs, enums, `List`/`Map[string,int]`/`Buf`/`bytes`, `file`,
+`Result`/`Option`, `match` and `?`.
 
 ## Layout
 
@@ -25,8 +26,22 @@ Each library is a single self-contained file so a program can import any
 subset without duplicate definitions. Functions carry a package prefix
 (`text_`, `cli_`, `fs_`).
 
-The `seed.toml` files are package identity placeholders; the compiler resolves
-imports textually (`import "../src/fs.sd"`), not through the manifest yet.
+The compiler resolves source imports textually; `seed.toml` declares local
+source trees for the installed project build. The three starter packages are
+tested together by the real `sortfield` consumer.
+
+## Starter libraries and support
+
+| Package | Use | Status |
+|---|---|---|
+| `text` | byte-based search, trimming, splitting, lines and integer parsing | starter |
+| `cli` | argv flags, option values, positionals and usage text | starter; schema-free |
+| `fs` | recoverable text I/O, lines and scope-owned output files | starter |
+| `scan` | allocation-free scans over borrowed byte views | specialized |
+| `json` | flat JSON DOM and serializer | experimental; malformed input is fatal |
+
+Current platform support is the `seed-core` target: static x86-64 Linux. The
+other platforms have not been validated here.
 
 ## What the libraries already found
 
@@ -67,9 +82,11 @@ generated drop closes it (`fs_out_open`/`fs_out_write`). `fs_read_text` and
 ```
 
 It builds `seedc` once with `../seed-core/tools/seedbuild.sh`, then compiles and
-runs every test directly (the artifact cache does cover the transitive import
+runs every test directly, installs the toolchain into a temporary prefix, and
+builds, checks, tests and runs `sortfield` with `text`, `cli` and `fs` declared
+as local dependencies. The artifact cache does cover the transitive import
 closure -- `tests/seedbuild.sh` step 5b/5c in seed-core pins it -- but compiling
-directly keeps the test run independent of any cached entry).
+the individual tests directly keeps that part independent of cached entries.
 
 ## Using a library
 
