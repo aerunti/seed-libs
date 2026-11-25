@@ -1,0 +1,866 @@
+// Pure-Seed primitives for the TLS 1.3 record layer and key exchange.
+// SHA-256, HMAC, HKDF, AES-256, GCM and X25519 are implemented here against
+// the kernel only: no OpenSSL, no libcrypto, no C shim is linked.
+// Every primitive is checked against published vectors (see tests/).
+
+fn rotr(x: int, n: int) -> int {
+  return ((x >> n) | (x << (32 - n))) & 0xffffffff;
+}
+
+// ---------------------------------------------------------------- SHA-256
+
+pub fn sha256(data: bytes) -> bytes {
+  let k: [64]int = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  let h: [8]int = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  let total = len(data);
+  let need = 64 - total % 64;
+  if need < 9 { need = need + 64; }
+  let msg = cat(data, buffer(need));
+  msg[total] = 0x80;
+  let bitlen = total * 8;
+  msg[total + need - 8] = (bitlen >> 56) & 255;
+  msg[total + need - 7] = (bitlen >> 48) & 255;
+  msg[total + need - 6] = (bitlen >> 40) & 255;
+  msg[total + need - 5] = (bitlen >> 32) & 255;
+  msg[total + need - 4] = (bitlen >> 24) & 255;
+  msg[total + need - 3] = (bitlen >> 16) & 255;
+  msg[total + need - 2] = (bitlen >> 8) & 255;
+  msg[total + need - 1] = bitlen & 255;
+  let blocks = len(msg) / 64;
+  // Built once; every block overwrites all 64 words.
+  let w: [64]int = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  let b = 0;
+  while b < blocks {
+    let i = 0;
+    while i < 16 {
+      let o = b * 64 + i * 4;
+      w[i] = (msg[o] << 24) | (msg[o + 1] << 16) | (msg[o + 2] << 8) | msg[o + 3];
+      i = i + 1;
+    }
+    i = 16;
+    while i < 64 {
+      let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff;      i = i + 1;
+    }
+    let a = h[0];
+    let b0 = h[1];
+    let c = h[2];
+    let d = h[3];
+    let e = h[4];
+    let f = h[5];
+    let g = h[6];
+    let hh = h[7];
+    i = 0;
+    while i < 64 {
+      let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      let ch = (e & f) ^ ((e ^ 0xffffffff) & g);
+      let t1 = (hh + s1 + ch + k[i] + w[i]) & 0xffffffff;
+      let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      let maj = (a & b0) ^ (a & c) ^ (b0 & c);
+      let t2 = (s0 + maj) & 0xffffffff;
+      hh = g; g = f; f = e; e = (d + t1) & 0xffffffff;
+      d = c; c = b0; b0 = a; a = (t1 + t2) & 0xffffffff;
+      i = i + 1;
+    }
+    h[0] = (h[0] + a) & 0xffffffff;
+    h[1] = (h[1] + b0) & 0xffffffff;
+    h[2] = (h[2] + c) & 0xffffffff;
+    h[3] = (h[3] + d) & 0xffffffff;
+    h[4] = (h[4] + e) & 0xffffffff;
+    h[5] = (h[5] + f) & 0xffffffff;
+    h[6] = (h[6] + g) & 0xffffffff;
+    h[7] = (h[7] + hh) & 0xffffffff;
+    b = b + 1;
+  }
+  let out = buffer(32);
+  let i = 0;
+  while i < 8 {
+    out[i * 4] = (h[i] >> 24) & 255;
+    out[i * 4 + 1] = (h[i] >> 16) & 255;
+    out[i * 4 + 2] = (h[i] >> 8) & 255;
+    out[i * 4 + 3] = h[i] & 255;
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn hmac_sha256(key: bytes, data: bytes) -> bytes {
+  let k = key;
+  if len(k) > 64 { k = sha256(k); }
+  if len(k) < 64 { k = cat(k, buffer(64 - len(k))); }
+  let o = buffer(64);
+  let i = 0;
+  while i < 64 {
+    o[i] = k[i] ^ 0x5c;
+    i = i + 1;
+  }
+  let inner = buffer(64);
+  i = 0;
+  while i < 64 { inner[i] = k[i] ^ 0x36; i = i + 1; }
+  return sha256(cat(o, sha256(cat(inner, data))));   // outer uses opad, not ipad
+}
+
+pub fn hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, out_len: int) -> bytes {
+  let prk = hmac_sha256(salt, ikm);
+  let out = buffer(0);
+  let t = buffer(0);
+  let n = 0;
+  while len(out) < out_len {
+    n = n + 1;
+    let ctr = buffer(1);           // RFC 5869 expands with a single octet, not a 32-bit counter
+    ctr[0] = n;
+    t = hmac_sha256(prk, cat(cat(t, info), ctr));   // RFC 5869: T(n) = HMAC(PRK, T(n-1) | info | counter)
+    out = cat(out, t);
+  }
+  let res = buffer(out_len);
+  let i = 0;
+  while i < out_len { res[i] = out[i]; i = i + 1; }
+  return res;
+}
+
+// ---------------------------------------------------------------- AES-256
+
+// GF(2^8) helpers used to build the S-box without a 256-entry table.
+fn be32(v: int) -> bytes {
+  let b = buffer(4);
+  b[0] = (v >> 24) & 255;
+  b[1] = (v >> 16) & 255;
+  b[2] = (v >> 8) & 255;
+  b[3] = v & 255;
+  return b;
+}
+
+// `bytes` has no +; concatenation is explicit.
+fn cat(a: bytes, b: bytes) -> bytes {
+  let out = buffer(len(a) + len(b));
+  let i = 0;
+  while i < len(a) { out[i] = a[i]; i = i + 1; }
+  let j = 0;
+  while j < len(b) { out[len(a) + j] = b[j]; j = j + 1; }
+  return out;
+}
+
+fn gf_mul(a: int, b: int) -> int {
+  let r = 0;
+  let x = a;
+  let y = b;
+  while y != 0 {
+    if (y & 1) != 0 { r = r ^ x; }
+    y = y >> 1;
+    x = (x << 1) ^ ((x >> 7) & 1) * 0x11b;
+    x = x & 255;
+  }
+  return r;
+}
+
+// One table buffer: S-box at 0..255, x*2 at 256..511, x*3 at 512..767.
+// shortcut: table lookups are indexed by key-dependent state, so this AES is
+// not constant-time; the constant-time version is bitsliced AES.
+pub fn build_tables() -> bytes {
+  let out = buffer(768);
+  let lg = buffer(256);
+  let ex = buffer(256);
+  let v = 1;
+  let i = 0;
+  while i < 255 {
+    ex[i] = v;
+    lg[v] = i;
+    v = gf_mul(v, 3);
+    i = i + 1;
+  }
+  i = 0;
+  while i < 256 {
+    let inv = 0;
+    if i != 0 { inv = ex[(255 - lg[i]) % 255]; }
+    // affine map: b ^ rotl(b,1) ^ rotl(b,2) ^ rotl(b,3) ^ rotl(b,4) ^ 0x63
+    let r1 = ((inv << 1) | (inv >> 7)) & 255;
+    let r2 = ((inv << 2) | (inv >> 6)) & 255;
+    let r3 = ((inv << 3) | (inv >> 5)) & 255;
+    let r4 = ((inv << 4) | (inv >> 4)) & 255;
+    out[i] = inv ^ r1 ^ r2 ^ r3 ^ r4 ^ 0x63;
+    i = i + 1;
+  }
+  i = 0;
+  while i < 256 {
+    out[256 + i] = gf_mul(i, 2);
+    out[512 + i] = gf_mul(i, 3);
+    i = i + 1;
+  }
+  return out;
+}
+
+// Round keys, 16 bytes each, in AES state order: 10 for AES-128, 12 for
+// AES-192, 14 for AES-256.
+pub fn aes_expand(key: bytes, ref tb: bytes) -> bytes {
+  let nk = len(key) / 4;          // 4, 6 or 8 key words
+  let total = 4 * (nk + 7) * 4;   // 4 * (rounds + 1) words
+  let rk = buffer(total);
+  let i = 0;
+  while i < len(key) { rk[i] = key[i]; i = i + 1; }
+  let rcon = 1;
+  i = len(key);
+  while i < total {
+    let w = i / 4;
+    let a = rk[i - 4]; let b = rk[i - 3]; let c = rk[i - 2]; let d = rk[i - 1];
+    if w % nk == 0 {
+      // SubWord(RotWord(word)) ^ Rcon[w/nk]; Rcon is 0x01000000-style, i.e. the first byte
+      rk[i] = tb[b] ^ rcon;
+      rk[i + 1] = tb[c];
+      rk[i + 2] = tb[d];
+      rk[i + 3] = tb[a];
+      rcon = ((rcon << 1) ^ ((rcon >> 7) & 1) * 0x11b) & 255;
+    } else if w % 4 == 0 && nk == 8 {
+      rk[i] = tb[a]; rk[i + 1] = tb[b]; rk[i + 2] = tb[c]; rk[i + 3] = tb[d];
+    } else {
+      rk[i] = a; rk[i + 1] = b; rk[i + 2] = c; rk[i + 3] = d;
+    }
+    let p = i - 4 * nk;
+    rk[i] = rk[i] ^ rk[p];
+    rk[i + 1] = rk[i + 1] ^ rk[p + 1];
+    rk[i + 2] = rk[i + 2] ^ rk[p + 2];
+    rk[i + 3] = rk[i + 3] ^ rk[p + 3];
+    i = i + 4;
+  }
+  return rk;
+}
+
+fn aes_block_soft(ref io: bytes, ref rk: bytes, ref tb: bytes) {
+  let rounds = len(rk) / 16 - 1;
+  let i = 0;
+  while i < 16 { io[i] = io[i] ^ rk[i]; i = i + 1; }
+  let round = 1;
+  while round <= rounds {
+    i = 0;
+    while i < 16 { io[i] = tb[io[i]]; i = i + 1; }
+    let r1 = io[1];
+    io[1] = io[5]; io[5] = io[9]; io[9] = io[13]; io[13] = r1;
+    let r2 = io[2];
+    io[2] = io[10]; io[10] = r2;
+    r2 = io[6];
+    io[6] = io[14]; io[14] = r2;
+    let r3 = io[3];
+    io[3] = io[15]; io[15] = io[11]; io[11] = io[7]; io[7] = r3;
+    if round < rounds {
+      i = 0;
+      while i < 4 {
+        // state index is 4*col + row, so a column is four consecutive bytes
+        let a = io[4 * i]; let b = io[4 * i + 1]; let c = io[4 * i + 2]; let d = io[4 * i + 3];
+        io[4 * i] = tb[256 + a] ^ tb[512 + b] ^ c ^ d;
+        io[4 * i + 1] = a ^ tb[256 + b] ^ tb[512 + c] ^ d;
+        io[4 * i + 2] = a ^ b ^ tb[256 + c] ^ tb[512 + d];
+        io[4 * i + 3] = tb[512 + a] ^ b ^ c ^ tb[256 + d];
+        i = i + 1;
+      }
+    }
+    i = 0;
+    while i < 16 { io[i] = io[i] ^ rk[round * 16 + i]; i = i + 1; }
+    round = round + 1;
+  }
+}
+
+fn aes_block(ref io: bytes, ref rk: bytes, ref tb: bytes) {
+  // The backend uses AES-NI for AES-256 when CPUID reports support; otherwise
+  // this portable Seed implementation handles AES-128/192/256.
+  if aesni_encrypt_blocks(ref io, ref rk) { return; }
+  aes_block_soft(ref io, ref rk, ref tb);
+}
+
+// ---------------------------------------------------------------- GCM
+
+// Multiply by x mod x^128 + x^7 + x^2 + x + 1: shift the bit string right; the
+// bit that falls off the end reduces to R = e10000000000000000000000000000000.
+fn gf_mul_x(ref v: bytes) {
+  let bot = v[15] & 1;
+  let i = 15;
+  while i > 0 {
+    v[i] = ((v[i] >> 1) | (v[i - 1] << 7)) & 255;
+    i = i - 1;
+  }
+  v[0] = v[0] >> 1;
+  if bot != 0 { v[0] = v[0] ^ 0xE1; }
+}
+
+// GHASH nibble table: two 16-entry rows per byte position. This keeps the
+// working set at 8 KiB per key so the dependent lookups can stay in L1.
+fn ghash_table(h: bytes) -> bytes {
+  let tab = buffer(16 * 32 * 16);
+  let cur = buffer(16);
+  let i = 0;
+  while i < 16 { cur[i] = h[i]; i = i + 1; }
+  let pow = buffer(128);          // H * x^k, k = 0..7 for this byte position
+  let pos = 0;
+  while pos < 16 {
+    i = 0;
+    while i < 8 {
+      let j = 0;
+      while j < 16 { pow[i * 16 + j] = cur[j]; j = j + 1; }
+      gf_mul_x(ref cur);
+      i = i + 1;
+    }
+    let off = pos * 512;
+    let b = 1;
+    while b < 16 {
+      let bit = 0;
+      let t = b;
+      while (t & 1) == 0 { t = t >> 1; bit = bit + 1; }
+      let src = off + (b ^ (1 << bit)) * 16;
+      let dst = off + b * 16;
+      let k = 0;
+      while k < 16 {
+        tab[dst + k] = tab[src + k] ^ pow[(3 - bit) * 16 + k];
+        tab[off + 256 + dst - off + k] = tab[off + 256 + src - off + k] ^ pow[(7 - bit) * 16 + k];
+        k = k + 1;
+      }
+      b = b + 1;
+    }
+    pos = pos + 1;
+  }
+  return tab;
+}
+
+// acc = acc * H, reading the table from `tab` at `off`. The backend folds the
+// 32 nibble rows selected by acc directly into acc; on fallback, scratch holds
+// the table sum before Seed copies it back.
+fn ghash_mul(ref acc: bytes, ref tab: bytes, off: int, ref scratch: bytes) {
+  let i = 0;
+  if !ghash_table_rows_xor_window(ref acc, ref scratch, ref tab, off,
+                                  ref scratch, 0, 0) {
+    let k = 0;
+    while k < 16 { scratch[k] = 0; k = k + 1; }
+    i = 0;
+    while i < 16 {
+      let o = off + i * 512 + (acc[i] >> 4) * 16;
+      let p = off + i * 512 + 256 + (acc[i] & 15) * 16;
+      k = 0;
+      while k < 16 { scratch[k] = scratch[k] ^ tab[o + k] ^ tab[p + k]; k = k + 1; }
+      i = i + 1;
+    }
+    i = 0;
+    while i < 16 { acc[i] = scratch[i]; i = i + 1; }
+  }
+}
+
+// acc = acc * H once per whole block of `src[src_off, +n * 16)`, folding each
+// block into acc as it goes. One backend dispatch replaces the per-block
+// xor_bytes16_at plus ghash_mul; the Seed loop below is the fallback and gives
+// the identical result for any extent the backend refuses.
+fn ghash_window_mul(ref acc: bytes, ref tab: bytes, off: int, ref scratch: bytes,
+                    ref src: bytes, src_off: int, n: int) {
+  if n <= 0 { return; }
+  if ghash_table_rows_xor_window(ref acc, ref scratch, ref tab, off,
+                                 ref src, src_off, n) {
+    return;
+  }
+  let i = 0;
+  while i < n {
+    if !xor_bytes16_at(ref acc, ref src, src_off + i * 16) {
+      let k = 0;
+      while k < 16 { acc[k] = acc[k] ^ src[src_off + i * 16 + k]; k = k + 1; }
+    }
+    ghash_mul(ref acc, ref tab, off, ref scratch);
+    i = i + 1;
+  }
+}
+
+// Write the counter-mode stream directly into caller-owned storage. Encryption
+// uses a ciphertext view inside its final output, avoiding a second full copy.
+fn gcm_xor_into(ref out: bytes, ref rk: bytes, ref tb: bytes,
+                nonce: bytes, data: bytes) {
+  if len(out) < len(data) { die("gcm_xor_into: output too short"); }
+  let block_count = (len(data) + 15) / 16;
+  let states = buffer(block_count * 16);
+  let n = 0;
+  if !gcm_counter_blocks(ref states, ref nonce, 2) {
+    while n < block_count {
+      let j = 0;
+      while j < 12 { states[n * 16 + j] = nonce[j]; j = j + 1; }
+      let c = n + 2;               // GCM starts CTR at J0 + 1 = 2.
+      states[n * 16 + 12] = (c >> 24) & 255;
+      states[n * 16 + 13] = (c >> 16) & 255;
+      states[n * 16 + 14] = (c >> 8) & 255;
+      states[n * 16 + 15] = c & 255;
+      n = n + 1;
+    }
+  }
+  if !aesni_encrypt_blocks(ref states, ref rk) {
+    let blk = buffer(16);
+    n = 0;
+    while n < block_count {
+      let i = 0;
+      while i < 16 { blk[i] = states[n * 16 + i]; i = i + 1; }
+      aes_block_soft(ref blk, ref rk, ref tb);
+      i = 0;
+      while i < 16 { states[n * 16 + i] = blk[i]; i = i + 1; }
+      n = n + 1;
+    }
+  }
+  if !xor_bytes3(ref out, ref data, ref states, len(data)) {
+    let i = 0;
+    while i < len(data) { out[i] = data[i] ^ states[i]; i = i + 1; }
+  }
+}
+
+// GCM encrypt and decrypt are the same pass over the counter blocks.
+pub fn gcm_xor(ref rk: bytes, ref tb: bytes, nonce: bytes, data: bytes) -> bytes {
+  let out = buffer(len(data));
+  gcm_xor_into(ref out, ref rk, ref tb, nonce, data);
+  return out;
+}
+
+// GHASH over the AAD blocks, then the ciphertext blocks, then the two 64-bit
+// lengths; the tag is that XOR E(IV || 00000001).
+fn gcm_tag(ref rk: bytes, ref tb: bytes, ref ctx: bytes, tab_off: int,
+           nonce: bytes, aad: bytes, ref ct: bytes,
+           ct_off: int, ct_len: int) -> bytes {
+  let acc = buffer(16);
+  let scratch = buffer(16);
+  let lens = buffer(16);
+  let alen = len(aad) * 8;
+  let clen = ct_len * 8;
+  lens[0] = (alen >> 56) & 255; lens[1] = (alen >> 48) & 255; lens[2] = (alen >> 40) & 255; lens[3] = (alen >> 32) & 255;
+  lens[4] = (alen >> 24) & 255; lens[5] = (alen >> 16) & 255; lens[6] = (alen >> 8) & 255; lens[7] = alen & 255;
+  lens[8] = (clen >> 56) & 255; lens[9] = (clen >> 48) & 255; lens[10] = (clen >> 40) & 255; lens[11] = (clen >> 32) & 255;
+  lens[12] = (clen >> 24) & 255; lens[13] = (clen >> 16) & 255; lens[14] = (clen >> 8) & 255; lens[15] = clen & 255;
+  let i = 0;
+  let n = len(aad) / 16;
+  ghash_window_mul(ref acc, ref ctx, tab_off, ref scratch, ref aad, 0, n);
+  if n * 16 < len(aad) {
+    i = 0;
+    while n * 16 + i < len(aad) {
+      acc[i] = acc[i] ^ aad[n * 16 + i];
+      i = i + 1;
+    }
+    ghash_mul(ref acc, ref ctx, tab_off, ref scratch);
+  }
+  n = ct_len / 16;
+  ghash_window_mul(ref acc, ref ctx, tab_off, ref scratch, ref ct, ct_off, n);
+  if n * 16 < ct_len {
+    i = 0;
+    while n * 16 + i < ct_len {
+      acc[i] = acc[i] ^ ct[ct_off + n * 16 + i];
+      i = i + 1;
+    }
+    ghash_mul(ref acc, ref ctx, tab_off, ref scratch);
+  }
+  i = 0;
+  while i < 16 { acc[i] = acc[i] ^ lens[i]; i = i + 1; }
+  ghash_mul(ref acc, ref ctx, tab_off, ref scratch);
+  let j0blk = buffer(16);
+  let j = 0;
+  while j < 12 { j0blk[j] = nonce[j]; j = j + 1; }
+  j0blk[15] = 1;          // tag block is IV || 00000001
+  aes_block(ref j0blk, ref rk, ref tb);
+  let k = 0;
+  while k < 16 { acc[k] = acc[k] ^ j0blk[k]; k = k + 1; }
+  return acc;
+}
+
+// Per-key state, built once and reused for every record of a connection:
+// nk, round keys, AES tables, GHASH table, packed in one buffer because v0.1
+// structs cannot hold `bytes` fields and globals cannot hold tables.
+pub fn gcm_key(key: bytes) -> bytes {
+  let tb = build_tables();
+  let rk = aes_expand(key, ref tb);
+  let h = buffer(16);
+  aes_block(ref h, ref rk, ref tb);
+  let head = buffer(1);
+  head[0] = len(key) / 4;          // key words: 4, 6 or 8
+  let ctx = cat(cat(head, rk), tb);
+  return cat(ctx, ghash_table(h));
+}
+
+fn ctx_tab_off(ref ctx: bytes) -> int {
+  return 1 + 16 * (ctx[0] + 7) + 768;
+}
+
+pub fn gcm_encrypt_ctx(ref ctx: bytes, nonce: bytes, aad: bytes, plain: bytes) -> bytes {
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  return gcm_encrypt_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768], nonce, aad, plain);
+}
+
+fn gcm_encrypt_views(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
+                     nonce: bytes, aad: bytes, plain: bytes) -> bytes {
+  let sealed = buffer(len(plain) + 16);
+  gcm_xor_into(ref sealed, ref rk, ref tb, nonce, plain);
+  let tag = gcm_tag(ref rk, ref tb, ref ctx, ctx_tab_off(ref ctx),
+                    nonce, aad, ref sealed, 0, len(plain));
+  let i = 0;
+  while i < 16 { sealed[len(plain) + i] = tag[i]; i = i + 1; }
+  return sealed;
+}
+
+pub fn gcm_decrypt_ctx(ref ctx: bytes, nonce: bytes, aad: bytes, sealed: bytes) -> bytes {
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  return gcm_decrypt_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768], nonce, aad, sealed);
+}
+
+fn gcm_decrypt_views(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
+                     nonce: bytes, aad: bytes, sealed: bytes) -> bytes {
+  let none = buffer(0);
+  if len(sealed) < 16 { return none; }
+  let ct = buffer(len(sealed) - 16);
+  let i = 0;
+  while i < len(ct) { ct[i] = sealed[i]; i = i + 1; }
+  let tag = gcm_tag(ref rk, ref tb, ref ctx, ctx_tab_off(ref ctx),
+                    nonce, aad, ref ct, 0, len(ct));
+  if !const_eq(tag, sealed[len(sealed) - 16..len(sealed)]) { return none; }
+  return gcm_xor(ref rk, ref tb, nonce, ct);
+}
+
+// sealed = ciphertext || 16-byte tag. Key is 16, 24 or 32 bytes.
+pub fn gcm_encrypt(key: bytes, nonce: bytes, aad: bytes, plain: bytes) -> bytes {
+  let ctx = gcm_key(key);
+  return gcm_encrypt_ctx(ref ctx, nonce, aad, plain);
+}
+// Returns empty bytes when the tag does not match.
+pub fn gcm_decrypt(key: bytes, nonce: bytes, aad: bytes, sealed: bytes) -> bytes {
+  let ctx = gcm_key(key);
+  return gcm_decrypt_ctx(ref ctx, nonce, aad, sealed);
+}
+// ---------------------------------------------------------------- X25519
+// Internal fixed-width field value. Multiplication and squaring return centered
+// limbs after a fixed carry schedule. The ladder adds or subtracts at most two
+// such values before the next multiplication or squaring; its first iteration
+// can also consume the canonical input coordinate. Small products are carried
+// separately. Encoding explicitly canonicalizes the final value.
+// At each multiply or square, limb magnitudes are at most 2^26 + 2. A loose
+// bound of ten products with coefficient 76 is below 2^62, so every signed
+// 64-bit intermediate is representable, including the first ladder iteration.
+struct Fe10 { v: [10]int; }
+
+// Seed uses logical right shifts; ref10 carries require arithmetic shifts.
+fn fe10_carry(ref x: Fe10) {
+  let h0 = x.v[0]; let h1 = x.v[1]; let h2 = x.v[2]; let h3 = x.v[3]; let h4 = x.v[4];
+  let h5 = x.v[5]; let h6 = x.v[6]; let h7 = x.v[7]; let h8 = x.v[8]; let h9 = x.v[9];
+  // Fixed carry schedule from radix-25.5 multiplication.
+  let k0 = sar64(h0 + (1 << 25), 26); h1 = h1 + k0; h0 = h0 - (k0 << 26);
+  let k4a = sar64(h4 + (1 << 25), 26); h5 = h5 + k4a; h4 = h4 - (k4a << 26);
+  let k1 = sar64(h1 + (1 << 24), 25); h2 = h2 + k1; h1 = h1 - (k1 << 25);
+  let k5 = sar64(h5 + (1 << 24), 25); h6 = h6 + k5; h5 = h5 - (k5 << 25);
+  let k2 = sar64(h2 + (1 << 25), 26); h3 = h3 + k2; h2 = h2 - (k2 << 26);
+  let k6 = sar64(h6 + (1 << 25), 26); h7 = h7 + k6; h6 = h6 - (k6 << 26);
+  let k3 = sar64(h3 + (1 << 24), 25); h4 = h4 + k3; h3 = h3 - (k3 << 25);
+  let k7 = sar64(h7 + (1 << 24), 25); h8 = h8 + k7; h7 = h7 - (k7 << 25);
+  let k4b = sar64(h4 + (1 << 25), 26); h5 = h5 + k4b; h4 = h4 - (k4b << 26);
+  let k8 = sar64(h8 + (1 << 25), 26); h9 = h9 + k8; h8 = h8 - (k8 << 26);
+  let k9 = sar64(h9 + (1 << 24), 25); h0 = h0 + k9 * 19; h9 = h9 - (k9 << 25);
+  k0 = sar64(h0 + (1 << 25), 26); h1 = h1 + k0; h0 = h0 - (k0 << 26);
+  // Canonicalize h modulo 2^255-19 before returning to the byte API.
+  let q = sar64(19 * h9 + (1 << 24), 25);
+  q = sar64(h0 + q, 26); q = sar64(h1 + q, 25);
+  q = sar64(h2 + q, 26); q = sar64(h3 + q, 25);
+  q = sar64(h4 + q, 26); q = sar64(h5 + q, 25);
+  q = sar64(h6 + q, 26); q = sar64(h7 + q, 25);
+  q = sar64(h8 + q, 26); q = sar64(h9 + q, 25);
+  h0 = h0 + 19 * q;
+  h1 = h1 + sar64(h0, 26); h0 = h0 & 67108863;
+  h2 = h2 + sar64(h1, 25); h1 = h1 & 33554431;
+  h3 = h3 + sar64(h2, 26); h2 = h2 & 67108863;
+  h4 = h4 + sar64(h3, 25); h3 = h3 & 33554431;
+  h5 = h5 + sar64(h4, 26); h4 = h4 & 67108863;
+  h6 = h6 + sar64(h5, 25); h5 = h5 & 33554431;
+  h7 = h7 + sar64(h6, 26); h6 = h6 & 67108863;
+  h8 = h8 + sar64(h7, 25); h7 = h7 & 33554431;
+  h9 = h9 + sar64(h8, 26); h8 = h8 & 67108863;
+  h9 = h9 & 33554431;
+  x.v[0] = h0; x.v[1] = h1; x.v[2] = h2; x.v[3] = h3; x.v[4] = h4;
+  x.v[5] = h5; x.v[6] = h6; x.v[7] = h7; x.v[8] = h8; x.v[9] = h9;
+}
+
+fn fe10_from_bytes(ref out: Fe10, b: bytes) {
+  // RFC 7748 masks bit 255 of the u-coordinate; do not reduce that bit as x^255=19.
+  let f0 = ((b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >> 0) & 67108863;
+  let f1 = ((b[3] | (b[4] << 8) | (b[5] << 16) | (b[6] << 24) | (b[7] << 32)) >> 2) & 33554431;
+  let f2 = ((b[6] | (b[7] << 8) | (b[8] << 16) | (b[9] << 24) | (b[10] << 32)) >> 3) & 67108863;
+  let f3 = ((b[9] | (b[10] << 8) | (b[11] << 16) | (b[12] << 24) | (b[13] << 32)) >> 5) & 33554431;
+  let f4 = ((b[12] | (b[13] << 8) | (b[14] << 16) | (b[15] << 24) | (b[16] << 32)) >> 6) & 67108863;
+  let f5 = ((b[16] | (b[17] << 8) | (b[18] << 16) | (b[19] << 24) | (b[20] << 32)) >> 0) & 33554431;
+  let f6 = ((b[19] | (b[20] << 8) | (b[21] << 16) | (b[22] << 24) | (b[23] << 32)) >> 1) & 67108863;
+  let f7 = ((b[22] | (b[23] << 8) | (b[24] << 16) | (b[25] << 24) | (b[26] << 32)) >> 3) & 33554431;
+  let f8 = ((b[25] | (b[26] << 8) | (b[27] << 16) | (b[28] << 24) | (b[29] << 32)) >> 4) & 67108863;
+  let f9 = ((b[28] | (b[29] << 8) | (b[30] << 16) | (b[31] << 24)) >> 6) & 33554431;
+  out.v[0] = f0; out.v[1] = f1; out.v[2] = f2; out.v[3] = f3; out.v[4] = f4;
+  out.v[5] = f5; out.v[6] = f6; out.v[7] = f7; out.v[8] = f8; out.v[9] = f9;
+  fe10_carry(ref out);
+}
+
+fn fe10_add(ref out: Fe10, ref a: Fe10, ref b: Fe10) {
+  let i = 0; while i < 10 { out.v[i] = a.v[i] + b.v[i]; i = i + 1; }
+}
+fn fe10_sub(ref out: Fe10, ref a: Fe10, ref b: Fe10) {
+  let i = 0; while i < 10 { out.v[i] = a.v[i] - b.v[i]; i = i + 1; }
+}
+fn fe10_mul_small(ref out: Fe10, ref a: Fe10, k: int) {
+  let i = 0; while i < 10 { out.v[i] = a.v[i] * k; i = i + 1; }
+  fe10_carry(ref out);
+}
+
+// Combine A24*E + AA before carrying so the ladder normalizes once.
+fn fe10_mul_small_add(ref out: Fe10, ref a: Fe10, k: int, ref b: Fe10) {
+  let i = 0;
+  while i < 10 { out.v[i] = a.v[i] * k + b.v[i]; i = i + 1; }
+  fe10_carry(ref out);
+}
+
+fn fe10_mul(ref out: Fe10, ref a: Fe10, ref b: Fe10) {
+  let f0 = a.v[0]; let g0 = b.v[0];
+  let f1 = a.v[1]; let g1 = b.v[1];
+  let f2 = a.v[2]; let g2 = b.v[2];
+  let f3 = a.v[3]; let g3 = b.v[3];
+  let f4 = a.v[4]; let g4 = b.v[4];
+  let f5 = a.v[5]; let g5 = b.v[5];
+  let f6 = a.v[6]; let g6 = b.v[6];
+  let f7 = a.v[7]; let g7 = b.v[7];
+  let f8 = a.v[8]; let g8 = b.v[8];
+  let f9 = a.v[9]; let g9 = b.v[9];
+  let f1_2 = 2 * f1;
+  let f3_2 = 2 * f3;
+  let f5_2 = 2 * f5;
+  let f7_2 = 2 * f7;
+  let f9_2 = 2 * f9;
+  let g1_19 = 19 * g1;
+  let g2_19 = 19 * g2;
+  let g3_19 = 19 * g3;
+  let g4_19 = 19 * g4;
+  let g5_19 = 19 * g5;
+  let g6_19 = 19 * g6;
+  let g7_19 = 19 * g7;
+  let g8_19 = 19 * g8;
+  let g9_19 = 19 * g9;
+  let h0 = f0*g0 + f1_2*g9_19 + f2*g8_19 + f3_2*g7_19 + f4*g6_19 + f5_2*g5_19 + f6*g4_19 + f7_2*g3_19 + f8*g2_19 + f9_2*g1_19;
+  let h1 = f0*g1 + f1*g0 + f2*g9_19 + f3*g8_19 + f4*g7_19 + f5*g6_19 + f6*g5_19 + f7*g4_19 + f8*g3_19 + f9*g2_19;
+  let h2 = f0*g2 + f1_2*g1 + f2*g0 + f3_2*g9_19 + f4*g8_19 + f5_2*g7_19 + f6*g6_19 + f7_2*g5_19 + f8*g4_19 + f9_2*g3_19;
+  let h3 = f0*g3 + f1*g2 + f2*g1 + f3*g0 + f4*g9_19 + f5*g8_19 + f6*g7_19 + f7*g6_19 + f8*g5_19 + f9*g4_19;
+  let h4 = f0*g4 + f1_2*g3 + f2*g2 + f3_2*g1 + f4*g0 + f5_2*g9_19 + f6*g8_19 + f7_2*g7_19 + f8*g6_19 + f9_2*g5_19;
+  let h5 = f0*g5 + f1*g4 + f2*g3 + f3*g2 + f4*g1 + f5*g0 + f6*g9_19 + f7*g8_19 + f8*g7_19 + f9*g6_19;
+  let h6 = f0*g6 + f1_2*g5 + f2*g4 + f3_2*g3 + f4*g2 + f5_2*g1 + f6*g0 + f7_2*g9_19 + f8*g8_19 + f9_2*g7_19;
+  let h7 = f0*g7 + f1*g6 + f2*g5 + f3*g4 + f4*g3 + f5*g2 + f6*g1 + f7*g0 + f8*g9_19 + f9*g8_19;
+  let h8 = f0*g8 + f1_2*g7 + f2*g6 + f3_2*g5 + f4*g4 + f5_2*g3 + f6*g2 + f7_2*g1 + f8*g0 + f9_2*g9_19;
+  let h9 = f0*g9 + f1*g8 + f2*g7 + f3*g6 + f4*g5 + f5*g4 + f6*g3 + f7*g2 + f8*g1 + f9*g0;
+  // Fixed carry schedule from radix-25.5 multiplication.
+  let k0 = sar64(h0 + (1 << 25), 26); h1 = h1 + k0; h0 = h0 - (k0 << 26);
+  let k4a = sar64(h4 + (1 << 25), 26); h5 = h5 + k4a; h4 = h4 - (k4a << 26);
+  let k1 = sar64(h1 + (1 << 24), 25); h2 = h2 + k1; h1 = h1 - (k1 << 25);
+  let k5 = sar64(h5 + (1 << 24), 25); h6 = h6 + k5; h5 = h5 - (k5 << 25);
+  let k2 = sar64(h2 + (1 << 25), 26); h3 = h3 + k2; h2 = h2 - (k2 << 26);
+  let k6 = sar64(h6 + (1 << 25), 26); h7 = h7 + k6; h6 = h6 - (k6 << 26);
+  let k3 = sar64(h3 + (1 << 24), 25); h4 = h4 + k3; h3 = h3 - (k3 << 25);
+  let k7 = sar64(h7 + (1 << 24), 25); h8 = h8 + k7; h7 = h7 - (k7 << 25);
+  let k4b = sar64(h4 + (1 << 25), 26); h5 = h5 + k4b; h4 = h4 - (k4b << 26);
+  let k8 = sar64(h8 + (1 << 25), 26); h9 = h9 + k8; h8 = h8 - (k8 << 26);
+  let k9 = sar64(h9 + (1 << 24), 25); h0 = h0 + k9 * 19; h9 = h9 - (k9 << 25);
+  k0 = sar64(h0 + (1 << 25), 26); h1 = h1 + k0; h0 = h0 - (k0 << 26);
+  // Keep balanced limbs; canonicalize only when encoding the final result.
+  out.v[0] = h0; out.v[1] = h1; out.v[2] = h2; out.v[3] = h3; out.v[4] = h4;
+  out.v[5] = h5; out.v[6] = h6; out.v[7] = h7; out.v[8] = h8; out.v[9] = h9;
+}
+
+fn fe10_sq(ref out: Fe10, ref a: Fe10) {
+  let f0 = a.v[0];
+  let f1 = a.v[1];
+  let f2 = a.v[2];
+  let f3 = a.v[3];
+  let f4 = a.v[4];
+  let f5 = a.v[5];
+  let f6 = a.v[6];
+  let f7 = a.v[7];
+  let f8 = a.v[8];
+  let f9 = a.v[9];
+  let f0_2 = 2 * f0;
+  let f1_2 = 2 * f1;
+  let f2_2 = 2 * f2;
+  let f3_2 = 2 * f3;
+  let f4_2 = 2 * f4;
+  let f5_2 = 2 * f5;
+  let f6_2 = 2 * f6;
+  let f7_2 = 2 * f7;
+  let f8_2 = 2 * f8;
+  let f9_2 = 2 * f9;
+  let f5_38 = 38 * f5;
+  let f6_19 = 19 * f6;
+  let f7_38 = 38 * f7;
+  let f8_19 = 19 * f8;
+  let f9_38 = 38 * f9;
+  let f1_4 = 4 * f1;
+  let f3_4 = 4 * f3;
+  let f5_4 = 4 * f5;
+  let f7_4 = 4 * f7;
+  let h0 = f0*f0 + f1_2*f9_38 + f2_2*f8_19 + f3_2*f7_38 + f4_2*f6_19 + f5*f5_38;
+  let h1 = f0*f1_2 + f2*f9_38 + f3_2*f8_19 + f4*f7_38 + f5_2*f6_19;
+  let h2 = f0*f2_2 + f1*f1_2 + f3_2*f9_38 + f4_2*f8_19 + f5_2*f7_38 + f6*f6_19;
+  let h3 = f0*f3_2 + f1*f2_2 + f4*f9_38 + f5_2*f8_19 + f6*f7_38;
+  let h4 = f0*f4_2 + f1*f3_4 + f2*f2 + f5_2*f9_38 + f6_2*f8_19 + f7*f7_38;
+  let h5 = f0*f5_2 + f1*f4_2 + f2*f3_2 + f6*f9_38 + f7_2*f8_19;
+  let h6 = f0*f6_2 + f1*f5_4 + f2*f4_2 + f3*f3_2 + f7_2*f9_38 + f8*f8_19;
+  let h7 = f0*f7_2 + f1*f6_2 + f2*f5_2 + f3*f4_2 + f8*f9_38;
+  let h8 = f0*f8_2 + f1*f7_4 + f2*f6_2 + f3*f5_4 + f4*f4 + f9*f9_38;
+  let h9 = f0*f9_2 + f1*f8_2 + f2*f7_2 + f3*f6_2 + f4*f5_2;
+  // Fixed carry schedule from radix-25.5 multiplication.
+  let k0 = sar64(h0 + (1 << 25), 26); h1 = h1 + k0; h0 = h0 - (k0 << 26);
+  let k4a = sar64(h4 + (1 << 25), 26); h5 = h5 + k4a; h4 = h4 - (k4a << 26);
+  let k1 = sar64(h1 + (1 << 24), 25); h2 = h2 + k1; h1 = h1 - (k1 << 25);
+  let k5 = sar64(h5 + (1 << 24), 25); h6 = h6 + k5; h5 = h5 - (k5 << 25);
+  let k2 = sar64(h2 + (1 << 25), 26); h3 = h3 + k2; h2 = h2 - (k2 << 26);
+  let k6 = sar64(h6 + (1 << 25), 26); h7 = h7 + k6; h6 = h6 - (k6 << 26);
+  let k3 = sar64(h3 + (1 << 24), 25); h4 = h4 + k3; h3 = h3 - (k3 << 25);
+  let k7 = sar64(h7 + (1 << 24), 25); h8 = h8 + k7; h7 = h7 - (k7 << 25);
+  let k4b = sar64(h4 + (1 << 25), 26); h5 = h5 + k4b; h4 = h4 - (k4b << 26);
+  let k8 = sar64(h8 + (1 << 25), 26); h9 = h9 + k8; h8 = h8 - (k8 << 26);
+  let k9 = sar64(h9 + (1 << 24), 25); h0 = h0 + k9 * 19; h9 = h9 - (k9 << 25);
+  k0 = sar64(h0 + (1 << 25), 26); h1 = h1 + k0; h0 = h0 - (k0 << 26);
+  // Keep balanced limbs; canonicalize only when encoding the final result.
+  out.v[0] = h0; out.v[1] = h1; out.v[2] = h2; out.v[3] = h3; out.v[4] = h4;
+  out.v[5] = h5; out.v[6] = h6; out.v[7] = h7; out.v[8] = h8; out.v[9] = h9;
+}
+
+fn fe10_copy(ref dst: Fe10, ref src: Fe10) {
+  let i = 0; while i < 10 { dst.v[i] = src.v[i]; i = i + 1; }
+}
+fn fe10_cswap(ref a: Fe10, ref b: Fe10, swap: int) {
+  let mask = 0 - swap;
+  let i = 0;
+  while i < 10 { let t = (a.v[i] ^ b.v[i]) & mask; a.v[i] = a.v[i] ^ t; b.v[i] = b.v[i] ^ t; i = i + 1; }
+}
+fn fe10_to_bytes(ref a: Fe10) -> bytes {
+  let h0 = a.v[0];
+  let h1 = a.v[1];
+  let h2 = a.v[2];
+  let h3 = a.v[3];
+  let h4 = a.v[4];
+  let h5 = a.v[5];
+  let h6 = a.v[6];
+  let h7 = a.v[7];
+  let h8 = a.v[8];
+  let h9 = a.v[9];
+  let out = buffer(32);
+  out[0] = (h0) & 255;
+  out[1] = (h0 >> 8) & 255;
+  out[2] = (h0 >> 16) & 255;
+  out[3] = ((h0 >> 24) | (h1 << 2)) & 255;
+  out[4] = (h1 >> 6) & 255;
+  out[5] = (h1 >> 14) & 255;
+  out[6] = ((h1 >> 22) | (h2 << 3)) & 255;
+  out[7] = (h2 >> 5) & 255;
+  out[8] = (h2 >> 13) & 255;
+  out[9] = ((h2 >> 21) | (h3 << 5)) & 255;
+  out[10] = (h3 >> 3) & 255;
+  out[11] = (h3 >> 11) & 255;
+  out[12] = ((h3 >> 19) | (h4 << 6)) & 255;
+  out[13] = (h4 >> 2) & 255;
+  out[14] = (h4 >> 10) & 255;
+  out[15] = (h4 >> 18) & 255;
+  out[16] = (h5) & 255;
+  out[17] = (h5 >> 8) & 255;
+  out[18] = (h5 >> 16) & 255;
+  out[19] = ((h5 >> 24) | (h6 << 1)) & 255;
+  out[20] = (h6 >> 7) & 255;
+  out[21] = (h6 >> 15) & 255;
+  out[22] = ((h6 >> 23) | (h7 << 3)) & 255;
+  out[23] = (h7 >> 5) & 255;
+  out[24] = (h7 >> 13) & 255;
+  out[25] = ((h7 >> 21) | (h8 << 4)) & 255;
+  out[26] = (h8 >> 4) & 255;
+  out[27] = (h8 >> 12) & 255;
+  out[28] = ((h8 >> 20) | (h9 << 6)) & 255;
+  out[29] = (h9 >> 2) & 255;
+  out[30] = (h9 >> 10) & 255;
+  out[31] = (h9 >> 18) & 255;
+  return out;
+}
+
+fn fe10_sq_update(ref x: Fe10, ref scratch: Fe10) {
+  fe10_sq(ref scratch, ref x); fe10_copy(ref x, ref scratch);
+}
+fn fe10_inv(ref out: Fe10, ref a: Fe10) {
+  let t0 = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let t1 = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let t2 = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let t3 = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let tmp = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+  fe10_sq(ref t0, ref a);                 // 2
+  fe10_sq(ref t1, ref t0);                // 4
+  fe10_sq_update(ref t1, ref tmp);        // 8
+  fe10_mul(ref tmp, ref a, ref t1); fe10_copy(ref t1, ref tmp); // 9
+  fe10_mul(ref tmp, ref t0, ref t1); fe10_copy(ref t0, ref tmp); // 11
+  fe10_sq(ref t2, ref t0);                // 22
+  fe10_mul(ref tmp, ref t1, ref t2); fe10_copy(ref t1, ref tmp); // 2^5-1
+  fe10_sq(ref t2, ref t1);
+  for r in 1..5 { fe10_sq_update(ref t2, ref tmp); }
+  fe10_mul(ref tmp, ref t2, ref t1); fe10_copy(ref t1, ref tmp); // 2^10-1
+  fe10_sq(ref t2, ref t1);
+  for r in 1..10 { fe10_sq_update(ref t2, ref tmp); }
+  fe10_mul(ref tmp, ref t2, ref t1); fe10_copy(ref t2, ref tmp); // 2^20-1
+  fe10_sq(ref t3, ref t2);
+  for r in 1..20 { fe10_sq_update(ref t3, ref tmp); }
+  fe10_mul(ref tmp, ref t3, ref t2); fe10_copy(ref t2, ref tmp); // 2^40-1
+  fe10_sq_update(ref t2, ref tmp);
+  for r in 1..10 { fe10_sq_update(ref t2, ref tmp); }
+  fe10_mul(ref tmp, ref t2, ref t1); fe10_copy(ref t1, ref tmp); // 2^50-1
+  fe10_sq(ref t2, ref t1);
+  for r in 1..50 { fe10_sq_update(ref t2, ref tmp); }
+  fe10_mul(ref tmp, ref t2, ref t1); fe10_copy(ref t2, ref tmp); // 2^100-1
+  fe10_sq(ref t3, ref t2);
+  for r in 1..100 { fe10_sq_update(ref t3, ref tmp); }
+  fe10_mul(ref tmp, ref t3, ref t2); fe10_copy(ref t2, ref tmp); // 2^200-1
+  fe10_sq_update(ref t2, ref tmp);
+  for r in 1..50 { fe10_sq_update(ref t2, ref tmp); }
+  fe10_mul(ref tmp, ref t2, ref t1); fe10_copy(ref t1, ref tmp); // 2^250-1
+  fe10_sq_update(ref t1, ref tmp);
+  for r in 1..5 { fe10_sq_update(ref t1, ref tmp); }
+  fe10_mul(ref out, ref t1, ref t0);      // 2^255-21
+}
+
+// RFC 7748 Montgomery ladder. Field values stay in radix-25.5 limbs.
+pub fn x25519(secret: bytes, peer: bytes) -> bytes {
+  let k = buffer(32); let i = 0;
+  while i < 32 { k[i] = secret[i]; i = i + 1; }
+  k[0] = k[0] & 248; k[31] = (k[31] | 64) & 127;
+  let x1 = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let x2 = Fe10 { v: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let z2 = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+  let x3 = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let z3 = Fe10 { v: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+  fe10_from_bytes(ref x1, peer); fe10_copy(ref x3, ref x1);
+  let A = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let AA = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let B = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let BB = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+  let E = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let C = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let D = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let DA = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let CB = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+  let u = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let v = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let w = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let inv = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }; let result = Fe10 { v: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+  let swap = 0; i = 254;
+  while i >= 0 {
+    let kt = (k[i / 8] >> (i % 8)) & 1;
+    swap = swap ^ kt;
+    fe10_cswap(ref x2, ref x3, swap); fe10_cswap(ref z2, ref z3, swap);
+    swap = kt;
+    fe10_add(ref A, ref x2, ref z2); fe10_sq(ref AA, ref A);
+    fe10_sub(ref B, ref x2, ref z2); fe10_sq(ref BB, ref B);
+    fe10_sub(ref E, ref AA, ref BB); fe10_add(ref C, ref x3, ref z3);
+    fe10_sub(ref D, ref x3, ref z3); fe10_mul(ref DA, ref D, ref A); fe10_mul(ref CB, ref C, ref B);
+    fe10_add(ref u, ref DA, ref CB); fe10_sq(ref x3, ref u);
+    fe10_sub(ref v, ref DA, ref CB); fe10_sq(ref w, ref v); fe10_mul(ref z3, ref x1, ref w);
+    fe10_mul(ref x2, ref AA, ref BB);
+    fe10_mul_small_add(ref v, ref E, 121665, ref AA); fe10_mul(ref z2, ref E, ref v);
+    i = i - 1;
+  }
+  fe10_cswap(ref x2, ref x3, swap); fe10_cswap(ref z2, ref z3, swap);
+  fe10_inv(ref inv, ref z2); fe10_mul(ref result, ref x2, ref inv);
+  fe10_carry(ref result);
+  return fe10_to_bytes(ref result);
+}
+pub fn x25519_public(secret: bytes) -> bytes {
+  let base = buffer(32);   // the RFC 7748 base point is u = 9, as 32 bytes
+  base[0] = 9;
+  return x25519(secret, base);
+}
+// Constant-time equality over byte buffers.
+pub fn const_eq(a: bytes, b: bytes) -> bool {
+  if len(a) != len(b) { return false; }
+  let diff = 0;
+  let i = 0;
+  while i < len(a) { diff = diff | (a[i] ^ b[i]); i = i + 1; }
+  return diff == 0;
+}
