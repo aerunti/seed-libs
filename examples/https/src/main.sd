@@ -1,0 +1,54 @@
+import "http/src/http_tls.sd";
+
+fn serve_listener(listener: file, cert_file: string, key_file: string) {
+  let routes = http_routes();
+  http_routes_add(ref routes, "/health", "https-ready");
+  match net_accept(listener) {
+    Result.Err(error) => { close(listener); die("accept failed: " + error); }
+    Result.Ok(socket) => {
+      match https_serve_routes_once(socket, cert_file, key_file, ref routes) {
+        Result.Err(error) => { close(listener); die("HTTPS request failed: " + error); }
+        Result.Ok(sent) => { }
+      }
+    }
+  }
+  close(listener);
+  print("https-consumer-server-ok");
+}
+
+fn main() {
+  let arguments = args();
+  if len(arguments) == 4 && get(ref arguments, 0) == "serve" {
+    let port = int(get(ref arguments, 1));
+    let cert_file = get(ref arguments, 2);
+    let key_file = get(ref arguments, 3);
+    let address = buffer(4);
+    address[0] = 127;
+    address[1] = 0;
+    address[2] = 0;
+    address[3] = 1;
+    match net_listen(address, port) {
+      Result.Err(error) => { die("listen failed: " + error); }
+      Result.Ok(listener) => { serve_listener(listener, cert_file, key_file); }
+    }
+  } else if len(arguments) == 4 && get(ref arguments, 0) == "serve6" {
+    let port = int(get(ref arguments, 1));
+    let cert_file = get(ref arguments, 2);
+    let key_file = get(ref arguments, 3);
+    let address = buffer(16);
+    address[15] = 1;
+    match net_listen6(address, port) {
+      Result.Err(error) => { die("IPv6 listen failed: " + error); }
+      Result.Ok(listener) => { serve_listener(listener, cert_file, key_file); }
+    }
+  } else if len(arguments) == 3 && get(ref arguments, 0) == "get" {
+    let response = https_get_url_with_ca(get(ref arguments, 1), 0,
+                                         get(ref arguments, 2));
+    if !http_response_ok(response) {
+      die("HTTPS GET failed: " + response.error);
+    }
+    print(response.body);
+  } else {
+    die("usage: https-consumer serve[6] PORT CERT KEY | get URL CA_FILE");
+  }
+}
