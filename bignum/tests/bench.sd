@@ -1,0 +1,145 @@
+// bench.sd - the measured cost of the arithmetic, not part of the suite.
+//
+// `seedc bignum/tests/bench.sd out && ./out` prints nanoseconds per call. The
+// moduli are the field primes of P-256 and P-384 because those are the two sizes
+// the curve libraries actually ask for, and a Montgomery multiply is what an
+// elliptic curve is made of: an ECDSA verification is a few thousand of them and
+// nothing else.
+//
+// The last line is the floor under the multiply. It walks the same number of
+// iterations with one addition each, so the distance between it and a real
+// multiply is what the arithmetic and the memory traffic cost, and the distance
+// between it and doing nothing is what the loop itself costs.
+import "../src/bignum.sd";
+
+fn hx(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    let hi = byte_at(s, i);
+    let lo = byte_at(s, i + 1);
+    let a = hi - 48;
+    if hi >= 65 {
+      a = hi - 55;
+    }
+    let b = lo - 48;
+    if lo >= 65 {
+      b = lo - 55;
+    }
+    out[i / 2] = a * 16 + b;
+    i = i + 2;
+  }
+  return out;
+}
+
+fn main() {
+  let p256 = "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF";
+  let p384 = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF";
+  let a32 = "0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20";
+  let b32 = "4142434445464748494A4B4C4D4E4F505152535455565758595A5B5C5D5E5F60";
+  let a48 = "0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F202122232425262728292A2B2C2D2E2F30";
+  let b48 = "4142434445464748494A4B4C4D4E4F505152535455565758595A5B5C5D5E5F600102030405060708090A0B0C0D0E0F10";
+  let c9 = bn_new(hx(p256));
+  let c13 = bn_new(hx(p384));
+  print("limbs");
+  print(bn_limbs(ref c9));
+  print(bn_limbs(ref c13));
+
+  let a9 = bn_list(ref c9);
+  let b9 = bn_list(ref c9);
+  let a13 = bn_list(ref c13);
+  let b13 = bn_list(ref c13);
+  bn_load(ref c9, hx(a32), ref a9);
+  bn_load(ref c9, hx(b32), ref b9);
+  bn_to_mont(ref c9, ref a9);
+  bn_to_mont(ref c9, ref b9);
+  bn_load(ref c13, hx(a48), ref a13);
+  bn_load(ref c13, hx(b48), ref b13);
+  bn_to_mont(ref c13, ref a13);
+  bn_to_mont(ref c13, ref b13);
+  print("dense operands");
+  print(get(ref a13, 0) != 0 && get(ref b13, 12) != 0);
+
+  let r = 200000;
+  let t0 = clock_monotonic_ms();
+  let i = 0;
+  while i < r {
+    bn_mulmod(ref c9, ref a9, ref b9);
+    i = i + 1;
+  }
+  let t1 = clock_monotonic_ms();
+  print("mont nine limbs ns");
+  print((t1 - t0) * 1000000 / r);
+
+  let q = 100000;
+  let u0 = clock_monotonic_ms();
+  i = 0;
+  while i < q {
+    bn_mulmod(ref c13, ref a13, ref b13);
+    i = i + 1;
+  }
+  let u1 = clock_monotonic_ms();
+  print("mont thirteen limbs ns");
+  print((u1 - u0) * 1000000 / q);
+
+  let v0 = clock_monotonic_ms();
+  i = 0;
+  while i < q {
+    bn_addmod(ref c13, ref a13, ref b13);
+    i = i + 1;
+  }
+  let v1 = clock_monotonic_ms();
+  print("addmod thirteen limbs ns");
+  print((v1 - v0) * 1000000 / q);
+
+  let w0 = clock_monotonic_ms();
+  let acc = 0;
+  i = 0;
+  while i < q {
+    let j = 0;
+    while j < 338 {
+      acc = acc + j;
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  let w1 = clock_monotonic_ms();
+  print("walk of the same count ns");
+  print((w1 - w0) * 1000000 / q);
+
+  let y0 = clock_monotonic_ms();
+  let s = bn_list(ref c13);
+  let o13 = bn_list(ref c13);
+  let e384 = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFD";
+  let t = 0;
+  i = 0;
+  while i < 400 {
+    bn_powmod_be(ref c13, ref a13, hx(e384), ref o13);
+    i = i + 1;
+  }
+  let e1 = clock_monotonic_ms();
+  print("fermat inverse thirteen limbs us");
+  print((e1 - y0) * 1000 / 400);
+
+  i = 0;
+  let z0 = clock_monotonic_ms();
+  while i < q {
+    let j = 0;
+    let k = 0;
+    while j < 338 {
+      set(ref s, k, get(ref a13, k) + t);
+      t = get(ref s, k);
+      k = k + 1;
+      if k == 13 {
+        k = 0;
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  let z1 = clock_monotonic_ms();
+  print("read and write of the same count ns");
+  print((z1 - z0) * 1000000 / q);
+  print("checksum");
+  print(acc % 997 + t % 997 + get(ref a9, 0) % 997);
+}

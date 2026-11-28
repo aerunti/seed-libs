@@ -1,0 +1,732 @@
+// bignum.sd - integers wider than a machine word, and the modular arithmetic a
+// signature verifier needs.
+//
+// X.509 and TLS verification both end in the same question: is `x` to the power
+// `e` modulo `m` equal to this other number. Answering it needs arithmetic on
+// 2048- to 4096-bit values, so a number here is a list of 31-bit limbs, least
+// significant limb first.
+//
+// Why 31 bits and not 32: Seed's int is a signed 64-bit word, and the multiply
+// loop adds a product to an accumulated limb and a carry. Two 32-bit limbs
+// multiply to just under 2^64, which a signed word cannot hold; two 31-bit limbs
+// plus an accumulated limb plus a carry stay under 2^63. Every loop therefore
+// keeps its limbs below 2^31 and its carries below 2^32, so no intermediate is
+// ever negative and right shifts stay logical.
+//
+// A modulus is one packed list rather than a struct: `ctx[0]` is its limb count,
+// `ctx[1]` its byte count, `ctx[2]` the Montgomery constant, and then the modulus,
+// R^2 mod m and the accumulator follow. seedc will not pass the field of a struct
+// as a `ref` argument, and a multiply has to write into all three of those areas.
+//
+// Rules a caller can rely on:
+// - the modulus must be odd, at least 2 and no wider than BN_MAX_LIMBS limbs.
+//   Anything else gives an empty list, and every entry point answers invalid
+//   rather than reading past one.
+// - multiplication is Montgomery's, exact in the R = 2^(31*len) domain that
+//   `bn_powmod` enters and leaves on the caller's behalf.
+// - operands are lists of exactly `bn_limbs` limbs and must already be reduced;
+//   `bn_load` is the only entry that checks that, and `bn_load_reduce` is the
+//   entry for a value known to be below 2m.
+// - `bn_addmod`, `bn_submod` and `bn_dblmod` do the sums between operands, so an
+//   elliptic curve does not have to write limb loops of its own, and `bn_reduce`
+//   takes a value known to be below 2m down into range.
+// - nothing here is constant-time. Verification uses public exponents, which is
+//   what this file is for; a private-key operation must not reuse it as it is.
+// - cost: a modulus is one list of 4*len + 5 words - about 2 KiB for a 2048-bit
+//   key - and a verification allocates four short lists and nothing that grows
+//   with the message.
+
+const BN_BITS = 31;
+const BN_BASE = 2147483648;       // 2^31
+const BN_MASK = 2147483647;       // 2^31 - 1
+const BN_MAX_LIMBS = 136;         // a 4096-bit modulus is 133 limbs
+const BN_LEN = 0;                 // packed context slots
+const BN_BLEN = 1;
+const BN_N0 = 2;
+const BN_HDR = 3;                 // first limb of the modulus
+
+fn bn_zeros(n: int) -> List[int] {
+  let v = List[int]();
+  let i = 0;
+  while i < n {
+    push(ref v, 0);
+    i = i + 1;
+  }
+  return v;
+}
+
+// how many bits the top byte of a number occupies
+fn bn_byte_bits(x: int) -> int {
+  let n = 0;
+  let v = x;
+  while v != 0 {
+    n = n + 1;
+    v = v >> 1;
+  }
+  return n;
+}
+
+// big-endian bytes into limbs at `base`, skipping leading zeros the caller
+// already found. One byte touches at most two limbs, because 8 <= 31.
+fn bn_unpack(ref out: List[int], base: int, b: bytes, first: int, n: int) {
+  let i = len(b);
+  let bit = 0;
+  while i > first {
+    i = i - 1;
+    let idx = bit / BN_BITS;
+    if idx < n {
+      let lo = bit - idx * BN_BITS;
+      let v = get(ref out, base + idx) + ((b[i] << lo) & BN_MASK);
+      set(ref out, base + idx, v & BN_MASK);
+      if lo > 23 && idx + 1 < n {
+        let up = get(ref out, base + idx + 1) + (b[i] >> (BN_BITS - lo));
+        set(ref out, base + idx + 1, up & BN_MASK);
+      }
+    }
+    bit = bit + 8;
+  }
+}
+
+// -m^-1 mod 2^31. Newton's iteration doubles the correct bits every round, so
+// five rounds cover 31; the only requirement is that m is odd.
+fn bn_n0inv(m0: int) -> int {
+  let inv = 1;
+  let i = 0;
+  while i < 5 {
+    let t = (m0 * inv) & BN_MASK;
+    let d = (2 - t) & BN_MASK;
+    inv = (inv * d) & BN_MASK;
+    i = i + 1;
+  }
+  return (BN_BASE - inv) & BN_MASK;
+}
+
+fn bn_cmp_at(ref x: List[int], xb: int, ref y: List[int], yb: int, n: int) -> int {
+  let i = n - 1;
+  while i >= 0 {
+    let a = get(ref x, xb + i);
+    let b = get(ref y, yb + i);
+    if a > b {
+      return 1;
+    }
+    if a < b {
+      return 0 - 1;
+    }
+    i = i - 1;
+  }
+  return 0;
+}
+
+// x -= y, ignoring a borrow past the top limb: callers only use this where the
+// result is known to be non-negative modulo R.
+fn bn_sub_at(ref x: List[int], xb: int, ref y: List[int], yb: int, n: int) {
+  let borrow = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref x, xb + i) - get(ref y, yb + i) - borrow;
+    if v < 0 {
+      set(ref x, xb + i, v + BN_BASE);
+      borrow = 1;
+    } else {
+      set(ref x, xb + i, v);
+      borrow = 0;
+    }
+    i = i + 1;
+  }
+}
+
+// x *= 2, returning the bit that left the top limb
+fn bn_shl1(ref x: List[int], xb: int, n: int) -> int {
+  let carry = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref x, xb + i);
+    set(ref x, xb + i, ((v << 1) | carry) & BN_MASK);
+    carry = v >> (BN_BITS - 1);
+    i = i + 1;
+  }
+  return carry;
+}
+
+// x /= 2, with a bit coming in where the top limb's shift leaves room. Halving an
+// odd residue modulo an odd modulus is what adding the modulus first buys, and the
+// sum can cross the base R: the bit it crosses with is then the top bit of half.
+fn bn_shr1(ref x: List[int], xb: int, n: int, in_bit: int) {
+  let carry = in_bit;
+  let i = n - 1;
+  while i >= 0 {
+    let v = get(ref x, xb + i);
+    set(ref x, xb + i, (v >> 1) | (carry << (BN_BITS - 1)));
+    carry = v & 1;
+    i = i - 1;
+  }
+}
+
+// x <- (x + m) / 2, for an x below m that is odd. m is odd, so the sum is even,
+// and half of a sum below 2m is below m: the residue stays in range and stays the
+// same number modulo m, because what was added is the modulus.
+fn bn_half_with_m(ref x: List[int], xb: int, ref ctx: List[int], n: int) {
+  let mb = BN_HDR;
+  let carry = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref x, xb + i) + get(ref ctx, mb + i) + carry;
+    set(ref x, xb + i, v & BN_MASK);
+    carry = v >> BN_BITS;
+    i = i + 1;
+  }
+  bn_shr1(ref x, xb, n, carry);
+}
+
+fn bn_is_odd(ref x: List[int], xb: int) -> bool {
+  return (get(ref x, xb) & 1) != 0;
+}
+
+fn bn_copy(ref dst: List[int], db: int, ref src: List[int], sb: int, n: int) {
+  let i = 0;
+  while i < n {
+    set(ref dst, db + i, get(ref src, sb + i));
+    i = i + 1;
+  }
+}
+
+// Montgomery multiply: a <- a*b*R^-1 mod m. `b` is only read and `a` is written
+// once, at the end; a square copies the operand first, because seedc refuses the
+// same variable in two `ref` slots.
+fn bn_mont(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  let mb = BN_HDR;
+  let tb = BN_HDR + 2 * n;
+  let n0 = get(ref ctx, BN_N0);
+  let i = 0;
+  while i < 2 * n + 2 {
+    set(ref ctx, tb + i, 0);
+    i = i + 1;
+  }
+  // the product, one row of a per limb
+  i = 0;
+  while i < n {
+    let ai = get(ref a, i);
+    if ai != 0 {
+      let c = 0;
+      let j = 0;
+      while j < n {
+        let v = get(ref ctx, tb + i + j) + ai * get(ref b, j) + c;
+        set(ref ctx, tb + i + j, v & BN_MASK);
+        c = v >> BN_BITS;
+        j = j + 1;
+      }
+      let k = i + n;
+      while c != 0 {
+        let v = get(ref ctx, tb + k) + c;
+        set(ref ctx, tb + k, v & BN_MASK);
+        c = v >> BN_BITS;
+        k = k + 1;
+      }
+    }
+    i = i + 1;
+  }
+  // the reduction: each step adds a multiple of m chosen to zero one low limb
+  i = 0;
+  while i < n {
+    let low = get(ref ctx, tb + i);
+    if low != 0 {
+      let u = (low * n0) & BN_MASK;
+      let c = 0;
+      let j = 0;
+      while j < n {
+        let v = get(ref ctx, tb + i + j) + u * get(ref ctx, mb + j) + c;
+        set(ref ctx, tb + i + j, v & BN_MASK);
+        c = v >> BN_BITS;
+        j = j + 1;
+      }
+      let k = i + n;
+      while c != 0 {
+        let v = get(ref ctx, tb + k) + c;
+        set(ref ctx, tb + k, v & BN_MASK);
+        c = v >> BN_BITS;
+        k = k + 1;
+      }
+    }
+    i = i + 1;
+  }
+  // the product was below m^2 and the reduction added below m*R, so the result
+  // is below 2m and one subtraction finishes it. A limb above the result means
+  // the value crossed the base R, and what comes off then is m measured from R.
+  i = 0;
+  while i < n {
+    set(ref a, i, get(ref ctx, tb + n + i));
+    i = i + 1;
+  }
+  if get(ref ctx, tb + 2 * n) != 0 {
+    bn_fold_back(ref a, ref ctx, mb, n);
+  } else if bn_cmp_at(ref a, 0, ref ctx, mb, n) >= 0 {
+    bn_sub_at(ref a, 0, ref ctx, mb, n);
+  }
+}
+
+// a <- a + (R - m), for an a below m whose true value carries a whole R. Adding
+// the complement of m keeps the result below R, so no limb is lost above it.
+fn bn_fold_back(ref a: List[int], ref m: List[int], mb: int, n: int) {
+  let carry = 1;
+  let i = 0;
+  while i < n {
+    let v = get(ref a, i) + (BN_MASK - get(ref m, mb + i)) + carry;
+    set(ref a, i, v & BN_MASK);
+    carry = v >> BN_BITS;
+    i = i + 1;
+  }
+}
+
+// x += y, dropping a carry past the top limb: a caller that has just borrowed
+// one knows the true value is x + y - R, so the wrap is the answer it wants.
+fn bn_add_wrap(ref x: List[int], xb: int, ref y: List[int], yb: int, n: int) {
+  let carry = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref x, xb + i) + get(ref y, yb + i) + carry;
+    set(ref x, xb + i, v & BN_MASK);
+    carry = v >> BN_BITS;
+    i = i + 1;
+  }
+}
+
+pub fn bn_valid(ref ctx: List[int]) -> bool {
+  return len(ctx) > 0;
+}
+
+// the packed context of one modulus, or an empty list if it is unusable
+pub fn bn_new(modulus: bytes) -> List[int] {
+  let bad = List[int]();
+  if len(modulus) == 0 {
+    return bad;
+  }
+  let first = 0;
+  while first < len(modulus) && modulus[first] == 0 {
+    first = first + 1;
+  }
+  let blen = len(modulus) - first;
+  if blen < 1 || (modulus[len(modulus) - 1] & 1) == 0 {
+    return bad;
+  }
+  let bits = 8 * (blen - 1) + bn_byte_bits(modulus[first]);
+  if bits < 2 {
+    return bad;
+  }
+  let n = (bits + BN_BITS - 1) / BN_BITS;
+  if n > BN_MAX_LIMBS {
+    return bad;
+  }
+  let ctx = bn_zeros(4 * n + 5);
+  set(ref ctx, BN_LEN, n);
+  set(ref ctx, BN_BLEN, blen);
+  bn_unpack(ref ctx, BN_HDR, modulus, first, n);
+  set(ref ctx, BN_N0, bn_n0inv(get(ref ctx, BN_HDR)));
+  // R^2 mod m by doubling 1 once per bit of R^2. The work runs in n+1 limbs so
+  // that a value which crossed the base is still whole when m is taken off it;
+  // one conditional subtraction per step is enough because the value is below
+  // m, so its double is below 2m.
+  let rb = BN_HDR + n;
+  let wide = bn_zeros(n + 1);
+  bn_copy(ref wide, 0, ref ctx, BN_HDR, n);
+  let v = bn_zeros(n + 1);
+  set(ref v, 0, 1);
+  let d = 0;
+  while d < 2 * BN_BITS * n {
+    bn_shl1(ref v, 0, n + 1);
+    if bn_cmp_at(ref v, 0, ref wide, 0, n + 1) >= 0 {
+      bn_sub_at(ref v, 0, ref wide, 0, n + 1);
+    }
+    d = d + 1;
+  }
+  bn_copy(ref ctx, rb, ref v, 0, n);
+  return ctx;
+}
+
+pub fn bn_limbs(ref ctx: List[int]) -> int {
+  return get(ref ctx, BN_LEN);
+}
+
+// How many bits the modulus itself is. The byte length cannot say: a 256-byte
+// modulus is either 2048 bits or 2047, and PKCS#1's emBits, and with it the
+// octet of padding whose leftmost bits must be zero, is counted from here.
+pub fn bn_bits(ref ctx: List[int]) -> int {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 {
+    return 0;
+  }
+  let top = get(ref ctx, BN_HDR + n - 1);
+  let b = 0;
+  while top != 0 {
+    b = b + 1;
+    top = top >> 1;
+  }
+  return BN_BITS * (n - 1) + b;
+}
+
+// the byte length a signature must have for this key
+pub fn bn_bytes(ref ctx: List[int]) -> int {
+  return get(ref ctx, BN_BLEN);
+}
+
+// an operand list sized for this modulus
+pub fn bn_list(ref ctx: List[int]) -> List[int] {
+  return bn_zeros(get(ref ctx, BN_LEN));
+}
+
+// big-endian bytes into a reduced operand: false when they are empty, wider than
+// the modulus can be, or not below it, so a verifier rejects an oversized
+// signature instead of silently folding it into range
+pub fn bn_load(ref ctx: List[int], b: bytes, ref out: List[int]) -> bool {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(out) != n || len(b) == 0 {
+    return false;
+  }
+  let first = 0;
+  while first < len(b) && b[first] == 0 {
+    first = first + 1;
+  }
+  let blen = len(b) - first;
+  if blen > get(ref ctx, BN_BLEN) {
+    return false;
+  }
+  let i = 0;
+  while i < n {
+    set(ref out, i, 0);
+    i = i + 1;
+  }
+  if blen == 0 {
+    return true;              // all zeros is zero, which is below every modulus
+  }
+  if 8 * (blen - 1) + bn_byte_bits(b[first]) > BN_BITS * n {
+    return false;
+  }
+  bn_unpack(ref out, 0, b, first, n);
+  return bn_cmp_at(ref out, 0, ref ctx, BN_HDR, n) < 0;
+}
+
+// bytes into an operand reduced modulo m, for a value below 2m: the difference
+// is one conditional subtraction. An ECDSA caller needs it because a SHA-256
+// digest and a P-256 coordinate are both a hair wider than the order.
+pub fn bn_load_reduce(ref ctx: List[int], b: bytes, ref out: List[int]) -> bool {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(out) != n || len(b) == 0 {
+    return false;
+  }
+  let first = 0;
+  while first < len(b) && b[first] == 0 {
+    first = first + 1;
+  }
+  let i = 0;
+  while i < n {
+    set(ref out, i, 0);
+    i = i + 1;
+  }
+  if first == len(b) {
+    return true;
+  }
+  let bits = 8 * (len(b) - first - 1) + bn_byte_bits(b[first]);
+  // more bits than the modulus plus one would need more than one subtraction
+  let mbits = BN_BITS * (n - 1) + bn_byte_bits(get(ref ctx, BN_HDR + n - 1));
+  if bits > mbits + 1 {
+    return false;
+  }
+  bn_unpack(ref out, 0, b, first, n);
+  if bn_cmp_at(ref out, 0, ref ctx, BN_HDR, n) >= 0 {
+    bn_sub_at(ref out, 0, ref ctx, BN_HDR, n);
+  }
+  return true;
+}
+
+// an operand into exactly bn_bytes big-endian bytes, by dividing by 256. The
+// buffer is `ref`: a plain bytes argument is a copy, and writes to it are lost.
+pub fn bn_store(ref ctx: List[int], ref a: List[int], ref out: bytes) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(a) != n || len(out) != get(ref ctx, BN_BLEN) {
+    return;
+  }
+  let w = bn_zeros(n);
+  bn_copy(ref w, 0, ref a, 0, n);
+  let k = len(out) - 1;
+  while k >= 0 {
+    let rem = 0;
+    let j = n - 1;
+    while j >= 0 {
+      let v = (rem << BN_BITS) + get(ref w, j);
+      set(ref w, j, v >> 8);
+      rem = v & 255;
+      j = j - 1;
+    }
+    out[k] = rem;
+    k = k - 1;
+  }
+}
+
+// acc <- acc*x*R^-1 mod m, with both operands already in the Montgomery domain
+pub fn bn_mulmod(ref ctx: List[int], ref acc: List[int], ref x: List[int]) {
+  if get(ref ctx, BN_LEN) > 0 {
+    bn_mont(ref ctx, ref acc, ref x);
+  }
+}
+
+// dst <- src, one operand to another of the same modulus. A square needs it,
+// because seedc refuses the same variable in two `ref` slots.
+pub fn bn_mov(ref ctx: List[int], ref dst: List[int], ref src: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(dst) != n || len(src) != n {
+    return;
+  }
+  bn_copy(ref dst, 0, ref src, 0, n);
+}
+
+// a <- (a + b) mod m, for operands already below m
+pub fn bn_addmod(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(a) != n || len(b) != n {
+    return;
+  }
+  let carry = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref a, i) + get(ref b, i) + carry;
+    set(ref a, i, v & BN_MASK);
+    carry = v >> BN_BITS;
+    i = i + 1;
+  }
+  // the same two tails as the Montgomery multiply: a carry out of the top limb
+  // says a whole R was crossed, and otherwise the sum may still be one m too
+  // large
+  if carry != 0 {
+    bn_fold_back(ref a, ref ctx, BN_HDR, n);
+  } else if bn_cmp_at(ref a, 0, ref ctx, BN_HDR, n) >= 0 {
+    bn_sub_at(ref a, 0, ref ctx, BN_HDR, n);
+  }
+}
+
+// a <- (a - b) mod m, for operands already below m
+pub fn bn_submod(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(a) != n || len(b) != n {
+    return;
+  }
+  let borrow = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref a, i) - get(ref b, i) - borrow;
+    if v < 0 {
+      set(ref a, i, v + BN_BASE);
+      borrow = 1;
+    } else {
+      set(ref a, i, v);
+      borrow = 0;
+    }
+    i = i + 1;
+  }
+  if borrow != 0 {
+    bn_add_wrap(ref a, 0, ref ctx, BN_HDR, n);   // the wrap is the missing m
+  }
+}
+
+// a <- 2a mod m, for an operand already below m
+pub fn bn_dblmod(ref ctx: List[int], ref a: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(a) != n {
+    return;
+  }
+  let carry = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref a, i);
+    set(ref a, i, ((v << 1) | carry) & BN_MASK);
+    carry = v >> (BN_BITS - 1);
+    i = i + 1;
+  }
+  if carry != 0 {
+    bn_fold_back(ref a, ref ctx, BN_HDR, n);
+  } else if bn_cmp_at(ref a, 0, ref ctx, BN_HDR, n) >= 0 {
+    bn_sub_at(ref a, 0, ref ctx, BN_HDR, n);
+  }
+}
+
+// a <- a mod m, for an a below 2m. A field coordinate read back as an integer
+// modulo a narrower order is exactly that case, and going through bytes to make
+// it so would cost a division per output byte.
+pub fn bn_reduce(ref ctx: List[int], ref a: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(a) != n {
+    return;
+  }
+  if bn_cmp_at(ref a, 0, ref ctx, BN_HDR, n) >= 0 {
+    bn_sub_at(ref a, 0, ref ctx, BN_HDR, n);
+  }
+}
+
+pub fn bn_to_mont(ref ctx: List[int], ref a: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 {
+    return;
+  }
+  let rb = BN_HDR + n;
+  let r2 = bn_zeros(n);
+  bn_copy(ref r2, 0, ref ctx, rb, n);
+  bn_mont(ref ctx, ref a, ref r2);
+}
+
+pub fn bn_from_mont(ref ctx: List[int], ref a: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 {
+    return;
+  }
+  let one = bn_zeros(n);
+  set(ref one, 0, 1);
+  bn_mont(ref ctx, ref a, ref one);
+}
+
+// out <- x^e mod m for a public exponent. Every RSA verification goes through
+// here; the exponent fits in a word because a public one is 3 or 65537.
+pub fn bn_powmod(ref ctx: List[int], ref x: List[int], e: int, ref out: List[int]) {
+  if e < 0 {
+    return;
+  }
+  let eb = buffer(8);
+  let i = 7;
+  let v = e;
+  while i >= 0 {
+    eb[i] = v & 255;
+    v = v >> 8;
+    i = i - 1;
+  }
+  bn_powmod_be(ref ctx, ref x, eb, ref out);
+}
+
+// out <- x^e mod m for a big-endian exponent. Fermat's inverse of x modulo a
+// prime is x to the p-2 power, and that exponent is as wide as the field, so an
+// ECDSA verification cannot ask for it with a machine word.
+pub fn bn_powmod_be(ref ctx: List[int], ref x: List[int], exp: bytes, ref out: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(x) != n || len(out) != n {
+    return;
+  }
+  let acc = bn_zeros(n);
+  set(ref acc, 0, 1);
+  bn_to_mont(ref ctx, ref acc);
+  let first = 0;
+  while first < len(exp) && exp[first] == 0 {
+    first = first + 1;
+  }
+  if first == len(exp) {
+    bn_from_mont(ref ctx, ref acc);       // a zero exponent is one, whatever x is
+    bn_copy(ref out, 0, ref acc, 0, n);
+    return;
+  }
+  let base = bn_zeros(n);
+  bn_copy(ref base, 0, ref x, 0, n);
+  bn_to_mont(ref ctx, ref base);
+  let sqr = bn_zeros(n);
+  // the top set bit is the one multiply the accumulator would need from one, so
+  // it starts there and every lower bit is a square and maybe a multiply
+  let elen = len(exp) - first;
+  bn_copy(ref acc, 0, ref base, 0, n);
+  let k = 8 * (elen - 1) + bn_byte_bits(exp[first]) - 2;
+  while k >= 0 {
+    bn_copy(ref sqr, 0, ref acc, 0, n);
+    bn_mont(ref ctx, ref acc, ref sqr);
+    let sh = k >> 3;
+    let byte = exp[first + elen - 1 - sh];
+    if ((byte >> (k - 8 * sh)) & 1) != 0 {
+      bn_mont(ref ctx, ref acc, ref base);
+    }
+    k = k - 1;
+  }
+  bn_from_mont(ref ctx, ref acc);
+  bn_copy(ref out, 0, ref acc, 0, n);
+}
+
+// out <- a^-1 mod m, by the binary extended Euclidean algorithm: the two values it
+// walks are halved and subtracted and never divided, and the two coefficients that
+// keep up with them are halved the same way, one modulus added first whenever a
+// halving would not be integral. A 384-bit field costs it about a hundred
+// microseconds against the seventeen hundred that a power to p-2 costs, which is
+// what an ECDSA verification pays twice. The shape of the walk follows the input,
+// so this is for a value that is already public - a key's inverse in a signature
+// check - and not for a private one. False, with the output left zero, when a and m
+// are not coprime; m has to be odd, which every field and group order here is.
+pub fn bn_invmod(ref ctx: List[int], ref a: List[int], ref out: List[int]) -> bool {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(a) != n || len(out) != n {
+    return false;
+  }
+  let u = bn_list(ref ctx);
+  let v = bn_list(ref ctx);
+  let cu = bn_list(ref ctx);
+  let cv = bn_list(ref ctx);
+  bn_copy(ref u, 0, ref a, 0, n);
+  bn_reduce(ref ctx, ref u);
+  bn_copy(ref v, 0, ref ctx, BN_HDR, n);
+  set(ref cu, 0, 1);
+  while !bn_is_zero(ref ctx, ref u) {
+    while !bn_is_odd(ref u, 0) {
+      bn_shr1(ref u, 0, n, 0);
+      if bn_is_odd(ref cu, 0) {
+        bn_half_with_m(ref cu, 0, ref ctx, n);
+      } else {
+        bn_shr1(ref cu, 0, n, 0);
+      }
+    }
+    while !bn_is_odd(ref v, 0) {
+      bn_shr1(ref v, 0, n, 0);
+      if bn_is_odd(ref cv, 0) {
+        bn_half_with_m(ref cv, 0, ref ctx, n);
+      } else {
+        bn_shr1(ref cv, 0, n, 0);
+      }
+    }
+    if bn_cmp_at(ref u, 0, ref v, 0, n) >= 0 {
+      bn_sub_at(ref u, 0, ref v, 0, n);
+      bn_submod(ref ctx, ref cu, ref cv);
+    } else {
+      bn_sub_at(ref v, 0, ref u, 0, n);
+      bn_submod(ref ctx, ref cv, ref cu);
+    }
+  }
+  // v is the gcd and cv the coefficient that reached it: cu*a is congruent to u and
+  // cv*a to v, so cv is the inverse exactly when v came out one.
+  let one = bn_list(ref ctx);
+  set(ref one, 0, 1);
+  if bn_cmp_at(ref v, 0, ref one, 0, n) != 0 {
+    let i = 0;
+    while i < n {
+      set(ref out, i, 0);
+      i = i + 1;
+    }
+    return false;
+  }
+  bn_copy(ref out, 0, ref cv, 0, n);
+  return true;
+}
+
+// the value as big-endian bytes, which is what a padding check reads
+pub fn bn_bytes_of(ref ctx: List[int], ref a: List[int]) -> bytes {
+  let out = buffer(get(ref ctx, BN_BLEN));
+  bn_store(ref ctx, ref a, ref out);
+  return out;
+}
+
+pub fn bn_is_zero(ref ctx: List[int], ref a: List[int]) -> bool {
+  if len(a) != get(ref ctx, BN_LEN) {
+    return false;
+  }
+  let i = 0;
+  while i < len(a) {
+    if get(ref a, i) != 0 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// compare two operands of the same length, most significant limb first
+pub fn bn_cmp_to(ref a: List[int], ref b: List[int]) -> int {
+  return bn_cmp_at(ref a, 0, ref b, 0, len(a));
+}

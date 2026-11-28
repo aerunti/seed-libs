@@ -1,0 +1,568 @@
+// bignum_test.sd - the arithmetic is checked against answers produced elsewhere:
+// one 2048-bit modular exponentiation from python's pow(), Fermat's identity on
+// two known primes, a Montgomery round trip, and the sums and byte-wide
+// exponents an elliptic curve needs. Nothing here trusts the multiply because
+// the multiply said so.
+import "../src/bignum.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("bignum test failed");
+  }
+}
+
+fn nope(bad: bool, msg: string) {
+  check(!bad, msg);
+}
+
+fn nybble(c: int) -> int {
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  return c - 87;
+}
+
+fn hx(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = nybble(byte_at(s, i)) * 16 + nybble(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  return out;
+}
+
+fn hex_of(v: int) -> string {
+  let hi = v >> 4;
+  let lo = v & 15;
+  return str(rune(hi + 48 + (hi / 10) * 7)) + str(rune(lo + 48 + (lo / 10) * 7));
+}
+
+fn to_hex(b: bytes) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(b) {
+    out = out + hex_of(b[i]);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn same(a: bytes, b: bytes) -> bool {
+  if len(a) != len(b) {
+    return false;
+  }
+  let i = 0;
+  while i < len(a) {
+    if a[i] != b[i] {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn be(v: int) -> bytes {
+  let out = buffer(8);
+  let i = 7;
+  while i >= 0 {
+    out[i] = v & 255;
+    v = v >> 8;
+    i = i - 1;
+  }
+  return out;
+}
+
+// the same for a modulus that is narrower than a word
+fn be4(v: int) -> bytes {
+  let out = buffer(4);
+  let i = 3;
+  while i >= 0 {
+    out[i] = v & 255;
+    v = v >> 8;
+    i = i - 1;
+  }
+  return out;
+}
+
+// a modulus is unusable when it is empty, one, even or wider than the arrays
+fn unusable() {
+  let c_empty = bn_new(buffer(0));
+  nope(bn_valid(ref c_empty), "empty modulus");
+  let one = buffer(1);
+  one[0] = 1;
+  let c_one = bn_new(one);
+  nope(bn_valid(ref c_one), "modulus one");
+  let even = be(1000002);
+  let c_even = bn_new(even);
+  nope(bn_valid(ref c_even), "even modulus");
+  let odd = be(1000003);
+  let c_odd = bn_new(odd);
+  check(bn_valid(ref c_odd), "odd modulus");
+  check(bn_limbs(ref c_odd) == 1, "one limb");
+  check(bn_bytes(ref c_odd) == 3, "three bytes");
+  check(bn_bits(ref c_odd) == 20, "twenty bits, not twenty-four");
+  let wide = buffer(600);
+  let i = 0;
+  while i < 600 {
+    wide[i] = 171;
+    i = i + 1;
+  }
+  let c_wide = bn_new(wide);
+  nope(bn_valid(ref c_wide), "wider than BN_MAX_LIMBS");
+}
+
+// the leading zeros of a modulus and of a value are both dropped
+fn load_store() {
+  let p = be(2305843009213693951);       // 2^61 - 1
+  let ctx = bn_new(p);
+  check(bn_limbs(ref ctx) == 2, "two limbs");
+  check(bn_bytes(ref ctx) == 8, "eight bytes");
+  let a = bn_list(ref ctx);
+  check(bn_load(ref ctx, be(123456789), ref a), "load small");
+  let out = buffer(8);
+  bn_store(ref ctx, ref a, ref out);
+  check(same(out, be(123456789)), "store round trip");
+  let zero = buffer(1);
+  check(bn_load(ref ctx, zero, ref a), "load zero");
+  check(bn_is_zero(ref ctx, ref a), "zero is zero");
+  let too_big = buffer(9);
+  too_big[0] = 128;
+  let j = 1;
+  while j < 9 {
+    too_big[j] = 0;
+    j = j + 1;
+  }
+  nope(bn_load(ref ctx, too_big, ref a), "value above the modulus");
+  nope(bn_load(ref ctx, buffer(0), ref a), "empty value");
+}
+
+// pow(2, 2^61 - 2) mod (2^61 - 1) is 1 because the modulus is prime, and
+// 2^61 mod 2^61-1 is 1 because 2^61-1 divides 2^62-2, and the powers of two
+// repeat with period 61, so 2^(2^61-3) is 2^60. Both are answers a wrong
+// multiply cannot produce.
+fn fermat() {
+  let p = be(2305843009213693951);
+  let ctx = bn_new(p);
+  let two = bn_list(ref ctx);
+  check(bn_load(ref ctx, be(2), ref two), "load two");
+  let out = bn_list(ref ctx);
+  bn_powmod(ref ctx, ref two, 61, ref out);
+  let one_byte = buffer(8);
+  bn_store(ref ctx, ref out, ref one_byte);
+  check(same(one_byte, be(1)), "2^61 mod 2^61-1");
+  bn_powmod(ref ctx, ref two, 2305843009213693949, ref out);
+  bn_store(ref ctx, ref out, ref one_byte);
+  check(same(one_byte, be(1152921504606846976)), "Fermat on 2^61-1");
+  bn_powmod(ref ctx, ref two, 0, ref out);
+  bn_store(ref ctx, ref out, ref one_byte);
+  check(same(one_byte, be(1)), "exponent zero");
+  bn_powmod(ref ctx, ref two, 1, ref out);
+  bn_store(ref ctx, ref out, ref one_byte);
+  check(same(one_byte, be(2)), "exponent one");
+  // a one-limb modulus whose R sits just above it
+  let q = be(2147483647);
+  let small = bn_new(q);
+  let t2 = bn_list(ref small);
+  check(bn_load(ref small, be(2), ref t2), "small load");
+  let s_out = bn_list(ref small);
+  let four = buffer(4);
+  bn_powmod(ref small, ref t2, 31, ref s_out);
+  bn_store(ref small, ref s_out, ref four);
+  check(same(four, be4(1)), "2^31 mod 2^31-1 is 1");
+  bn_powmod(ref small, ref t2, 32, ref s_out);
+  bn_store(ref small, ref s_out, ref four);
+  check(same(four, be4(2)), "2^32 mod 2^31-1 is 2");
+  bn_powmod(ref small, ref t2, 2147483646, ref s_out);
+  bn_store(ref small, ref s_out, ref four);
+  check(same(four, be4(1)), "Fermat on 2^31-1");
+}
+
+// the Montgomery domain must be entered and left exactly once
+fn montgomery() {
+  let p = be(2305843009213693951);
+  let ctx = bn_new(p);
+  let a = bn_list(ref ctx);
+  let b = bn_list(ref ctx);
+  let out = bn_list(ref ctx);
+  check(bn_load(ref ctx, be(1099511627776), ref a), "load 2^40");
+  check(bn_load(ref ctx, be(1099511627776), ref b), "load it again");
+  let plain = bn_list(ref ctx);
+  bn_powmod(ref ctx, ref a, 1, ref plain);
+  check(bn_cmp_to(ref plain, ref a) == 0, "exponent one is the value");
+  bn_to_mont(ref ctx, ref a);
+  nope(bn_cmp_to(ref a, ref plain) == 0, "the domain is not the value");
+  bn_to_mont(ref ctx, ref b);
+  bn_mulmod(ref ctx, ref a, ref b);
+  bn_from_mont(ref ctx, ref a);
+  let got = buffer(8);
+  bn_store(ref ctx, ref a, ref got);
+  // 2^40 * 2^40 = 2^80, and 2^80 mod 2^61-1 is 2^19
+  check(same(got, be(524288)), "montgomery multiply");
+  // a left the domain with the store, so it must go back in before one more
+  // multiply says anything about identity
+  bn_to_mont(ref ctx, ref a);
+  bn_load(ref ctx, be(1), ref b);
+  bn_to_mont(ref ctx, ref b);
+  bn_mulmod(ref ctx, ref a, ref b);
+  bn_from_mont(ref ctx, ref a);
+  check(bn_load(ref ctx, be(524288), ref out), "expect 2^19");
+  check(bn_cmp_to(ref a, ref out) == 0, "multiplying by one changes nothing");
+}
+
+// the answer to pow(0x8c26..., 65537) mod n, from python's pow over the same
+// modulus produced by openssl genrsa
+fn n_hex() -> bytes {
+  let s = "BA7220DBCF247B35779B1C6598F8EFF4";
+  s = s + "938540EC965BB835C1A5C71BA12FCB79";
+  s = s + "654B4CCE53E802E21D09E16168975FD3";
+  s = s + "258E3D5382D92DCD86A8184E7E50671C";
+  s = s + "78A172B9F1DF2D62FAEEEDE859B193B7";
+  s = s + "16058527178E8CFEAB3B0617BABE3E68";
+  s = s + "CC8F907ED4CDE95126BF134622960F88";
+  s = s + "8A05A167D4ADDDA8B8508F6BC2B82F67";
+  s = s + "B31968C2B1EF0654F14544CCD1A215C5";
+  s = s + "1CF528D5FAC0AB532EF51317976BAAF1";
+  s = s + "34511F6260507B00E6B7FFB7D1FA19C5";
+  s = s + "29C90393BFDA3EEA9DFF3CBBE87F72D4";
+  s = s + "954050E5A87D3115315FF913DCE80528";
+  s = s + "5BF16CCF2359C8C512E3D2FBE63EE012";
+  s = s + "AAB5FC1A8DFC827FC63F5727ADA66FE1";
+  s = s + "AF4475665F7129D265451B69C55B022D";
+  return hx(s);
+}
+
+fn a_hex() -> bytes {
+  let s = "8C2609A6094C08FBAA21D241E958FA1F";
+  s = s + "FF7546799171F21882D29EAE1C8D956A";
+  s = s + "B9FF50B6DA3FD7D09B06E785477776DE";
+  s = s + "F59D7A79A2A31CF29F034C3540FE1D15";
+  s = s + "AE09DA4184F371C5D602FF3CF9121247";
+  s = s + "4E920D58BB1EEEDD8842C3AF15CD1A88";
+  s = s + "CD16A7A920C5E0407880EBDF14F7F055";
+  s = s + "BB16A1CC47079D4E4DC1509AD1E432A0";
+  s = s + "4D0B62EAEE09EBB58CE7ECE9E746594E";
+  s = s + "69FA8DAB0EC676AB21D0D6961CD59F88";
+  s = s + "25FA76CA955AA92E79FBD25FF903D2AE";
+  s = s + "AF59B85D8D7A7CA9488AC40D58854038";
+  s = s + "48DE6047D41B1ADF859D1B6924DCD63B";
+  s = s + "504C5721EDD8F34B8AD32832CB67FFDE";
+  s = s + "C0754A3C71EE60B2C90C97DD3E366F31";
+  s = s + "2C6EE2C3D427069D78E66176908DA545";
+  return hx(s);
+}
+
+fn c_hex() -> bytes {
+  let s = "960D0C15166430531FD4D5CEAEA4278F";
+  s = s + "A17F2512F9781868D81B54C6C10F9E05";
+  s = s + "5A997FC8CE1CA3FA54F71B8C7EB37F8F";
+  s = s + "1A127BAB62EC6A8E5C95668579F4565B";
+  s = s + "CABA11148A1FB89E1C05B019AA759C43";
+  s = s + "39DD71D6FC00CA8F27426356D7CB65BD";
+  s = s + "DBC0CE0602AF7C67D710889C05B83578";
+  s = s + "05AFF86F4C4AA4E8F50AEADA4151788A";
+  s = s + "ABCD8A3F8F8E0DFE54725C77BDB97269";
+  s = s + "21E84EF47C48AD879DB69C4D921DF82B";
+  s = s + "1E2E7AF85983B7318E8641B0E64F2D8A";
+  s = s + "7C0E728B9C111DDEC075BF5D0033E670";
+  s = s + "EC881C2346E2FC00E41419AFF16EC46A";
+  s = s + "20C2925DA4CD7F86FFB8D9837A1D3788";
+  s = s + "DD59B4A38DB90D732E85129D254D2CA9";
+  s = s + "F17F3EF03C0EAF57F28D1F0240118265";
+  return hx(s);
+}
+
+fn rsa2048() {
+  let ctx = bn_new(n_hex());
+  check(bn_valid(ref ctx), "2048 modulus");
+  check(bn_limbs(ref ctx) == 67, "67 limbs of 31 bits");
+  check(bn_bytes(ref ctx) == 256, "256 bytes");
+  let a = bn_list(ref ctx);
+  check(bn_load(ref ctx, a_hex(), ref a), "load the base");
+  let out = bn_list(ref ctx);
+  bn_powmod(ref ctx, ref a, 65537, ref out);
+  let got = buffer(256);
+  bn_store(ref ctx, ref out, ref got);
+  check(same(got, c_hex()), "modpow matches python pow");
+  let above = buffer(256);
+  above[0] = 255;
+  nope(bn_load(ref ctx, above, ref out), "refuses a value above the modulus");
+}
+
+fn memory() {
+  let base = mem_live();
+  let i = 0;
+  while i < 3 {
+    let ctx = bn_new(n_hex());
+    let a = bn_list(ref ctx);
+    check(bn_load(ref ctx, a_hex(), ref a), "load in loop");
+    let out = bn_list(ref ctx);
+    bn_powmod(ref ctx, ref a, 65537, ref out);
+    let got = buffer(256);
+    bn_store(ref ctx, ref out, ref got);
+    i = i + 1;
+  }
+  check(mem_live() == base, "a modulus costs nothing that outlives the call");
+}
+
+// (a + c) mod n and 2a mod n, both from python over the same modulus
+fn ac_hex() -> bytes {
+  let s = "67C0F4DF508BBE19525B8BAAFF0431BB";
+  s = s + "0D6F2A9FF48E524B99482C593C6D67F6";
+  s = s + "AF4D83B1547478E8D2F421B05D93969A";
+  s = s + "EA21B8D182B659B374F09A6C3CA20C55";
+  s = s + "0022789C1D33FD00F719C16E49D61AD3";
+  s = s + "7269FA089F912C6E044A20EE32DA41DD";
+  s = s + "DC47E5304EA7735728D26134F81A1645";
+  s = s + "36C0F8D3BEA4648E8A7BAC09507D7BC3";
+  s = s + "45BF8467CBA8F35EF0150494D35DB5F2";
+  s = s + "6EEDB3C9904E78DF90925FCC1787ECC2";
+  s = s + "0FD7D2608E8DE55F21CA14590D58E674";
+  s = s + "019F275569B15B9D6B0146AE7039B3D4";
+  s = s + "A0262B857280E5CB38513C053963957D";
+  s = s + "151D7CB06F4CAA0D77A82EBA5F465754";
+  s = s + "F31902C571AAEBA631525352B5DD2BF9";
+  s = s + "6EA9AC4DB0C48C23062E650F0B44257D";
+  return hx(s);
+}
+
+fn twoa_hex() -> bytes {
+  let s = "5DD9F270437396C1DCA8881E39B9044B";
+  s = s + "6B654C068C882BFB43FF764097EB5F5C";
+  s = s + "0EB3549F6097ACBF1903EDA926578DEA";
+  s = s + "C5ACB79FC26D0C17B75E801C03ABD30E";
+  s = s + "E37241C91807B628B1171091987290D7";
+  s = s + "871E958A5EAF50BC654A814670DBF6A8";
+  s = s + "CD9DBED36CBDD72FCA42C4780759D122";
+  s = s + "EC27A230B9615CF3E33211C9E11035D8";
+  s = s + "E6FD5D132A24D116288A9506FCEA9CD7";
+  s = s + "B6FFF28022CC420314AC9A14A23F941F";
+  s = s + "17A3CE32CA64D75C0D3FA508200D8B98";
+  s = s + "34EA6D275B1ABA67F3164B5EC88B0D9B";
+  s = s + "FC7C6FA9FFB904A9D9DA3DBE6CD1A74E";
+  s = s + "44A74174B8581DD202C27D69B0911FAA";
+  s = s + "D634985E55E03EE5CBD9D892CEC66E80";
+  s = s + "A999502148DCE3688C87A7835BC0485D";
+  return hx(s);
+}
+
+// the sums between operands, one check per tail: a carry out of the top limb,
+// a result still one modulus too large, and a borrow that has to bring the
+// modulus back
+fn sums() {
+  let ctx = bn_new(be(2305843009213693951));
+  let a = bn_list(ref ctx);
+  let b = bn_list(ref ctx);
+  let out = buffer(8);
+  check(bn_load(ref ctx, be(1152921504606846976), ref a), "two to the sixty");
+  bn_dblmod(ref ctx, ref a);
+  bn_store(ref ctx, ref a, ref out);
+  // doubling crosses the base R = 2^62 and the modulus at once, so the limb
+  // carry has to become the complement of m
+  check(same(out, be(1)), "doubling wraps a base and a modulus");
+  check(bn_load(ref ctx, be(2305843009213693950), ref a), "m - 1");
+  check(bn_load(ref ctx, be(1), ref b), "one");
+  bn_addmod(ref ctx, ref a, ref b);
+  bn_store(ref ctx, ref a, ref out);
+  check(same(out, be(0)), "m - 1 plus one is zero");
+  check(bn_is_zero(ref ctx, ref a), "and reads as zero");
+  bn_submod(ref ctx, ref a, ref b);
+  bn_store(ref ctx, ref a, ref out);
+  check(same(out, be(2305843009213693950)), "zero minus one borrows m back");
+  // the same three paths measured against python at 67 limbs
+  let wide = bn_new(n_hex());
+  let x = bn_list(ref wide);
+  let y = bn_list(ref wide);
+  let got = buffer(256);
+  check(bn_load(ref wide, a_hex(), ref x), "a");
+  check(bn_load(ref wide, c_hex(), ref y), "c");
+  bn_addmod(ref wide, ref x, ref y);
+  bn_store(ref wide, ref x, ref got);
+  check(same(got, ac_hex()), "(a + c) mod n");
+  bn_submod(ref wide, ref x, ref y);
+  bn_store(ref wide, ref x, ref got);
+  check(same(got, a_hex()), "adding and subtracting cancel");
+  check(bn_load(ref wide, a_hex(), ref x), "a again");
+  check(bn_load(ref wide, a_hex(), ref y), "a twice over");
+  bn_addmod(ref wide, ref x, ref y);
+  bn_store(ref wide, ref x, ref got);
+  check(same(got, twoa_hex()), "2a mod n from the add path");
+  check(bn_load(ref wide, a_hex(), ref y), "a once more");
+  bn_dblmod(ref wide, ref y);
+  bn_store(ref wide, ref y, ref got);
+  check(same(got, twoa_hex()), "and the same from the doubling path");
+}
+
+fn be_wide(v: int) -> bytes {
+  let out = buffer(256);
+  let i = 255;
+  while i >= 248 {
+    out[i] = v & 255;
+    v = v >> 8;
+    i = i - 1;
+  }
+  return out;
+}
+
+// a wide exponent in bytes and the same exponent in a word must be one function
+fn big_exponents() {
+  let ctx = bn_new(n_hex());
+  let a = bn_list(ref ctx);
+  check(bn_load(ref ctx, a_hex(), ref a), "base");
+  let out = bn_list(ref ctx);
+  bn_powmod_be(ref ctx, ref a, be(65537), ref out);
+  let got = buffer(256);
+  bn_store(ref ctx, ref out, ref got);
+  check(same(got, c_hex()), "the same answer through the byte exponent");
+  // 2^(p-2) mod p is the inverse of two, and p - 2 is only reachable as bytes
+  let small = bn_new(be(2305843009213693951));
+  let two = bn_list(ref small);
+  check(bn_load(ref small, be(2), ref two), "two");
+  let inv = bn_list(ref small);
+  bn_powmod_be(ref small, ref two, be(2305843009213693949), ref inv);
+  let tw = bn_list(ref small);
+  check(bn_load(ref small, be(2), ref tw), "two again");
+  bn_to_mont(ref small, ref inv);
+  bn_to_mont(ref small, ref tw);
+  bn_mulmod(ref small, ref inv, ref tw);
+  bn_from_mont(ref small, ref inv);
+  let one = bn_list(ref small);
+  check(bn_load(ref small, be(1), ref one), "one");
+  check(bn_cmp_to(ref inv, ref one) == 0, "two times its inverse is one");
+  bn_powmod_be(ref ctx, ref a, buffer(64), ref out);
+  bn_store(ref ctx, ref out, ref got);
+  check(same(got, be_wide(1)), "an empty exponent is one");
+  let just_one = buffer(1);
+  just_one[0] = 1;
+  bn_powmod_be(ref ctx, ref a, just_one, ref out);
+  bn_store(ref ctx, ref out, ref got);
+  check(same(got, a_hex()), "an exponent of one is the value");
+}
+
+// bytes wider than the modulus, brought down by the one subtraction that fits
+fn reduce_on_load() {
+  let ctx = bn_new(be(2305843009213693951));
+  let out = bn_list(ref ctx);
+  let got = buffer(8);
+  let two61 = buffer(9);
+  two61[1] = 32;
+  check(bn_load_reduce(ref ctx, two61, ref out), "two to the 61 loads");
+  bn_store(ref ctx, ref out, ref got);
+  check(same(got, be(1)), "and is one above the modulus");
+  let two62 = buffer(9);
+  two62[1] = 64;
+  nope(bn_load_reduce(ref ctx, two62, ref out), "two to the 62 needs two subtractions");
+  check(bn_load_reduce(ref ctx, buffer(8), ref out), "zeros are zero");
+  check(bn_is_zero(ref ctx, ref out), "and read as zero");
+  nope(bn_load_reduce(ref ctx, buffer(0), ref out), "empty is not a value");
+  // the widest value a 2048-bit order can take with one subtraction left to do
+  let wide = bn_new(n_hex());
+  let wout = bn_list(ref wide);
+  let above = buffer(256);
+  let i = 0;
+  while i < 256 {
+    above[i] = 255;
+    i = i + 1;
+  }
+  check(bn_load_reduce(ref wide, above, ref wout), "all ones loads once");
+  let n_out = buffer(256);
+  bn_store(ref wide, ref wout, ref n_out);
+  check(same(n_out, emax_hex()), "and becomes 2^2048 - 1 - n");
+  nope(bn_load(ref wide, n_hex(), ref wout), "the modulus itself is not below it");
+}
+
+fn emax_hex() -> bytes {
+  let s = "458DDF2430DB84CA8864E39A6707100B";
+  s = s + "6C7ABF1369A447CA3E5A38E45ED03486";
+  s = s + "9AB4B331AC17FD1DE2F61E9E9768A02C";
+  s = s + "DA71C2AC7D26D2327957E7B181AF98E3";
+  s = s + "875E8D460E20D29D05111217A64E6C48";
+  s = s + "E9FA7AD8E871730154C4F9E84541C197";
+  s = s + "33706F812B3216AED940ECB9DD69F077";
+  s = s + "75FA5E982B52225747AF70943D47D098";
+  s = s + "4CE6973D4E10F9AB0EBABB332E5DEA3A";
+  s = s + "E30AD72A053F54ACD10AECE86894550E";
+  s = s + "CBAEE09D9FAF84FF194800482E05E63A";
+  s = s + "D636FC6C4025C1156200C34417808D2B";
+  s = s + "6ABFAF1A5782CEEACEA006EC2317FAD7";
+  s = s + "A40E9330DCA6373AED1C2D0419C11FED";
+  s = s + "554A03E572037D8039C0A8D85259901E";
+  s = s + "50BB8A99A08ED62D9ABAE4963AA4FDD2";
+  return hx(s);
+}
+
+// The inverse times its operand is one, which is the whole of what bn_invmod
+// promises and needs no second implementation to believe. The moduli are a
+// one-limb prime, 2^61-1, the field of P-384 and a 2048-bit RSA modulus: the last
+// is composite, which a verification never sees and the walk does not mind, and it
+// is the longest run of halvings of them all.
+fn one_times(ref ctx: List[int], v: bytes, msg: string) {
+  let a = bn_list(ref ctx);
+  let b = bn_list(ref ctx);
+  let out = bn_list(ref ctx);
+  check(bn_load(ref ctx, v, ref a), msg);
+  check(bn_invmod(ref ctx, ref a, ref b), msg);
+  bn_mov(ref ctx, ref out, ref a);
+  bn_to_mont(ref ctx, ref out);
+  bn_to_mont(ref ctx, ref b);
+  bn_mulmod(ref ctx, ref out, ref b);
+  bn_from_mont(ref ctx, ref out);
+  let one = bn_list(ref ctx);
+  check(bn_load(ref ctx, be(1), ref one), msg);
+  check(bn_cmp_to(ref out, ref one) == 0, msg);
+}
+
+fn inverses() {
+  let p1 = bn_new(be(2147483647));
+  one_times(ref p1, be(2), "inverse of two, one limb");
+  one_times(ref p1, be(2147483646), "minus one is its own inverse");
+  let p3 = bn_new(be(2305843009213693951));
+  one_times(ref p3, be(1099511627776), "two to the forty");
+  let p9 = bn_new(be(9));
+  let three = bn_list(ref p9);
+  let none9 = bn_list(ref p9);
+  check(bn_load(ref p9, be(3), ref three), "three");
+  nope(bn_invmod(ref p9, ref three, ref none9), "three shares a factor with nine");
+  check(bn_is_zero(ref p9, ref none9), "and the answer is left empty");
+  let z = bn_list(ref p3);
+  let none3 = bn_list(ref p3);
+  nope(bn_invmod(ref p3, ref z, ref none3), "zero inverts nothing");
+  let field = bn_new(hx("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" +
+                        "FFFFFFFEFFFFFFFF0000000000000000FFFFFFFF"));
+  one_times(ref field, hx("0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C" +
+                          "1D1E1F202122232425262728292A2B2C2D2E2F30"), "a field element");
+  one_times(ref field, hx("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" +
+                          "FFFFFFFEFFFFFFFF0000000000000000FFFFFFFE"), "minus one");
+  let rsa = bn_new(n_hex());
+  one_times(ref rsa, a_hex(), "under a 2048-bit modulus");
+  // the same answer the power to m-2 gives, on a prime, so the two inversion paths
+  // are checked against each other and not only against themselves
+  let by_power = bn_list(ref field);
+  let by_walk = bn_list(ref field);
+  let v = bn_list(ref field);
+  check(bn_load(ref field, hx("0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C" +
+                              "1D1E1F202122232425262728292A2B2C2D2E2F30"), ref v), "load");
+  bn_powmod_be(ref field, ref v, hx("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" +
+                                    "FFFFFFFEFFFFFFFF0000000000000000FFFFFFFD"),
+               ref by_power);
+  check(bn_invmod(ref field, ref v, ref by_walk), "the walk");
+  check(bn_cmp_to(ref by_power, ref by_walk) == 0, "fermat and euclid agree");
+}
+
+fn main() {
+  unusable();
+  load_store();
+  fermat();
+  montgomery();
+  rsa2048();
+  sums();
+  big_exponents();
+  reduce_on_load();
+  inverses();
+  memory();
+  print("ok");
+}
