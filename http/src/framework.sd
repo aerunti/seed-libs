@@ -1,0 +1,218 @@
+// framework.sd — the thin web-framework layer over seed-lib/http.
+//
+// seed-lib/http gives a strict HTTP/1.x parser and one-shot helpers, but its
+// route table is exact-path GET with fixed bodies. This layer adds the pieces
+// a content site needs and nothing more: an explicit response builder (status
+// + Content-Type), MIME sniffing by extension, static serving confined to a
+// root, and query/form parameter decoding. It stays in the seed-core subset:
+// free functions, `string` concatenation, `ref` borrows, no callbacks (the
+// language has no function values, so the app owns routing and calls these).
+//
+// This module is the only importer of http.sd in a consumer program; import
+// framework.sd and http.sd symbols arrive transitively (imports flatten).
+
+import "http.sd";
+
+// ---- local substring helpers ----------------------------------------------
+// seedc enforces module privacy: http.sd's internal scanner is not callable
+// from here, so the framework carries its own tiny byte-substring search.
+fn fw_find(hay: string, needle: string, from: int) -> int {
+  let n = len(needle);
+  if n == 0 { return from; }
+  let i = from;
+  while i + n <= len(hay) {
+    let j = 0;
+    while j < n && byte_at(hay, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == n { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn fw_has_parent(s: string) -> bool { return fw_find(s, "..", 0) >= 0; }
+
+fn fw_lower_ascii(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { out = out + str(rune(c + 32)); }
+    else { out = out + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}
+
+// First value for a header name from the raw request-header block the parser
+// keeps (`Name: value` lines). Name match is case-insensitive per RFC 7230;
+// leading/trailing whitespace and a trailing CR are trimmed. Returns "" when
+// the header is absent.
+pub fn fw_header(headers: string, name: string) -> string {
+  let want = fw_lower_ascii(name);
+  let i = 0;
+  while i < len(headers) {
+    let e = i;
+    while e < len(headers) && byte_at(headers, e) != 10 { e = e + 1; }
+    let line = headers[i .. e];
+    i = e + 1;
+    let s = 0;
+    while s < len(line) && (byte_at(line, s) == 32 || byte_at(line, s) == 9) {
+      s = s + 1;
+    }
+    let colon = fw_find(line, ":", 0);
+    if colon < 0 { continue; }
+    if fw_lower_ascii(line[s .. colon]) == want {
+      let v = line[colon + 1 .. len(line)];
+      let a = 0;
+      while a < len(v) && (byte_at(v, a) == 32 || byte_at(v, a) == 9) { a = a + 1; }
+      let b = len(v);
+      while b > a && (byte_at(v, b - 1) == 32 || byte_at(v, b - 1) == 9 ||
+                      byte_at(v, b - 1) == 13) { b = b - 1; }
+      return v[a .. b];
+    }
+  }
+  return "";
+}
+
+// The `\r` escape is not emitted reliably by this compiler (it yields the
+// letter 'r'), so build CRLF from a rune, exactly as http.sd does internally.
+pub fn fw_crlf() -> string { return str(rune(13)) + "\n"; }
+
+// Status line + security headers + body, then close the socket.
+pub fn fw_respond(socket: file, status: int, reason: string, ctype: string,
+                  body: string) {
+  let e = fw_crlf();
+  let head = "HTTP/1.1 " + str(status) + " " + reason + e;
+  head = head + "Content-Type: " + ctype + e;
+  head = head + "Content-Length: " + str(len(body)) + e;
+  head = head + "X-Content-Type-Options: nosniff" + e;
+  head = head + "Referrer-Policy: strict-origin-when-cross-origin" + e;
+  head = head + "Connection: close" + e + e;
+  match http_write_all(ref socket, head + body) {
+    Result.Ok(sent) => { }
+    Result.Err(err) => { }
+  }
+  close(socket);
+}
+
+pub fn fw_html(socket: file, body: string) {
+  fw_respond(socket, 200, "OK", "text/html; charset=utf-8", body);
+}
+
+pub fn fw_text(socket: file, status: int, reason: string, body: string) {
+  fw_respond(socket, status, reason, "text/plain; charset=utf-8", body);
+}
+
+pub fn fw_json(socket: file, body: string) {
+  fw_respond(socket, 200, "OK", "application/json", body);
+}
+
+pub fn fw_redirect(socket: file, location: string) {
+  let e = fw_crlf();
+  let head = "HTTP/1.1 308 Permanent Redirect" + e;
+  head = head + "Location: " + location + e;
+  head = head + "Content-Length: 0" + e;
+  head = head + "Connection: close" + e + e;
+  match http_write_all(ref socket, head) {
+    Result.Ok(sent) => { }
+    Result.Err(err) => { }
+  }
+  close(socket);
+}
+
+// ---- request target decomposition -----------------------------------------
+// The parser keeps the full origin-form target; split path from the query.
+pub fn fw_path(target: string) -> string {
+  let q = fw_find(target, "?", 0);
+  if q < 0 { return target; }
+  return target[0 .. q];
+}
+
+pub fn fw_query(target: string) -> string {
+  let q = fw_find(target, "?", 0);
+  if q < 0 { return ""; }
+  return target[q + 1 .. len(target)];
+}
+
+fn fw_hexval(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 102 { return c - 97 + 10; }
+  if c >= 65 && c <= 70 { return c - 65 + 10; }
+  return -1;
+}
+
+// Percent-decode an application/x-www-form-urlencoded or query token. `+` is a
+// space; `%XX` decodes one byte. This is for text fields (emails, slugs), so a
+// decoded byte is emitted as the character it denotes.
+fn fw_decode(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 43 { out = out + " "; i = i + 1; }
+    else if c == 37 && i + 2 < len(s) {
+      let hi = fw_hexval(byte_at(s, i + 1));
+      let lo = fw_hexval(byte_at(s, i + 2));
+      if hi >= 0 && lo >= 0 {
+        out = out + str(rune(hi * 16 + lo));
+        i = i + 3;
+      } else { out = out + str(rune(c)); i = i + 1; }
+    } else { out = out + str(rune(c)); i = i + 1; }
+  }
+  return out;
+}
+
+// First value for `key` in a `a=1&b=2` string (query or form body).
+pub fn fw_param(src: string, key: string) -> string {
+  let i = 0;
+  while i < len(src) {
+    let amp = fw_find(src, "&", i);
+    let stop = len(src);
+    if amp >= 0 { stop = amp; }
+    let pair = src[i .. stop];
+    let eq = fw_find(pair, "=", 0);
+    if eq >= 0 {
+      let k = pair[0 .. eq];
+      if k == key { return fw_decode(pair[eq + 1 .. len(pair)]); }
+    }
+    i = stop + 1;
+  }
+  return "";
+}
+
+// ---- MIME + static --------------------------------------------------------
+pub fn fw_mime(path: string) -> string {
+  let last = -1;
+  let i = 0;
+  while i < len(path) {
+    if byte_at(path, i) == 46 { last = i; }
+    i = i + 1;
+  }
+  if last < 0 { return "application/octet-stream"; }
+  let ext = path[last .. len(path)];
+  if ext == ".html" { return "text/html; charset=utf-8"; }
+  if ext == ".css" { return "text/css; charset=utf-8"; }
+  if ext == ".js" { return "application/javascript"; }
+  if ext == ".json" { return "application/json"; }
+  if ext == ".svg" { return "image/svg+xml"; }
+  if ext == ".txt" { return "text/plain; charset=utf-8"; }
+  if ext == ".xml" { return "application/xml; charset=utf-8"; }
+  if ext == ".md" { return "text/markdown; charset=utf-8"; }
+  if ext == ".ico" { return "image/x-icon"; }
+  return "application/octet-stream";
+}
+
+// Serve a text asset from `root`, confined beneath it by openat2. `relative`
+// uses forward slashes with no leading slash and no `..` segments.
+pub fn fw_static(socket: file, root: string, relative: string) {
+  if len(relative) == 0 || fw_has_parent(relative) {
+    fw_text(socket, 400, "Bad Request", "invalid path");
+    return;
+  }
+  match try_read_file_beneath(root, relative) {
+    Result.Ok(content) => {
+      fw_respond(socket, 200, "OK", fw_mime(relative), content);
+    }
+    Result.Err(error) => { fw_text(socket, 404, "Not Found", "404"); }
+  }
+}

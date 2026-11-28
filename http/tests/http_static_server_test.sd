@@ -1,0 +1,33 @@
+import "../src/http.sd";
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 2 { die("expected port and document root"); }
+  let port = int(get(ref arguments, 0));
+  let root = get(ref arguments, 1);
+  let address = buffer(4);
+  address[0] = 127;
+  address[1] = 0;
+  address[2] = 0;
+  address[3] = 1;
+  match net_listen(address, port) {
+    Result.Err(error) => { die("static server listen failed: " + error); }
+    Result.Ok(listener) => {
+      let request = 0;
+      while request < 5 {
+        match net_accept(listener) {
+          Result.Err(error) => { close(listener); die(error); }
+          Result.Ok(socket) => {
+            match http_serve_static_text_once(socket, root) {
+              Result.Err(error) => { close(listener); die(error); }
+              Result.Ok(sent) => { }
+            }
+          }
+        }
+        request = request + 1;
+      }
+      close(listener);
+      print("ok");
+    }
+  }
+}
