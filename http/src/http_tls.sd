@@ -1,0 +1,1597 @@
+// Optional HTTPS client for Linux x86-64. Import this module only in programs
+// that opt into the OpenSSL 3 runtime dependency.
+import "http.sd";
+
+extern fn TLS_client_method() -> ptr u8 from "libssl.so.3";
+extern fn TLS_server_method() -> ptr u8 from "libssl.so.3";
+extern fn SSL_CTX_new(method: ptr u8) -> ptr u8 from "libssl.so.3";
+extern fn SSL_CTX_set_default_verify_paths(ctx: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_CTX_load_verify_file(ctx: ptr u8, file: ptr u8) -> int
+  from "libssl.so.3";
+extern fn SSL_CTX_use_certificate_chain_file(ctx: ptr u8, file: ptr u8) -> int
+  from "libssl.so.3";
+extern fn SSL_CTX_use_PrivateKey_file(ctx: ptr u8, file: ptr u8,
+                                      file_type: int) -> int from "libssl.so.3";
+extern fn SSL_CTX_check_private_key(ctx: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_CTX_set_verify(ctx: ptr u8, mode: int, callback: int)
+  from "libssl.so.3";
+extern fn SSL_CTX_ctrl(ctx: ptr u8, command: int, value: int,
+                       argument: int) -> int from "libssl.so.3";
+extern fn SSL_new(ctx: ptr u8) -> ptr u8 from "libssl.so.3";
+extern fn SSL_set_fd(ssl: ptr u8, fd: int) -> int from "libssl.so.3";
+extern fn SSL_set1_host(ssl: ptr u8, host: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_ctrl(ssl: ptr u8, command: int, value: int,
+                   argument: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_connect(ssl: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_accept(ssl: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_get_verify_result(ssl: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_get_error(ssl: ptr u8, result: int) -> int from "libssl.so.3";
+extern fn SSL_write(ssl: ptr u8, data: ptr u8, length: int) -> int
+  from "libssl.so.3";
+extern fn SSL_read(ssl: ptr u8, data: ptr u8, length: int) -> int
+  from "libssl.so.3";
+extern fn SSL_shutdown(ssl: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_free(ssl: ptr u8) from "libssl.so.3";
+extern fn SSL_CTX_free(ctx: ptr u8) from "libssl.so.3";
+extern fn fcntl(fd: int, command: int, argument: int) -> int from "libc.so.6";
+extern fn poll(fds: ptr u8, count: int, timeout_ms: int) -> int
+  from "libc.so.6";
+extern fn signal(signal_number: int, handler: int) -> int from "libc.so.6";
+
+const HTTP_TLS_VERIFY_PEER = 1;
+const HTTP_TLS_CTRL_SET_MIN_PROTO_VERSION = 123;
+const HTTP_TLS_CTRL_SET_SNI = 55;
+const HTTP_TLS_SNI_HOST_NAME = 0;
+const HTTP_TLS_VERSION_1_2 = 0x0303;
+const HTTP_TLS_IO_TIMEOUT_MS = 30000;
+const HTTP_TLS_REQUEST_TIMEOUT_MS = 30000;
+const HTTP_TLS_HANDSHAKE_TIMEOUT_MS = 10000;
+const HTTP_TLS_MAX_HEAD = 65536;
+const HTTP_TLS_MAX_BODY = 1048576;
+const HTTP_TLS_MAX_POOL_WORKERS = 64;
+
+struct HttpTlsBodyRead {
+  raw: string;
+  error: string;
+  timed_out: bool;
+}
+
+fn http_tls_crlf() -> string { return str(rune(13)) + "\n"; }
+
+fn http_tls_find(value: string, needle: string, from: int) -> int {
+  if len(needle) == 0 { return from; }
+  let i = from;
+  while i + len(needle) <= len(value) {
+    let j = 0;
+    let equal = true;
+    while j < len(needle) {
+      if byte_at(value, i + j) != byte_at(needle, j) {
+        equal = false;
+        j = len(needle);
+      } else { j = j + 1; }
+    }
+    if equal { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn http_tls_header_eq(value: string, start: int, stop: int,
+                      wanted: string) -> bool {
+  if stop - start != len(wanted) { return false; }
+  let i = 0;
+  while i < len(wanted) {
+    let c = byte_at(value, start + i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    if c != byte_at(wanted, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn http_tls_has_line_break(value: string) -> bool {
+  let i = 0;
+  while i < len(value) {
+    if byte_at(value, i) == 10 || byte_at(value, i) == 13 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn http_tls_has_nul(value: string) -> bool {
+  let i = 0;
+  while i < len(value) {
+    if byte_at(value, i) == 0 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn http_tls_is_ipv6(host: string) -> bool {
+  match net_ipv6_parse(host) {
+    Result.Ok(groups) => { return true; }
+    Result.Err(error) => { return false; }
+  }
+}
+
+fn http_tls_is_ip(host: string) -> bool {
+  match net_ipv4_parse(host) {
+    Result.Ok(address) => { return true; }
+    Result.Err(error) => { }
+  }
+  return http_tls_is_ipv6(host);
+}
+
+fn http_tls_host_header(host: string, port: int) -> string {
+  let value = host;
+  let ipv6 = http_tls_is_ipv6(host);
+  if ipv6 { value = "[" + host + "]"; }
+  if port != 443 {
+    if ipv6 { value = value + ":" + str(port); }
+    else { value = host + ":" + str(port); }
+  }
+  return value;
+}
+
+fn http_tls_c_bytes(value: string) -> bytes {
+  let result = buffer(len(value) + 1);
+  let i = 0;
+  while i < len(value) {
+    result[i] = byte_at(value, i);
+    i = i + 1;
+  }
+  return result;
+}
+
+fn http_tls_monotonic_ms() -> int {
+  return clock_monotonic_ms();
+}
+
+// The foreign-call lowering zero-extends C's 32-bit int return values into
+// Seed's 64-bit int; restore sign extension before checking errors or lengths.
+fn http_tls_signed32(value: int) -> int {
+  if value > 2147483647 { return value - 4294967296; }
+  return value;
+}
+
+fn http_tls_fixed_body_length(raw: string) -> int {
+  let crlf = http_tls_crlf();
+  let head_end = http_tls_find(raw, crlf + crlf, 0);
+  if head_end < 0 { return -1; }
+  let line_end = http_tls_find(raw, crlf, 0);
+  if line_end < 0 { return -1; }
+  let cursor = line_end + len(crlf);
+  while cursor < head_end {
+    let stop = http_tls_find(raw, crlf, cursor);
+    if stop < 0 || stop > head_end { stop = head_end; }
+    let colon = http_tls_find(raw, ":", cursor);
+    if colon > cursor && colon < stop &&
+       http_tls_header_eq(raw, cursor, colon, "transfer-encoding") {
+      return -1;
+    }
+    if colon > cursor && colon < stop &&
+       http_tls_header_eq(raw, cursor, colon, "content-length") {
+      let start = colon + 1;
+      while start < stop && (byte_at(raw, start) == 32 ||
+                             byte_at(raw, start) == 9) { start = start + 1; }
+      let end = stop;
+      while end > start && (byte_at(raw, end - 1) == 32 ||
+                            byte_at(raw, end - 1) == 9) { end = end - 1; }
+      return int(raw[start..end]);
+    }
+    cursor = stop + len(crlf);
+  }
+  return -1;
+}
+
+fn http_tls_read_fixed_body(ssl: ptr u8, ref socket: file, raw: string,
+                            body_start: int, body_length: int,
+                            deadline: int,
+                            ref result: HttpTlsBodyRead) -> int {
+  let body = Buf();
+  let initial = raw[body_start..len(raw)];
+  append_bytes(ref body, initial);
+  let received = len(initial);
+  let fd = 0;
+  unsafe { fd = file_fd(socket); }
+  let original_flags = 0;
+  unsafe { original_flags = fcntl(fd, 3, 0); }
+  original_flags = http_tls_signed32(original_flags);
+  if original_flags < 0 {
+    result.error = "could not read HTTPS request socket flags";
+    return 0 - 1;
+  }
+  let nonblocking = 0;
+  unsafe { nonblocking = fcntl(fd, 4, original_flags | 0x800); }
+  nonblocking = http_tls_signed32(nonblocking);
+  if nonblocking < 0 {
+    result.error = "could not enable nonblocking HTTPS request reads";
+    return 0 - 1;
+  }
+  let failure = "";
+  let timed_out = false;
+  while received < body_length && failure == "" && !timed_out {
+    let now = http_tls_monotonic_ms();
+    let remaining = deadline - now;
+    if now < 0 {
+      failure = "HTTPS request clock failed";
+    } else if remaining <= 0 {
+      timed_out = true;
+    } else {
+      let read_size = 16384;
+      if body_length - received < read_size {
+        read_size = body_length - received;
+      }
+      let chunk = buffer(read_size);
+      let count = 0;
+      unsafe { count = SSL_read(ssl, bytes_ptr(chunk), read_size); }
+      count = http_tls_signed32(count);
+      if count > 0 {
+        append_bytes(ref body, string_from_bytes(chunk, count));
+        received = received + count;
+        let after = http_tls_monotonic_ms();
+        if after < 0 || after >= deadline { timed_out = true; }
+      } else {
+        let error = 0;
+        unsafe { error = SSL_get_error(ssl, count); }
+        if error == 2 || error == 3 {
+          let pfd = buffer(8);
+          let i = 0;
+          while i < 8 { pfd[i] = 0; i = i + 1; }
+          pfd[0] = fd & 255;
+          pfd[1] = (fd >> 8) & 255;
+          pfd[2] = (fd >> 16) & 255;
+          pfd[3] = (fd >> 24) & 255;
+          pfd[4] = 1;
+          if error == 3 { pfd[4] = 4; }
+          let ready = 0;
+          unsafe { ready = poll(bytes_ptr(pfd), 1, remaining); }
+          ready = http_tls_signed32(ready);
+          if ready == 0 { timed_out = true; }
+          else if ready < 0 && ready != (0 - 4) {
+            failure = "HTTPS request poll failed";
+          }
+        } else {
+          failure = "HTTPS request read failed (OpenSSL " + str(error) + ")";
+        }
+      }
+    }
+  }
+  let restored = 0;
+  unsafe { restored = fcntl(fd, 4, original_flags); }
+  restored = http_tls_signed32(restored);
+  if restored < 0 && failure == "" {
+    result.error = "could not restore HTTPS request socket flags";
+    return 0 - 1;
+  }
+  if failure != "" {
+    result.error = failure;
+    return 0 - 1;
+  }
+  if timed_out {
+    result.timed_out = true;
+    return 1;
+  }
+  result.raw = raw[0..body_start] + str(bytes(body));
+  return 0;
+}
+
+// OpenSSL writes use write(2), which can raise SIGPIPE after a peer reset.
+// Ignore it process-wide so SSL_write reports an error to this connection's
+// worker instead of terminating every server worker.
+fn http_tls_ignore_sigpipe() {
+  unsafe { signal(13, 1); } // SIGPIPE, SIG_IGN on Linux
+}
+
+// Drive SSL_accept on a nonblocking descriptor so the whole handshake, rather
+// than each individual read, is bounded by one monotonic deadline.
+fn http_tls_server_handshake(ssl: ptr u8, fd: int,
+                             timeout_ms: int) -> Result[int, string] {
+  let original_flags = 0;
+  unsafe { original_flags = fcntl(fd, 3, 0); } // F_GETFL
+  original_flags = http_tls_signed32(original_flags);
+  if original_flags < 0 {
+    return Result.Err("could not read HTTPS socket flags");
+  }
+  let nonblocking = 0;
+  unsafe { nonblocking = fcntl(fd, 4, original_flags | 0x800); }
+  nonblocking = http_tls_signed32(nonblocking);
+  if nonblocking < 0 { // F_SETFL, O_NONBLOCK
+    return Result.Err("could not enable nonblocking HTTPS handshake");
+  }
+  let started = http_tls_monotonic_ms();
+  let deadline = started + timeout_ms;
+  let failure = "";
+  let timed_out = false;
+  let accepted = false;
+  while !accepted && !timed_out && failure == "" {
+    let now = http_tls_monotonic_ms();
+    if now < 0 {
+      failure = "HTTPS handshake clock failed";
+    } else if now >= deadline {
+      timed_out = true;
+    } else {
+      let result = 0;
+      unsafe { result = SSL_accept(ssl); }
+      result = http_tls_signed32(result);
+      if result == 1 {
+        accepted = true;
+      } else {
+        let error = 0;
+        unsafe { error = SSL_get_error(ssl, result); }
+        if error != 2 && error != 3 {
+          failure = "HTTPS handshake failed";
+        } else {
+          let events = 1;
+          if error == 3 { events = 4; } // POLLOUT for SSL_ERROR_WANT_WRITE
+          let pfd = buffer(8);
+          let i = 0;
+          while i < 8 { pfd[i] = 0; i = i + 1; }
+          pfd[0] = fd & 255;
+          pfd[1] = (fd >> 8) & 255;
+          pfd[2] = (fd >> 16) & 255;
+          pfd[3] = (fd >> 24) & 255;
+          pfd[4] = events;
+          let remaining = deadline - now;
+          let ready = 0;
+          unsafe { ready = poll(bytes_ptr(pfd), 1, remaining); }
+          ready = http_tls_signed32(ready);
+          if ready == 0 { timed_out = true; }
+          else if ready < 0 { failure = "HTTPS handshake poll failed"; }
+        }
+      }
+    }
+  }
+  let restored = 0;
+  unsafe { restored = fcntl(fd, 4, original_flags); }
+  restored = http_tls_signed32(restored);
+  if restored < 0 {
+    return Result.Err("could not restore HTTPS socket flags");
+  }
+  if failure != "" { return Result.Err(failure); }
+  if timed_out {
+    return Result.Err("HTTPS handshake exceeded " + str(timeout_ms) + " ms");
+  }
+  return Result.Ok(0);
+}
+
+fn http_tls_error(message: string) -> HttpResponse {
+  return http_response_error(message);
+}
+
+// SSL_write may report a successful short write. Keep advancing until every
+// byte is accepted; a negative result encodes the OpenSSL error number.
+fn http_tls_write_all(ref socket: file, ssl: ptr u8, data: bytes,
+                      timeout_ms: int) -> Result[int, string] {
+  if timeout_ms < 1 || timeout_ms > 600000 {
+    return Result.Err("TLS write timeout must be 1..600000 ms");
+  }
+  let started = http_tls_monotonic_ms();
+  if started < 0 { return Result.Err("TLS write clock failed"); }
+  let deadline = started + timeout_ms;
+  let offset = 0;
+  while offset < len(data) {
+    let now = http_tls_monotonic_ms();
+    let remaining_ms = deadline - now;
+    if now < 0 { return Result.Err("TLS write clock failed"); }
+    if remaining_ms <= 0 { return Result.Err("TLS write timed out"); }
+    match net_set_timeout(socket, remaining_ms) {
+      Result.Ok(value) => { }
+      Result.Err(error) => { return Result.Err("TLS write timeout setup failed: " + error); }
+    }
+    let remaining = data[offset..len(data)];
+    let count = 0;
+    unsafe { count = SSL_write(ssl, bytes_ptr(remaining), len(remaining)); }
+    count = http_tls_signed32(count);
+    if count <= 0 {
+      let error = 0;
+      unsafe { error = SSL_get_error(ssl, count); }
+      let after = http_tls_monotonic_ms();
+      if after >= deadline { return Result.Err("TLS write timed out"); }
+      return Result.Err("TLS write failed (OpenSSL " + str(error) + ")");
+    }
+    offset = offset + count;
+    let after = http_tls_monotonic_ms();
+    if after < 0 { return Result.Err("TLS write clock failed"); }
+    if after >= deadline { return Result.Err("TLS write timed out"); }
+  }
+  return Result.Ok(offset);
+}
+
+// Make one bounded GET over a TLS connection. The system trust store is always
+// enabled; ca_file, when non-empty, adds a PEM trust bundle for private PKI.
+// Certificate verification and hostname validation cannot be disabled.
+fn http_tls_get_connected(socket: file, port: int, host: string,
+                          path: string, ca_file: string) -> HttpResponse {
+  http_tls_ignore_sigpipe();
+  if port < 1 || port > 65535 {
+    close(socket);
+    return http_tls_error("TLS port must be 1..65535");
+  }
+  if len(host) == 0 || len(host) > 253 || http_tls_has_line_break(host) ||
+     http_tls_has_nul(host) ||
+     !http_valid_host_header(http_tls_host_header(host, port)) {
+    close(socket);
+    return http_tls_error("invalid TLS hostname");
+  }
+  if !http_valid_origin_target(path) {
+    close(socket);
+    return http_tls_error("invalid HTTP origin-form request target");
+  }
+  if len(ca_file) > 0 &&
+     (http_tls_has_line_break(ca_file) || http_tls_has_nul(ca_file)) {
+    close(socket);
+    return http_tls_error("invalid CA file path");
+  }
+  match net_set_timeout(socket, HTTP_TLS_IO_TIMEOUT_MS) {
+    Result.Err(error) => {
+      close(socket);
+      return http_tls_error("TLS timeout setup failed: " + error);
+    }
+    Result.Ok(value) => { }
+  }
+  let result = http_tls_error("TLS setup failed");
+  let host_bytes = http_tls_c_bytes(host);
+  let ca_bytes = http_tls_c_bytes(ca_file);
+  let host_header = http_tls_host_header(host, port);
+  let request = bytes("GET " + path + " HTTP/1.1" + http_tls_crlf() +
+      "Host: " + host_header + http_tls_crlf() + "Connection: close" +
+      http_tls_crlf() + http_tls_crlf());
+  unsafe {
+    let method: ptr u8 = TLS_client_method();
+    if method == 0 { close(socket); return http_tls_error("OpenSSL TLS client method unavailable"); }
+    let context: ptr u8 = SSL_CTX_new(method);
+    if context == 0 { close(socket); return http_tls_error("OpenSSL could not create TLS context"); }
+    SSL_CTX_set_verify(context, HTTP_TLS_VERIFY_PEER, 0);
+    if SSL_CTX_set_default_verify_paths(context) != 1 {
+      SSL_CTX_free(context);
+      close(socket);
+      return http_tls_error("OpenSSL could not load system trust roots");
+    }
+    if SSL_CTX_ctrl(context, HTTP_TLS_CTRL_SET_MIN_PROTO_VERSION,
+                    HTTP_TLS_VERSION_1_2, 0) != 1 {
+      SSL_CTX_free(context);
+      close(socket);
+      return http_tls_error("OpenSSL could not require TLS 1.2 or newer");
+    }
+    if len(ca_file) > 0 &&
+       SSL_CTX_load_verify_file(context, bytes_ptr(ca_bytes)) != 1 {
+      SSL_CTX_free(context);
+      close(socket);
+      return http_tls_error("OpenSSL could not load the requested CA file");
+    }
+    let ssl: ptr u8 = SSL_new(context);
+    if ssl == 0 {
+      SSL_CTX_free(context);
+      close(socket);
+      return http_tls_error("OpenSSL could not create TLS connection");
+    }
+    if SSL_set_fd(ssl, file_fd(socket)) != 1 {
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      close(socket);
+      return http_tls_error("OpenSSL could not attach the socket");
+    }
+    if SSL_set1_host(ssl, bytes_ptr(host_bytes)) != 1 {
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      close(socket);
+      return http_tls_error("OpenSSL rejected the expected hostname");
+    }
+    if !http_tls_is_ip(host) {
+      if SSL_ctrl(ssl, HTTP_TLS_CTRL_SET_SNI, HTTP_TLS_SNI_HOST_NAME,
+                  bytes_ptr(host_bytes)) != 1 {
+        SSL_free(ssl);
+        SSL_CTX_free(context);
+        close(socket);
+        return http_tls_error("OpenSSL could not set TLS SNI");
+      }
+    }
+    let handshake = http_tls_signed32(SSL_connect(ssl));
+    if handshake != 1 {
+      let verify = SSL_get_verify_result(ssl);
+      let error = SSL_get_error(ssl, handshake);
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      close(socket);
+      if verify != 0 {
+        return http_tls_error("TLS certificate verification failed (X509 " + str(verify) + ")");
+      }
+      return http_tls_error("TLS handshake failed (OpenSSL " + str(error) + ")");
+    }
+    if SSL_get_verify_result(ssl) != 0 {
+      let verify = SSL_get_verify_result(ssl);
+      SSL_shutdown(ssl);
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      close(socket);
+      return http_tls_error("TLS certificate verification failed (X509 " + str(verify) + ")");
+      }
+    let request_write_error = "";
+    match http_tls_write_all(ref socket, ssl, request,
+                             HTTP_TLS_IO_TIMEOUT_MS) {
+      Result.Err(error) => { request_write_error = error; }
+      Result.Ok(count) => { }
+    }
+    if request_write_error != "" {
+      SSL_shutdown(ssl);
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      close(socket);
+      return http_tls_error(request_write_error);
+    }
+    let raw = "";
+    result = http_tls_error("incomplete HTTPS response");
+    let reading = true;
+    while reading && len(raw) <= HTTP_TLS_MAX_HEAD + HTTP_TLS_MAX_BODY {
+      result = http_parse_response(raw);
+      if http_response_ok(result) { reading = false; }
+      else if result.error != "incomplete HTTP headers" &&
+              result.error != "incomplete HTTP body" &&
+              result.error != "body requires Content-Length" { reading = false; }
+      else {
+        let chunk = buffer(16384);
+        let count = SSL_read(ssl, bytes_ptr(chunk), len(chunk));
+        count = http_tls_signed32(count);
+        if count > 0 {
+          raw = raw + string_from_bytes(chunk, count);
+        } else {
+          let error = SSL_get_error(ssl, count);
+          if error == 6 { result = http_parse_response_eof(raw); }
+          else { result = http_tls_error("TLS response read failed (OpenSSL " + str(error) + ")"); }
+          reading = false;
+        }
+      }
+    }
+    if len(raw) > HTTP_TLS_MAX_HEAD + HTTP_TLS_MAX_BODY {
+      result = http_tls_error("HTTPS response exceeds limit");
+    }
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    SSL_CTX_free(context);
+  }
+  close(socket);
+  return result;
+}
+
+pub fn http_tls_get_ipv4_with_ca(address: bytes, port: int, host: string,
+                                 path: string, ca_file: string) -> HttpResponse {
+  if len(address) != 4 { return http_tls_error("TLS IPv4 address must contain 4 bytes"); }
+  match net_connect(address, port) {
+    Result.Err(error) => { return http_tls_error("TLS connect failed: " + error); }
+    Result.Ok(socket) => { return http_tls_get_connected(socket, port, host, path, ca_file); }
+  }
+}
+
+pub fn http_tls_get_ipv6_with_ca(address: bytes, port: int, host: string,
+                                 path: string, ca_file: string) -> HttpResponse {
+  if len(address) != 16 { return http_tls_error("TLS IPv6 address must contain 16 bytes"); }
+  match net_connect6(address, port) {
+    Result.Err(error) => { return http_tls_error("TLS connect failed: " + error); }
+    Result.Ok(socket) => { return http_tls_get_connected(socket, port, host, path, ca_file); }
+  }
+}
+
+pub fn http_tls_get_ipv6(address: bytes, port: int, host: string,
+                         path: string) -> HttpResponse {
+  return http_tls_get_ipv6_with_ca(address, port, host, path, "");
+}
+
+// Use system trust roots and hostname verification.
+pub fn http_tls_get_ipv4(address: bytes, port: int, host: string,
+                         path: string) -> HttpResponse {
+  return http_tls_get_ipv4_with_ca(address, port, host, path, "");
+}
+
+fn http_tls_get_host_with_ca(host: string, port: int, path: string,
+                             ca_file: string) -> HttpResponse {
+  let first_error = "";
+  match net_dns_ipv4_system(host) {
+    Result.Err(error) => { first_error = "IPv4 DNS lookup failed: " + error; }
+    Result.Ok(ip) => {
+      let address = buffer(4);
+      address[0] = net_ipv4_octet(ip, 0);
+      address[1] = net_ipv4_octet(ip, 1);
+      address[2] = net_ipv4_octet(ip, 2);
+      address[3] = net_ipv4_octet(ip, 3);
+      let response = http_tls_get_ipv4_with_ca(address, port, host, path, ca_file);
+      if http_response_ok(response) { return response; }
+      first_error = "IPv4 HTTPS request failed: " + response.error;
+    }
+  }
+  match net_dns_ipv6_system(host) {
+    Result.Err(error) => {
+      return http_tls_error(first_error + "; IPv6 DNS lookup failed: " + error);
+    }
+    Result.Ok(groups) => {
+      let address = net_ipv6_octets(ref groups);
+      let response = http_tls_get_ipv6_with_ca(address, port, host, path, ca_file);
+      if http_response_ok(response) { return response; }
+      return http_tls_error(first_error + "; IPv6 HTTPS request failed: " + response.error);
+    }
+  }
+}
+
+// Resolve IPv4 first, then fall back to IPv6 when DNS or transport fails.
+pub fn https_get(host: string, port: int, path: string) -> HttpResponse {
+  return http_tls_get_host_with_ca(host, port, path, "");
+}
+
+fn http_tls_seen(ref urls: List[string], url: string) -> bool {
+  let i = 0;
+  while i < len(urls) {
+    if get(ref urls, i) == url { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// Fetch an HTTPS URL, following only same-origin redirects. A private PEM CA
+// can be supplied in addition to system trust roots.
+pub fn https_get_url_with_ca(url: string, max_redirects: int,
+                             ca_file: string) -> HttpResponse {
+  if max_redirects < 0 || max_redirects > 10 {
+    return http_tls_error("redirect limit must be 0..10");
+  }
+  let current = url;
+  let visited = List[string]();
+  let redirects = 0;
+  while true {
+    if http_tls_seen(ref visited, current) {
+      return http_tls_error("redirect loop detected");
+    }
+    push(ref visited, current);
+    let parsed = http_parse_url(current);
+    if !parsed.valid { return http_tls_error("invalid URL: " + parsed.error); }
+    if !parsed.secure { return http_tls_error("HTTPS URL must use https://"); }
+    let response = http_tls_error("HTTPS request was not attempted");
+    if http_tls_is_ipv6(parsed.host) {
+      match net_ipv6_parse(parsed.host) {
+        Result.Ok(groups) => {
+          response = http_tls_get_ipv6_with_ca(net_ipv6_octets(ref groups),
+              parsed.port, parsed.host, parsed.path, ca_file);
+        }
+        Result.Err(error) => { return http_tls_error("invalid IPv6 URL host: " + error); }
+      }
+    } else {
+      match net_ipv4_parse(parsed.host) {
+        Result.Ok(ip) => {
+          let address = buffer(4);
+          address[0] = net_ipv4_octet(ip, 0);
+          address[1] = net_ipv4_octet(ip, 1);
+          address[2] = net_ipv4_octet(ip, 2);
+          address[3] = net_ipv4_octet(ip, 3);
+          response = http_tls_get_ipv4_with_ca(address, parsed.port,
+              parsed.host, parsed.path, ca_file);
+        }
+        Result.Err(error) => {
+          response = http_tls_get_host_with_ca(parsed.host, parsed.port,
+                                               parsed.path, ca_file);
+        }
+      }
+    }
+    if response.status != 301 && response.status != 302 &&
+       response.status != 303 && response.status != 307 &&
+       response.status != 308 {
+      return response;
+    }
+    if redirects >= max_redirects {
+      return http_tls_error("redirect limit exceeded");
+    }
+    let location = http_header_value(response.headers, "location");
+    if location == "" {
+      return http_tls_error("redirect response has no unique Location");
+    }
+    match http_redirect_target(current, location) {
+      Result.Ok(next) => { current = next; }
+      Result.Err(error) => { return http_tls_error(error); }
+    }
+    redirects = redirects + 1;
+  }
+  return http_tls_error("redirect state ended unexpectedly");
+}
+
+pub fn https_get_url(url: string, max_redirects: int) -> HttpResponse {
+  return https_get_url_with_ca(url, max_redirects, "");
+}
+
+// Accept and serve a bounded number of TLS connections sequentially. Each
+// accepted socket and the listener are owned and closed by this function.
+pub fn https_serve_routes_n(listener: file, cert_file: string,
+                            key_file: string, ref routes: HttpRoutes,
+                            max_connections: int) -> Result[int, string] {
+  if max_connections < 1 {
+    close(listener);
+    return Result.Err("HTTPS server connection limit must be positive");
+  }
+  let served = 0;
+  while served < max_connections {
+    match net_accept(listener) {
+      Result.Err(error) => {
+        close(listener);
+        return Result.Err("HTTPS accept failed: " + error);
+      }
+      Result.Ok(socket) => {
+        match https_serve_routes_once(socket, cert_file, key_file, ref routes) {
+          Result.Err(error) => {
+            close(listener);
+            return Result.Err("HTTPS connection failed: " + error);
+          }
+          Result.Ok(sent) => { served = served + 1; }
+        }
+      }
+    }
+  }
+  close(listener);
+  return Result.Ok(served);
+}
+
+pub fn https_serve_routes_worker_with_limits(socket: file, cert_file: string,
+                                 key_file: string, route_config: string,
+                                 max_requests: int,
+                                 request_timeout_ms: int) -> int {
+  return https_serve_routes_worker_with_timeouts(socket, cert_file, key_file,
+      route_config, str(max_requests) + ":" + str(request_timeout_ms) + ":" +
+      str(HTTP_TLS_IO_TIMEOUT_MS) + ":" + str(HTTP_TLS_MAX_HEAD) + ":" +
+      str(HTTP_TLS_MAX_BODY));
+}
+
+pub fn https_serve_routes_worker_with_timeouts(socket: file, cert_file: string,
+                                 key_file: string, route_config: string,
+                                 timeouts: string) -> int {
+  let config = timeouts;
+  if len(config) == 0 { close(socket); return 0 - 2; }
+  let starts = List[int]();
+  push(ref starts, 0);
+  let cursor = 0;
+  while cursor < len(config) && len(starts) < 5 {
+    if byte_at(config, cursor) == 58 { push(ref starts, cursor + 1); }
+    cursor = cursor + 1;
+  }
+  if len(starts) != 3 && len(starts) != 5 {
+    close(socket);
+    return 0 - 2;
+  }
+  let max_requests = int(config[get(ref starts, 0)..get(ref starts, 1) - 1]);
+  let request_timeout_ms = int(config[get(ref starts, 1)..get(ref starts, 2) - 1]);
+  let write_end = len(config);
+  if len(starts) == 5 { write_end = get(ref starts, 3) - 1; }
+  let write_timeout_ms = int(config[get(ref starts, 2)..write_end]);
+  let head_limit = HTTP_TLS_MAX_HEAD;
+  let body_limit = HTTP_TLS_MAX_BODY;
+  if len(starts) == 5 {
+    head_limit = int(config[get(ref starts, 3)..get(ref starts, 4) - 1]);
+    body_limit = int(config[get(ref starts, 4)..len(config)]);
+  }
+  let routes = http_routes();
+  let decode_error = http_routes_config_decode(route_config, ref routes);
+  if decode_error != "" { close(socket); return 0 - 2; }
+  match https_serve_routes_connection_with_limits(socket, cert_file,
+      key_file, ref routes, max_requests, head_limit, body_limit,
+      request_timeout_ms, write_timeout_ms) {
+    Result.Err(error) => { return 0 - 3; }
+    Result.Ok(count) => { return count; }
+  }
+  return 0 - 1;
+}
+
+pub fn https_serve_routes_worker(socket: file, cert_file: string,
+                                 key_file: string, route_config: string) -> int {
+  return https_serve_routes_worker_with_limits(socket, cert_file, key_file,
+      route_config, 100, HTTP_TLS_REQUEST_TIMEOUT_MS);
+}
+
+// Validate certificate and key configuration before the listener accepts
+// clients. Workers can then treat TLS handshake and socket failures as
+// client-local errors without hiding a broken server identity.
+fn https_validate_server_credentials(cert_file: string,
+                                     key_file: string) -> Result[int, string] {
+  if len(cert_file) == 0 || len(key_file) == 0 ||
+     http_tls_has_nul(cert_file) || http_tls_has_nul(key_file) ||
+     http_tls_has_line_break(cert_file) || http_tls_has_line_break(key_file) {
+    return Result.Err("invalid HTTPS certificate or key path");
+  }
+  let cert_bytes = http_tls_c_bytes(cert_file);
+  let key_bytes = http_tls_c_bytes(key_file);
+  unsafe {
+    let method: ptr u8 = TLS_server_method();
+    if method == 0 { return Result.Err("OpenSSL TLS server method unavailable"); }
+    let context: ptr u8 = SSL_CTX_new(method);
+    if context == 0 {
+      return Result.Err("OpenSSL could not create HTTPS server context");
+    }
+    if SSL_CTX_ctrl(context, HTTP_TLS_CTRL_SET_MIN_PROTO_VERSION,
+                    HTTP_TLS_VERSION_1_2, 0) != 1 {
+      SSL_CTX_free(context);
+      return Result.Err("OpenSSL could not require TLS 1.2 or newer");
+    }
+    if SSL_CTX_use_certificate_chain_file(context, bytes_ptr(cert_bytes)) != 1 {
+      SSL_CTX_free(context);
+      return Result.Err("OpenSSL could not load the server certificate chain");
+    }
+    if SSL_CTX_use_PrivateKey_file(context, bytes_ptr(key_bytes), 1) != 1 ||
+       SSL_CTX_check_private_key(context) != 1 {
+      SSL_CTX_free(context);
+      return Result.Err("OpenSSL could not load a matching PEM server key");
+    }
+    SSL_CTX_free(context);
+  }
+  return Result.Ok(0);
+}
+
+// Bounded HTTPS task dispatch with kernel-backlog backpressure. Each worker
+// owns its TLS context and accepted socket; all workers are joined on exit.
+pub fn https_serve_routes_pool_with_limits_stats(listener: file,
+                               cert_file: string,
+                               key_file: string, ref routes: HttpRoutes,
+                               max_connections: int, max_workers: int,
+                               max_requests: int,
+                               request_timeout_ms: int) -> HttpPoolStats {
+  return https_serve_routes_pool_with_timeouts_stats(listener, cert_file,
+      key_file, ref routes, max_connections, max_workers, max_requests,
+      request_timeout_ms, HTTP_TLS_IO_TIMEOUT_MS);
+}
+
+pub fn https_serve_routes_pool_with_timeouts_stats(listener: file,
+                               cert_file: string,
+                               key_file: string, ref routes: HttpRoutes,
+                               max_connections: int, max_workers: int,
+                               max_requests: int,
+                               request_timeout_ms: int,
+                               write_timeout_ms: int) -> HttpPoolStats {
+  let config = http_server_config_default();
+  config.max_connections = max_connections;
+  config.max_workers = max_workers;
+  config.max_requests = max_requests;
+  config.request_timeout_ms = request_timeout_ms;
+  config.write_timeout_ms = write_timeout_ms;
+  return https_serve_routes_pool_configured_stats(listener, cert_file,
+      key_file, ref routes, config);
+}
+
+pub fn https_serve_routes_pool_configured_stats(listener: file,
+                               cert_file: string, key_file: string,
+                               ref routes: HttpRoutes,
+                               config: HttpServerConfig) -> HttpPoolStats {
+  let max_connections = config.max_connections;
+  let max_workers = config.max_workers;
+  let max_requests = config.max_requests;
+  let request_timeout_ms = config.request_timeout_ms;
+  let write_timeout_ms = config.write_timeout_ms;
+  let head_limit = config.max_header_bytes;
+  let body_limit = config.max_body_bytes;
+  let config_error = http_server_config_error(config);
+  if config_error != "" {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0,
+        failed_clients: 0, error: config_error };
+  }
+  if max_connections < 1 {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS server connection limit must be positive" };
+  }
+  if max_workers < 1 || max_workers > HTTP_TLS_MAX_POOL_WORKERS {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS worker limit must be 1..64" };
+  }
+  if max_requests < 1 {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS request limit must be positive" };
+  }
+  if request_timeout_ms < 1 || request_timeout_ms > 600000 {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS request timeout must be 1..600000 ms" };
+  }
+  if write_timeout_ms < 1 || write_timeout_ms > 600000 {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS write timeout must be 1..600000 ms" };
+  }
+  let route_config = http_routes_config_encode(ref routes);
+  if route_config == "" {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS route table is invalid or exceeds 1 MiB" };
+  }
+  let credential_error = "";
+  match https_validate_server_credentials(cert_file, key_file) {
+    Result.Err(error) => { credential_error = error; }
+    Result.Ok(value) => { }
+  }
+  if credential_error != "" {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: credential_error };
+  }
+  let mark = task_mark();
+  let accepted = 0;
+  let completed_clients = 0;
+  let failed_clients = 0;
+  let worker_failed = 0;
+  let accept_error = "";
+  while accepted < max_connections {
+    while task_pending(mark) >= max_workers {
+      let worker_result = task_join_any(mark);
+      if worker_result == 0 - 2 { worker_failed = worker_result; }
+      else if worker_result < 0 { failed_clients = failed_clients + 1; }
+      else { completed_clients = completed_clients + 1; }
+    }
+    match net_accept(listener) {
+      Result.Err(error) => {
+        accept_error = error;
+        break;
+      }
+      Result.Ok(socket) => {
+        let timeouts = str(max_requests) + ":" + str(request_timeout_ms) +
+                       ":" + str(write_timeout_ms) + ":" +
+                       str(head_limit) + ":" + str(body_limit);
+        spawn https_serve_routes_worker_with_timeouts(socket, cert_file,
+            key_file, route_config, timeouts);
+        accepted = accepted + 1;
+      }
+    }
+  }
+  close(listener);
+  while task_pending(mark) > 0 {
+    let worker_result = task_join_any(mark);
+    if worker_result == 0 - 2 { worker_failed = worker_result; }
+    else if worker_result < 0 { failed_clients = failed_clients + 1; }
+    else { completed_clients = completed_clients + 1; }
+  }
+  if accept_error != "" {
+    return HttpPoolStats { accepted: accepted, completed_clients: completed_clients,
+        failed_clients: failed_clients, error: "HTTPS accept failed: " + accept_error };
+  }
+  if worker_failed == 0 - 2 {
+    return HttpPoolStats { accepted: accepted, completed_clients: completed_clients,
+        failed_clients: failed_clients,
+        error: "HTTPS worker could not decode the route table" };
+  }
+  return HttpPoolStats { accepted: accepted, completed_clients: completed_clients,
+      failed_clients: failed_clients, error: "" };
+}
+
+// Run a bounded TLS worker pool until shutdown_listener receives a
+// connection. Bind that listener to loopback or a trusted administrative net.
+pub fn https_serve_routes_reusable_worker(listener: file,
+                               shutdown_listener: file,
+                               cert_file: string, key_file: string,
+                               route_config: string, limits: string) -> int {
+  let starts = List[int]();
+  push(ref starts, 0);
+  let cursor = 0;
+  while cursor < len(limits) && len(starts) < 6 {
+    if byte_at(limits, cursor) == 58 { push(ref starts, cursor + 1); }
+    cursor = cursor + 1;
+  }
+  if len(starts) != 4 && len(starts) != 6 {
+    close(listener); close(shutdown_listener); return 0 - 2;
+  }
+  let max_requests = int(limits[get(ref starts, 0)..get(ref starts, 1) - 1]);
+  let request_timeout_ms = int(limits[get(ref starts, 1)..get(ref starts, 2) - 1]);
+  let write_timeout_ms = int(limits[get(ref starts, 2)..get(ref starts, 3) - 1]);
+  let head_limit = HTTP_TLS_MAX_HEAD;
+  let body_limit = HTTP_TLS_MAX_BODY;
+  let signal_fd = 0 - 1;
+  if len(starts) == 4 {
+    signal_fd = int(limits[get(ref starts, 3)..len(limits)]);
+  } else {
+    head_limit = int(limits[get(ref starts, 3)..get(ref starts, 4) - 1]);
+    body_limit = int(limits[get(ref starts, 4)..get(ref starts, 5) - 1]);
+    signal_fd = int(limits[get(ref starts, 5)..len(limits)]);
+  }
+  let accepted = 0;
+  let failed = 0;
+  while accepted < HTTP_REUSABLE_WORKER_MAX_CONNECTIONS {
+    match http_reusable_accept(ref listener, ref shutdown_listener,
+                               signal_fd) {
+      Result.Err(code) => {
+        close(listener); close(shutdown_listener);
+        if code == 0 - 1 {
+          return accepted * HTTP_REUSABLE_WORKER_STATS_BASE + failed;
+        }
+        return 0 - 2;
+      }
+      Result.Ok(socket) => {
+        accepted = accepted + 1;
+        let result = https_serve_routes_worker_with_timeouts(socket, cert_file,
+            key_file, route_config, str(max_requests) + ":" +
+            str(request_timeout_ms) + ":" + str(write_timeout_ms) + ":" +
+            str(head_limit) + ":" + str(body_limit));
+        if result < 0 { failed = failed + 1; }
+      }
+    }
+  }
+  close(listener); close(shutdown_listener);
+  return accepted * HTTP_REUSABLE_WORKER_STATS_BASE + failed;
+}
+
+pub fn https_serve_routes_until_shutdown_stats(listener: file,
+                               shutdown_listener: file,
+                               cert_file: string, key_file: string,
+                               ref routes: HttpRoutes, max_workers: int,
+                               max_requests: int,
+                               request_timeout_ms: int) -> HttpPoolStats {
+  let config = http_server_config_default();
+  config.max_workers = max_workers;
+  config.max_requests = max_requests;
+  config.request_timeout_ms = request_timeout_ms;
+  return https_serve_routes_until_shutdown_configured_stats(listener,
+      shutdown_listener, cert_file, key_file, ref routes, config);
+}
+
+pub fn https_serve_routes_until_shutdown_with_timeouts_stats(listener: file,
+                               shutdown_listener: file,
+                               cert_file: string, key_file: string,
+                               ref routes: HttpRoutes, max_workers: int,
+                               max_requests: int, request_timeout_ms: int,
+                               write_timeout_ms: int) -> HttpPoolStats {
+  let config = http_server_config_default();
+  config.max_workers = max_workers;
+  config.max_requests = max_requests;
+  config.request_timeout_ms = request_timeout_ms;
+  config.write_timeout_ms = write_timeout_ms;
+  return https_serve_routes_until_shutdown_configured_stats(listener,
+      shutdown_listener, cert_file, key_file, ref routes, config);
+}
+
+pub fn https_serve_routes_until_shutdown_configured_stats(listener: file,
+                               shutdown_listener: file,
+                               cert_file: string, key_file: string,
+                               ref routes: HttpRoutes,
+                               config: HttpServerConfig) -> HttpPoolStats {
+  let config_error = http_server_config_error(config);
+  if config_error != "" {
+    close(listener); close(shutdown_listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0,
+        failed_clients: 0, error: config_error };
+  }
+  return https_serve_routes_until_shutdown_internal(listener,
+      shutdown_listener, cert_file, key_file, ref routes, config.max_workers,
+      config.max_requests, config.request_timeout_ms, config.write_timeout_ms,
+      config.max_header_bytes, config.max_body_bytes, 0 - 1);
+}
+
+fn https_serve_routes_until_shutdown_internal(listener: file,
+                               shutdown_listener: file,
+                               cert_file: string, key_file: string,
+                               ref routes: HttpRoutes, max_workers: int,
+                               max_requests: int,
+                               request_timeout_ms: int,
+                               write_timeout_ms: int,
+                               head_limit: int, body_limit: int,
+                               signal_fd: int) -> HttpPoolStats {
+  if max_workers < 1 || max_workers > HTTP_TLS_MAX_POOL_WORKERS {
+    close(listener); close(shutdown_listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS worker limit must be 1..64" };
+  }
+  if max_requests < 1 {
+    close(listener); close(shutdown_listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS request limit must be positive" };
+  }
+  if request_timeout_ms < 1 || request_timeout_ms > 600000 {
+    close(listener); close(shutdown_listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS request timeout must be 1..600000 ms" };
+  }
+  if write_timeout_ms < 1 || write_timeout_ms > 600000 {
+    close(listener); close(shutdown_listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS write timeout must be 1..600000 ms" };
+  }
+  if head_limit < 1 || head_limit > HTTP_TLS_MAX_HEAD ||
+     body_limit < 0 || body_limit > HTTP_TLS_MAX_BODY {
+    close(listener); close(shutdown_listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0,
+        failed_clients: 0, error: "HTTPS header/body limits exceed compiled ceilings" };
+  }
+  let route_config = http_routes_config_encode(ref routes);
+  if route_config == "" {
+    close(listener); close(shutdown_listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: "HTTPS route table is invalid or exceeds 1 MiB" };
+  }
+  let credential_error = "";
+  match https_validate_server_credentials(cert_file, key_file) {
+    Result.Err(error) => { credential_error = error; }
+    Result.Ok(value) => { }
+  }
+  if credential_error != "" {
+    close(listener); close(shutdown_listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0, failed_clients: 0,
+                           error: credential_error };
+  }
+  let worker_limits = str(max_requests) + ":" + str(request_timeout_ms) +
+      ":" + str(write_timeout_ms) + ":" + str(head_limit) + ":" +
+      str(body_limit) + ":" + str(signal_fd);
+  let mark = task_mark();
+  let started = 0;
+  let live_workers = 0;
+  let accepted = 0;
+  let failed_clients = 0;
+  let worker_failed = false;
+  let serve_error = "";
+  while started < max_workers && serve_error == "" {
+    match net_dup(listener) {
+      Result.Err(error) => { serve_error = "HTTPS listener duplicate failed: " + error; }
+      Result.Ok(worker_listener) => {
+        match net_dup(shutdown_listener) {
+          Result.Err(error) => {
+            close(worker_listener);
+            serve_error = "HTTPS shutdown listener duplicate failed: " + error;
+          }
+          Result.Ok(worker_shutdown) => {
+            spawn https_serve_routes_reusable_worker(worker_listener,
+                worker_shutdown, cert_file, key_file, route_config,
+                worker_limits);
+            started = started + 1;
+            live_workers = live_workers + 1;
+          }
+        }
+      }
+    }
+  }
+  if live_workers == 0 {
+    close(listener); close(shutdown_listener);
+    if serve_error == "" { serve_error = "HTTPS worker pool did not start"; }
+    return HttpPoolStats { accepted: 0, completed_clients: 0,
+        failed_clients: 0, error: serve_error };
+  }
+  let stopping = false;
+  while !stopping && live_workers > 0 {
+    if signal_fd < 0 {
+      match net_wait_readable(shutdown_listener, shutdown_listener, 100) {
+        Result.Err(error) => {
+          if serve_error == "" { serve_error = "HTTPS shutdown poll failed: " + error; }
+        }
+        Result.Ok(ready) => { if ready != 0 { stopping = true; } }
+      }
+    } else {
+      let ready = http_wait_shutdown_or_signal(ref shutdown_listener,
+          signal_fd);
+      if ready != 0 { stopping = true; }
+    }
+    while task_any_ready(mark) {
+      let worker_result = task_join_any(mark);
+      live_workers = live_workers - 1;
+      if worker_result == 0 - 2 {
+        worker_failed = true;
+      } else if worker_result >= 0 {
+        let worker_accepted = worker_result / HTTP_REUSABLE_WORKER_STATS_BASE;
+        let worker_failed_clients = worker_result % HTTP_REUSABLE_WORKER_STATS_BASE;
+        accepted = accepted + worker_accepted;
+        failed_clients = failed_clients + worker_failed_clients;
+        if !stopping && serve_error == "" {
+          match net_dup(listener) {
+            Result.Err(error) => {
+              serve_error = "HTTPS listener duplicate failed: " + error;
+            }
+            Result.Ok(worker_listener) => {
+              match net_dup(shutdown_listener) {
+                Result.Err(error) => {
+                  close(worker_listener);
+                  serve_error = "HTTPS shutdown listener duplicate failed: " + error;
+                }
+                Result.Ok(worker_shutdown) => {
+                  spawn https_serve_routes_reusable_worker(worker_listener,
+                      worker_shutdown, cert_file, key_file, route_config,
+                      worker_limits);
+                  live_workers = live_workers + 1;
+                }
+              }
+            }
+          }
+        }
+      } else {
+        worker_failed = true;
+      }
+    }
+    if worker_failed && serve_error == "" {
+      serve_error = "HTTPS reusable worker failed while accepting clients";
+    }
+  }
+  close(listener); close(shutdown_listener);
+  while task_pending(mark) > 0 {
+    let worker_result = task_join_any(mark);
+    if worker_result == 0 - 2 {
+      worker_failed = true;
+    } else if worker_result >= 0 {
+      let worker_accepted = worker_result / HTTP_REUSABLE_WORKER_STATS_BASE;
+      let worker_failed_clients = worker_result % HTTP_REUSABLE_WORKER_STATS_BASE;
+      accepted = accepted + worker_accepted;
+      failed_clients = failed_clients + worker_failed_clients;
+    } else {
+      worker_failed = true;
+    }
+  }
+  let completed_clients = accepted - failed_clients;
+  if serve_error == "" && worker_failed {
+    serve_error = "HTTPS reusable worker failed while accepting clients";
+  }
+  if serve_error != "" {
+    return HttpPoolStats { accepted: accepted, completed_clients: completed_clients,
+        failed_clients: failed_clients, error: serve_error };
+  }
+  return HttpPoolStats { accepted: accepted, completed_clients: completed_clients,
+      failed_clients: failed_clients, error: "" };
+}
+
+pub fn https_serve_routes_until_signal_stats(listener: file,
+                               cert_file: string, key_file: string,
+                               ref routes: HttpRoutes, max_workers: int,
+                               max_requests: int,
+                               request_timeout_ms: int) -> HttpPoolStats {
+  return https_serve_routes_until_signal_with_timeouts_stats(listener,
+      cert_file, key_file, ref routes, max_workers, max_requests,
+      request_timeout_ms, HTTP_TLS_IO_TIMEOUT_MS);
+}
+
+pub fn https_serve_routes_until_signal_with_timeouts_stats(listener: file,
+                               cert_file: string, key_file: string,
+                               ref routes: HttpRoutes, max_workers: int,
+                               max_requests: int, request_timeout_ms: int,
+                               write_timeout_ms: int) -> HttpPoolStats {
+  let config = http_server_config_default();
+  config.max_workers = max_workers;
+  config.max_requests = max_requests;
+  config.request_timeout_ms = request_timeout_ms;
+  config.write_timeout_ms = write_timeout_ms;
+  return https_serve_routes_until_signal_configured_stats(listener,
+      cert_file, key_file, ref routes, config);
+}
+
+pub fn https_serve_routes_until_signal_configured_stats(listener: file,
+                               cert_file: string, key_file: string,
+                               ref routes: HttpRoutes,
+                               config: HttpServerConfig) -> HttpPoolStats {
+  let config_error = http_server_config_error(config);
+  if config_error != "" {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0,
+        failed_clients: 0, error: config_error };
+  }
+  let previous_mask = buffer(8);
+  let signal_fd = http_signal_control_open(ref previous_mask);
+  if signal_fd < 0 {
+    close(listener);
+    return HttpPoolStats { accepted: 0, completed_clients: 0,
+        failed_clients: 0, error: "could not create process signal listener" };
+  }
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  match net_listen(address, 0) {
+    Result.Err(error) => {
+      close(listener);
+      http_signal_control_close(signal_fd, ref previous_mask);
+      return HttpPoolStats { accepted: 0, completed_clients: 0,
+          failed_clients: 0, error: "could not create signal wake listener: " + error };
+    }
+    Result.Ok(wake_listener) => {
+      let stats = https_serve_routes_until_shutdown_internal(listener,
+          wake_listener, cert_file, key_file, ref routes, config.max_workers,
+          config.max_requests, config.request_timeout_ms,
+          config.write_timeout_ms, config.max_header_bytes,
+          config.max_body_bytes, signal_fd);
+      http_signal_control_close(signal_fd, ref previous_mask);
+      return stats;
+    }
+  }
+  return HttpPoolStats { accepted: 0, completed_clients: 0,
+      failed_clients: 0, error: "signal server ended unexpectedly" };
+}
+
+pub fn https_serve_routes_pool_with_limits(listener: file, cert_file: string,
+                               key_file: string, ref routes: HttpRoutes,
+                               max_connections: int, max_workers: int,
+                               max_requests: int,
+                               request_timeout_ms: int) -> Result[int, string] {
+  let stats = https_serve_routes_pool_with_limits_stats(listener, cert_file,
+      key_file, ref routes, max_connections, max_workers, max_requests,
+      request_timeout_ms);
+  if stats.error != "" { return Result.Err(stats.error); }
+  return Result.Ok(stats.accepted);
+}
+
+pub fn https_serve_routes_pool_with_timeouts(listener: file,
+                               cert_file: string, key_file: string,
+                               ref routes: HttpRoutes,
+                               max_connections: int, max_workers: int,
+                               max_requests: int,
+                               request_timeout_ms: int,
+                               write_timeout_ms: int) -> Result[int, string] {
+  let stats = https_serve_routes_pool_with_timeouts_stats(listener, cert_file,
+      key_file, ref routes, max_connections, max_workers, max_requests,
+      request_timeout_ms, write_timeout_ms);
+  if stats.error != "" { return Result.Err(stats.error); }
+  return Result.Ok(stats.accepted);
+}
+
+pub fn https_serve_routes_pool(listener: file, cert_file: string,
+                               key_file: string, ref routes: HttpRoutes,
+                               max_connections: int,
+                               max_workers: int) -> Result[int, string] {
+  return https_serve_routes_pool_with_limits(listener, cert_file, key_file,
+      ref routes, max_connections, max_workers, 100,
+      HTTP_TLS_REQUEST_TIMEOUT_MS);
+}
+
+// Handle bounded sequential HTTP requests on one TLS connection. Pipelining is
+// rejected by the HTTP request parser; clients can send the next request after
+// receiving each response. The final response closes the connection.
+fn http_tls_serve_routes_connection(socket: file, cert_file: string,
+                                    key_file: string,
+                                    ref routes: HttpRoutes,
+                                    max_requests: int,
+                                    request_timeout_ms: int,
+                                    write_timeout_ms: int,
+                                    head_limit: int,
+                                    body_limit: int) -> Result[int, string] {
+  http_tls_ignore_sigpipe();
+  if max_requests < 1 {
+    close(socket);
+    return Result.Err("HTTPS connection request limit must be positive");
+  }
+  if request_timeout_ms < 1 || request_timeout_ms > 600000 {
+    close(socket);
+    return Result.Err("HTTPS request timeout must be 1..600000 ms");
+  }
+  if write_timeout_ms < 1 || write_timeout_ms > 600000 {
+    close(socket);
+    return Result.Err("HTTPS write timeout must be 1..600000 ms");
+  }
+  if head_limit < 1 || head_limit > HTTP_TLS_MAX_HEAD ||
+     body_limit < 0 || body_limit > HTTP_TLS_MAX_BODY {
+    close(socket);
+    return Result.Err("HTTPS request limits must not exceed compiled limits");
+  }
+  if len(cert_file) == 0 || len(key_file) == 0 ||
+     http_tls_has_nul(cert_file) || http_tls_has_nul(key_file) ||
+     http_tls_has_line_break(cert_file) || http_tls_has_line_break(key_file) {
+    close(socket);
+    return Result.Err("invalid HTTPS certificate or key path");
+  }
+  match net_set_timeout(socket, HTTP_TLS_HANDSHAKE_TIMEOUT_MS) {
+    Result.Err(error) => {
+      close(socket);
+      return Result.Err("HTTPS handshake timeout setup failed: " + error);
+    }
+    Result.Ok(value) => { }
+  }
+  let cert_bytes = http_tls_c_bytes(cert_file);
+  let key_bytes = http_tls_c_bytes(key_file);
+  let request = http_parse_request("");
+  let response = "";
+  let failure = "";
+  let sent = 0;
+  unsafe {
+    let method: ptr u8 = TLS_server_method();
+    if method == 0 {
+      close(socket);
+      return Result.Err("OpenSSL TLS server method unavailable");
+    }
+    let context: ptr u8 = SSL_CTX_new(method);
+    if context == 0 {
+      close(socket);
+      return Result.Err("OpenSSL could not create HTTPS server context");
+    }
+    if SSL_CTX_ctrl(context, HTTP_TLS_CTRL_SET_MIN_PROTO_VERSION,
+                    HTTP_TLS_VERSION_1_2, 0) != 1 {
+      SSL_CTX_free(context);
+      close(socket);
+      return Result.Err("OpenSSL could not require TLS 1.2 or newer");
+    }
+    if SSL_CTX_use_certificate_chain_file(context, bytes_ptr(cert_bytes)) != 1 {
+      SSL_CTX_free(context);
+      close(socket);
+      return Result.Err("OpenSSL could not load the server certificate chain");
+    }
+    if SSL_CTX_use_PrivateKey_file(context, bytes_ptr(key_bytes), 1) != 1 ||
+       SSL_CTX_check_private_key(context) != 1 {
+      SSL_CTX_free(context);
+      close(socket);
+      return Result.Err("OpenSSL could not load a matching PEM server key");
+    }
+    let ssl: ptr u8 = SSL_new(context);
+    if ssl == 0 {
+      SSL_CTX_free(context);
+      close(socket);
+      return Result.Err("OpenSSL could not create HTTPS server connection");
+    }
+    if SSL_set_fd(ssl, file_fd(socket)) != 1 {
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      close(socket);
+      return Result.Err("OpenSSL could not attach the accepted socket");
+    }
+    let socket_fd = 0;
+    unsafe { socket_fd = file_fd(socket); }
+    let handshake_failed = false;
+    match http_tls_server_handshake(ssl, socket_fd,
+                                    HTTP_TLS_HANDSHAKE_TIMEOUT_MS) {
+      Result.Err(error) => { handshake_failed = true; }
+      Result.Ok(value) => { }
+    }
+    if handshake_failed {
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      close(socket);
+      return Result.Err("HTTPS handshake failed or timed out");
+    }
+    let served = 0;
+    while served < max_requests && failure == "" {
+      request = http_parse_request("");
+      let raw = "";
+      let complete = false;
+      let request_timed_out = false;
+      let request_started = http_tls_monotonic_ms();
+      let deadline = request_started + request_timeout_ms;
+      if request_started < 0 {
+        failure = "HTTPS monotonic clock failed";
+        complete = true;
+      }
+      while !complete && len(raw) <= head_limit + body_limit + 4 {
+        request = http_parse_request_with_limits(raw, head_limit, body_limit);
+        if http_request_ok(request) {
+          complete = true;
+        } else if request.target != "incomplete HTTP headers" &&
+                  request.target != "incomplete HTTP body" {
+          complete = true;
+        } else {
+          let body_length = -1;
+          if request.target == "incomplete HTTP body" {
+            body_length = http_tls_fixed_body_length(raw);
+          }
+          if body_length >= 65536 {
+            let crlf = http_tls_crlf();
+            let body_start = http_tls_find(raw, crlf + crlf, 0) + len(crlf) * 2;
+            let body_read = HttpTlsBodyRead { raw: "", error: "", timed_out: false };
+            let body_status = http_tls_read_fixed_body(ssl, ref socket, raw,
+                body_start, body_length, deadline, ref body_read);
+            if body_status == 1 {
+              request_timed_out = true;
+            } else if body_status < 0 || body_read.error != "" {
+              failure = body_read.error;
+            } else {
+              raw = body_read.raw;
+              request = http_parse_request_with_limits(raw, head_limit,
+                                                       body_limit);
+            }
+            complete = true;
+          } else {
+          let now = http_tls_monotonic_ms();
+          let remaining = deadline - now;
+          if now < 0 || remaining <= 0 {
+            request_timed_out = true;
+            complete = true;
+          } else {
+            match net_set_timeout(socket, remaining) {
+              Result.Err(error) => {
+                failure = "HTTPS request timeout setup failed: " + error;
+                complete = true;
+              }
+              Result.Ok(value) => {
+                let chunk = buffer(16384);
+                let count = SSL_read(ssl, bytes_ptr(chunk), len(chunk));
+                count = http_tls_signed32(count);
+                if count > 0 {
+                  let after_read = http_tls_monotonic_ms();
+                  if after_read < 0 || after_read >= deadline {
+                    request_timed_out = true;
+                    complete = true;
+                  } else {
+                    raw = raw + string_from_bytes(chunk, count);
+                  }
+                } else {
+                  let error = SSL_get_error(ssl, count);
+                  let after_read = http_tls_monotonic_ms();
+                  if after_read < 0 || after_read >= deadline {
+                    request_timed_out = true;
+                  } else {
+                    failure = "HTTPS request read failed (OpenSSL " +
+                              str(error) + ")";
+                  }
+                  complete = true;
+                }
+              }
+            }
+          }
+          }
+        }
+      }
+      if len(raw) > head_limit + body_limit + 4 {
+        request = http_parse_request_with_limits("HTTP request exceeds configured limit",
+            head_limit, body_limit);
+      }
+      let keep_alive = request.method != "" &&
+                       http_request_wants_keep_alive(request) &&
+                       served + 1 < max_requests;
+      if request_timed_out {
+        response = http_response(408, "Request Timeout", "request timed out");
+        keep_alive = false;
+      } else {
+        response = http_route_table_response_mode(request.method,
+            request.target, request.target, ref routes, keep_alive);
+        response = http_response_for_version(response, request.version);
+      }
+      let response_bytes = bytes(response);
+      match http_tls_write_all(ref socket, ssl, response_bytes,
+                               write_timeout_ms) {
+        Result.Err(error) => { failure = error; }
+        Result.Ok(written) => {
+          sent = sent + written;
+          served = served + 1;
+        }
+      }
+      if !keep_alive { served = max_requests; }
+    }
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    SSL_CTX_free(context);
+  }
+  close(socket);
+  if failure != "" { return Result.Err(failure); }
+  return Result.Ok(sent);
+}
+
+// Serve one bounded request count using the standard total request deadline.
+pub fn https_serve_routes_connection(socket: file, cert_file: string,
+                                     key_file: string,
+                                     ref routes: HttpRoutes,
+                                     max_requests: int) -> Result[int, string] {
+  return http_tls_serve_routes_connection(socket, cert_file, key_file,
+      ref routes, max_requests, HTTP_TLS_REQUEST_TIMEOUT_MS,
+      HTTP_TLS_IO_TIMEOUT_MS, HTTP_TLS_MAX_HEAD, HTTP_TLS_MAX_BODY);
+}
+
+// Variant with a caller-selected total header/body deadline. Socket inactivity
+// timeouts are shortened to the remaining budget before each TLS read.
+pub fn https_serve_routes_connection_with_timeout(socket: file,
+                                     cert_file: string, key_file: string,
+                                     ref routes: HttpRoutes,
+                                     max_requests: int,
+                                     request_timeout_ms: int) -> Result[int, string] {
+  return http_tls_serve_routes_connection(socket, cert_file, key_file,
+      ref routes, max_requests, request_timeout_ms, HTTP_TLS_IO_TIMEOUT_MS,
+      HTTP_TLS_MAX_HEAD, HTTP_TLS_MAX_BODY);
+}
+
+// Variant with independent total deadlines for request reads and response
+// writes. Each timeout is 1..600,000 ms; the TLS handshake keeps its own fixed
+// 10-second bound.
+pub fn https_serve_routes_connection_with_timeouts(socket: file,
+                                     cert_file: string, key_file: string,
+                                     ref routes: HttpRoutes,
+                                     max_requests: int,
+                                     request_timeout_ms: int,
+                                     write_timeout_ms: int) -> Result[int, string] {
+  return http_tls_serve_routes_connection(socket, cert_file, key_file,
+      ref routes, max_requests, request_timeout_ms, write_timeout_ms,
+      HTTP_TLS_MAX_HEAD, HTTP_TLS_MAX_BODY);
+}
+
+pub fn https_serve_routes_connection_with_limits(socket: file,
+                                     cert_file: string, key_file: string,
+                                     ref routes: HttpRoutes,
+                                     max_requests: int,
+                                     head_limit: int, body_limit: int,
+                                     request_timeout_ms: int,
+                                     write_timeout_ms: int) -> Result[int, string] {
+  return http_tls_serve_routes_connection(socket, cert_file, key_file,
+      ref routes, max_requests, request_timeout_ms, write_timeout_ms,
+      head_limit, body_limit);
+}
+
+// Handle and close one accepted HTTPS connection.
+pub fn https_serve_routes_once(socket: file, cert_file: string,
+                               key_file: string,
+                               ref routes: HttpRoutes) -> Result[int, string] {
+  return https_serve_routes_connection(socket, cert_file, key_file,
+                                       ref routes, 1);
+}

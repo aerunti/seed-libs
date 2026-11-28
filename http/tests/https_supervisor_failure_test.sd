@@ -1,0 +1,115 @@
+import "../src/http_tls.sd";
+
+fn open_fd_count() -> int {
+  let count = 0;
+  let fd = 3;
+  unsafe {
+    while fd < 64 {
+      if syscall(72, fd, 1, 0, 0, 0, 0) >= 0 { count = count + 1; }
+      fd = fd + 1;
+    }
+  }
+  return count;
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn main() {
+  let arguments = args();
+  if len(arguments) < 1 { die("expected HTTPS supervisor test mode"); }
+  let mode = get(ref arguments, 0);
+  let address = loopback();
+
+  if mode == "credentials" {
+    if len(arguments) != 3 {
+      die("expected certificate and mismatched key for credentials test");
+    }
+    let cert_file = get(ref arguments, 1);
+    let mismatched_key = get(ref arguments, 2);
+    match net_listen(address, 0) {
+      Result.Err(error) => { die("HTTPS listener failed: " + error); }
+      Result.Ok(listener) => {
+        let routes = http_routes();
+        let stats = https_serve_routes_pool_with_limits_stats(listener,
+            cert_file, mismatched_key, ref routes, 1, 1, 1, 1000);
+        if stats.error == "" || stats.accepted != 0 ||
+           stats.completed_clients != 0 || stats.failed_clients != 0 {
+          die("HTTPS pool did not reject mismatched server credentials before accept");
+        }
+        if open_fd_count() != 0 {
+          die("HTTPS pool leaked its listener after credential validation failed");
+        }
+        print("ok");
+      }
+    }
+  }
+
+  if mode == "accept" {
+    if len(arguments) != 4 {
+      die("expected peer port, certificate and key for accept test");
+    }
+    let peer_port = int(get(ref arguments, 1));
+    let cert_file = get(ref arguments, 2);
+    let key_file = get(ref arguments, 3);
+    match net_connect(address, peer_port) {
+      Result.Err(error) => { die("test peer connect failed: " + error); }
+      Result.Ok(connected_socket) => {
+        match net_listen(address, 0) {
+          Result.Err(error) => {
+            close(connected_socket);
+            die("shutdown listener failed: " + error);
+          }
+          Result.Ok(shutdown_listener) => {
+            let routes = http_routes();
+            let stats = https_serve_routes_until_shutdown_stats(
+                connected_socket, shutdown_listener, cert_file, key_file,
+                ref routes, 2, 1, 1000);
+            if stats.error == "" || stats.accepted != 0 ||
+               stats.completed_clients != 0 || stats.failed_clients != 0 {
+              die("HTTPS supervisor did not report the invalid listener");
+            }
+            print("ok");
+          }
+        }
+      }
+    }
+  }
+
+  if mode == "duplicate" {
+    if len(arguments) != 4 {
+      die("expected placeholder, certificate and key for duplicate test");
+    }
+    let cert_file = get(ref arguments, 2);
+    let key_file = get(ref arguments, 3);
+    match net_listen(address, 0) {
+      Result.Err(error) => { die("HTTPS listener failed: " + error); }
+      Result.Ok(listener) => {
+        match net_listen(address, 0) {
+          Result.Err(error) => { close(listener); die("shutdown listener failed: " + error); }
+          Result.Ok(shutdown_listener) => {
+            let routes = http_routes();
+            let stats = https_serve_routes_until_shutdown_stats(listener,
+                shutdown_listener, cert_file, key_file, ref routes, 2, 1, 1000);
+            if stats.error == "" || stats.accepted != 0 ||
+               stats.completed_clients != 0 || stats.failed_clients != 0 {
+              die("HTTPS supervisor did not report listener duplication failure");
+            }
+            if open_fd_count() != 0 {
+              die("HTTPS supervisor leaked a listener after duplication failure");
+            }
+            print("ok");
+          }
+        }
+      }
+    }
+  }
+
+  if mode != "accept" && mode != "duplicate" && mode != "credentials" {
+    die("unknown HTTPS supervisor failure case");
+  }
+}

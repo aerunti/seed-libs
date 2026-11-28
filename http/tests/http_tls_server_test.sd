@@ -1,0 +1,180 @@
+import "../src/http_tls.sd";
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 4 {
+    die("expected port, server certificate, key and mismatched key");
+  }
+  let port = int(get(ref arguments, 0));
+  let cert_file = get(ref arguments, 1);
+  let key_file = get(ref arguments, 2);
+  let mismatched_key = get(ref arguments, 3);
+  let address = buffer(4);
+  address[0] = 127;
+  address[1] = 0;
+  address[2] = 0;
+  address[3] = 1;
+  match net_listen(address, port) {
+    Result.Err(error) => { die("HTTPS listen failed: " + error); }
+    Result.Ok(listener) => {
+      let routes = http_routes();
+      http_routes_add(ref routes, "/health", "ready");
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("HTTPS accept before reset handshake failed: " + error); }
+        Result.Ok(socket) => {
+          match https_serve_routes_once(socket, cert_file, key_file,
+                                        ref routes) {
+            Result.Ok(sent) => {
+              close(listener);
+              die("HTTPS accepted an incomplete, reset handshake");
+            }
+            Result.Err(error) => { }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => {
+          close(listener);
+          die("HTTPS accept failed: " + error);
+        }
+        Result.Ok(plain_socket) => {
+          match https_serve_routes_once(plain_socket, cert_file, key_file,
+                                        ref routes) {
+            Result.Ok(sent) => {
+              close(listener);
+              die("HTTPS server accepted a non-TLS connection");
+            }
+            Result.Err(error) => { }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => {
+          close(listener);
+          die("HTTPS accept before key failure failed: " + error);
+        }
+        Result.Ok(socket) => {
+          match https_serve_routes_once(socket, cert_file, mismatched_key,
+                                        ref routes) {
+            Result.Ok(sent) => {
+              close(listener);
+              die("HTTPS accepted a mismatched private key");
+            }
+            Result.Err(error) => { }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => {
+          close(listener);
+          die("HTTPS accept after rejected handshake failed: " + error);
+        }
+        Result.Ok(socket) => {
+          match https_serve_routes_connection(socket, cert_file, key_file,
+                                              ref routes, 3) {
+            Result.Ok(sent) => { }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => {
+          close(listener);
+          die("HTTPS accept before malformed request failed: " + error);
+        }
+        Result.Ok(socket) => {
+          match https_serve_routes_once(socket, cert_file, key_file, ref routes) {
+            Result.Ok(sent) => { }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => {
+          close(listener);
+          die("HTTPS accept before slow-header test failed: " + error);
+        }
+        Result.Ok(socket) => {
+          match https_serve_routes_connection_with_timeout(socket, cert_file,
+              key_file, ref routes, 1, 800) {
+            Result.Ok(sent) => { if sent < 1 { die("missing HTTPS timeout response"); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => {
+          close(listener);
+          die("HTTPS accept before slow-body test failed: " + error);
+        }
+        Result.Ok(socket) => {
+          match https_serve_routes_connection_with_timeout(socket, cert_file,
+              key_file, ref routes, 1, 800) {
+            Result.Ok(sent) => { if sent < 1 { die("missing HTTPS body timeout response"); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => {
+          close(listener);
+          die("HTTPS accept before bounded-body test failed: " + error);
+        }
+        Result.Ok(socket) => {
+          match https_serve_routes_connection_with_limits(socket, cert_file,
+              key_file, ref routes, 1, 1024, 16, 800, 1200) {
+            Result.Ok(sent) => { if sent < 1 { die("missing bounded HTTPS response"); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => {
+          close(listener);
+          die("HTTPS accept before large-body test failed: " + error);
+        }
+        Result.Ok(socket) => {
+          match https_serve_routes_connection_with_timeout(socket, cert_file,
+              key_file, ref routes, 1, 5000) {
+            Result.Ok(sent) => { if sent < 1 { die("missing HTTPS large-body response"); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => {
+          close(listener);
+          die("HTTPS accept before idle test failed: " + error);
+        }
+        Result.Ok(socket) => {
+          match https_serve_routes_connection_with_timeout(socket, cert_file,
+              key_file, ref routes, 2, 800) {
+            Result.Ok(sent) => { if sent < 1 { die("idle HTTPS connection did not expire: sent=" + str(sent)); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      let pool_config = http_server_config_default();
+      pool_config.max_connections = 6;
+      pool_config.max_workers = 2;
+      pool_config.max_requests = 2;
+      pool_config.request_timeout_ms = 1200;
+      pool_config.write_timeout_ms = 1200;
+      pool_config.max_header_bytes = 1024;
+      pool_config.max_body_bytes = 16;
+      let stats = https_serve_routes_pool_configured_stats(listener, cert_file,
+          key_file, ref routes, pool_config);
+      if stats.error != "" { die(stats.error); }
+      if stats.accepted != 6 { die("HTTPS pool accept count mismatch"); }
+      if stats.completed_clients != 4 {
+        die("HTTPS pool completed-client count mismatch: accepted=" +
+            str(stats.accepted) + " completed=" + str(stats.completed_clients) +
+            " failed=" + str(stats.failed_clients));
+      }
+      if stats.failed_clients != 2 {
+        die("HTTPS pool did not isolate handshake and reset-client failures");
+      }
+      print("ok");
+    }
+  }
+}

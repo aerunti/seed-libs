@@ -1,0 +1,110 @@
+import "../src/http_tls.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("HTTP TLS test failed: " + message); }
+}
+
+fn parse_ports(text: string) -> List[int] {
+  let ports = List[int]();
+  let start = 0;
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 44 {
+      push(ref ports, int(text[start..i]));
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return ports;
+}
+
+fn https_task(port: int, ca_file: string) -> int {
+  let loopback = buffer(4);
+  loopback[0] = 127;
+  loopback[1] = 0;
+  loopback[2] = 0;
+  loopback[3] = 1;
+  let response = http_tls_get_ipv4_with_ca(loopback, port, "localhost",
+                                            "/ok", ca_file);
+  if http_response_ok(response) && response.status == 200 &&
+     response.body == "ok" {
+    return 1;
+  }
+  return 0;
+}
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 3 {
+    die("expected packed ports and two CA paths, got " + str(len(arguments)));
+  }
+  let ports = parse_ports(get(ref arguments, 0));
+  if len(ports) != 3 { die("expected three TLS test ports"); }
+  let port = get(ref ports, 0);
+  let port6 = get(ref ports, 1);
+  let expired_port = get(ref ports, 2);
+  let trusted_ca = get(ref arguments, 1);
+  let untrusted_ca = get(ref arguments, 2);
+  let loopback = buffer(4);
+  loopback[0] = 127;
+  loopback[1] = 0;
+  loopback[2] = 0;
+  loopback[3] = 1;
+
+  let tls_a = spawn https_task(port, trusted_ca);
+  let tls_b = spawn https_task(port, trusted_ca);
+  check(join(tls_a) == 1 && join(tls_b) == 1,
+        "concurrent OpenSSL clients inside worker tasks");
+
+  let response = http_tls_get_ipv4_with_ca(loopback, port, "localhost", "/ok",
+                                           trusted_ca);
+  check(http_response_ok(response) && response.status == 200 &&
+        response.body == "ok", "trusted certificate and matching hostname: " + response.error);
+  response = https_get_url_with_ca("https://127.0.0.1:" + str(port) + "/ok",
+                                   0, trusted_ca);
+  check(http_response_ok(response) && response.body == "ok",
+        "verified HTTPS URL fetch: " + response.error);
+  let base = "https://127.0.0.1:" + str(port);
+  response = https_get_url_with_ca(base + "/redirect", 1, trusted_ca);
+  check(http_response_ok(response) && response.body == "ok",
+        "same-origin HTTPS redirect: " + response.error);
+  response = https_get_url_with_ca(base + "/close-delimited", 0, trusted_ca);
+  check(http_response_ok(response) && response.body == "close-delimited",
+        "HTTPS response delimited by clean TLS shutdown: " + response.error);
+  response = https_get_url_with_ca(base + "/abrupt-close", 0, trusted_ca);
+  check(!http_response_ok(response),
+        "reject close-delimited HTTPS response without close_notify");
+  response = https_get_url_with_ca(base + "/cross", 1, trusted_ca);
+  check(!http_response_ok(response), "reject cross-origin HTTPS redirect");
+  response = https_get_url_with_ca(base + "/loop", 3, trusted_ca);
+  check(!http_response_ok(response) && response.error == "redirect loop detected",
+        "detect HTTPS redirect loop");
+  if port6 > 0 {
+    match net_ipv6_parse("::1") {
+      Result.Ok(groups) => {
+        let response6 = http_tls_get_ipv6_with_ca(net_ipv6_octets(ref groups),
+            port6, "localhost", "/ok", trusted_ca);
+        check(http_response_ok(response6) && response6.status == 200 &&
+              response6.body == "ok", "IPv6 TLS loopback: " + response6.error);
+        let literal6 = http_tls_get_ipv6_with_ca(net_ipv6_octets(ref groups),
+            port6, "::1", "/host-header", trusted_ca);
+        check(http_response_ok(literal6) && literal6.status == 200 &&
+              literal6.body == "ok", "bracket IPv6 Host header: " + literal6.error);
+      }
+      Result.Err(error) => { die("IPv6 loopback parse failed: " + error); }
+    }
+  }
+  response = http_tls_get_ipv4_with_ca(loopback, port, "wrong.example", "/ok",
+                                       trusted_ca);
+  check(!http_response_ok(response) && response.error != "",
+        "reject certificate hostname mismatch");
+  response = http_tls_get_ipv4_with_ca(loopback, port, "localhost", "/ok",
+                                       untrusted_ca);
+  check(!http_response_ok(response) && response.error != "",
+        "reject an untrusted issuer");
+  response = http_tls_get_ipv4_with_ca(loopback, expired_port, "localhost",
+                                       "/ok", trusted_ca);
+  check(!http_response_ok(response) && response.error != "",
+        "reject an expired certificate from a trusted issuer");
+  print("ok");
+}

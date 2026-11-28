@@ -1,0 +1,41 @@
+import "../src/http_tls.sd";
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 4 { die("expected HTTPS port, shutdown port, cert and key"); }
+  let https_port = int(get(ref arguments, 0));
+  let shutdown_port = int(get(ref arguments, 1));
+  let cert_file = get(ref arguments, 2);
+  let key_file = get(ref arguments, 3);
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  let routes = http_routes();
+  http_routes_add(ref routes, "/health", "ready");
+  match net_listen(address, https_port) {
+    Result.Err(error) => { die("HTTPS listen failed: " + error); }
+    Result.Ok(listener) => {
+      match net_listen(address, shutdown_port) {
+        Result.Err(error) => { close(listener); die("shutdown listen failed: " + error); }
+        Result.Ok(shutdown_listener) => {
+          let config = http_server_config_default();
+          config.max_workers = 2;
+          config.max_requests = 2;
+          config.request_timeout_ms = 3000;
+          config.write_timeout_ms = 3000;
+          config.max_header_bytes = 1024;
+          config.max_body_bytes = 4;
+          let stats = https_serve_routes_until_shutdown_configured_stats(
+              listener, shutdown_listener, cert_file, key_file, ref routes,
+              config);
+          if stats.error != "" { die("controlled HTTPS server failed: " + stats.error); }
+          if stats.accepted != 3 || stats.completed_clients != 3 ||
+             stats.failed_clients != 0 {
+            die("controlled HTTPS server returned incorrect worker stats");
+          }
+          print("ok");
+        }
+      }
+    }
+  }
+}
