@@ -18,9 +18,21 @@ seed-lib/
   cli/src/cli.sd       argv scanning (flags, options, positionals)
   fs/src/fs.sd         recoverable text read/write/append, fatal wrappers, lines
   json/src/json.sd     flat JSON DOM (arena), parser and serializer
-  net/src/net.sd       IPv4 parsing and bounded DNS A lookup
+  net/src/net.sd       IPv4/IPv6 parsing and bounded DNS A/AAAA lookup
   http/src/http.sd     bounded HTTP/1.x client, server and response builder
   web/src/web.sd       bounded same-host crawler for origin-relative links
+  sync/src/sync.sd     shared words, futex waits and blocking locks between tasks
+  io/src/io.sd         epoll, eventfd, timerfd and sockets named over one trap
+  channel/src/channel.sd bounded message queues between tasks in a shared page
+  task/src/task.sd     a worker-slot table over those queues and one answer queue
+  mem/src/mem.sd       task arena budget arithmetic and this desk's live/peak
+  crypto/src/crypto.sd SHA-256, HMAC, HKDF, MGF1, AES-256-GCM, X25519, SHA-384
+  asn1/src/asn1.sd     strict DER tag-length-value reader
+  bignum/src/bignum.sd Montgomery modular arithmetic
+  rsa/src/rsa.sd       RSA public key reader, PKCS#1 v1.5 and PSS verifiers
+  ecdsa/src/ecdsa.sd   ECDSA P-256 and P-384 point reader and signature verifier
+  x509/src/x509.sd     X.509 certificate reader and name matching
+  tls/src/tls.sd       TLS 1.3 records and client sessions over those libs
   */tests/*.sd         self-checking programs, one `ok` line on success
   run-tests.sh         build the compiler from ../seed-core and run the tests
 ```
@@ -37,24 +49,206 @@ The web packages are explicitly experimental. `net_try_read(f, n)` returns
 read failures as `Result` and caps a read at 1 MiB. `net_ipv4_parse` returns an
 IPv4 address as a network-order integer; fill `buffer(4)` with
 `net_ipv4_octet(address, i)` before calling `net_listen` or `net_connect`.
-`net_dns_ipv4(name, resolver, port)` queries one explicitly supplied IPv4 DNS
-resolver for an A record. DNS lookup uses one bounded UDP exchange; it does not
-read system resolver configuration, follow CNAME chains, or support IPv6. The
-Core `net_udp_exchange` primitive limits datagram size and waits at most two
-seconds for a response.
+`net_ipv6_parse` returns eight 16-bit groups; `net_ipv6_octets` converts them
+to the 16-byte form required by `net_listen6` and `net_connect6`, while
+`net_ipv6_format` emits canonical compressed text. IPv6 zone IDs and embedded
+IPv4 notation are unsupported. TCP connect calls are bounded to 10 seconds;
+socket reads and writes use separate caller-configured timeouts. TCP and UDP
+accept explicit IPv6 addresses. `net_dup(file)` creates a close-on-exec file
+handle with independent ownership while sharing the same kernel socket and
+listener backlog. `net_accept_wait(listener, shutdown)` blocks until a client
+or shutdown connection arrives; `Err(-1)` identifies the shutdown listener and
+other error payloads are Linux errno values. `net_dns_ipv6` queries an IPv4 or IPv6
+resolver for AAAA records and returns eight groups. Both A and AAAA queries
+follow up to eight CNAME aliases. `net_udp_exchange6` sends one bounded
+datagram and waits up to two seconds for a response.
+`net_dns_ipv4(name, resolver, port)` and `net_dns_ipv6(name, resolver, port)`
+query explicit resolvers for A and AAAA records; resolver bytes may be IPv4 or
+IPv6. Their `_system` forms try valid nameservers from `/etc/resolv.conf` in
+configured order, regardless of address family; both follow up to eight CNAME
+aliases and apply `search`, `domain`, and `options ndots` candidate ordering.
+They honor `options timeout` (default 5 seconds, range 1–30) and `attempts`
+(default 2, range 1–5); explicit resolver functions retain a two-second
+timeout. System lookup honors `files` and `dns` source order from the `hosts:`
+line in `/etc/nsswitch.conf` and reads `/etc/hosts`. Other NSS modules and
+action clauses, including mDNS, are not implemented. Non-Linux resolver sources
+are not implemented. DNS
+transaction IDs use Linux `getrandom(2)`, and UDP sockets connect to the
+selected resolver so the kernel filters replies by source.
 `http_read_request` and `http_read_response` accumulate socket reads up to the
-declared `Content-Length`; `http_get_ipv4` makes a one-shot GET to a numeric
-IPv4 address, while `http_get_host` resolves an A record through the supplied
-DNS server first. `http_routes()` creates a route table,
+declared `Content-Length` or the terminating chunk. Responses without either
+framing header are read through connection EOF; HTTPS accepts that delimiter
+only after a clean TLS `close_notify`. Socket errors and partial writes are
+returned as `Result`. Parsers reject control bytes in header values, invalid
+Host whitespace, invalid method tokens, request targets over 8 KiB or with
+control bytes/fragments, duplicate framing headers, and bytes after a framed
+message. Outgoing HTTP and HTTPS GETs accept only bounded origin-form targets
+with visible ASCII, valid percent escapes and no fragments; supplied Host
+values are checked before being written to the request header.
+HTTP request reads use a 30-second total deadline for
+headers and body; `http_read_request_with_timeout` and
+`http_serve_routes_connection_with_timeout` accept a custom deadline from 1 to
+600,000 ms. `http_write_all` also enforces a total 30-second write deadline;
+`http_write_all_with_timeout` accepts a custom 1..600,000 ms total deadline.
+`http_serve_routes_connection_with_timeouts` sets independent total read and
+write deadlines for a persistent route connection.
+`http_parse_request_with_limits` and `http_read_request_with_limits` accept
+per-request header and body limits. `http_serve_routes_connection_with_limits`
+applies them on the server; configured values may lower but cannot exceed the
+compiled ceilings of 64 KiB for headers and 1 MiB for bodies.
+An expired request receives HTTP 408 on route servers and closes the
+connection. Other HTTP socket operations use a 30-second I/O timeout.
+`http_get_ipv4` and `http_get_ipv6` make one-shot requests to numeric
+addresses. `http_get_host` and `http_get_host6` use explicit DNS servers for
+A and AAAA respectively; `http_get` tries system IPv4, then IPv6 resolution
+and transport. The IPv6-only integration test makes local DNS return NXDOMAIN
+for A and `::1` for AAAA, then checks that `http_get` reaches the IPv6-only
+HTTP server. `http_parse_url` validates bounded HTTP URLs and
+`http_get_url` follows a caller-bounded number of same-origin redirects
+(maximum 10); cross-origin redirects are rejected. `http_routes()` creates a route table,
 `http_routes_add` registers exact-path GET responses, and
 `http_serve_routes_once` handles one accepted connection. Duplicate paths use
 the last registered body. `http_serve_text_once` is the single-route shortcut;
-`http_serve_static_text_once` serves plain text files beneath a root directory
-with traversal checks. `web_crawl_host` resolves an A record before starting
-the bounded same-host crawler and returns DNS failures as a `Result`.
-Applications provide the accept loop. The subset rejects chunked encoding and
-pipelining; socket write failures remain fatal.
-TLS, general middleware and browser automation are not implemented.
+`http_response` builds a text response and rejects control bytes or reason
+phrases longer than 128 bytes to prevent response splitting.
+`http_serve_routes_connection(socket, ref routes, max_requests)` handles
+sequential HTTP/1.1 requests and HTTP/1.0 requests that opt into keep-alive,
+honors `Connection: close`, and closes the socket on errors or when the request
+limit is reached. It does not support pipelining.
+`http_serve_routes_n(listener, ref routes, max_connections)` owns the listener,
+serves up to the requested number of connections in sequence, closes the
+listener and returns the handled count or an accept/write error. For explicit
+concurrency, `http_serve_routes_pool(listener, ref routes, max_connections,
+max_workers)` serves a bounded number of connections with at most 64 in-flight
+task workers. It owns and closes the listener, stops accepting while at its
+worker limit (leaving excess connections in the kernel backlog), and joins all
+workers before returning. Route tables are encoded once with a 1 MiB limit and
+decoded privately by each connection task. Each task serves up to 100 requests
+on its connection. When full, the dispatcher waits for any worker to finish,
+reaping completed tasks out of order so one slow connection does not block a
+slot released by a faster one. Client disconnects and request-level socket
+failures are isolated to that connection, so later clients can still be served.
+The route-pool integration test resets a client during a partial request,
+checks that its response-write failure is counted, and then verifies later
+clients still complete.
+`http_serve_routes_pool_with_limits` additionally sets the per-connection
+request count and total request deadline (1..600,000 ms); the shorter function
+uses 100 requests and a 30-second deadline. The corresponding
+`http_serve_routes_pool_with_limits_stats` returns `HttpPoolStats` with
+`accepted`, `completed_clients`, `failed_clients` and `error` fields. The
+error string is empty on success and carries listener or server-configuration
+failures; individual client failures remain in the counters.
+`http_serve_routes_pool_with_timeouts` and its `_stats` variant also set an
+independent total response-write deadline from 1 to 600,000 ms; older pool APIs
+retain the 30-second default.
+`http_serve_routes_until_shutdown_stats` runs the same bounded pool until a
+connection arrives on a second shutdown listener. It closes both listeners
+and drains accepted workers before returning. Bind the shutdown listener to
+loopback or a trusted administrative network: any connection is a stop signal.
+`http_serve_routes_until_shutdown_with_timeouts_stats` configures separate
+request-read and response-write deadlines for those workers. The
+`http_serve_routes_until_signal_with_timeouts_stats` variant provides the same
+configuration while stopping on SIGINT or SIGTERM.
+`http_serve_routes_until_signal_stats` instead blocks SIGINT and SIGTERM and
+uses Linux `signalfd` to stop the pool and drain active requests. Call it before
+creating other threads; the blocked signal mask is inherited by its workers and
+restored when the server returns. It owns the listener and its internal wake
+listener. The matching HTTPS API is
+`https_serve_routes_until_signal_stats`.
+`http_server_config_default()` returns the shared `HttpServerConfig` used by
+HTTP and HTTPS. Its fields set the finite pool's connection and worker caps,
+requests per connection, header and body byte limits, and total request-read
+and response-write deadlines. Shutdown and signal servers run until stopped,
+so `max_connections` is not a lifetime cap for those variants; their worker
+count and per-connection limits still apply. The `*_pool_configured_stats`,
+`*_until_shutdown_configured_stats`, and `*_until_signal_configured_stats`
+variants apply that configuration to every accepted connection, including
+reusable workers. Header and body values may be reduced up to the compiled
+ceilings of 64 KiB and 1 MiB; invalid settings are rejected before accepting
+clients.
+Applications can still use `http_serve_text_worker(socket, path, body)` in a
+custom accept loop. Statement-form `spawn` and task pool marks support bounded
+dispatch without one named task handle per connection; unhandled tasks are
+joined before their function returns.
+`http_serve_static_text_once` serves regular files up to 1 MiB beneath a root
+directory. Linux `openat2` enforces the root boundary even through symlinks;
+requests requiring `openat2` need Linux 5.6 or newer. `web_crawl_host` accepts
+an explicit DNS server, while
+`web_crawl` uses `/etc/resolv.conf`; both return DNS failures as a `Result`.
+Applications can use the bounded route loop or provide their own accept loop.
+Chunked request/response bodies are decoded with bounded trailers; chunk-size
+extension scans stay within the current line so many small chunks do not cause
+quadratic rescans. Parser tests accept exactly 1 MiB bodies and reject the next
+byte for both requests and responses. Pipelining remains unsupported. The optional
+`http/src/http_tls.sd` module adds a verified IPv4/IPv6 HTTPS GET client using
+OpenSSL 3. System trust roots, hostname validation and SNI are enabled; a PEM
+CA file can be added for private PKI. URL requests support same-origin,
+bounded redirects. The HTTPS server loads a PEM certificate chain and key;
+`https_serve_routes_once` handles one request, while
+`https_serve_routes_connection(socket, cert, key, ref routes, max_requests)`
+serves bounded sequential HTTP/1.1 requests and HTTP/1.0 keep-alive requests on
+one TLS connection. Each request has a 30-second total header/body deadline;
+`https_serve_routes_connection_with_timeout` accepts a custom deadline from 1
+to 600,000 ms. Expired requests receive HTTP 408 and close the connection. The
+TLS client and server bound each complete write to a total 30-second deadline;
+`https_serve_routes_connection_with_timeouts` lets the server choose a separate
+1..600,000 ms total response-write deadline. The
+final response closes the connection; pipelining is not supported.
+`https_serve_routes_connection_with_limits` also applies per-request header
+and body limits up to the compiled 64 KiB and 1 MiB ceilings.
+`https_serve_routes_n` owns the listener and serves a bounded number of
+connections sequentially. `https_serve_routes_pool(listener, cert, key,
+ref routes, max_connections, max_workers)` provides bounded TLS connection
+tasks with backpressure, up to 64 workers, and joins all accepted tasks before
+returning. The certificate chain and key are validated before accepting
+clients. Each worker owns its TLS context and socket; failed client handshakes
+do not stop the pool. During `SSL_accept`, a nonblocking handshake loop waits
+for socket readiness under one 10-second monotonic deadline, including peers
+that send data slowly. HTTP requests then use their separate total deadline.
+Route tables are copied through the same 1 MiB bound as HTTP.
+When saturated, the dispatcher
+waits for any worker to finish and reaps it before accepting more clients. FFI
+programs use pthread-backed tasks with isolated glibc thread-local storage.
+The controlled-shutdown APIs use a fixed set of reusable accept workers. Each
+worker owns close-on-exec duplicates of both listeners, handles many
+connections, and is restarted by the supervisor after its bounded lifetime.
+The shutdown integration tests hold one partial request while another worker
+serves two completed connections, then verify that the in-flight request drains
+before returning stats (three accepted and completed in total).
+Deterministic HTTP and HTTPS supervisor tests force invalid-listener `EINVAL`
+and descriptor-exhaustion `EMFILE` during listener duplication, then verify
+error reporting and descriptor cleanup. The HTTPS pool also rejects a
+certificate and key mismatch before accepting clients. Broader repeatable
+failure injection and validation across a documented platform matrix are still
+needed before a production support claim.
+`https_serve_routes_pool_with_limits` also sets requests per connection and a
+total request deadline from 1 to 600,000 ms; the shorter function uses 100
+requests and 30 seconds. `https_serve_routes_pool_with_limits_stats` returns
+the same `HttpPoolStats` counters for accepted connections, completed clients
+and isolated worker failures. Its `error` field reports listener, certificate
+or server-configuration failures.
+`https_serve_routes_pool_with_timeouts` and its `_stats` variant independently
+set the response-write deadline; older pool APIs retain the 30-second default.
+`https_serve_routes_until_shutdown_stats` provides the same controlled stop
+and worker drain through a second listener. It validates the certificate and
+key before serving and owns both listeners. Keep the shutdown listener on
+loopback or a trusted administrative network because any connection requests
+server shutdown.
+`https_serve_routes_until_shutdown_with_timeouts_stats` and
+`https_serve_routes_until_signal_with_timeouts_stats` configure separate
+request-read and response-write deadlines for their workers.
+`https_serve_routes_until_signal_stats` uses Linux `signalfd` for SIGINT and
+SIGTERM while preserving the same in-flight request drain. Call it before
+creating other threads; the blocked signal mask is inherited by pool workers
+and restored when the server returns.
+Importing it adds a runtime dependency on `libssl.so.3` and the glibc loader.
+The HTTPS client and server ignore `SIGPIPE` process-wide so an OpenSSL write
+to a reset peer becomes a connection error instead of terminating the process.
+The HTTPS integration tests reject plaintext handshakes and mismatched server
+keys, reset a partial ClientHello during TLS setup, and reset clients inside the
+pool; later verified clients still succeed.
+They also reject expired certificates. General middleware and browser
+automation are not implemented yet.
 
 ## Starter libraries and support
 
@@ -65,12 +259,76 @@ TLS, general middleware and browser automation are not implemented.
 | `fs` | recoverable text I/O, lines and scope-owned output files | starter |
 | `scan` | allocation-free scans over borrowed byte views | specialized |
 | `json` | flat JSON DOM and serializer | experimental; malformed input is fatal |
-| `net` | IPv4 parsing, octet access and bounded DNS A lookup | starter; IPv4 only, explicit resolver |
-| `http` | bounded HTTP/1.0/1.1 parser, text server, static files and IPv4/hostname GET clients | experimental; no chunked encoding or TLS |
-| `web` | bounded breadth-first crawl over numeric IPv4 and quoted local links | experimental; max 64 pages, no TLS/JavaScript |
+| `net` | IPv4/IPv6 parsing, TCP/UDP sockets and bounded DNS A/AAAA lookup | experimental; callers choose address family explicitly |
+| `http` | bounded HTTP/1.0/1.1 parser, text server, static files, IPv4/IPv6 HTTP clients, optional verified HTTPS client and server | experimental; bounded HTTP and HTTPS pools, HTTP/2 absent |
+| `web` | bounded breadth-first crawl over hostname and local links | experimental; max 64 pages, no TLS/JavaScript |
+| `sync` | shared atomic words, futex park/wake and a blocking lock between spawned tasks | experimental; Linux x86-64 only (`peek64`/`poke64` and `futex` are refused on Windows) |
+| `io` | the traps one event loop needs, named: epoll, eventfd, timerfd, sockets, clocks | experimental; Linux x86-64 only, and deliberately thin — it exports functions and predicates, never a constant, so a caller writes no `unsafe` |
+| `channel` | bounded message queues between tasks: one shared page, whole messages in order, a drain-then-report close, and a descriptor for `poll` only on the queues a caller arms | experimental; Linux x86-64 only, for the same reason as `sync` — `tests/channel_bench.sd` has the cost against a socketpair |
+| `task` | a table of worker slots over those queues, one shared answer queue and one descriptor for the whole pool | experimental; Linux x86-64 only, and not an M:N scheduler — the caller owns the `spawn` loops, because the language has no function values; `tests/task_bench.sd` has the cost against a socketpair per slot at sixteen live workers |
+| `mem` | arena segment arithmetic for sizing a task's allocations, plus this desk's live and peak water marks | experimental; the budget constants describe the hosted Linux runtime, where a task's carved segments are capped at 8 MiB and go back to the parent only when the task exits |
+| `crypto` | SHA-256, SHA-384, HMAC, HKDF, MGF1, AES-256-GCM and X25519 written in Seed against the kernel alone | experimental; the table-driven AES is not constant-time, MGF1 exists for `rsa`'s PSS padding, and signatures are verified by `rsa`, not here |
+| `asn1` | strict DER reader: tags, definite lengths, OIDs, integers, printable strings and UTCTime/GeneralizedTime | experimental; refuses BER, indefinite length and non-shortest lengths, reports failure as `false` and never panics on untrusted bytes |
+| `bignum` | Montgomery modular multiply and power in base 2^31 limbs, big-endian bytes in and out | experimental; odd moduli up to 4216 bits, verification-sized work only — no division, no inverse, no constant-time exponentiation |
+| `rsa` | RSAPublicKey DER reader with PKCS#1 v1.5 and PSS SHA-256 signature verification over it | experimental; verifies, never signs; no chain building, keys of 256–516 bytes, and no blinding, so the arithmetic follows the signature |
+| `ecdsa` | ECDSA over NIST P-256 with SHA-256 and P-384 with SHA-384: SPKI and certificate point reading, DER and raw `(r, s)` verification, on-curve checks | experimental; verifies, never signs; no constant-time path — a scalar multiplication's shape follows the scalar |
+| `x509` | X.509 certificate fields, validity window and RFC 6125 name matching over the caller's DER | experimental; parses and reports, verifies no signature and builds no chain — `rsa` and `ecdsa` do the verification |
+| `tls` | TLS 1.3 records, client sessions and a shape for a caller that owns its transport, all over `crypto`, `x509`, `rsa` and `ecdsa` | experimental; client only — TLS 1.2, a server and Windows are open; `tests/tls_interop.sh` runs it against an OpenSSL server |
 
-Current platform support is the `seed-core` target: static x86-64 Linux. The
-other platforms have not been validated here.
+The cost of verifying with them, measured by `rsa/tests/bench.sd` (outside the
+suite) on the Debian 13 host below: a 2048-bit key set-up, `bn_new`, is
+2.16 ms — nearly all of it is R squared, built with one doubling per bit — and
+one `rsa_verify_sha256` over the fixture certificate is 1.26 ms, with the
+SHA-256 of the 974-byte DER beside it at 40 µs. `rsa_verify_pss_sha256` is
+1.31 ms on the same key: the same modular power, plus the seven SHA-256 blocks
+that make the MGF1 mask. A leaf and its issuer therefore cost about 7 ms, which
+is verification work, not a per-request tax: the context is built once per
+public key and reused. The Void host that measured these first had 2.1 ms and
+1.4 ms for the same two numbers.
+
+`ecdsa/tests/bench.sd`, also outside the suite, is the same question for an
+ECDSA P-256 certificate on that Debian host, and it repeats the RSA figures to
+within a few percent. One `ecdsa_verify_der` is 9.3 ms and decoding the point
+from a SubjectPublicKeyInfo is 60 µs. The time is the scalar multiplication and
+not the arithmetic around it: a verification is one 256-step double-and-add over
+both scalars at once, about eight thousand field multiplications at 1.27 µs
+each, while the two Fermat inversions the identity needs — 545 µs for the
+scalar's modulo the group order, 495 µs for the point's modulo the field — are
+one ms between them. A windowed multiply would trade a few hundred extra
+multiplications for most of those additions and is the obvious next cut;
+until then an ECDSA chain is roughly seven times the verification cost of an RSA
+one, which is verification work per public key and not a per-request tax.
+
+## Platform support
+
+The supported target is Linux x86-64. The full library suite, including installed consumers and HTTP/HTTPS
+integrations, passed **45/45** on the Debian host below, most recently in the run
+that added the RSA-PSS padding, and **44/44** on the Void host before it. The Ubuntu QEMU/KVM run
+predates the `bignum` and `rsa` suites and passed **37/37**. The Ubuntu
+rootless userspace run predates the IPv6-only test and passed
+33/33. The configurations were:
+
+| Userspace | Kernel | Runtime |
+|---|---|---|
+| Debian `13` x86-64 | `6.12.117+deb13-amd64` | glibc `2.41`, OpenSSL `3.5.7` |
+| Void Linux | `7.2.15_1` | glibc `2.41`, OpenSSL `3.6.5` |
+| Ubuntu `24.04.5` userspace in a rootless namespace | host `7.2.15_1` | glibc `2.39`, OpenSSL `3.0.13` |
+| Ubuntu `24.04.5` under QEMU/KVM | `6.8.0-147-generic` | glibc `2.39`, OpenSSL `3.0.13` |
+
+The Ubuntu VM used loopback networking and the host's KVM CPU virtualization;
+it did not test a physical Ubuntu host or other kernel versions. Other
+distributions, kernel versions and operating systems are not yet validated.
+
+| Feature | Runtime requirement and limit |
+|---|---|
+| Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. |
+| HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
+| DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |
+| IPv6 | Kernel and host must have IPv6 enabled. Loopback integration coverage is skipped when `::1` is unavailable. |
+| HTTPS client/server | Optional dynamic dependency on `libssl.so.3`, glibc, and its dynamic loader; TLS support requires OpenSSL 3. |
+
+This is a limited validation record, not a claim that every Linux distribution
+or kernel in these ranges has passed the suite.
 
 ## What the libraries already found
 
@@ -127,3 +385,26 @@ fn main() {
   print(len(lines));
 }
 ```
+
+HTTPS is an optional module and requires OpenSSL 3 at runtime:
+
+```seed
+import "../seed-lib/http/src/http_tls.sd";
+
+fn main() {
+  let response = https_get_url("https://example.com/", 5);
+  if !http_response_ok(response) { die(response.error); }
+  print(response.body);
+}
+```
+
+`https_get_url` verifies certificates and hostnames using system trust roots;
+it follows at most the requested number of same-origin redirects. For private
+PKI, use `https_get_url_with_ca(url, redirects, "./ca.pem")` to add a PEM CA
+bundle while keeping system roots enabled.
+
+For a bounded sequential server, create a route table and pass the listener,
+certificate-chain path, PEM key path and connection limit to
+`https_serve_routes_n`; it owns and closes the listener. For one TLS socket,
+use `https_serve_routes_connection` with a request limit to keep HTTP/1.1 or
+HTTP/1.0 keep-alive requests on that connection. Pipelining is not supported.
