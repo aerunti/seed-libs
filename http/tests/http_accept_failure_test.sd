@@ -1,0 +1,32 @@
+import "../src/http.sd";
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 2 { die("expected peer and shutdown ports"); }
+  let peer_port = int(get(ref arguments, 0));
+  let shutdown_port = int(get(ref arguments, 1));
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  match net_connect(address, peer_port) {
+    Result.Err(error) => { die("test peer connect failed: " + error); }
+    Result.Ok(connected_socket) => {
+      match net_listen(address, shutdown_port) {
+        Result.Err(error) => {
+          close(connected_socket);
+          die("shutdown listener failed: " + error);
+        }
+        Result.Ok(shutdown_listener) => {
+          let routes = http_routes();
+          let stats = http_serve_routes_until_shutdown_stats(connected_socket,
+              shutdown_listener, ref routes, 2, 1, 1000);
+          if stats.error == "" || stats.accepted != 0 ||
+             stats.completed_clients != 0 || stats.failed_clients != 0 {
+            die("HTTP supervisor did not report the invalid listener");
+          }
+          print("ok");
+        }
+      }
+    }
+  }
+}

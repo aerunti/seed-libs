@@ -1,0 +1,16 @@
+import "../src/http.sd";
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 1 { die("expected IPv6 HTTP port"); }
+  let port = int(get(ref arguments, 0));
+  let response = http_get("seed-ipv6-only.test", port, "/health");
+  if !http_response_ok(response) {
+    die("system HTTP client failed IPv6-only DNS fallback: " + response.error);
+  }
+  if response.status != 200 || response.body != "ipv6-only-ok" {
+    die("unexpected IPv6-only HTTP response: " + str(response.status) +
+        " " + response.body);
+  }
+  print("ok");
+}

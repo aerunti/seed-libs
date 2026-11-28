@@ -1,0 +1,54 @@
+import "../src/http.sd";
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 1 { die("expected HTTP port"); }
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  match net_listen(address, int(get(ref arguments, 0))) {
+    Result.Err(error) => { die("HTTP listen failed: " + error); }
+    Result.Ok(listener) => {
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("HTTP accept failed: " + error); }
+        Result.Ok(socket) => {
+          let send_buffer = buffer(4);
+          send_buffer[0] = 0;
+          send_buffer[1] = 16; // SO_SNDBUF = 4096, little endian
+          let configured = 0;
+          let fd = 0;
+          unsafe {
+            fd = file_fd(socket);
+            configured = syscall(54, fd, 1, 7, bytes_ptr(send_buffer),
+                4, 0);
+          }
+          if configured < 0 { close(socket); close(listener); die("could not shrink send buffer"); }
+          let payload = Buf();
+          append_bytes(ref payload, "x");
+          while len(bytes(payload)) < 1048576 {
+            append_bytes(ref payload, str(bytes(payload)));
+          }
+          let routes = http_routes();
+          http_routes_add(ref routes, "/large", str(bytes(payload)));
+          let started = clock_monotonic_ms();
+          let result = http_serve_routes_connection_with_timeouts(socket,
+              ref routes, 1, 1000, 150);
+          let elapsed = clock_monotonic_ms() - started;
+          close(listener);
+          match result {
+            Result.Ok(count) => { die("slow HTTP peer accepted the full response"); }
+            Result.Err(error) => {
+              if error != "HTTP response write failed: HTTP write timed out" {
+                die("slow HTTP peer returned wrong write error: " + error);
+              }
+              if elapsed < 75 || elapsed > 1500 {
+                die("HTTP write deadline elapsed outside bounds: " + str(elapsed));
+              }
+            }
+          }
+          print("ok");
+        }
+      }
+    }
+  }
+}

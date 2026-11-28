@@ -15,6 +15,21 @@ fn wire_response(line: string, headers: string, body: string) -> string {
 }
 
 fn main() {
+  let url = http_parse_url("http://Example.test:8080/items?q=one#section");
+  check(url.valid && url.host == "Example.test" && url.port == 8080 &&
+        url.path == "/items?q=one", "bounded HTTP URL parse");
+  url = http_parse_url("https://example.test/");
+  check(url.valid && url.secure && url.port == 443 && url.path == "/",
+        "HTTPS URL parse");
+  url = http_parse_url("https://[2001:db8::1]:8443/items?q=one");
+  check(url.valid && url.secure && url.host == "2001:db8::1" &&
+        url.port == 8443 && url.path == "/items?q=one", "IPv6 HTTPS URL parse");
+  url = http_parse_url("http://[2001:db8::zz]/");
+  check(!url.valid, "invalid bracketed IPv6 URL rejected");
+  url = http_parse_url("http://example.test:99999/");
+  check(!url.valid && url.error != "", "URL port bound");
+  url = http_parse_url("http://example.test/%xy");
+  check(!url.valid && url.error != "", "URL percent escape validation");
   let request = http_parse_request(wire_request("GET /items HTTP/1.1", "Host: example.test", ""));
   check(http_request_ok(request), "valid request");
   check(request.method == "GET", "method");
@@ -22,8 +37,45 @@ fn main() {
   check(request.version == "HTTP/1.1", "version");
   check(request.headers == "Host: example.test", "headers");
   check(request.body == "", "empty body");
+  request = http_parse_request_with_limits(wire_request("POST /echo HTTP/1.1",
+      "Host: local" + str(rune(13)) + "\nContent-Length: 3", "abc"),
+      1024, 3);
+  check(http_request_ok(request) && request.body == "abc",
+        "configured request body limit accepted at boundary");
+  request = http_parse_request_with_limits(wire_request("POST /echo HTTP/1.1",
+      "Host: local" + str(rune(13)) + "\nContent-Length: 4", ""),
+      1024, 3);
+  check(!http_request_ok(request) && request.target == "HTTP body exceeds limit",
+        "configured Content-Length limit rejected before body read");
+  let bounded_head = wire_request("GET / HTTP/1.1", "Host: local", "");
+  request = http_parse_request_with_limits(bounded_head,
+      len(bounded_head) - 4, 0);
+  check(http_request_ok(request), "configured header limit accepted at boundary");
+  request = http_parse_request_with_limits(bounded_head,
+      len(bounded_head) - 5, 0);
+  check(!http_request_ok(request) && request.target == "HTTP headers exceed limit",
+        "configured header limit rejected");
+  request = http_parse_request_with_limits(bounded_head, HTTP_MAX_HEAD + 1, 0);
+  check(!http_request_ok(request) &&
+        request.target == "HTTP request limits must not exceed compiled limits",
+        "configured limits cannot exceed compiled safety ceilings");
   request = http_parse_request(wire_request("POST /echo HTTP/1.0", "Content-Length: 4", "data"));
   check(http_request_ok(request) && request.body == "data", "body");
+  let max_payload = Buf();
+  append_bytes(ref max_payload, "x");
+  while len(bytes(max_payload)) < 1048576 {
+    append_bytes(ref max_payload, str(bytes(max_payload)));
+  }
+  let max_body = str(bytes(max_payload));
+  request = http_parse_request(wire_request("POST / HTTP/1.1",
+      "Host: local" + str(rune(13)) + "\nContent-Length: 1048576",
+      max_body));
+  check(http_request_ok(request) && len(request.body) == 1048576,
+        "request body at 1 MiB limit");
+  request = http_parse_request(wire_request("POST / HTTP/1.1",
+      "Host: local" + str(rune(13)) + "\nContent-Length: 1048577", ""));
+  check(!http_request_ok(request) && request.target == "HTTP body exceeds limit",
+        "request body above 1 MiB limit");
   request = http_parse_request(wire_request("GET / HTTP/2.0", "", ""));
   check(!http_request_ok(request) && request.target != "", "version error");
   request = http_parse_request(wire_request("GET / HTTP/1.1", " Bad: fold", ""));
@@ -36,8 +88,28 @@ fn main() {
   check(http_request_ok(request) && request.body == "data", "case-insensitive header names");
   request = http_parse_request(wire_request("POST / HTTP/1.1", "Host: local" + str(rune(13)) + "\nContent-Length: 0" + str(rune(13)) + "\ncontent-length: 0", ""));
   check(!http_request_ok(request), "duplicate Content-Length");
-  request = http_parse_request(wire_request("POST / HTTP/1.1", "Transfer-Encoding: chunked", "0" + str(rune(13)) + "\n" + str(rune(13)) + "\n"));
-  check(!http_request_ok(request), "chunked rejection");
+  request = http_parse_request(wire_request("POST / HTTP/1.1", "Host: local" + str(rune(13)) + "\nTransfer-Encoding: chunked", "4;kind=text" + str(rune(13)) + "\ndata" + str(rune(13)) + "\n0" + str(rune(13)) + "\nX-Trace: ok" + str(rune(13)) + "\n" + str(rune(13)) + "\n"));
+  check(http_request_ok(request) && request.body == "data", "chunked request and trailer");
+  // Keep many tiny chunks: delimiter searches must stay within each size line.
+  let many_chunks = Buf();
+  append_bytes(ref many_chunks, "POST / HTTP/1.1" + str(rune(13)) + "\nHost: local" + str(rune(13)) + "\nTransfer-Encoding: chunked" + str(rune(13)) + "\n" + str(rune(13)) + "\n");
+  let chunk_i = 0;
+  while chunk_i < 16384 {
+    append_bytes(ref many_chunks, "1" + str(rune(13)) + "\nx" + str(rune(13)) + "\n");
+    chunk_i = chunk_i + 1;
+  }
+  append_bytes(ref many_chunks, "0" + str(rune(13)) + "\n" + str(rune(13)) + "\n");
+  request = http_parse_request(str(bytes(many_chunks)));
+  check(http_request_ok(request) && len(request.body) == 16384,
+        "chunked body with many small chunks");
+  request = http_parse_request(wire_request("POST / HTTP/1.1", "Host: local" + str(rune(13)) + "\nTransfer-Encoding: chunked", "4" + str(rune(13)) + "\nda"));
+  check(!http_request_ok(request) && request.target == "incomplete HTTP body", "partial chunk");
+  request = http_parse_request(wire_request("POST / HTTP/1.1", "Host: local" + str(rune(13)) + "\nTransfer-Encoding: chunked" + str(rune(13)) + "\nContent-Length: 4", "4" + str(rune(13)) + "\ndata" + str(rune(13)) + "\n0" + str(rune(13)) + "\n" + str(rune(13)) + "\n"));
+  check(!http_request_ok(request) && request.target == "Transfer-Encoding with Content-Length is invalid", "ambiguous body framing");
+  request = http_parse_request(wire_request("POST / HTTP/1.1", "Host: local" + str(rune(13)) + "\nTransfer-Encoding: chunked", "FFFFFFFFFFFFFFFFFFFFFFFF" + str(rune(13)) + "\n"));
+  check(!http_request_ok(request) && request.target == "HTTP body exceeds limit", "chunk size overflow bound");
+  request = http_parse_request(wire_request("POST / HTTP/1.1", "Host: local" + str(rune(13)) + "\nTransfer-Encoding: chunked", "0" + str(rune(13)) + "\nContent-Length: 0" + str(rune(13)) + "\n" + str(rune(13)) + "\n"));
+  check(!http_request_ok(request) && request.target == "invalid HTTP trailer", "framing trailer rejected");
   request = http_parse_request(wire_request("GET /health HTTP/1.1", "Host: localhost", ""));
   check(http_route_text(request.method, request.target, "", "/health", "ready") == http_response(200, "OK", "ready"), "route hit");
   request = http_parse_request(wire_request("POST /health HTTP/1.1", "Host: localhost", ""));
@@ -60,11 +132,37 @@ fn main() {
   let wire = wire_response("HTTP/1.1 201 Created", "Content-Length: 5", "hello");
   let parsed = http_parse_response(wire);
   check(http_response_ok(parsed) && parsed.status == 201 && parsed.reason == "Created" && parsed.body == "hello", "parse response");
+  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK",
+      "Content-Length: 1048576", max_body));
+  check(http_response_ok(parsed) && len(parsed.body) == 1048576,
+        "response body at 1 MiB limit");
+  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK",
+      "Content-Length: 1048577", ""));
+  check(!http_response_ok(parsed) && parsed.error == "HTTP body exceeds limit",
+        "response body above 1 MiB limit");
   parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Content-Length: 9" + str(rune(13)) + "\nConnection: close", "remote-ok"));
   check(http_response_ok(parsed) && parsed.status == 200 && parsed.body == "remote-ok", "parse close response");
   parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Content-Length: 8", "short"));
   check(!http_response_ok(parsed) && parsed.error == "incomplete HTTP body", "partial response");
-  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Transfer-Encoding: chunked", "0" + str(rune(13)) + "\n" + str(rune(13)) + "\n"));
-  check(!http_response_ok(parsed), "chunked response rejection");
+  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Transfer-Encoding: chunked", "5" + str(rune(13)) + "\nhello" + str(rune(13)) + "\n0" + str(rune(13)) + "\n" + str(rune(13)) + "\n"));
+  check(http_response_ok(parsed) && parsed.body == "hello", "chunked response");
+  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Transfer-Encoding: chunked", "Z" + str(rune(13)) + "\n"));
+  check(!http_response_ok(parsed) && parsed.error == "invalid chunk size", "invalid chunk size");
+  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Transfer-Encoding: chunked", "2" + str(rune(13)) + "\na"));
+  check(!http_response_ok(parsed) && parsed.error == "incomplete HTTP body", "partial chunk response");
+  wire = wire_response("HTTP/1.1 200 OK", "Connection: close", "close body");
+  parsed = http_parse_response(wire);
+  check(!http_response_ok(parsed) && parsed.error == "body requires Content-Length",
+        "unframed body requires EOF context");
+  parsed = http_parse_response(wire_response("HTTP/1.1 200 OK", "Connection: close", ""));
+  check(!http_response_ok(parsed) && parsed.error == "incomplete HTTP body",
+        "unframed empty read waits for EOF");
+  parsed = http_parse_response_eof(wire);
+  check(http_response_ok(parsed) && parsed.body == "close body",
+        "close-delimited response body");
+  wire = wire_response("HTTP/1.1 200 OK", "Content-Length: 9", "short");
+  parsed = http_parse_response_eof(wire);
+  check(!http_response_ok(parsed) && parsed.error == "incomplete HTTP body",
+        "EOF does not complete truncated Content-Length");
   print("ok");
 }

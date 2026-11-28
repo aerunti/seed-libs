@@ -1,0 +1,113 @@
+import "../src/http.sd";
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 1 { die("expected server port"); }
+  let port = int(get(ref arguments, 0));
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  let routes = http_routes();
+  http_routes_add(ref routes, "/health", "ready");
+  match net_listen(address, port) {
+    Result.Err(error) => { die("HTTP route server listen failed: " + error); }
+    Result.Ok(listener) => {
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("first accept failed: " + error); }
+        Result.Ok(first_socket) => {
+          let first = spawn http_serve_text_worker(first_socket,
+                                                   "/first", "first");
+          match net_accept(listener) {
+            Result.Err(error) => { close(listener); die("second accept failed: " + error); }
+            Result.Ok(second_socket) => {
+              let second = spawn http_serve_text_worker(second_socket,
+                                                        "/second", "second");
+              if join(first) != 1 || join(second) != 1 {
+                close(listener);
+                die("concurrent HTTP worker failed");
+              }
+            }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("persistent accept failed: " + error); }
+        Result.Ok(socket) => {
+          match http_serve_routes_connection(socket, ref routes, 2) {
+            Result.Err(error) => { close(listener); die("persistent HTTP failed: " + error); }
+            Result.Ok(count) => {
+              if count != 2 { close(listener); die("persistent request count mismatch"); }
+            }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("slow accept failed: " + error); }
+        Result.Ok(socket) => {
+          match http_serve_routes_connection_with_timeout(socket, ref routes,
+                                                          1, 800) {
+            Result.Ok(sent) => { if sent < 1 { die("missing HTTP 408 response"); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("slow body accept failed: " + error); }
+        Result.Ok(socket) => {
+          match http_serve_routes_connection_with_timeout(socket, ref routes,
+                                                          1, 800) {
+            Result.Ok(sent) => { if sent < 1 { die("missing slow-body HTTP 408 response"); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("bounded body accept failed: " + error); }
+        Result.Ok(socket) => {
+          match http_serve_routes_connection_with_limits(socket, ref routes,
+              1, 1024, 16, 800, 1200) {
+            Result.Ok(sent) => { if sent < 1 { die("missing bounded-body response"); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("idle accept failed: " + error); }
+        Result.Ok(socket) => {
+          match http_serve_routes_connection_with_timeout(socket, ref routes,
+                                                          2, 800) {
+            Result.Ok(sent) => { if sent != 2 { die("idle HTTP connection did not expire"); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("large body accept failed: " + error); }
+        Result.Ok(socket) => {
+          match http_serve_routes_connection(socket, ref routes, 1) {
+            Result.Ok(sent) => { if sent < 1 { die("missing large-body response"); } }
+            Result.Err(error) => { close(listener); die(error); }
+          }
+        }
+      }
+      let pool_config = http_server_config_default();
+      pool_config.max_connections = 4;
+      pool_config.max_workers = 2;
+      pool_config.max_requests = 2;
+      pool_config.max_body_bytes = 16;
+      pool_config.request_timeout_ms = 800;
+      pool_config.write_timeout_ms = 1200;
+      let stats = http_serve_routes_pool_configured_stats(listener, ref routes,
+                                                          pool_config);
+      if stats.error != "" { die("HTTP route server failed: " + stats.error); }
+      if stats.accepted != 4 { die("HTTP pool accepted the wrong count"); }
+      if stats.completed_clients != 3 {
+        die("HTTP pool completed-client count mismatch");
+      }
+      if stats.failed_clients != 1 {
+        die("HTTP pool did not isolate the reset client's write failure");
+      }
+    }
+  }
+  print("ok");
+}
