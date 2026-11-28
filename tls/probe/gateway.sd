@@ -1,0 +1,126 @@
+// The production gateway is the peer this library has to satisfy in the field, so
+// this probe is the one leg that is not checked against a server made of the same
+// assumptions: it dials the real HTTPS endpoint, verifies the leaf it serves
+// against a pinned root and moves a request through. Nothing here joins the
+// automated gate -- it needs egress, a name and a certificate that expires.
+//
+// It exists to answer two questions no local server can: does the chain the
+// gateway actually serves reach the anchor we mean to ship, and does a handshake
+// complete in the time a client is willing to wait.
+import "../src/tls.sd";
+import "../../net/src/net.sd";
+import "../../io/src/io.sd";
+
+fn from_hex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    let hi = 0;
+    if c >= 97 { hi = c - 97 + 10; } else { hi = c - 48; }
+    let d = byte_at(s, i + 1);
+    let lo = 0;
+    if d >= 97 { lo = d - 97 + 10; } else { lo = d - 48; }
+    out[i / 2] = hi * 16 + lo;
+    i = i + 2;
+  }
+  return out;
+}
+
+fn argument(arguments: List[string], index: int, fallback: string) -> string {
+  if index >= len(arguments) { return fallback; }
+  return get(ref arguments, index);
+}
+
+// The first line of a response, or what arrived instead. Built byte by byte
+// because the payload is whatever the server chose to send and a slice that cut a
+// character is an error, not a partial answer.
+fn status_line(data: bytes) -> string {
+  let line = "";
+  let i = 0;
+  while i < len(data) && i < 120 {
+    let c = data[i];
+    if c == 13 { return line; }
+    if c >= 32 && c < 127 {
+      let one = buffer(1);
+      one[0] = c;
+      line = line + str(one);
+    }
+    i = i + 1;
+  }
+  return line;
+}
+
+fn main() {
+  let arguments = args();
+  if len(arguments) < 1 {
+    die("usage: gateway <host> [port] [anchor-der-hex]");
+  }
+  let host = get(ref arguments, 0);
+  let port = 443;
+  if len(arguments) > 1 { port = int(argument(arguments, 1, "443")); }
+  let anchor = from_hex(argument(arguments, 2, ""));
+  let address = 0;
+  match net_dns_ipv4_system(host) {
+    Result.Ok(found) => { address = found; }
+    Result.Err(reason) => { die("gateway probe: dns for " + host + ": " + reason); }
+  }
+  let fd = io_connect_tcp(address, port);
+  if fd < 0 {
+    die("gateway probe: connect to " + host + ":" + str(port) + ": " +
+        io_error_name(fd));
+  }
+
+  let s = tls_new();
+  let began = io_now_ms();
+  let rc = tls_handshake(ref s, fd, host, anchor, 15000);
+  let took = io_now_ms() - began;
+  if rc != TLS_OK {
+    print("handshake failed in " + str(took) + " ms: " + tls_error(ref s) +
+          " alert=" + str(tls_alert(ref s)) + "\n");
+    tls_close(ref s);
+    io_close(fd);
+    die("gateway probe: no tunnel");
+  }
+  print("handshake ok in " + str(took) + " ms on " + host + ":" + str(port) + "\n");
+
+  let request = bytes("GET / HTTP/1.1\r\nHost: " + host +
+                      "\r\nConnection: close\r\n\r\n");
+  let wrote = tls_write(ref s, request, 15000);
+  if wrote != len(request) {
+    print("write said " + str(wrote) + " of " + str(len(request)) + ": " +
+          tls_error(ref s) + "\n");
+    tls_close(ref s);
+    io_close(fd);
+    die("gateway probe: the request did not go out");
+  }
+  let head = buffer(512);
+  let kept = 0;
+  let total = 0;
+  let rounds = 0;
+  while rounds < 512 {
+    rounds = rounds + 1;
+    let part = tls_read(ref s, 15000);
+    if len(part) == 0 { break; }
+    total = total + len(part);
+    if kept == 0 {
+      let n = len(part);
+      if n > 512 { n = 512; }
+      let i = 0;
+      while i < n {
+        head[i] = part[i];
+        i = i + 1;
+      }
+      kept = n;
+    }
+  }
+  print("answered with " + str(total) + " bytes in " + str(rounds) + " records\n");
+  tls_close(ref s);
+  if io_close(fd) != 0 {
+    die("gateway probe: the library closed the socket it was only lent");
+  }
+  if total == 0 {
+    die("gateway probe: the tunnel carried nothing");
+  }
+  print(status_line(head) + "\n");
+}

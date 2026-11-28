@@ -1,0 +1,2766 @@
+// tls.sd — a TLS 1.3 and 1.2 client with no OpenSSL in the process (P4, P5a).
+//
+// The point of this library is that HTTPS stops depending on libssl: the
+// handshake, the record protection and the certificate checks all run on the
+// primitives that already live in crypto, x509 and io. What is here is the
+// composition of those primitives into the protocol, plus the transport state a
+// client needs: one session, one fd, one deadline per call.
+//
+// Four shapes of API, on purpose:
+//   - tls_seal_at and tls_open_at protect one record inside a buffer the caller
+//     already owns, and tls_seal and tls_open are the same record as a value.
+//     They hold all of the record rules and nothing else, so a test can pin them
+//     to a vector and a proxy that moves bytes between peers can use them without
+//     a session;
+//   - tls_new, tls_handshake, tls_read, tls_write and tls_close drive a real
+//     connection, and every record they send or receive goes through the two
+//     functions above. There is no second copy of the record rules; the socket is
+//     the caller's throughout, opened and closed outside the library, because a
+//     session that closed a descriptor it was only lent would drop whichever
+//     connection had since been given that number;
+//   - tls_seal_next, tls_open_next and tls_record_span are for a caller that owns
+//     its transport: the same records and the same session state, but the bytes
+//     cross the wire wherever the caller puts them, which is what an event loop
+//     serving many connections from one poll needs;
+//   - tls_read_now and tls_write_now are that last shape with the socket put back,
+//     for the loop that wants the session to keep its own records but cannot afford
+//     to wait inside one call: they move what is ready and return, and the session
+//     keeps the place each direction reached;
+//   - tls_net_new, tls_net_handshake and the four pump calls around it are the same
+//     protocol with the socket taken out of the handshake as well as out of the
+//     records. The caller feeds the bytes that arrived and takes the bytes that
+//     are going, and the library asks nothing of a kernel: no descriptor, no clock,
+//     no random device, no poll set. That is what a system whose sockets are not
+//     file descriptors needs, and it is the same answer as the event loop that
+//     serves many connections from one wait.
+//
+// Deliberately narrow, so that what is here is what is tested:
+//   - the client half only; the server half lands with P5;
+//   - TLS 1.3 with one suite, TLS_AES_256_GCM_SHA384 (0x1302) and one key share
+//     group (x25519), plus TLS 1.2 with the two ECDHE AES-256-GCM-SHA384 suites
+//     (0xC030 with an RSA leaf, 0xC024 with an ECDSA one) — the same cipher and the
+//     same hash behind the PRF, so one set of primitives serves both versions and
+//     the only 1.2 machinery of its own is the record format, the P_SHA key
+//     schedule and the ServerKeyExchange. A 1.2-only peer used to be refused here;
+//     it is now completed with, which is what makes the refusal path in the interop
+//     gate a real answer instead of a missing one;
+//   - the signature schemes a real web certificate chain needs: RSA-PSS with
+//     SHA-256, RSA PKCS#1 v1.5 with SHA-256, ECDSA over P-256 with SHA-256 and
+//     ECDSA over P-384 with SHA-384, which is what Let's Encrypt hands out today.
+//     secp384r1 is named in supported_groups for the same reason, while the 1.3 key
+//     share stays x25519 and the server has to answer with it. 1.2 asks for four
+//     groups, because a peer frozen at that version reads x25519 as 30 and not 29,
+//     and a P-384 leaf's server refuses a hello that names only the former;
+//   - no session tickets, no 0-RTT, no renegotiation, and a HelloRetryRequest
+//     ends the handshake with its own message instead of silently retrying.
+//
+// One session is one buffer: v0.1 structs cannot hold `bytes` fields, so the
+// layout below is the struct, with sixteen 8-byte slots and then the byte areas.
+// A connection costs about 67 KB of it, most of that the two 9 KB GHASH tables
+// and the 32 KB transcript.
+
+import "../../io/src/io.sd";
+import "../../mem/src/mem.sd";
+import "../../crypto/src/crypto.sd";
+import "../../x509/src/x509.sd";
+
+// ------------------------------------------------------------- protocol numbers
+const TLS_SUITE = 4866;        // 0x1302 TLS_AES_256_GCM_SHA384
+const TLS_SUITE_RSA12 = 49200; // 0xC030 ECDHE-RSA-AES-256-GCM-SHA384
+const TLS_SUITE_ECDSA12 = 49188;   // 0xC024 ECDHE-ECDSA-AES-256-GCM-SHA384
+const TLS_VERSION = 772;       // 0x0304, the version the handshake really is
+const TLS_12_VERSION = 771;    // 0x0303, what a 1.2 peer negotiated
+const TLS_LEGACY = 771;        // 0x0303, the version fields lie on purpose
+const TLS_GROUP = 29;          // x25519 — the same number in both versions (RFC 8736)
+const TLS_GROUP_P256 = 23;     // secp256r1
+const TLS_GROUP_P384 = 24;     // secp384r1, named only for the leaf's curve
+const TLS_SHARE = 32;
+const TLS_HASH = 48;           // SHA-384
+const TLS_SHA256 = 32;
+const TLS_KEY = 32;            // AES-256
+const TLS_IV = 12;
+const TLS_SALT = 4;            // the fixed half of a 1.2 GCM nonce
+const TLS_EXPL = 8;            // the explicit nonce a 1.2 record carries
+const TLS_VERIFY12 = 12;       // verify_data, which is the PRF's hash size, not 48
+const TLS_TAG = 16;
+const TLS_HDR = 5;
+const TLS_RECORD_MAX = 16384;
+const TLS_CTX = 9216;          // a gcm context for a 32-byte key
+const SIG_PAD = 64;            // the 64 spaces of the CertificateVerify digest
+
+// The downgrade sentinel of RFC 8700: a server that ends its ServerHello random
+// with "DOWNGRD" and a one (1.2) or a zero (1.1 or below) says it dropped out of
+// 1.3 on purpose, on a connection whose hello offered both. Nothing else in a 1.2
+// handshake shows that the peer could have done better, so this is the only check
+// that exists. Eight bytes are not a const in this subset; the letters are compared
+// where the random is read.
+const DOWN_LAST = 24;          // the offset in the random the marker starts at
+const DOWN_12 = 1;             // ... and what its final byte means
+const DOWN_OLD = 0;
+
+const RT_CCS = 20;
+const RT_ALERT = 21;
+const RT_HANDSHAKE = 22;
+const RT_APP = 23;
+
+const HS_REQUEST = 1;
+const HS_REPLY = 2;
+const HS_RETRY = 3;
+const HS_ENCRYPTED = 8;
+const HS_CERTIFICATE = 11;
+const HS_KEY_EXCHANGE = 12;
+const HS_DONE = 14;
+const HS_CLIENT_KEX = 16;
+const HS_VERIFY = 15;
+const HS_FINISHED = 20;
+const HS_KEY_UPDATE = 24;
+
+const EXT_SERVER_NAME = 0;
+const EXT_SUPPORTED_GROUPS = 10;
+const EXT_EC_POINT_FORMATS = 11;
+const EXT_SIG_ALGS = 13;
+const EXT_SUPPORTED_VERSIONS = 43;
+const EXT_KEY_SHARE = 51;
+const EXT_RENEGOTIATION = 65281;   // 0xff01, RFC 5746
+
+const SIG_RSA_PSS_SHA256 = 2052;     // 0x0804
+const SIG_RSA_SHA256 = 1025;         // 0x0401, PKCS#1 v1.5, the 1.2 default
+const SIG_ECDSA_P256_SHA256 = 1027;  // 0x0403
+const SIG_ECDSA_P384_SHA384 = 1283;  // 0x0503
+
+// TLS 1.2 splits the two halves of a signature scheme into two bytes, so 0x0403 is
+// hash 4 (SHA-256) with signature 3 (ECDSA) and 0x0804 is hash 4 with signature 6
+// (PSS). The numbers are what the ServerKeyExchange carries.
+const HASH_SHA256 = 4;
+const HASH_SHA384 = 5;
+const SIGN_RSA = 1;
+const SIGN_ECDSA = 3;
+const SIGN_RSA_PSS = 6;
+
+// Algorithm identifiers, as x509 renders the SubjectPublicKeyInfo OID. A const
+// holds one number in this subset, so these are functions.
+fn oid_ec_public() -> string { return "1.2.840.10045.2.1"; }
+fn oid_rsa() -> string { return "1.2.840.113549.1.1.1"; }
+
+const AL_CLOSE_NOTIFY = 0;
+const AL_HANDSHAKE_FAILURE = 40;
+
+// TLS_AGAIN means "the deadline passed"; the session is still usable and the
+// same call can be made again. Any other negative answer carries text for
+// tls_error and ends the connection.
+const TLS_OK = 0;
+const TLS_FAIL = -1;
+const TLS_AGAIN = -2;
+const TLS_EOF = -3;
+
+// The deadline that means "do not wait at all". A caller that owns its poll hands
+// this in place of a timeout, and every would-block comes back as TLS_AGAIN with
+// the session keeping the place it reached, so the same call can be made again
+// when the socket says it is ready. Nothing else yields it: deadline_for answers
+// -1 for no deadline and a clock value for a real one, both above this.
+const TLS_NOW = 0 - 4;
+
+const KS_NONE = 0;
+const KS_HANDSHAKE = 1;
+const KS_APP = 2;
+
+const ST_CLOSED = 0;
+const ST_OPEN = 1;
+const ST_PEER_CLOSED = 2;
+
+// Where the bytes come from and where they go. A tls_new session holds a descriptor
+// number and reaches the kernel through io; a tls_net_new session holds nothing and
+// reaches its caller. The mode is not a preference: on a system where io's traps do
+// not exist, a session in the first mode cannot work at all, which is why every
+// transport call below asks the mode before it asks a clock, a poll set or the
+// random device.
+const T_FD = 0;
+const T_MEM = 1;
+
+// How far the handshake state machine has got, one number per message the client
+// is waiting for. The steps exist so that a handshake can stop in the middle of a
+// message, hand the wire back to its caller and be taken up again on the next turn
+// of that caller's poll — which is the only way the same code runs on a socket the
+// library cannot read. Named STEP_ and not HS_ because the handshake message types
+// above already own those names, and a const defined twice here is the second
+// definition, silently: a step id that shadows a message type makes a client that
+// seals a Finished with type byte 5 and then cannot understand the server.
+const STEP_START = 0;
+const STEP_HELLO = 1;
+const STEP_ENCRYPTED = 2;
+const STEP_CERTIFICATE = 3;
+const STEP_VERIFY = 4;
+const STEP_FINISHED = 5;
+const STEP_TRAFFIC = 6;
+const STEP_DONE = 7;
+// The 1.2 half of the machine. 1.3 gets its authentication in a CertificateVerify
+// and its key agreement in a key_share, and both are messages; 1.2 puts the key
+// agreement in a ServerKeyExchange that the leaf signs and ends the server's half
+// with a ServerHelloDone that carries nothing. The steps are appended after 1.3's
+// rather than woven into them so that the older path keeps the numbers it has
+// always answered with.
+const STEP_12_CERT = 8;
+const STEP_12_KEX = 9;
+const STEP_12_DONE = 10;
+const STEP_12_REPLY = 11;
+const STEP_12_FINISHED = 12;
+const STEP_MAX = 12;
+
+// The client hello needs four draws: the x25519 scalar, the hello random, the
+// session id and — since 1.2 can be what the peer answers with — one scalar wide
+// enough for any curve the hello names. A caller that owns the transport supplies
+// them, because the device it draws from is its own. Reusing the 1.3 share for the
+// 1.2 exchange is not an option: the same secret on two curves, one of them sent
+// to the peer in the hello, is a key agreement an observer can do arithmetic on.
+const TLS_ENTROPY = 144;
+
+// ---------------------------------------------------------------- session shape
+const TLS_SLOTS = 35;
+const TLS_INT = 280;          // the slots occupy this much, then the byte areas
+
+const S_FD = 0;         // the plaintext socket, owned by the caller
+const S_EP = 1;         // epoll fd, created by the handshake
+const S_STATE = 2;
+const S_KEYS = 3;       // which keys protect the records right now
+const S_RXSEQ = 4;
+const S_TXSEQ = 5;
+const S_HAVE = 6;       // bytes of the record being read
+const S_NEED = 7;       // bytes that record needs in total, 0 until its header is in
+const S_MSGEND = 8;     // transcript offset one past the last completed message
+const S_TRLEN = 9;      // transcript length
+const S_ERRLEN = 10;
+const S_ALERT = 11;     // last alert: level * 256 + description
+const S_CTYPE = 12;     // content type of the last record, inner if it was sealed
+const S_MSGLEN = 13;    // total length of the message being assembled
+const S_MSGPOS = 14;    // transcript offset where the next message starts; -1 says
+                        // nothing has arrived for it yet, so it begins at the end
+const S_LASTRC = 15;    // result of the last record read
+// The four below are the transport cursors of a caller that owns its socket. They
+// are what lets a read or a write stop at a would-block in the middle of a record
+// and be taken up again on the next round of the caller's poll, with nothing lost
+// and nothing sent twice.
+const S_OUTAT = 16;     // bytes of the record waiting in A_SEND the kernel has
+const S_OUTLEN = 17;    // that record's length, 0 when none is going out
+const S_PLAIN = 18;     // how far into the plaintext at A_REC + TLS_HDR this got
+const S_PLAINLEN = 19;  // how much of that record has not been handed over yet
+// The slots below are the caller-owned transport and the handshake state machine
+// that goes with it. Every one of them is a place where the socket path keeps a
+// local variable, and a local variable is exactly what a handshake that has to
+// return in the middle cannot have.
+const S_MODE = 20;      // T_FD or T_MEM
+const S_HSTEP = 21;     // which message the handshake is waiting for
+const S_MSGOFF = 22;    // the message being staged in A_SEND, and how far it got
+const S_MSGTOT = 23;
+const S_OUTPOS = 24;    // bytes of it the send area already holds
+const S_LEAF = 25;      // session address and length of the leaf certificate, which
+                        // the CertificateVerify step reads back out of the transcript
+const S_LEAFLEN = 26;
+const S_THCERT = 27;    // transcript end after the Certificate
+const S_THVERIFY = 28;  // ... and after the CertificateVerify
+// The five below belong to TLS 1.2, where the version, the curve and the two
+// directions' protection are facts that change in the middle of the handshake and
+// cannot be re-derived from the keys: 1.2 has no handshake/application key epochs
+// at all, and its records keep their real content type whether they are sealed or
+// not, so S_KEYS alone no longer says what a record means.
+const S_VERSION = 29;   // TLS_VERSION or TLS_12_VERSION, once the hello says
+const S_CURVE = 30;     // the 1.2 named curve the ServerKeyExchange chose
+const S_TXPROT = 31;    // our CCS is staged, so what we send is sealed
+const S_RXPROT = 32;    // the peer's CCS arrived, so what we read is sealed
+const S_SENT = 33;      // how far the 1.2 reply step got: 0 nothing, 1 the
+                        // ClientKeyExchange appended, 2 it and the ChangeCipherSpec
+                        // staged, 3 the Finished appended. A step that sends three
+                        // messages from one call re-enters with this naming the send
+                        // it still owes, which is what keeps any of them from going
+                        // out twice
+const S_KEXLEN = 34;    // length of the peer's 1.2 public value
+
+// A const in this subset takes one literal number, so the areas are written out
+// instead of derived from the sizes. layout_ok() below re-derives them, so the
+// drift that the literals invite is caught on the first connection rather than
+// in a record that decrypts into somebody else's bytes.
+const A_RXC = 280;                  // server write key, as a gcm context
+const A_TXC = 9496;                 // client write key
+const A_IV = 18712;                 // rx iv, then tx iv
+const A_SEC = 18736;                // client, then server application secret
+const A_HS = 18832;                 // the handshake's own state: the x25519 scalar,
+                                    // then the handshake secret, then the two
+                                    // handshake traffic secrets. A resumable
+                                    // handshake has to hold them between calls,
+                                    // which is 176 bytes it used to keep in frames.
+const A_EVT = 19008;                // one epoll_event
+const A_REC = 19020;                // the record as it arrives on the wire
+const TLS_REC_LEN = 16896;          // 16384 + 512; a sealed record carries the
+                                    // content type inside the ciphertext too
+const A_TR = 35916;                 // transcript, and the message being assembled
+const TLS_TR = 32768;
+const A_ERR = 68684;
+const TLS_ERR_LEN = 128;
+const A_NAME = 68812;
+const TLS_NAME_LEN = 256;
+const A_OUT = 69068;                // scratch for alerts
+const A_SEND = 69132;               // the record going out, kept apart from the
+                                    // one coming in so that a half-flushed write
+                                    // and a half-read record can be outstanding on
+                                    // the same session at the same time
+const A_K2 = 86028;                 // what a 1.2 handshake has to remember between
+                                    // calls and no 1.3 step ever needed: the two
+                                    // randoms the PRF is seeded with, the ephemeral
+                                    // scalar, the peer's public value and the master
+                                    // secret. A resumable handshake keeps them in
+                                    // the session for the same reason the 1.3 path
+                                    // keeps its traffic secrets at A_HS.
+const K_CRAND = 0;                  // client random, 32
+const K_SRAND = 32;                 // server random, 32
+const K_SCALAR = 64;                // the 1.2 ephemeral, 48 bytes whatever the curve
+const K_PEER = 112;                 // the peer's public value, 97 at the most
+const K_MASTER = 209;               // the master secret, 48
+const TLS_K2_LEN = 273;
+const TLS_SESSION = 86301;
+
+fn layout_ok() -> bool {
+  if TLS_INT != TLS_SLOTS * 8 { return false; }
+  if A_RXC != TLS_INT { return false; }
+  if A_TXC != A_RXC + TLS_CTX { return false; }
+  if A_IV != A_TXC + TLS_CTX { return false; }
+  if A_SEC != A_IV + 2 * TLS_IV { return false; }
+  if A_HS != A_SEC + 2 * TLS_HASH { return false; }
+  if A_EVT != A_HS + TLS_SHARE + 3 * TLS_HASH { return false; }
+  if A_REC != A_EVT + 12 { return false; }
+  if A_TR != A_REC + TLS_REC_LEN { return false; }
+  if A_ERR != A_TR + TLS_TR { return false; }
+  if A_NAME != A_ERR + TLS_ERR_LEN { return false; }
+  if A_OUT != A_NAME + TLS_NAME_LEN { return false; }
+  if A_SEND != A_OUT + 64 { return false; }
+  if A_K2 != A_SEND + TLS_REC_LEN { return false; }
+  if K_SRAND != K_CRAND + 32 { return false; }
+  if K_SCALAR != K_SRAND + 32 { return false; }
+  if K_PEER != K_SCALAR + 48 { return false; }
+  if K_MASTER != K_PEER + 97 { return false; }
+  if TLS_K2_LEN != K_MASTER + 48 + 16 { return false; }
+  if TLS_SESSION != A_K2 + TLS_K2_LEN { return false; }
+  if TLS_REC_LEN < TLS_HDR + TLS_RECORD_MAX + 1 + TLS_TAG { return false; }
+  return true;
+}
+
+// ------------------------------------------------------------ session primitives
+// Slots hold signed integers, little-endian; `|` rather than `+`, because the
+// top byte of a negative value must not be read as a magnitude. They occupy the
+// session's first TLS_INT bytes, and the byte areas start there, so a slot and a
+// key never share an address -- the layout_ok() check on TLS_INT is what keeps
+// that true.
+fn gi(ref s: bytes, slot: int) -> int {
+  let o = slot * 8;
+  return s[o] | (s[o + 1] << 8) | (s[o + 2] << 16) | (s[o + 3] << 24) | (s[o + 4] << 32) | (s[o + 5] << 40) | (s[o + 6] << 48) | (s[o + 7] << 56);
+}
+
+fn si(ref s: bytes, slot: int, v: int) {
+  let o = slot * 8;
+  s[o] = v & 255;
+  s[o + 1] = (v >> 8) & 255;
+  s[o + 2] = (v >> 16) & 255;
+  s[o + 3] = (v >> 24) & 255;
+  s[o + 4] = (v >> 32) & 255;
+  s[o + 5] = (v >> 40) & 255;
+  s[o + 6] = (v >> 48) & 255;
+  s[o + 7] = (v >> 56) & 255;
+}
+
+fn w8(ref d: bytes, at: int, v: int) -> int {
+  d[at] = v & 255;
+  return at + 1;
+}
+
+fn w16(ref d: bytes, at: int, v: int) -> int {
+  d[at] = (v >> 8) & 255;
+  d[at + 1] = v & 255;
+  return at + 2;
+}
+
+fn w24(ref d: bytes, at: int, v: int) {
+  d[at] = (v >> 16) & 255;
+  d[at + 1] = (v >> 8) & 255;
+  d[at + 2] = v & 255;
+}
+
+// Small fixed values: the randoms, a session id, a key share.
+fn wval(ref d: bytes, at: int, src: bytes, n: int) -> int {
+  let i = 0;
+  while i < n { d[at + i] = src[i]; i = i + 1; }
+  return at + n;
+}
+
+fn r16(ref d: bytes, at: int) -> int {
+  return d[at] * 256 + d[at + 1];
+}
+
+fn r24(ref d: bytes, at: int) -> int {
+  return d[at] * 65536 + d[at + 1] * 256 + d[at + 2];
+}
+
+// Concatenation. crypto has this as a private helper and mem has no equivalent, so
+// the values TLS 1.2 signs and feeds to the PRF — randoms next to parameters, one
+// random next to the other — are joined here.
+fn concat(a: bytes, b: bytes) -> bytes {
+  let out = buffer(len(a) + len(b));
+  mem_copy_at(ref out, 0, ref a, 0, len(a));
+  mem_copy_at(ref out, len(a), ref b, 0, len(b));
+  return out;
+}
+
+fn fail(ref s: bytes, msg: string) -> int {
+  let b = bytes(msg);
+  let n = len(b);
+  if n > TLS_ERR_LEN - 1 { n = TLS_ERR_LEN - 1; }
+  let i = 0;
+  while i < n { s[A_ERR + i] = b[i]; i = i + 1; }
+  si(ref s, S_ERRLEN, n);
+  si(ref s, S_LASTRC, TLS_FAIL);
+  return TLS_FAIL;
+}
+
+// For the paths that can only answer with an empty buffer: the reason goes into
+// the session, so a caller looks at one return type.
+fn why(ref s: bytes, msg: string) -> bytes {
+  fail(ref s, msg);
+  return empty_bytes();
+}
+
+// A timeout, a closed socket and a protocol error all end a message the same
+// way, with nothing to show. The record layer left the reason in the session, so
+// a message that never arrived is only named when nothing else explains it.
+fn last_or(ref s: bytes, msg: string) -> int {
+  let rc = gi(ref s, S_LASTRC);
+  if rc == TLS_OK { return fail(ref s, msg); }
+  if rc == TLS_AGAIN { return TLS_AGAIN; }
+  if rc == TLS_EOF { return TLS_EOF; }
+  return TLS_FAIL;
+}
+
+// A bytes result has to be a variable or a call, so the empty one that every
+// "nothing arrived" path returns lives in a local. The reason, when there is
+// one, is already in the session.
+fn empty_bytes() -> bytes {
+  let z = buffer(0);
+  return z;
+}
+
+pub fn tls_error(ref s: bytes) -> string {
+  let n = gi(ref s, S_ERRLEN);
+  let e = clone(s[A_ERR .. A_ERR + n]);
+  return str(e);
+}
+
+pub fn tls_alert(ref s: bytes) -> int {
+  return gi(ref s, S_ALERT);
+}
+
+pub fn tls_is_open(ref s: bytes) -> bool {
+  return gi(ref s, S_STATE) == ST_OPEN;
+}
+
+pub fn tls_is_eof(ref s: bytes) -> bool {
+  return gi(ref s, S_STATE) == ST_PEER_CLOSED;
+}
+
+pub fn tls_new() -> bytes {
+  return tls_new_mode(T_FD);
+}
+
+/// A session that speaks only to its caller. It remembers no descriptor, makes no
+/// wait set, reads no clock and draws no random bytes, because all four are things
+/// a kernel does and the point of this shape is a caller whose kernel is not the
+/// one io was written for. The handshake takes its entropy and its idea of the time
+/// from that caller for the same reason, and the records cross the wire wherever
+/// the caller puts them.
+pub fn tls_net_new() -> bytes {
+  return tls_new_mode(T_MEM);
+}
+
+fn tls_new_mode(mode: int) -> bytes {
+  if !layout_ok() {
+    die("tls: session layout constants disagree with the sizes");
+  }
+  let s = buffer(TLS_SESSION);
+  si(ref s, S_FD, 0 - 1);
+  si(ref s, S_EP, 0 - 1);
+  si(ref s, S_MSGPOS, 0 - 1);
+  si(ref s, S_MODE, mode);
+  return s;
+}
+
+fn is_net(ref s: bytes) -> bool {
+  return gi(ref s, S_MODE) == T_MEM;
+}
+
+// ---------------------------------------------------------------- the record
+// The nonce is the iv with the sequence number folded into its right half, in
+// big-endian order. Getting this wrong is not an error message: it is a record
+// that decrypts to garbage under a key both sides believe is fine.
+pub fn tls_nonce(ref iv: bytes, seq: int) -> bytes {
+  let n = buffer(TLS_IV);
+  let i = 0;
+  while i < TLS_IV { n[i] = iv[i]; i = i + 1; }
+  n[4] = n[4] ^ ((seq >> 56) & 255);
+  n[5] = n[5] ^ ((seq >> 48) & 255);
+  n[6] = n[6] ^ ((seq >> 40) & 255);
+  n[7] = n[7] ^ ((seq >> 32) & 255);
+  n[8] = n[8] ^ ((seq >> 24) & 255);
+  n[9] = n[9] ^ ((seq >> 16) & 255);
+  n[10] = n[10] ^ ((seq >> 8) & 255);
+  n[11] = n[11] ^ (seq & 255);
+  return n;
+}
+
+// One protected record: the header, the ciphertext of the plaintext with its
+// content type appended, and the tag. The header is both what the peer parses and
+// the additional authenticated data, so it is written once and used twice.
+// The destination may be the session itself: a record is sealed into the space
+// the payload already occupies, so a send costs the payload copy and nothing else.
+pub fn tls_seal_at(ref ctx: bytes, ref iv: bytes, seq: int, ict: int,
+                   ref plain: bytes, p_off: int, p_len: int,
+                   ref dst: bytes, d_off: int) -> bool {
+  if p_off < 0 || p_len < 0 || d_off < 0 { return false; }
+  if p_off + p_len > len(plain) { return false; }
+  let total = p_len + 1 + TLS_TAG;
+  if total > 65535 { return false; }
+  if d_off + TLS_HDR + total > len(dst) { return false; }
+  dst[d_off] = RT_APP;
+  dst[d_off + 1] = 3;
+  dst[d_off + 2] = 3;
+  dst[d_off + 3] = (total >> 8) & 255;
+  dst[d_off + 4] = total & 255;
+  let i_off = d_off + TLS_HDR;
+  // The content type belongs at the end of the plaintext, inside the record it is
+  // sealed with. A payload that is already in the destination skips the copy.
+  if i_off != p_off { mem_copy_at(ref dst, i_off, ref plain, p_off, p_len); }
+  dst[i_off + p_len] = ict;
+  let nonce = tls_nonce(ref iv, seq);
+  return gcm_seal_here(ref ctx, nonce, ref dst[d_off .. d_off + TLS_HDR],
+                       ref dst, i_off, p_len + 1);
+}
+
+// The same record as a value, for a caller with no buffer of its own.
+pub fn tls_seal(ref ctx: bytes, ref iv: bytes, seq: int, ict: int, plain: bytes) -> bytes {
+  let n = len(plain);
+  let rec = buffer(TLS_HDR + n + 1 + TLS_TAG);
+  let none = buffer(0);
+  if !tls_seal_at(ref ctx, ref iv, seq, ict, ref plain, 0, n, ref rec, 0) { return none; }
+  return rec;
+}
+
+// Opens a record that sits in a buffer at r_off. The plaintext lands where the
+// ciphertext was, so a record read into a session is opened without moving.
+// The return value is the payload length; a negative one means the record is not
+// usable. `ctype` tells the two apart: -1 is an authentication failure, which is
+// always fatal, and 0 means the record is not complete yet, which is not.
+pub fn tls_open_at(ref ctx: bytes, ref iv: bytes, seq: int, ref rec: bytes,
+                   r_off: int, ref ctype: int) -> int {
+  ctype = 0;
+  if r_off < 0 || r_off + TLS_HDR > len(rec) { return 0 - 1; }
+  if rec[r_off] != RT_APP {
+    ctype = 0 - 1;
+    return 0 - 1;
+  }
+  let n = r16(ref rec, r_off + 3);
+  if n < TLS_TAG + 1 {
+    ctype = 0 - 1;
+    return 0 - 1;
+  }
+  if r_off + TLS_HDR + n > len(rec) { return 0 - 1; }
+  let i_off = r_off + TLS_HDR;
+  let nonce = tls_nonce(ref iv, seq);
+  // The tag is checked before a byte of plaintext exists, so a record that does
+  // not authenticate leaves the buffer exactly as it was found.
+  if !gcm_open_here(ref ctx, nonce, ref rec[r_off .. r_off + TLS_HDR],
+                    ref rec, i_off, n - TLS_TAG) {
+    ctype = 0 - 1;
+    return 0 - 1;
+  }
+  // The content type is the last byte that is not padding, and a record that is
+  // all padding is a peer that does not understand the format.
+  let k = i_off + n - TLS_TAG;
+  let j = k - 1;
+  while j > i_off && rec[j] == 0 { j = j - 1; }
+  if rec[j] == 0 {
+    ctype = 0 - 1;
+    return 0 - 1;
+  }
+  ctype = rec[j];
+  return j - i_off;
+}
+
+// Opens one record into a buffer of its own, for a caller that wants the payload
+// as a value and the record left untouched.
+pub fn tls_open(ref ctx: bytes, ref iv: bytes, seq: int, ref rec: bytes,
+                ref ctype: int) -> bytes {
+  let copy = clone(rec[0 .. len(rec)]);
+  let n = tls_open_at(ref ctx, ref iv, seq, ref copy, 0, ref ctype);
+  let none = buffer(0);
+  if n < 1 { return none; }
+  return mem_take(ref copy, TLS_HDR, n);
+}
+
+// ------------------------------------------------------- the record, TLS 1.2 way
+// A 1.2 record is the same five header bytes with two differences that together
+// account for most of what this version of the protocol needs: the header says what
+// the body really is whether or not it is sealed, and a sealed body carries the
+// eight octets of its own nonce before the ciphertext. The first means an alert and
+// a handshake message stay recognisable after the keys arrive, so the content type
+// is read from the header and not from the last plaintext byte; the second means the
+// sender chooses a nonce per record and the receiver reads it off the wire, so the
+// sequence number only has to be unique and not synchronised.
+//
+// The nonce is the four-octet salt the key block gave plus those eight octets, and
+// the salt lives in the same twelve-byte iv slot 1.3's iv occupies. That is what lets
+// tls_nonce produce it: the slot is salt and eight zeros, and folding the sequence
+// number into the zeros writes the value the record carries. A sender that used a
+// different value on the wire still decrypts here, because the receiver takes the
+// eight octets from the record instead of from its own counter.
+
+// The additional authenticated data of a 1.2 record is a description of it rather
+// than the header itself: the sequence number of the protected records this
+// direction has already carried, the type and version the header names and, in
+// place of the length the header carries, the length of the plaintext. The header
+// alone authenticates a record that no other implementation will open, because
+// the two bytes it calls the length count the nonce and the tag as well.
+fn tls12_aad(aad: bytes, seq: int, ctype: int, p_len: int) -> bytes {
+  aad[0] = (seq >> 56) & 255;
+  aad[1] = (seq >> 48) & 255;
+  aad[2] = (seq >> 40) & 255;
+  aad[3] = (seq >> 32) & 255;
+  aad[4] = (seq >> 24) & 255;
+  aad[5] = (seq >> 16) & 255;
+  aad[6] = (seq >> 8) & 255;
+  aad[7] = seq & 255;
+  aad[8] = ctype;
+  aad[9] = 3;
+  aad[10] = 3;
+  aad[11] = (p_len >> 8) & 255;
+  aad[12] = p_len & 255;
+  return aad;
+}
+
+// Seals one record, with the payload at plain[p_off..] and the frame at dst[d_off..].
+// The destination may be the buffer the payload is already in.
+pub fn tls12_seal_at(ref ctx: bytes, ref salt: bytes, seq: int, ctype: int,
+                     ref plain: bytes, p_off: int, p_len: int,
+                     ref dst: bytes, d_off: int) -> bool {
+  if p_off < 0 || p_len < 0 || d_off < 0 { return false; }
+  if p_off + p_len > len(plain) { return false; }
+  let total = TLS_EXPL + p_len + TLS_TAG;
+  if total > 65535 { return false; }
+  if d_off + TLS_HDR + total > len(dst) { return false; }
+  dst[d_off] = ctype;
+  dst[d_off + 1] = 3;
+  dst[d_off + 2] = 3;
+  dst[d_off + 3] = (total >> 8) & 255;
+  dst[d_off + 4] = total & 255;
+  let nonce = tls_nonce(ref salt, seq);
+  let i_off = d_off + TLS_HDR;
+  let i = 0;
+  while i < TLS_EXPL { dst[i_off + i] = nonce[TLS_SALT + i]; i = i + 1; }
+  // The ciphertext goes where the payload is not, and then the payload moves there:
+  // a record sealed into the buffer that already holds it costs the nonce and the
+  // tag and nothing else.
+  if i_off + TLS_EXPL != p_off {
+    mem_copy_at(ref dst, i_off + TLS_EXPL, ref plain, p_off, p_len);
+  }
+  let aad = tls12_aad(buffer(13), seq, ctype, p_len);
+  return gcm_seal_here(ref ctx, nonce, ref aad, ref dst, i_off + TLS_EXPL, p_len);
+}
+
+// The same record as a value.
+pub fn tls12_seal(ref ctx: bytes, ref salt: bytes, seq: int, ctype: int,
+                  plain: bytes) -> bytes {
+  let n = len(plain);
+  let rec = buffer(TLS_HDR + TLS_EXPL + n + TLS_TAG);
+  let none = buffer(0);
+  if !tls12_seal_at(ref ctx, ref salt, seq, ctype, ref plain, 0, n, ref rec, 0) {
+    return none;
+  }
+  return rec;
+}
+
+// Opens a 1.2 record that sits at r_off, moving the plaintext back the eight octets
+// the nonce took, so that it ends up at r_off + TLS_HDR like every other record this
+// library opens. The content type is the header's: an alert that was sealed says it
+// was an alert before anything is decrypted, which is the one advantage the older
+// format has over the newer one.
+pub fn tls12_open_at(ref ctx: bytes, ref salt: bytes, seq: int, ref rec: bytes,
+                     r_off: int, ref ctype: int) -> int {
+  ctype = 0;
+  if r_off < 0 || r_off + TLS_HDR + TLS_EXPL + TLS_TAG > len(rec) { return 0 - 1; }
+  let rt = rec[r_off];
+  if rt > RT_APP {
+    ctype = 0 - 1;
+    return 0 - 1;
+  }
+  let n = r16(ref rec, r_off + 3);
+  if n < TLS_EXPL + TLS_TAG {
+    ctype = 0 - 1;
+    return 0 - 1;
+  }
+  if r_off + TLS_HDR + n > len(rec) { return 0 - 1; }
+  let nonce = buffer(TLS_IV);
+  let i = 0;
+  while i < TLS_SALT { nonce[i] = salt[i]; i = i + 1; }
+  while i < TLS_IV { nonce[i] = rec[r_off + TLS_HDR + i - TLS_SALT]; i = i + 1; }
+  let ct_off = r_off + TLS_HDR + TLS_EXPL;
+  let ct_len = n - TLS_EXPL - TLS_TAG;
+  // Checked before decrypted, as in the other format: a record that does not
+  // authenticate leaves the buffer as it was found.
+  let aad = tls12_aad(buffer(13), seq, rt, ct_len);
+  if !gcm_open_here(ref ctx, nonce, ref aad, ref rec, ct_off, ct_len) {
+    ctype = 0 - 1;
+    return 0 - 1;
+  }
+  if ct_len > 0 {
+    // The eight octets the nonce took are given back, forward and in place: the
+    // destination is below the source, so no byte is read after something wrote it.
+    let k = 0;
+    while k < ct_len { rec[r_off + TLS_HDR + k] = rec[ct_off + k]; k = k + 1; }
+  }
+  ctype = rt;
+  return ct_len;
+}
+
+// ------------------------------------------------------------------- transport
+// A deadline is a number on the library's own clock, and a caller-owned transport
+// has neither: it waits in its own poll, so every would-block is a return rather
+// than a sleep. The clock read below is guarded by the same test for the blunter
+// reason that the systems this shape exists for do not have that clock to read.
+fn deadline_for(ref s: bytes, timeout_ms: int) -> int {
+  if is_net(ref s) { return TLS_NOW; }
+  if timeout_ms <= 0 { return -1; }
+  return io_deadline_after(timeout_ms);
+}
+
+// One fd, one direction, until the deadline. The event buffer is a view of the
+// session, so waiting allocates nothing. The set is made here rather than by the
+// caller and released when the handshake ends, because the descriptor it watches
+// is the client's: a session that has finished handshaking and is now moved by
+// hand has no reason to hold a second descriptor open.
+fn tls_wait(ref s: bytes, for_write: bool, deadline: int) -> int {
+  if deadline == TLS_NOW { return TLS_AGAIN; }
+  let ep = gi(ref s, S_EP);
+  if ep < 0 {
+    ep = io_epoll_new();
+    if ep < 0 { return fail(ref s, "tls: epoll_create1 failed"); }
+    si(ref s, S_EP, ep);
+    io_epoll_add(ep, gi(ref s, S_FD), true, true, 0);
+  }
+  let spins = 0;
+  while spins < 65536 {
+    let to = -1;
+    if deadline >= 0 {
+      let now = io_now_ms();
+      if now >= deadline { return TLS_AGAIN; }
+      to = io_wait_timeout(deadline, now);
+    }
+    let n = io_epoll_wait(ep, ref s[A_EVT .. A_EVT + 12], 1, to);
+    if n > 0 {
+      let bits = io_event_ready(ref s[A_EVT .. A_EVT + 12], 0);
+      if for_write {
+        if io_can_write(bits) { return TLS_OK; }
+      } else {
+        if io_can_read(bits) { return TLS_OK; }
+      }
+      if io_is_hup(bits) { return TLS_EOF; }
+    }
+    spins = spins + 1;
+  }
+  return TLS_AGAIN;
+}
+
+// A zero from io_read_into is the peer closing: no signal handler is installed
+// in this process, and io folds EINTR into the same zero.
+//
+// On the caller-owned transport the same function asks the record area instead of
+// the kernel, and the only answer it can give for bytes that have not arrived is
+// TLS_AGAIN. That is also why `tls_net_room` is the number of bytes a caller may
+// feed and not a hint: reading the record at most as full as its own header says
+// keeps the invariant every path below relies on, which is that a complete record
+// fills the area from A_REC to S_HAVE and nothing else is in there.
+fn tls_fill(ref s: bytes, want: int, deadline: int) -> int {
+  if is_net(ref s) {
+    if gi(ref s, S_HAVE) >= want {
+      si(ref s, S_LASTRC, TLS_OK);
+      return TLS_OK;
+    }
+    si(ref s, S_LASTRC, TLS_AGAIN);
+    return TLS_AGAIN;
+  }
+  let fd = gi(ref s, S_FD);
+  while gi(ref s, S_HAVE) < want {
+    let have = gi(ref s, S_HAVE);
+    let rc = io_read_into(fd, ref s, A_REC + have, want - have);
+    if rc > 0 {
+      si(ref s, S_HAVE, have + rc);
+      continue;
+    }
+    if rc == 0 {
+      si(ref s, S_STATE, ST_PEER_CLOSED);
+      si(ref s, S_LASTRC, TLS_EOF);
+      return TLS_EOF;
+    }
+    if io_would_block(rc) {
+      let w = tls_wait(ref s, false, deadline);
+      if w != TLS_OK {
+        si(ref s, S_LASTRC, w);
+        return w;
+      }
+      continue;
+    }
+    return fail(ref s, "tls: read failed: " + io_error_name(rc));
+  }
+  si(ref s, S_LASTRC, TLS_OK);
+  return TLS_OK;
+}
+
+// Hands the record waiting in the send area to the kernel, picking up wherever the
+// last attempt got to. TLS_OK means the whole record is out and the area is free;
+// TLS_AGAIN means the socket is full and the place reached is kept, so the next
+// call moves on instead of sending the same bytes twice; anything else ends the
+// connection. On the caller-owned transport the area is only free when the caller
+// has taken it, which is what tls_write_pending and tls_net_sent say.
+fn tls_push(ref s: bytes, deadline: int) -> int {
+  if is_net(ref s) {
+    if tls_write_pending(ref s) > 0 {
+      si(ref s, S_LASTRC, TLS_AGAIN);
+      return TLS_AGAIN;
+    }
+    si(ref s, S_OUTAT, 0);
+    si(ref s, S_OUTLEN, 0);
+    return TLS_OK;
+  }
+  let fd = gi(ref s, S_FD);
+  let done = gi(ref s, S_OUTAT);
+  let n = gi(ref s, S_OUTLEN);
+  while done < n {
+    let rc = io_write_from(fd, ref s, A_SEND + done, n - done);
+    if rc > 0 { done = done + rc; continue; }
+    if io_would_block(rc) || rc == 0 {
+      si(ref s, S_OUTAT, done);
+      if deadline == TLS_NOW { return TLS_AGAIN; }
+      let w = tls_wait(ref s, true, deadline);
+      if w != TLS_OK { return w; }
+      continue;
+    }
+    return fail(ref s, "tls: write failed: " + io_error_name(rc));
+  }
+  si(ref s, S_OUTAT, 0);
+  si(ref s, S_OUTLEN, 0);
+  return TLS_OK;
+}
+
+// ---------------------------------------------------------------- key schedule
+// Derive-Secret is Expand-Label with the transcript hash of the messages named by
+// the caller. Where a message list is empty the context is not a zero-length
+// string but the hash of nothing, which is what the ratchet steps below pass.
+fn derive(secret: bytes, label: string, ctx: bytes, n: int) -> bytes {
+  return hkdf_expand_label_sha384(secret, bytes(label), ctx, n);
+}
+
+// A gcm context is 9201 bytes of tables, kept in the session so that no record
+// pays for the key schedule again. Copying it in is the one cost the handshake
+// pays that the wire does not.
+fn install_keys(ref s: bytes, area: int, iv_off: int, secret: bytes) {
+  install_raw(ref s, area, iv_off, derive(secret, "key", buffer(0), TLS_KEY),
+              derive(secret, "iv", buffer(0), TLS_IV));
+}
+
+// The same with the key and the iv named instead of derived, which is the shape TLS
+// 1.2 has: one PRF call makes a block of both halves of both directions, and the
+// pieces are cut out of it rather than each asked for by label.
+fn install_raw(ref s: bytes, area: int, iv_off: int, key: bytes, iv: bytes) {
+  let ctx = gcm_key(key);
+  let i = 0;
+  while i < len(ctx) { s[area + i] = ctx[i]; i = i + 1; }
+  i = 0;
+  while i < TLS_IV { s[iv_off + i] = iv[i]; i = i + 1; }
+}
+
+// A 1.2 GCM iv is the four-octet salt and eight octets of nothing: the record itself
+// carries the other half. Keeping the zeros in the slot makes tls_nonce answer for
+// both versions, and the sequence number it folds in is what goes on the wire.
+fn iv12(salt: bytes) -> bytes {
+  let iv = buffer(TLS_IV);
+  let i = 0;
+  while i < TLS_SALT { iv[i] = salt[i]; i = i + 1; }
+  return iv;
+}
+
+// ---------------------------------------------------------------- which rules
+// Three questions say everything the record layer needs to know about the version in
+// use. They are asked of the session rather than passed down because the answer
+// changes in the middle of a 1.2 handshake, twice, and a boolean argument carried
+// through six functions is a boolean that can be stale.
+
+fn is_12(ref s: bytes) -> bool {
+  return gi(ref s, S_VERSION) == TLS_12_VERSION;
+}
+
+// Whether what goes out next is sealed. In 1.3 that is the same fact as having keys;
+// in 1.2 it is a message of its own, sent once, and the keys exist before it does.
+fn tx_protected(ref s: bytes) -> bool {
+  if is_12(ref s) { return gi(ref s, S_TXPROT) != 0; }
+  return gi(ref s, S_KEYS) != KS_NONE;
+}
+
+// Whether what arrived is sealed. A 1.3 sealed record is an application_data one
+// whatever it holds, so the header alone says; a 1.2 sealed record keeps the type of
+// its content, and the only record that is never sealed in either version is the
+// ChangeCipherSpec that announces the sealing.
+fn rx_protected(ref s: bytes, rt: int) -> bool {
+  if rt == RT_CCS { return false; }
+  if is_12(ref s) { return gi(ref s, S_RXPROT) != 0; }
+  return rt == RT_APP && gi(ref s, S_KEYS) != KS_NONE;
+}
+
+// ------------------------------------------------------------------ transcript
+// Transcript bytes *are* the handshake messages, so a fragment is appended
+// exactly where the hash will read it and nothing is re-encoded on the way.
+fn tr_append(ref s: bytes, src: bytes) -> int {
+  let n = gi(ref s, S_TRLEN);
+  if n + len(src) > TLS_TR - 8 {
+    return fail(ref s, "tls: handshake transcript outgrew the session");
+  }
+  let i = 0;
+  while i < len(src) { s[A_TR + n + i] = src[i]; i = i + 1; }
+  si(ref s, S_TRLEN, n + len(src));
+  return TLS_OK;
+}
+
+fn tr_hash_at(ref s: bytes, n: int) -> bytes {
+  let t = clone(s[A_TR .. A_TR + n]);
+  return sha384(t);
+}
+
+fn tr_hash(ref s: bytes) -> bytes {
+  return tr_hash_at(ref s, gi(ref s, S_TRLEN));
+}
+
+// ------------------------------------------------------------- sending records
+// Before the keys exist a record carries its own type and no protection; after
+// them everything is an application_data record whose real type is inside.
+//
+// The unprotected record is staged in the send area like the protected one, rather
+// than written as a header and then a body: one area for what is going out means
+// one cursor for a write that stopped half-done, and the cursor is what lets both
+// the kernel and a caller that owns the transport finish the record where the last
+// attempt left it.
+fn tls_send_region(ref s: bytes, poff: int, plen: int, ict: int, deadline: int) -> int {
+  if tx_protected(ref s) {
+    return tls_send_view(ref s, ref s[poff .. poff + plen], 0, plen, ict, deadline);
+  }
+  return tls_stage_plain(ref s, poff, plen, ict, deadline);
+}
+
+// One record with nothing done to it: the header names the body and the body goes as
+// it stands. This is a ClientHello, an alert sent before any keys, a 1.2 handshake
+// message, and the ChangeCipherSpec — which is why the staging does not ask whether
+// the sending side is protected. The message that says it is about to be cannot be
+// sealed by it.
+fn tls_stage_plain(ref s: bytes, poff: int, plen: int, ict: int, deadline: int) -> int {
+  if plen > TLS_REC_LEN - TLS_HDR {
+    return fail(ref s, "tls: record larger than the session can stage");
+  }
+  if tls_write_pending(ref s) > 0 {
+    let p = tls_push(ref s, deadline);
+    if p != TLS_OK { return p; }
+  }
+  s[A_SEND] = ict;
+  s[A_SEND + 1] = 3;
+  s[A_SEND + 2] = 3;
+  s[A_SEND + 3] = (plen >> 8) & 255;
+  s[A_SEND + 4] = plen & 255;
+  let i = 0;
+  while i < plen { s[A_SEND + TLS_HDR + i] = s[poff + i]; i = i + 1; }
+  si(ref s, S_OUTAT, 0);
+  si(ref s, S_OUTLEN, TLS_HDR + plen);
+  return tls_push(ref s, deadline);
+}
+
+// The 1.2 ChangeCipherSpec: five header bytes and the one octet that says nothing
+// else can be said. It is not a handshake message, so it enters no transcript and
+// carries no length of its own; it is the only record whose whole meaning is that the
+// records after it mean something else.
+fn tls_ccs12(ref s: bytes, deadline: int) -> int {
+  s[A_OUT] = 1;
+  return tls_stage_plain(ref s, A_OUT, 1, RT_CCS, deadline);
+}
+
+fn tls_send_bytes(ref s: bytes, data: bytes, ict: int, deadline: int) -> int {
+  if gi(ref s, S_KEYS) == KS_NONE { return TLS_FAIL; }
+  let off = 0;
+  let left = len(data);
+  while left > 0 {
+    let chunk = left;
+    if chunk > TLS_RECORD_MAX { chunk = TLS_RECORD_MAX; }
+    let c = tls_send_view(ref s, ref data, off, chunk, ict, deadline);
+    if c != TLS_OK { return c; }
+    off = off + chunk;
+    left = left - chunk;
+  }
+  return TLS_OK;
+}
+
+// How much of a sealed record has still to go out. An event loop registers
+// writability for exactly as long as this is above zero: a socket with an empty
+// send buffer is always writable, and watching that every round wakes the loop for
+// nothing.
+pub fn tls_write_pending(ref s: bytes) -> int {
+  let left = gi(ref s, S_OUTLEN) - gi(ref s, S_OUTAT);
+  if left < 0 { return 0; }
+  return left;
+}
+
+// Seals one record out of a range of a buffer and writes it out. The payload is
+// copied once, into the send area, and sealed there in place: no buffer is made
+// for the inner plaintext, the ciphertext or the frame. The send area is not the
+// record area, so a write that stops half-done leaves a half-read record exactly
+// where it was, which is what lets both directions be outstanding at once.
+fn tls_send_view(ref s: bytes, ref src: bytes, src_off: int, src_len: int,
+                 ict: int, deadline: int) -> int {
+  if src_len > TLS_RECORD_MAX { return fail(ref s, "tls: record larger than the protocol allows"); }
+  if tls_write_pending(ref s) > 0 {
+    let p = tls_push(ref s, deadline);
+    if p != TLS_OK { return p; }
+  }
+  let seq = gi(ref s, S_TXSEQ);
+  let out = TLS_HDR + src_len + 1 + TLS_TAG;
+  if is_12(ref s) {
+    if !tls12_seal_at(ref s[A_TXC .. A_TXC + TLS_CTX], ref s[A_IV + TLS_IV .. A_IV + 2 * TLS_IV],
+                      seq, ict, ref src, src_off, src_len, ref s, A_SEND) {
+      return fail(ref s, "tls: the record does not fit the session");
+    }
+    out = TLS_HDR + TLS_EXPL + src_len + TLS_TAG;
+  } else if !tls_seal_at(ref s[A_TXC .. A_TXC + TLS_CTX],
+                         ref s[A_IV + TLS_IV .. A_IV + 2 * TLS_IV], seq, ict,
+                         ref src, src_off, src_len, ref s, A_SEND) {
+    return fail(ref s, "tls: the record does not fit the session");
+  }
+  si(ref s, S_TXSEQ, seq + 1);
+  si(ref s, S_OUTAT, 0);
+  si(ref s, S_OUTLEN, out);
+  return tls_push(ref s, deadline);
+}
+
+// Sends a handshake message as whole records. The three cursors above make the send
+// resumable, which matters for one reason: a caller that owns the transport cannot
+// always take a whole record in one turn, and a message that is split into records
+// must not have any of them sealed a second time. A sequence number advanced twice
+// over the same bytes is a handshake that the peer can no longer decrypt.
+fn tls_send_message(ref s: bytes, poff: int, plen: int, deadline: int) -> int {
+  // Asking the send area first is what turns a call that only has to flush into one
+  // turn, and it is the only place a message whose bytes the caller has now taken
+  // gets to say it is finished before the next one overwrites the area.
+  if tls_write_pending(ref s) > 0 {
+    let p0 = tls_push(ref s, deadline);
+    if p0 != TLS_OK { return p0; }
+  }
+  // Where a message sits in the transcript and how long it is names it, which is
+  // what lets a call pick up half-way through without sealing the bytes it already
+  // sent. Nothing else in the session says "this staging is mine": the send area
+  // holds only the last record, and the cursors say how far into the message that
+  // record reached, so a call that finds them naming another message is the first
+  // call for this one.
+  if gi(ref s, S_MSGOFF) != poff || gi(ref s, S_MSGTOT) != plen {
+    si(ref s, S_MSGOFF, poff);
+    si(ref s, S_MSGTOT, plen);
+    si(ref s, S_OUTPOS, 0);
+  }
+  while gi(ref s, S_OUTPOS) < gi(ref s, S_MSGTOT) {
+    if tls_write_pending(ref s) > 0 {
+      let p = tls_push(ref s, deadline);
+      if p != TLS_OK { return p; }
+    }
+    let at = gi(ref s, S_MSGOFF) + gi(ref s, S_OUTPOS);
+    let left = gi(ref s, S_MSGTOT) - gi(ref s, S_OUTPOS);
+    let chunk = left;
+    if chunk > TLS_RECORD_MAX - 1 { chunk = TLS_RECORD_MAX - 1; }
+    si(ref s, S_OUTPOS, gi(ref s, S_OUTPOS) + chunk);
+    let c = tls_send_region(ref s, at, chunk, RT_HANDSHAKE, deadline);
+    if c != TLS_OK { return c; }
+  }
+  // The cursors are left naming this message. A caller that owns the transport comes
+  // back through here after the last record went out, and the only thing that says so
+  // is a staging already sitting at the end of the message; clearing them would make
+  // that call restage the bytes, which is a handshake message the peer reads twice.
+  return TLS_OK;
+}
+
+fn alert_send(ref s: bytes, level: int, desc: int, deadline: int) -> int {
+  s[A_OUT] = level;
+  s[A_OUT + 1] = desc;
+  si(ref s, S_ALERT, level * 256 + desc);
+  return tls_send_region(ref s, A_OUT, 2, RT_ALERT, deadline);
+}
+
+// ------------------------------------------------------------- reading records
+// Reads one record into the record area and opens it there, so the payload sits at
+// A_REC + TLS_HDR with S_CTYPE naming what it carried and S_PLAINLEN its length and
+// S_PLAIN how far into it a caller has already got. Nothing is copied and nothing
+// is allocated: whoever wants the plaintext somewhere else says where.
+fn tls_record_in(ref s: bytes, deadline: int) -> int {
+  if gi(ref s, S_NEED) == 0 {
+    let c = tls_fill(ref s, TLS_HDR, deadline);
+    if c != TLS_OK { return c; }
+    let rt = s[A_REC];
+    let l = r16(ref s, A_REC + 3);
+    if rt > RT_APP { return fail(ref s, "tls: unknown record type"); }
+    if l > TLS_REC_LEN - TLS_HDR - TLS_TAG {
+      return fail(ref s, "tls: record larger than the protocol allows");
+    }
+    si(ref s, S_NEED, TLS_HDR + l);
+    si(ref s, S_CTYPE, rt);
+  }
+  let c2 = tls_fill(ref s, gi(ref s, S_NEED), deadline);
+  if c2 != TLS_OK { return c2; }
+  let l2 = gi(ref s, S_NEED) - TLS_HDR;
+  let rt2 = s[A_REC];
+  si(ref s, S_HAVE, 0);
+  si(ref s, S_NEED, 0);
+  si(ref s, S_PLAIN, 0);
+  // Which records are sealed is a question with two answers: 1.3 protects the
+  // application_data ones and nothing else, 1.2 protects everything from the moment
+  // its ChangeCipherSpec arrives, whatever type the header names. A record the
+  // library does not open is one whose header still means what it says.
+  if !rx_protected(ref s, rt2) {
+    si(ref s, S_CTYPE, rt2);
+    si(ref s, S_PLAINLEN, l2);
+    return TLS_OK;
+  }
+  let seq = gi(ref s, S_RXSEQ);
+  si(ref s, S_RXSEQ, seq + 1);
+  let ctype = 0;
+  let plen = 0;
+  // The record is opened where it lies: the payload ends up at A_REC + 5, so the
+  // only copy is the one the caller asks for.
+  if is_12(ref s) {
+    plen = tls12_open_at(ref s[A_RXC .. A_RXC + TLS_CTX], ref s[A_IV .. A_IV + TLS_IV],
+                         seq, ref s, A_REC, ref ctype);
+  } else {
+    plen = tls_open_at(ref s[A_RXC .. A_RXC + TLS_CTX], ref s[A_IV .. A_IV + TLS_IV],
+                       seq, ref s, A_REC, ref ctype);
+  }
+  if ctype < 0 { return fail(ref s, "tls: record failed authentication"); }
+  si(ref s, S_CTYPE, ctype);
+  if plen < 1 {
+    si(ref s, S_PLAINLEN, 0);
+    return TLS_OK;
+  }
+  si(ref s, S_PLAINLEN, plen);
+  return TLS_OK;
+}
+
+// Reads one record and returns its plaintext; S_CTYPE then says what it was.
+fn tls_next_record(ref s: bytes, deadline: int) -> bytes {
+  // A caller that handed this record over in parts can leave the end of it
+  // standing in the record area. That part comes out before any new record is
+  // read, because reading one would overwrite it.
+  if gi(ref s, S_PLAINLEN) > gi(ref s, S_PLAIN) {
+    let at = A_REC + TLS_HDR + gi(ref s, S_PLAIN);
+    let n = gi(ref s, S_PLAINLEN) - gi(ref s, S_PLAIN);
+    si(ref s, S_PLAIN, gi(ref s, S_PLAINLEN));
+    return mem_take(ref s, at, n);
+  }
+  if tls_record_in(ref s, deadline) != TLS_OK { return empty_bytes(); }
+  // The whole record goes to the caller as a value, so there is nothing left
+  // standing in the record area for the next call to hand over again.
+  let at = A_REC + TLS_HDR + gi(ref s, S_PLAIN);
+  let n = gi(ref s, S_PLAINLEN) - gi(ref s, S_PLAIN);
+  si(ref s, S_PLAIN, 0);
+  si(ref s, S_PLAINLEN, 0);
+  return mem_take(ref s, at, n);
+}
+
+// Assembles the next handshake message out of the records that carry it. The
+// message stays where it landed in the transcript; the return value is its body.
+fn tls_next_message(ref s: bytes, deadline: int) -> bytes {
+  if gi(ref s, S_MSGPOS) < 0 { si(ref s, S_MSGPOS, gi(ref s, S_TRLEN)); }
+  let guard = 0;
+  while guard < 4096 {
+    guard = guard + 1;
+    let start = gi(ref s, S_MSGPOS);
+    let mlen = gi(ref s, S_MSGLEN);
+    if mlen == 0 && gi(ref s, S_TRLEN) - start >= 4 {
+      mlen = 4 + r24(ref s, A_TR + start + 1);
+      if mlen > TLS_TR - 64 { return why(ref s, "tls: handshake message too large"); }
+      si(ref s, S_MSGLEN, mlen);
+    }
+    if mlen > 0 && gi(ref s, S_TRLEN) - start >= mlen {
+      si(ref s, S_MSGLEN, 0);
+      // The next message starts where this one ended, and a peer that put two of
+      // them in one record has already handed over the second. Going back to the
+      // end of the transcript instead would skip whatever lies between, which is
+      // how a handshake that works against a slow server fails against a fast one.
+      si(ref s, S_MSGPOS, start + mlen);
+      si(ref s, S_MSGEND, start + mlen);
+      return mem_take(ref s, A_TR + start + 4, mlen - 4);
+    }
+    let pt = tls_next_record(ref s, deadline);
+    if gi(ref s, S_LASTRC) != TLS_OK { return empty_bytes(); }
+    if gi(ref s, S_CTYPE) == RT_CCS { tls_ccs_seen(ref s); continue; }
+    if gi(ref s, S_CTYPE) == RT_ALERT { return tls_got_alert(ref s, pt); }
+    if len(pt) == 0 { continue; }
+    if gi(ref s, S_CTYPE) != RT_HANDSHAKE {
+      return why(ref s, "tls: expected a handshake message");
+    }
+    let c = tr_append(ref s, pt);
+    if c != TLS_OK { return empty_bytes(); }
+  }
+  return why(ref s, "tls: handshake message never completed");
+}
+
+fn tls_message_type(ref s: bytes, body: bytes) -> int {
+  return s[A_TR + gi(ref s, S_MSGEND) - len(body) - 4];
+}
+
+// A ChangeCipherSpec says that the records after it are sealed. In 1.3 that is a
+// courtesy to middleboxes and changes nothing here: the keys came with the
+// ServerHello and the counters have run since. In 1.2 it is the whole of the
+// transition, and the receiving counter starts at zero because the new key counts its
+// own records from the first.
+fn tls_ccs_seen(ref s: bytes) {
+  if !is_12(ref s) { return; }
+  si(ref s, S_RXPROT, 1);
+  si(ref s, S_RXSEQ, 0);
+}
+
+// An alert that arrives inside the handshake ends it, and says so.
+fn tls_got_alert(ref s: bytes, pt: bytes) -> bytes {
+  if len(pt) >= 2 {
+    si(ref s, S_ALERT, pt[0] * 256 + pt[1]);
+    if pt[1] == AL_CLOSE_NOTIFY {
+      si(ref s, S_STATE, ST_PEER_CLOSED);
+      // Going away is not an error, and a caller that is reading without waiting
+      // has to be able to tell the two apart: for it, tls_last_rc is the only
+      // answer the read came back with.
+      let out = why(ref s, "tls: the peer sent alert " + str(pt[1]));
+      si(ref s, S_LASTRC, TLS_EOF);
+      return out;
+    }
+    return why(ref s, "tls: the peer sent alert " + str(pt[1]));
+  }
+  return why(ref s, "tls: the peer sent an alert");
+}
+
+// ------------------------------------------------------------------ ClientHello
+// The host name is copied into the session first: the extension is written into
+// the transcript, and a string cannot address a byte.
+fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
+                    sid: bytes) -> int {
+  let p = A_TR + 4;
+  p = w16(ref s, p, TLS_LEGACY);
+  p = wval(ref s, p, rand, 32);
+  p = w8(ref s, p, 32);
+  p = wval(ref s, p, sid, 32);
+  // The three suites share one cipher and one hash, so the key schedule, the record
+  // protection and the primitives do not fork by suite: only the two ECDHE curves and
+  // the leaf's algorithm differ between them. 0x1302 is what a 1.3 peer answers with
+  // and the 0xC0.. pair is what a 1.2 peer has instead, since the versions share no
+  // cipher suite numbers at all.
+  p = w16(ref s, p, 6);
+  p = w16(ref s, p, TLS_SUITE);
+  p = w16(ref s, p, TLS_SUITE_RSA12);
+  p = w16(ref s, p, TLS_SUITE_ECDSA12);
+  p = w8(ref s, p, 1);
+  p = w8(ref s, p, 0);
+  let ext_at = p;
+  p = p + 2;
+  p = w16(ref s, p, EXT_SERVER_NAME);
+  p = w16(ref s, p, 5 + host_len);
+  p = w16(ref s, p, 3 + host_len);
+  p = w8(ref s, p, 0);
+  p = w16(ref s, p, host_len);
+  let i = 0;
+  while i < host_len { s[p + i] = s[A_NAME + i]; i = i + 1; }
+  p = p + host_len;
+  // Both versions, newest first: the version field of the hello itself is required to
+  // say 3.3, so this list is the only place where 1.3 is offered, and a peer that
+  // knows only 1.2 ignores it and answers from the suite list.
+  p = w16(ref s, p, EXT_SUPPORTED_VERSIONS);
+  p = w16(ref s, p, 5);
+  p = w8(ref s, p, 4);
+  p = w16(ref s, p, TLS_VERSION);
+  p = w16(ref s, p, TLS_12_VERSION);
+  // Only the schemes this library can verify, so that nothing arrives that the client
+  // would have to guess at. rsa_pkcs1_sha256 is in the list for the 1.2 world: it is
+  // the signature a certificate authority that has not moved to PSS uses, and the same
+  // verification serves both versions.
+  p = w16(ref s, p, EXT_SIG_ALGS);
+  p = w16(ref s, p, 10);
+  p = w16(ref s, p, 8);
+  p = w16(ref s, p, SIG_RSA_PSS_SHA256);
+  p = w16(ref s, p, SIG_ECDSA_P384_SHA384);
+  p = w16(ref s, p, SIG_ECDSA_P256_SHA256);
+  p = w16(ref s, p, SIG_RSA_SHA256);
+  // Three groups, and one number for x25519: the named curve registry is shared by the
+  // two versions, so 29 is x25519 in a 1.2 hello exactly as it is in a 1.3 one. The prime
+  // curves are here for a leaf on one of them, whose server refuses a hello that does not
+  // name the curve it needs.
+  p = w16(ref s, p, EXT_SUPPORTED_GROUPS);
+  p = w16(ref s, p, 8);
+  p = w16(ref s, p, 6);
+  p = w16(ref s, p, TLS_GROUP);
+  p = w16(ref s, p, TLS_GROUP_P384);
+  p = w16(ref s, p, TLS_GROUP_P256);
+  // Uncompressed points only, which is all this client can read: the 1.2 ServerKeyExchange
+  // carries the curve and the point, and a compressed one would need a square root.
+  p = w16(ref s, p, EXT_EC_POINT_FORMATS);
+  p = w16(ref s, p, 2);
+  p = w8(ref s, p, 1);
+  p = w8(ref s, p, 0);
+  p = w16(ref s, p, EXT_KEY_SHARE);
+  p = w16(ref s, p, 38);
+  p = w16(ref s, p, 36);
+  p = w16(ref s, p, TLS_GROUP);
+  p = w16(ref s, p, TLS_SHARE);
+  p = wval(ref s, p, share, TLS_SHARE);
+  // RFC 5746's empty renegotiated_connection. A 1.2 server that supports the signalling
+  // answers with the same empty extension, and one that does not is open to an
+  // attacker-inserted renegotiation, so offering it is the only way to learn which the
+  // peer is.
+  p = w16(ref s, p, EXT_RENEGOTIATION);
+  p = w16(ref s, p, 1);
+  p = w8(ref s, p, 0);
+  let ext_len = p - ext_at - 2;
+  s[ext_at] = (ext_len >> 8) & 255;
+  s[ext_at + 1] = ext_len & 255;
+  if p - A_TR > TLS_TR - 8 {
+    return fail(ref s, "tls: ClientHello does not fit the transcript");
+  }
+  s[A_TR] = HS_REQUEST;
+  w24(ref s, A_TR + 1, p - A_TR - 4);
+  si(ref s, S_TRLEN, p - A_TR);
+  si(ref s, S_MSGEND, p - A_TR);
+  si(ref s, S_MSGPOS, 0 - 1);
+  return TLS_OK;
+}
+
+// -------------------------------------------------------------- ServerHello body
+// The hello answers the two questions every later message is read in the light of:
+// which version this is, and what the peer's key share is. The version is not in the
+// version field, which says 3.3 to both peers, so it is read from the suite the server
+// chose and confirmed by supported_versions when the server bothers to say it — which
+// a 1.2 server, that invented no such extension, does not.
+fn tls_server_hello(ref s: bytes, body: bytes) -> bytes {
+  if len(body) < 38 { return why(ref s, "tls: ServerHello is truncated"); }
+  if r16(ref body, 0) != TLS_LEGACY { return why(ref s, "tls: ServerHello version"); }
+  let p = 2 + 32;
+  let sid_len = body[p];
+  p = p + 1 + sid_len;
+  if p + 5 > len(body) { return why(ref s, "tls: ServerHello is truncated"); }
+  let suite = r16(ref body, p);
+  if suite != TLS_SUITE && suite != TLS_SUITE_RSA12 && suite != TLS_SUITE_ECDSA12 {
+    return why(ref s, "tls: the server chose a suite this client cannot use");
+  }
+  p = p + 3;
+  if p + 2 > len(body) { return why(ref s, "tls: ServerHello is truncated"); }
+  let stop = p + 2 + r16(ref body, p);
+  if stop > len(body) { return why(ref s, "tls: ServerHello extensions run past the message"); }
+  p = p + 2;
+  let said = 0;
+  let peer = buffer(0);
+  while p + 4 <= stop {
+    let et = r16(ref body, p);
+    let el = r16(ref body, p + 2);
+    let v = p + 4;
+    if v + el > stop { return why(ref s, "tls: a ServerHello extension runs past the list"); }
+    if et == EXT_SUPPORTED_VERSIONS {
+      if el != 2 { return why(ref s, "tls: the server's version is not one number"); }
+      said = r16(ref body, v);
+    }
+    if et == EXT_KEY_SHARE && suite == TLS_SUITE {
+      if el != 36 || r16(ref body, v) != TLS_GROUP || r16(ref body, v + 2) != TLS_SHARE {
+        return why(ref s, "tls: the server key share is not x25519");
+      }
+      peer = mem_take(ref body, v + 4, TLS_SHARE);
+    }
+    p = v + el;
+  }
+  // The two randoms are kept for the 1.2 P_SHA seeds, and the server's for nothing
+  // else: in 1.3 the transcript is hashed instead, and this copy changes no answer.
+  mem_copy_at(ref s, A_K2 + K_SRAND, ref body, 2, 32);
+  if suite == TLS_SUITE {
+    if said != TLS_VERSION { return why(ref s, "tls: the server did not confirm TLS 1.3"); }
+    if len(peer) != TLS_SHARE { return why(ref s, "tls: ServerHello has no key share"); }
+    si(ref s, S_VERSION, TLS_VERSION);
+    return peer;
+  }
+  // A 1.2 suite. Nothing in the rest of this hello says anything a 1.2 server is
+  // required to send, so the only version claim checked is a false one.
+  if said != 0 && said != TLS_12_VERSION {
+    return why(ref s, "tls: the server chose a TLS 1.2 suite and named another version");
+  }
+  if is_downgrade(ref body, 2 + DOWN_LAST) {
+    let mark = body[2 + DOWN_LAST + 7];
+    if mark == DOWN_12 {
+      return why(ref s, "tls: the server says it dropped out of 1.3 on purpose");
+    }
+    if mark == DOWN_OLD {
+      return why(ref s, "tls: the server says it dropped below 1.2 on purpose");
+    }
+  }
+  si(ref s, S_VERSION, TLS_12_VERSION);
+  let none = buffer(0);
+  return none;
+}
+
+// The eight bytes of RFC 8700's downgrade sentinel, which are the last of a ServerHello
+// random and say that the peer could have done better than the version it answered with.
+// Nothing else in a 1.2 handshake carries that, and a client that does not look cannot
+// tell a downgraded connection from one where nothing better was available. Eight bytes
+// are not a const in this subset, so the letters are compared one at a time where the
+// random is read.
+fn is_downgrade(ref b: bytes, at: int) -> bool {
+  if b[at] != 68 { return false; }
+  if b[at + 1] != 79 { return false; }
+  if b[at + 2] != 87 { return false; }
+  if b[at + 3] != 78 { return false; }
+  if b[at + 4] != 71 { return false; }
+  if b[at + 5] != 82 { return false; }
+  if b[at + 6] != 68 { return false; }
+  return true;
+}
+
+// EncryptedExtensions repeats what the ClientHello asked for and nothing else.
+// Two extensions can legally appear: the version, which has to be the one this
+// client negotiated, and the server's supported groups, which a server sends to
+// say what it would accept in a later KeyUpdate and which this client ignores.
+// Two more are tolerated while carrying no bytes at all, because servers that
+// also speak TLS 1.2 answer with them: an empty server_name and an empty
+// renegotiation_info. Anything else — ALPN the client never offered, a pre-shared
+// key, a ticket — is a peer that is not speaking the profile negotiated here, and
+// saying so now beats failing later on a record that turns out to mean something
+// else. It is pub because tests/tls_test.sd drives the accept/reject table
+// byte by byte, which a live handshake cannot reach in every branch.
+pub fn tls_encrypted_ok(ref s: bytes, body: bytes) -> int {
+  if len(body) < 2 { return fail(ref s, "tls: EncryptedExtensions is truncated"); }
+  let stop = 2 + r16(ref body, 0);
+  if stop > len(body) {
+    return fail(ref s, "tls: EncryptedExtensions runs past the message");
+  }
+  let p = 2;
+  while p < stop {
+    if p + 4 > stop {
+      return fail(ref s, "tls: an EncryptedExtensions entry runs past the list");
+    }
+    let et = r16(ref body, p);
+    let el = r16(ref body, p + 2);
+    let v = p + 4;
+    if v + el > stop {
+      return fail(ref s, "tls: an EncryptedExtensions entry runs past the list");
+    }
+    if et == EXT_SUPPORTED_VERSIONS {
+      if el != 2 || r16(ref body, v) != TLS_VERSION {
+        return fail(ref s, "tls: the server chose a version this client cannot speak");
+      }
+    } else if et == EXT_SERVER_NAME {
+      // The TLS 1.2 way of saying "I saw the name and I accept it": an empty
+      // server_name. TLS 1.3 dropped it, but terminators that grew out of the 1.2
+      // world still answer this way, and the answer carries no claim to check —
+      // the name was already matched against the certificate. Bytes in it would
+      // be a peer saying something, so this stops.
+      if el != 0 {
+        return fail(ref s, "tls: the server sent a name back in EncryptedExtensions");
+      }
+    } else if et == EXT_RENEGOTIATION {
+      // RFC 5746's acknowledgement, likewise empty. A client that never offered
+      // the signalling has nothing to learn from it, and a refusal would turn
+      // down the very servers that send it to say renegotiation is not possible.
+      if el != 0 {
+        return fail(ref s, "tls: renegotiation_info carries content");
+      }
+    } else if et != EXT_SUPPORTED_GROUPS {
+      // The number belongs in the reason: an unexpected extension is the one
+      // refusal a caller cannot diagnose from the wire, the records being already
+      // encrypted by the time it is seen.
+      return fail(ref s, "tls: EncryptedExtensions carries extension " + str(et) +
+                         ", which this client did not ask for");
+    }
+    p = v + el;
+  }
+  return TLS_OK;
+}
+
+// --------------------------------------------------------------- certificates
+// What a leaf has to satisfy before any of it means anything: that it parses, that no
+// critical extension is being passed over, that today is inside its window, and that it
+// is a certificate for the name the connection was made for. One function because the
+// two versions frame the certificate message differently and the rules a certificate is
+// under do not change with the framing.
+fn tls_leaf_ok(ref s: bytes, der0: bytes, server_name: string, now: int,
+               ref cert0: X509Cert) -> int {
+  if !x509_parse(ref der0, len(der0), ref cert0) {
+    return fail(ref s, "tls: the leaf certificate does not parse");
+  }
+  if cert0.unhandled > 0 {
+    return fail(ref s, "tls: the leaf has a critical extension this reader ignores");
+  }
+  // Whether a certificate is valid today is a fact about the world, and in the
+  // caller-owned shape the caller is the only thing that knows what today is.
+  if !x509_time_ok(ref cert0, now) {
+    return fail(ref s, "tls: the leaf certificate is not valid now");
+  }
+  if !x509_matches(ref cert0, server_name) {
+    return fail(ref s, "tls: the leaf certificate is not for this host");
+  }
+  return TLS_OK;
+}
+
+// The certificates after the leaf. Each entry is a uint24 length, the DER and, in 1.3
+// only, a uint16 of per-certificate extensions; only the DER is looked at, since the
+// extensions describe things this client never asked for, status requests above
+// all. Each certificate has to sign the one above it, and the walk has to end at
+// the anchor: either on a certificate that *is* the anchor's key, which is what a
+// pinned root means, or on the last entry, whose signature the anchor has to
+// carry. Servers are free to append roots and cross-certificates they were not
+// asked for, and one of those has to be allowed to sit past the trusted key rather
+// than become a link the client cannot verify. An empty anchor is a decision the
+// caller made, not an oversight: then the chain must end in a self-signed
+// certificate.
+fn tls_chain_ok(ref s: bytes, body: bytes, at: int, end: int, der0: bytes,
+                cert0: X509Cert, anchor: bytes, now: int, ext: int) -> int {
+  let a = clone(anchor);
+  let top = x509_empty();
+  if len(a) > 0 {
+    if !x509_parse(ref a, len(a), ref top) {
+      return fail(ref s, "tls: the anchor certificate does not parse");
+    }
+    if !x509_time_ok(ref top, now) {
+      return fail(ref s, "tls: the anchor certificate is not valid now");
+    }
+    if x509_equal(der0, cert0, a, top) {
+      return TLS_OK;
+    }
+  }
+  let above = der0;
+  let above_cert = cert0;
+  let p = at;
+  let below = buffer(0);
+  let below_cert = x509_empty();
+  while p < end {
+    if p + 3 + ext > end { return fail(ref s, "tls: a certificate entry is truncated"); }
+    let n = r24(ref body, p);
+    if p + 3 + ext + n > end { return fail(ref s, "tls: a certificate runs past the message"); }
+    below = mem_take(ref body, p + 3, n);
+    below_cert = x509_empty();
+    if !x509_parse(ref below, len(below), ref below_cert) {
+      return fail(ref s, "tls: a certificate in the chain does not parse");
+    }
+    if !x509_verify(above, above_cert, below, below_cert) {
+      return fail(ref s, "tls: the chain does not link");
+    }
+    above = below;
+    above_cert = below_cert;
+    if len(a) > 0 && x509_equal(above, above_cert, a, top) {
+      return TLS_OK;
+    }
+    let el = ext;
+    if ext > 0 { el = ext + r16(ref body, p + 3 + n); }
+    p = p + 3 + n + el;
+    if p > end { return fail(ref s, "tls: a certificate extension runs past the list"); }
+  }
+  if len(a) > 0 {
+    if !x509_verify(above, above_cert, a, top) {
+      return fail(ref s, "tls: the chain does not reach the anchor");
+    }
+    return TLS_OK;
+  }
+  if !x509_verify(above, above_cert, above, above_cert) {
+    return fail(ref s, "tls: the chain ends in a certificate that is not self-signed");
+  }
+  return TLS_OK;
+}
+
+// ------------------------------------------------------------ CertificateVerify
+fn tls_verify_cert_verify(ref s: bytes, body: bytes, th: bytes, der: bytes,
+                          cert: X509Cert) -> int {
+  if len(body) < 4 { return fail(ref s, "tls: CertificateVerify is truncated"); }
+  let scheme = r16(ref body, 0);
+  let sl = r16(ref body, 2);
+  if 4 + sl > len(body) {
+    return fail(ref s, "tls: CertificateVerify signature runs past the message");
+  }
+  let sig = clone(body[4 .. 4 + sl]);
+  // The signed content is 32 spaces, the label, a zero and the transcript hash.
+  // It is one buffer of its own because a Buf cannot hold the hash: the bytes it
+  // appends have to be text.
+  let lab = bytes("TLS 1.3, server CertificateVerify");
+  let content = buffer(SIG_PAD + len(lab) + 1 + TLS_HASH);
+  mem_fill_at(ref content, 0, 32, SIG_PAD);
+  mem_copy_at(ref content, SIG_PAD, ref lab, 0, len(lab));
+  content[SIG_PAD + len(lab)] = 0;
+  mem_copy_at(ref content, SIG_PAD + len(lab) + 1, ref th, 0, TLS_HASH);
+  let key = clone(der[cert.key_start .. cert.key_start + cert.key_len]);
+  if scheme == SIG_ECDSA_P256_SHA256 || scheme == SIG_ECDSA_P384_SHA384 {
+    if cert.key_alg != oid_ec_public() {
+      return fail(ref s, "tls: an ECDSA signature needs an EC public key");
+    }
+    // The scheme names the hash and the key names the curve, and they have to be
+    // the same pair: a server that signs a P-384 leaf's transcript with SHA-256 is
+    // offering something the ClientHello did not ask for.
+    let digest = sha256(content);
+    if scheme == SIG_ECDSA_P384_SHA384 {
+      digest = sha384(content);
+    }
+    let point = ecdsa_new_point();
+    if !ecdsa_decode(key, ref point) {
+      return fail(ref s, "tls: the leaf key is not an uncompressed point of a known curve");
+    }
+    if !ecdsa_verify_der(ref point, digest, sig) {
+      return fail(ref s, "tls: the CertificateVerify signature does not check");
+    }
+    return TLS_OK;
+  }
+  if scheme == SIG_RSA_PSS_SHA256 {
+    if cert.key_alg != oid_rsa() {
+      return fail(ref s, "tls: an RSA signature needs an RSA public key");
+    }
+    let digest = sha256(content);
+    let pos = 0;
+    let e = 0;
+    let ctx = rsa_read_public(key, ref pos, ref e);
+    if len(ctx) == 0 { return fail(ref s, "tls: the leaf RSA key does not parse"); }
+    // saltLength is the hash length for TLS 1.3; a different salt length would
+    // be a verification that passed by luck.
+    if !rsa_verify_pss_sha256(ref ctx, e, digest, sig, TLS_SHA256) {
+      return fail(ref s, "tls: the CertificateVerify signature does not check");
+    }
+    return TLS_OK;
+  }
+  if scheme == SIG_RSA_SHA256 {
+    if cert.key_alg != oid_rsa() {
+      return fail(ref s, "tls: an RSA signature needs an RSA public key");
+    }
+    let digest = sha256(content);
+    let pos = 0;
+    let e = 0;
+    let ctx = rsa_read_public(key, ref pos, ref e);
+    if len(ctx) == 0 { return fail(ref s, "tls: the leaf RSA key does not parse"); }
+    if !rsa_verify_sha256(ref ctx, e, digest, sig) {
+      return fail(ref s, "tls: the CertificateVerify signature does not check");
+    }
+    return TLS_OK;
+  }
+  return fail(ref s, "tls: the server used a signature scheme this client cannot verify");
+}
+
+fn tls_key_update_rx(ref s: bytes) {
+  let off = A_SEC + TLS_HASH;
+  let sec = clone(s[off .. off + TLS_HASH]);
+  let next = derive(sec, "traffic upd", buffer(0), TLS_HASH);
+  let i = 0;
+  while i < TLS_HASH { s[off + i] = next[i]; i = i + 1; }
+  install_keys(ref s, A_RXC, A_IV, next);
+  si(ref s, S_RXSEQ, 0);
+}
+
+// ------------------------------------------------------------------ public calls
+// Runs the whole handshake on a connected socket, which it uses and never
+// closes. It watches that socket with a set of its own only while the handshake
+// is in progress and gives the descriptor back once the application keys are in,
+// so a session that is afterwards moved by hand holds the one fd it was given.
+// `anchor_der` is the DER of a root the chain has to reach; with none
+// given the signatures still chain, the clock still has to be inside the
+// validity window and the name still has to match, but nothing says who issued
+// the leaf — that is the caller's call to make.
+//
+// A handshake that ran out of its time comes back as TLS_AGAIN with the steps it had
+// finished still finished, so the same call made again does not send a second
+// ClientHello.
+pub fn tls_handshake(ref s: bytes, fd: int, server_name: string, anchor_der: bytes,
+                     timeout_ms: int) -> int {
+  if is_net(ref s) {
+    return fail(ref s, "tls: this session moves its own bytes; tls_net_handshake is the call");
+  }
+  if gi(ref s, S_HSTEP) == 0 { tls_hs_reset(ref s); }
+  si(ref s, S_FD, fd);
+  io_set_nonblock(fd);
+  let dl = deadline_for(ref s, timeout_ms);
+  let draw = buffer(0);
+  return tls_hs_run(ref s, server_name, anchor_der, draw, io_now_seconds(), dl);
+}
+
+// The same handshake with the caller moving the bytes. `entropy` is the 96 it is
+// built from — the hello random, the session id and the x25519 scalar, in that order
+// — and may be empty on a system where io has a random device, which is where the
+// socket path draws them. `now_seconds` is the caller's wall clock, because whether a
+// certificate is valid today is a fact about the world and not about this process.
+// TLS_OK is a finished handshake and TLS_AGAIN is the library saying it needs the
+// next pump; anything else ends the connection. The call made again after the pump
+// picks up at the step it stopped on, so a handshake is drivable in as many turns of
+// a poll as the socket's readiness asks for and no message is ever sent twice.
+pub fn tls_net_handshake(ref s: bytes, server_name: string, anchor_der: bytes,
+                         entropy: bytes, now_seconds: int) -> int {
+  if !is_net(ref s) {
+    return fail(ref s, "tls: this session was made for a socket; tls_handshake is the call");
+  }
+  if gi(ref s, S_HSTEP) == 0 { tls_hs_reset(ref s); }
+  return tls_hs_run(ref s, server_name, anchor_der, entropy, now_seconds, TLS_NOW);
+}
+
+// ------------------------------------------------------------------ the pumps
+// A session in the caller-owned shape holds exactly one record in each direction,
+// and these are the only ways bytes cross. Feeding more than `tls_net_room` is
+// refused rather than truncated, because a byte past the end of the record the
+// library is assembling would be the start of the next one sitting in the middle of
+// a buffer every path above reads from its first address.
+
+/// The offset in the session where the next wire bytes belong, so a caller that can
+/// receive straight into a buffer takes them there and the feed costs no copy.
+pub fn tls_net_in_at(ref s: bytes) -> int {
+  return A_REC + gi(ref s, S_HAVE);
+}
+
+/// How many bytes more the record area can take: the rest of the record the library
+/// is assembling, which its own header named, and nothing after it. Zero means the
+/// session has as many bytes as it can use — pump it.
+pub fn tls_net_room(ref s: bytes) -> int {
+  if gi(ref s, S_PLAINLEN) > gi(ref s, S_PLAIN) { return 0; }
+  let need = TLS_HDR;
+  if gi(ref s, S_NEED) > 0 { need = gi(ref s, S_NEED); }
+  let left = need - gi(ref s, S_HAVE);
+  if left < 0 { return 0; }
+  return left;
+}
+
+/// Says that `n` bytes have arrived at the offset `tls_net_in_at` named. Returns the
+/// number the session took, which is never more than the room it asked for.
+pub fn tls_net_got(ref s: bytes, n: int) -> int {
+  let room = tls_net_room(ref s);
+  let take = n;
+  if take > room { take = room; }
+  if take < 0 { take = 0; }
+  si(ref s, S_HAVE, gi(ref s, S_HAVE) + take);
+  return take;
+}
+
+/// The same, for a caller holding the bytes in a buffer of its own: copies what the
+/// session has room for and returns how many that was.
+pub fn tls_net_feed(ref s: bytes, ref src: bytes, at: int, n: int) -> int {
+  let room = tls_net_room(ref s);
+  let take = n;
+  if take > room { take = room; }
+  if take < 0 { take = 0; }
+  let i = 0;
+  while i < take { s[A_REC + gi(ref s, S_HAVE) + i] = src[at + i]; i = i + 1; }
+  si(ref s, S_HAVE, gi(ref s, S_HAVE) + take);
+  return take;
+}
+
+/// The offset of the bytes still going out — `tls_write_pending` of them, from here.
+pub fn tls_net_out_at(ref s: bytes) -> int {
+  return A_SEND + gi(ref s, S_OUTAT);
+}
+
+/// Says that `n` of those bytes have gone, and returns how many are left. A caller
+/// that sent them straight from the session needs nothing else.
+pub fn tls_net_sent(ref s: bytes, n: int) -> int {
+  let left = tls_write_pending(ref s) - n;
+  if left <= 0 {
+    si(ref s, S_OUTAT, 0);
+    si(ref s, S_OUTLEN, 0);
+    si(ref s, S_LASTRC, TLS_OK);
+    // The staging cursors are left alone: taking the last byte of a message is not
+    // the same fact as the message being finished, and only the next call knows
+    // whether it is flushing what it sealed before or sealing something new. Wiping
+    // them here would make that call seal the message a second time, and a sequence
+    // number advanced twice over the same bytes is a peer that cannot decrypt.
+    return 0;
+  }
+  si(ref s, S_OUTAT, gi(ref s, S_OUTAT) + n);
+  return left;
+}
+
+/// Copies the bytes going out into `dst[at..]` and accounts for them, so a caller
+/// with a plain buffer of its own has the same shape as one that sends in place.
+pub fn tls_net_out(ref s: bytes, ref dst: bytes, at: int, want: int) -> int {
+  let left = tls_write_pending(ref s);
+  let n = left;
+  if n > want { n = want; }
+  if n <= 0 { return 0; }
+  let from = tls_net_out_at(ref s);
+  let i = 0;
+  while i < n { dst[at + i] = s[from + i]; i = i + 1; }
+  tls_net_sent(ref s, n);
+  return n;
+}
+
+/// Says that the transport the caller owns reached its end. A session cannot see a
+/// closing through bytes somebody else handed it, and one that is never told waits
+/// for a record that will not come. What has already been decrypted stays readable:
+/// a peer that answers and then closes has said something first.
+pub fn tls_net_eof(ref s: bytes) {
+  si(ref s, S_STATE, ST_PEER_CLOSED);
+  si(ref s, S_LASTRC, TLS_EOF);
+}
+
+// Everything the socket path keeps in a frame while it waits, the state machine
+// keeps in the session, because a step that returns in the middle of a wire has no
+// frame left to keep it in.
+fn tls_hs_reset(ref s: bytes) {
+  si(ref s, S_ERRLEN, 0);
+  si(ref s, S_ALERT, 0);
+  si(ref s, S_STATE, ST_CLOSED);
+  si(ref s, S_KEYS, KS_NONE);
+  si(ref s, S_HAVE, 0);
+  si(ref s, S_NEED, 0);
+  si(ref s, S_OUTAT, 0);
+  si(ref s, S_OUTLEN, 0);
+  si(ref s, S_PLAIN, 0);
+  si(ref s, S_PLAINLEN, 0);
+  si(ref s, S_MSGLEN, 0);
+  si(ref s, S_MSGPOS, 0 - 1);
+  si(ref s, S_RXSEQ, 0);
+  si(ref s, S_TXSEQ, 0);
+  si(ref s, S_TRLEN, 0);
+  si(ref s, S_LASTRC, TLS_OK);
+  si(ref s, S_EP, 0 - 1);
+  si(ref s, S_HSTEP, STEP_START);
+  si(ref s, S_MSGOFF, 0);
+  si(ref s, S_MSGTOT, 0);
+  si(ref s, S_OUTPOS, 0);
+  si(ref s, S_LEAF, 0);
+  si(ref s, S_LEAFLEN, 0);
+  si(ref s, S_THCERT, 0);
+  si(ref s, S_THVERIFY, 0);
+  si(ref s, S_VERSION, 0);
+  si(ref s, S_CURVE, 0);
+  si(ref s, S_TXPROT, 0);
+  si(ref s, S_RXPROT, 0);
+  si(ref s, S_SENT, 0);
+  si(ref s, S_KEXLEN, 0);
+}
+
+fn tls_hs_run(ref s: bytes, server_name: string, anchor_der: bytes, entropy: bytes,
+              now: int, dl: int) -> int {
+  let rounds = 0;
+  while rounds < 16 {
+    rounds = rounds + 1;
+    let step = gi(ref s, S_HSTEP);
+    if step == STEP_DONE { return TLS_OK; }
+    if step > STEP_MAX { return fail(ref s, "tls: handshake state is not a step"); }
+    let c = TLS_AGAIN;
+    if step == STEP_START { c = tls_hs_start(ref s, server_name, entropy, dl); }
+    if step == STEP_HELLO { c = tls_hs_hello(ref s, dl); }
+    if step == STEP_ENCRYPTED { c = tls_hs_encrypted(ref s, dl); }
+    if step == STEP_CERTIFICATE { c = tls_hs_certificate(ref s, server_name, anchor_der, now, dl); }
+    if step == STEP_VERIFY { c = tls_hs_verify(ref s, dl); }
+    if step == STEP_FINISHED { c = tls_hs_finished(ref s, dl); }
+    if step == STEP_TRAFFIC { c = tls_hs_traffic(ref s, dl); }
+    if step == STEP_12_CERT { c = tls_hs_cert12(ref s, server_name, anchor_der, now, dl); }
+    if step == STEP_12_KEX { c = tls_hs_kex12(ref s, dl); }
+    if step == STEP_12_DONE { c = tls_hs_done12(ref s, dl); }
+    if step == STEP_12_REPLY { c = tls_hs_reply12(ref s, dl); }
+    if step == STEP_12_FINISHED { c = tls_hs_fin12(ref s, dl); }
+    if c != TLS_OK { return c; }
+  }
+  return fail(ref s, "tls: the handshake made no progress");
+}
+
+// Step one: the ClientHello. The scalar goes into the session before the message is
+// built, because the ServerHello that answers it is a later call.
+fn tls_hs_start(ref s: bytes, server_name: string, entropy: bytes, dl: int) -> int {
+  let name = bytes(server_name);
+  if len(name) > TLS_NAME_LEN - 1 { return fail(ref s, "tls: server name is too long"); }
+  let i = 0;
+  while i < len(name) { s[A_NAME + i] = name[i]; i = i + 1; }
+  let draw = buffer(TLS_ENTROPY);
+  if len(entropy) >= TLS_ENTROPY {
+    i = 0;
+    while i < TLS_ENTROPY { draw[i] = entropy[i]; i = i + 1; }
+  } else {
+    io_random(ref draw);
+  }
+  // The four draws the hello can be built from. Ninety-six to one hundred forty-four
+  // is the 1.2 ephemeral and forty octets wide, which is the longest scalar of the four
+  // groups the hello names — ecdsa's own cut to the curve's leftmost bits is what lets
+  // one draw answer for both prime curves. It is not the 1.3 share: the same secret on
+  // two curves, one of whose public values goes out in the hello, is a key agreement an
+  // observer can do arithmetic on.
+  let priv = draw[64 .. 96];
+  i = 0;
+  while i < TLS_SHARE { s[A_HS + i] = priv[i]; i = i + 1; }
+  mem_copy_at(ref s, A_K2 + K_SCALAR, ref draw, 96, 48);
+  mem_copy_at(ref s, A_K2 + K_CRAND, ref draw, 0, 32);
+  let c = tls_client_hello(ref s, len(name), x25519_public(priv),
+                           draw[0 .. 32], draw[32 .. 64]);
+  if c != TLS_OK { return c; }
+  si(ref s, S_HSTEP, STEP_HELLO);
+  return tls_send_message(ref s, A_TR, gi(ref s, S_TRLEN), dl);
+}
+
+fn tls_hs_hello(ref s: bytes, dl: int) -> int {
+  let body = tls_next_message(ref s, dl);
+  if len(body) == 0 { return last_or(ref s, "tls: no ServerHello"); }
+  if tls_message_type(ref s, body) == HS_RETRY {
+    return fail(ref s, "tls: the server asked for a retry, and this client sends only x25519");
+  }
+  if tls_message_type(ref s, body) != HS_REPLY {
+    return fail(ref s, "tls: expected a ServerHello");
+  }
+  let priv0 = clone(s[A_HS .. A_HS + TLS_SHARE]);
+  let peer = tls_server_hello(ref s, body);
+  if gi(ref s, S_VERSION) == 0 { return TLS_FAIL; }
+  // The 1.2 half of the machine. Nothing is installed yet: that version's keys come
+  // from a master secret the ServerKeyExchange makes possible, several messages later.
+  if is_12(ref s) {
+    si(ref s, S_HSTEP, STEP_12_CERT);
+    return TLS_OK;
+  }
+  let shared = x25519(priv0, peer);
+  if len(shared) != TLS_SHARE { return fail(ref s, "tls: the key agreement failed"); }
+
+  // The transcript holds ClientHello and ServerHello, which is the point at
+  // which the handshake keys exist. The "derived" step is the one place the
+  // schedule hashes an empty transcript, and Transcript-Hash of no messages is
+  // the hash of a zero-length message, not a run of zeros: a run of zeros gives
+  // a schedule that is self-consistent, matches no peer, and fails at the first
+  // protected record rather than here.
+  let zeros = buffer(TLS_HASH);
+  let empty_th = sha384(buffer(0));
+  let early = hmac_sha384(zeros, zeros);
+  let derived = derive(early, "derived", empty_th, TLS_HASH);
+  let hs_secret = hmac_sha384(derived, shared);
+  let th1 = tr_hash(ref s);
+  let c_hs = derive(hs_secret, "c hs traffic", th1, TLS_HASH);
+  let s_hs = derive(hs_secret, "s hs traffic", th1, TLS_HASH);
+  install_keys(ref s, A_TXC, A_IV + TLS_IV, c_hs);
+  install_keys(ref s, A_RXC, A_IV, s_hs);
+  si(ref s, S_KEYS, KS_HANDSHAKE);
+  si(ref s, S_RXSEQ, 0);
+  si(ref s, S_TXSEQ, 0);
+  // Three values the later steps need and no later step has a frame to keep them
+  // in: the ratchet to the master secret reads the handshake secret, the client's
+  // Finished reads its own traffic key, and the server's reads the key its
+  // verify_data was made under — which is derived here, from the transcript as it
+  // stands at ServerHello, and stays the same from here on.
+  wval(ref s, A_HS + TLS_SHARE, hs_secret, TLS_HASH);
+  wval(ref s, A_HS + TLS_SHARE + TLS_HASH, c_hs, TLS_HASH);
+  let s_fin = derive(s_hs, "finished", buffer(0), TLS_HASH);
+  wval(ref s, A_HS + TLS_SHARE + 2 * TLS_HASH, s_fin, TLS_HASH);
+  si(ref s, S_HSTEP, STEP_ENCRYPTED);
+  return TLS_OK;
+}
+
+// Everything after the ServerHello is encrypted, and the order is fixed. One
+// message to a step: read whole, checked, and on to the next. A step that stops
+// because the wire has not brought its bytes says TLS_AGAIN and asks again on the
+// next pump, which is the whole difference between this and the straight line it
+// replaces.
+fn tls_hs_encrypted(ref s: bytes, dl: int) -> int {
+  let body = tls_next_message(ref s, dl);
+  if len(body) == 0 { return last_or(ref s, "tls: no EncryptedExtensions"); }
+  if tls_message_type(ref s, body) != HS_ENCRYPTED {
+    return fail(ref s, "tls: expected EncryptedExtensions");
+  }
+  let c = tls_encrypted_ok(ref s, body);
+  if c != TLS_OK { return c; }
+  si(ref s, S_HSTEP, STEP_CERTIFICATE);
+  return TLS_OK;
+}
+
+// The certificate arrives in one message and the signature over it in the next, by
+// which time the transcript has grown past it. So the leaf is not copied out
+// anywhere: it lies in the transcript already, and what the session keeps is the
+// address where it lies.
+fn tls_hs_certificate(ref s: bytes, server_name: string, anchor_der: bytes,
+                      now: int, dl: int) -> int {
+  let body = tls_next_message(ref s, dl);
+  if len(body) == 0 { return last_or(ref s, "tls: no Certificate"); }
+  if tls_message_type(ref s, body) != HS_CERTIFICATE {
+    return fail(ref s, "tls: expected a Certificate");
+  }
+  if len(body) < 9 || body[0] != 0 {
+    return fail(ref s, "tls: a server Certificate must not carry a request context");
+  }
+  // What follows the context byte is a uint24 list of entries, and the first
+  // entry is the leaf. Reading the list length instead of the entry length, or
+  // the other way round, shifts every certificate by a byte and the DER that
+  // comes out the other side is unrecognisable.
+  let list_end = 4 + r24(ref body, 1);
+  if list_end > len(body) {
+    return fail(ref s, "tls: the certificate list runs past the message");
+  }
+  let leaf_len = r24(ref body, 4);
+  if 9 + leaf_len > list_end {
+    return fail(ref s, "tls: the leaf certificate is truncated");
+  }
+  let leaf_next = 9 + leaf_len + r16(ref body, 7 + leaf_len);
+  if leaf_next > list_end {
+    return fail(ref s, "tls: the leaf extensions run past the list");
+  }
+  let der0 = clone(body[7 .. 7 + leaf_len]);
+  let cert0 = x509_empty();
+  let leaf = tls_leaf_ok(ref s, der0, server_name, now, ref cert0);
+  if leaf != TLS_OK { return leaf; }
+  si(ref s, S_LEAF, A_TR + gi(ref s, S_MSGEND) - len(body) + 7);
+  si(ref s, S_LEAFLEN, leaf_len);
+  si(ref s, S_THCERT, gi(ref s, S_MSGEND));
+  let c = tls_chain_ok(ref s, body, leaf_next, list_end, der0, cert0, anchor_der, now, 2);
+  if c != TLS_OK {
+    alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+    return c;
+  }
+  si(ref s, S_HSTEP, STEP_VERIFY);
+  return TLS_OK;
+}
+
+fn tls_hs_verify(ref s: bytes, dl: int) -> int {
+  let body = tls_next_message(ref s, dl);
+  if len(body) == 0 { return last_or(ref s, "tls: no CertificateVerify"); }
+  if tls_message_type(ref s, body) != HS_VERIFY {
+    return fail(ref s, "tls: expected CertificateVerify");
+  }
+  // Re-read and re-parse the leaf rather than keep a copy of it across a pump: the
+  // bytes are the ones the certificate step was built from, and the transcript is
+  // the only place a message is ever held.
+  let at = gi(ref s, S_LEAF);
+  let der0 = clone(s[at .. at + gi(ref s, S_LEAFLEN)]);
+  let cert0 = x509_empty();
+  if !x509_parse(ref der0, len(der0), ref cert0) {
+    return fail(ref s, "tls: the leaf certificate does not parse");
+  }
+  let c = tls_verify_cert_verify(ref s, body, tr_hash_at(ref s, gi(ref s, S_THCERT)),
+                                 der0, cert0);
+  if c != TLS_OK {
+    alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+    return c;
+  }
+  // A Finished verifies the transcript as it stood before itself, so the server's
+  // step is checked against the hash taken up to CertificateVerify. That endpoint
+  // is saved here, because by the time the message is read the transcript has
+  // grown and the only way back is to remember where it stopped.
+  si(ref s, S_THVERIFY, gi(ref s, S_MSGEND));
+  si(ref s, S_HSTEP, STEP_FINISHED);
+  return TLS_OK;
+}
+
+fn tls_hs_finished(ref s: bytes, dl: int) -> int {
+  // The server's Finished proves it saw the same transcript: past this point an
+  // attacker cannot claim the key exchange happened differently. The key its
+  // verify_data sits under was derived at the ServerHello and has not moved since.
+  let body = tls_next_message(ref s, dl);
+  if len(body) == 0 { return last_or(ref s, "tls: no Finished"); }
+  if tls_message_type(ref s, body) != HS_FINISHED {
+    return fail(ref s, "tls: expected Finished");
+  }
+  let s_fin = clone(s[A_HS + TLS_SHARE + 2 * TLS_HASH .. A_HS + TLS_SHARE + 3 * TLS_HASH]);
+  let want = hmac_sha384(s_fin, tr_hash_at(ref s, gi(ref s, S_THVERIFY)));
+  if !const_eq(want, body) {
+    alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+    return fail(ref s, "tls: the server Finished does not match the transcript");
+  }
+  si(ref s, S_HSTEP, STEP_TRAFFIC);
+  return TLS_OK;
+}
+
+fn tls_hs_traffic(ref s: bytes, dl: int) -> int {
+  // Taken from the saved endpoint and not the length, because on the pump that
+  // resumes a half-flushed client Finished the transcript has grown by exactly the
+  // message this hash has to leave out.
+  let th3 = tr_hash_at(ref s, gi(ref s, S_MSGEND));
+  let hs_secret = clone(s[A_HS + TLS_SHARE .. A_HS + TLS_SHARE + TLS_HASH]);
+  let c_hs = clone(s[A_HS + TLS_SHARE + TLS_HASH .. A_HS + TLS_SHARE + 2 * TLS_HASH]);
+  // The ratchet to the master secret is another empty-transcript hash, not the
+  // transcript so far: the step exists to separate what comes after from an
+  // earlier key, so the traffic secrets do not depend on the handshake secret
+  // staying secret. The transcript returns one step later.
+  let d2 = derive(hs_secret, "derived", sha384(buffer(0)), TLS_HASH);
+  let master = hmac_sha384(d2, buffer(TLS_HASH));
+  let c_ap = derive(master, "c ap traffic", th3, TLS_HASH);
+  let s_ap = derive(master, "s ap traffic", th3, TLS_HASH);
+
+  // The client's own Finished is still a handshake message and goes out under the
+  // handshake keys. Installing the application keys before sending it is a peer
+  // that cannot decrypt the last step of the handshake, and the failure surfaces
+  // much later as an empty read. The transcript takes the message once, which the
+  // length says and the send cursors cannot: a caller that has taken every byte out
+  // of the send area leaves them all at zero, the same values a message that was
+  // never staged has. A resume of a send that went out in parts would otherwise
+  // append a second copy, and the hash above would be taken over a transcript the
+  // peer never saw.
+  if gi(ref s, S_TRLEN) <= gi(ref s, S_MSGEND) {
+    // The transcript check on the way in leaves eight bytes of slack and this
+    // message is fifty-two, so a server whose handshake runs up to the limit is
+    // writing past the end of the transcript area. Asking before the first byte
+    // lands is the whole of the fix.
+    if gi(ref s, S_TRLEN) + 4 + TLS_HASH > TLS_TR {
+      return fail(ref s, "tls: the transcript is too full for the client Finished");
+    }
+    let fin_at = A_TR + gi(ref s, S_TRLEN);
+    s[fin_at] = HS_FINISHED;
+    let verify = hmac_sha384(derive(c_hs, "finished", buffer(0), TLS_HASH), th3);
+    w24(ref s, fin_at + 1, len(verify));
+    let j = 0;
+    while j < len(verify) { s[fin_at + 4 + j] = verify[j]; j = j + 1; }
+    si(ref s, S_TRLEN, fin_at + 4 + len(verify) - A_TR);
+  }
+  let c = tls_send_message(ref s, A_TR + gi(ref s, S_MSGEND), 4 + TLS_HASH, dl);
+  if c != TLS_OK { return c; }
+
+  install_keys(ref s, A_TXC, A_IV + TLS_IV, c_ap);
+  install_keys(ref s, A_RXC, A_IV, s_ap);
+  let i = 0;
+  while i < TLS_HASH { s[A_SEC + i] = c_ap[i]; s[A_SEC + TLS_HASH + i] = s_ap[i]; i = i + 1; }
+  si(ref s, S_KEYS, KS_APP);
+  si(ref s, S_RXSEQ, 0);
+  si(ref s, S_TXSEQ, 0);
+  si(ref s, S_STATE, ST_OPEN);
+  si(ref s, S_ERRLEN, 0);
+  si(ref s, S_HSTEP, STEP_DONE);
+  // The wait that carried the handshake is done with, and a session that goes on
+  // to be moved by hand would hold two descriptors for one connection. The next
+  // call that has to wait makes another.
+  let ep = gi(ref s, S_EP);
+  if ep >= 0 {
+    io_close(ep);
+    si(ref s, S_EP, 0 - 1);
+  }
+  return TLS_OK;
+}
+
+// ------------------------------------------------------- the TLS 1.2 half
+// Five messages instead of four, and a shorter list of things that are new: the
+// certificate arrives in the clear, the key agreement arrives in a message of its own
+// instead of in the hello, and both are authenticated by a signature over the parameters
+// rather than over the whole transcript. The records, the transcript, the certificate
+// rules and every primitive are the ones the 1.3 steps above already use, which is why
+// these are new functions and not branches inside them.
+
+fn tls_hs_cert12(ref s: bytes, server_name: string, anchor_der: bytes,
+                 now: int, dl: int) -> int {
+  let body = tls_next_message(ref s, dl);
+  if len(body) == 0 { return last_or(ref s, "tls: no Certificate"); }
+  if tls_message_type(ref s, body) != HS_CERTIFICATE {
+    return fail(ref s, "tls: expected a Certificate");
+  }
+  // The 1.2 framing is the 1.3 one with the request context byte and the per-chain
+  // extension block left out: three octets of list length and then certificates.
+  if len(body) < 6 { return fail(ref s, "tls: the certificate list is truncated"); }
+  let list_end = 3 + r24(ref body, 0);
+  if list_end > len(body) {
+    return fail(ref s, "tls: the certificate list runs past the message");
+  }
+  let leaf_len = r24(ref body, 3);
+  if leaf_len == 0 { return fail(ref s, "tls: the server sent no certificate"); }
+  if 6 + leaf_len > list_end {
+    return fail(ref s, "tls: the leaf certificate is truncated");
+  }
+  let der0 = clone(body[6 .. 6 + leaf_len]);
+  let cert0 = x509_empty();
+  let leaf = tls_leaf_ok(ref s, der0, server_name, now, ref cert0);
+  if leaf != TLS_OK { return leaf; }
+  si(ref s, S_LEAF, A_TR + gi(ref s, S_MSGEND) - len(body) + 6);
+  si(ref s, S_LEAFLEN, leaf_len);
+  si(ref s, S_THCERT, gi(ref s, S_MSGEND));
+  let c = tls_chain_ok(ref s, body, 6 + leaf_len, list_end, der0, cert0, anchor_der, now, 0);
+  if c != TLS_OK {
+    alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+    return c;
+  }
+  si(ref s, S_HSTEP, STEP_12_KEX);
+  return TLS_OK;
+}
+
+// The ServerKeyExchange, and the only place in 1.2 where the peer's key agreement value
+// appears. It arrives signed by the leaf — that is what makes the connection a session
+// with the host the certificate names rather than with whoever can reach the socket —
+// and the agreement is done only after the signature checks, because a shared secret
+// made from an unauthenticated value is a secret an attacker chose.
+fn tls_hs_kex12(ref s: bytes, dl: int) -> int {
+  let body = tls_next_message(ref s, dl);
+  if len(body) == 0 { return last_or(ref s, "tls: no ServerKeyExchange"); }
+  if tls_message_type(ref s, body) != HS_KEY_EXCHANGE {
+    return fail(ref s, "tls: expected a ServerKeyExchange");
+  }
+  // 3 is named_curve, the only way a curve gets picked in a suite this client offers: an
+  // explicit-curve ServerKeyExchange would be a peer that read the hello as something it
+  // is not.
+  if len(body) < 8 || body[0] != 3 {
+    return fail(ref s, "tls: the server agreed on a curve by some other means");
+  }
+  let group = r16(ref body, 1);
+  let plen = body[3];
+  if 8 + plen > len(body) {
+    return fail(ref s, "tls: the ServerKeyExchange is truncated");
+  }
+  let point = mem_take(ref body, 4, plen);
+  let sp = 4 + plen;
+  let hash_alg = body[sp];
+  let sign_alg = body[sp + 1];
+  let sl = r16(ref body, sp + 2);
+  if sp + 4 + sl > len(body) {
+    return fail(ref s, "tls: the ServerKeyExchange signature runs past the message");
+  }
+  let sig = clone(body[sp + 4 .. sp + 4 + sl]);
+  // What the signature covers is the two randoms and the parameters, and the parameters
+  // are the curve type, the curve and the point — the bytes the message begins with. The
+  // transcript holds the same bytes plus their message header, so it is not what gets
+  // hashed here: a client that verified the transcript instead would accept a signature
+  // made over nothing the exchange agreed to.
+  let params = clone(body[0 .. 4 + plen]);
+  let crand = clone(s[A_K2 + K_CRAND .. A_K2 + K_CRAND + 32]);
+  let srand = clone(s[A_K2 + K_SRAND .. A_K2 + K_SRAND + 32]);
+  let head = concat(crand, srand);
+  let content = concat(head, params);
+  let at = gi(ref s, S_LEAF);
+  let der0 = clone(s[at .. at + gi(ref s, S_LEAFLEN)]);
+  let cert0 = x509_empty();
+  if !x509_parse(ref der0, len(der0), ref cert0) {
+    return fail(ref s, "tls: the leaf certificate does not parse");
+  }
+  let v = tls_verify12(ref s, hash_alg, sign_alg, sig, content, der0, cert0);
+  if v != TLS_OK {
+    alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+    return v;
+  }
+  let shared = agree12(ref s, group, point);
+  if len(shared) == 0 { return TLS_FAIL; }
+  // The master secret, and the first use of the PRF that TLS 1.2 defines: iterated
+  // HMAC-SHA384 over the label and the seed rather than the HKDF that replaced it. The
+  // seed is the client's random and then the server's, which is the order the key
+  // expansion reverses — and getting the two the wrong way round gives a session that is
+  // self-consistent, seals every record the peer will not open, and matches nobody.
+  let seed = concat(crand, srand);
+  let ms = prf_sha384(shared, bytes("master secret"), seed, TLS_HASH);
+  wval(ref s, A_K2 + K_MASTER, ms, TLS_HASH);
+  si(ref s, S_CURVE, group);
+  si(ref s, S_HSTEP, STEP_12_DONE);
+  return TLS_OK;
+}
+
+// Our public value on the group the server chose, from the same forty-eight octets the
+// hello drew: thirty-two of them for x25519, and for the prime curves ecdsa's own cut to
+// the leftmost bits of the order, which is what lets one draw serve all three. Only one
+// group is ever used on a connection, so no secret here is ever offered on two curves.
+fn our_value(ref s: bytes) -> bytes {
+  let group = gi(ref s, S_CURVE);
+  if group == TLS_GROUP {
+    let sc = clone(s[A_K2 + K_SCALAR .. A_K2 + K_SCALAR + TLS_SHARE]);
+    // An x25519 ECPoint is the thirty-two octets and nothing else: RFC 8736 gives no
+    // zero-four prefix, because there are no coordinates to name.
+    return x25519_public(sc);
+  }
+  let curve = EC_P256;
+  if group == TLS_GROUP_P384 { curve = EC_P384; }
+  let sc = clone(s[A_K2 + K_SCALAR .. A_K2 + K_SCALAR + 48]);
+  return ecdh_public(curve, sc);
+}
+
+// The agreement itself, which is the only part of the handshake that looks at the group
+// number. A prime curve's value on the wire is an uncompressed point — zero-four and the
+// coordinates — and x25519's is the bare key.
+fn agree12(ref s: bytes, group: int, point: bytes) -> bytes {
+  if group == TLS_GROUP {
+    if len(point) != TLS_SHARE {
+      return why(ref s, "tls: the server's x25519 share is not thirty-two octets");
+    }
+    let sc = clone(s[A_K2 + K_SCALAR .. A_K2 + K_SCALAR + TLS_SHARE]);
+    let out = x25519(sc, point);
+    if len(out) != TLS_SHARE { return why(ref s, "tls: the x25519 agreement failed"); }
+    return out;
+  }
+  if group != TLS_GROUP_P256 && group != TLS_GROUP_P384 {
+    return why(ref s, "tls: the server chose a curve this client does not agree on");
+  }
+  let curve = EC_P256;
+  let want = 65;
+  if group == TLS_GROUP_P384 {
+    curve = EC_P384;
+    want = 97;
+  }
+  if len(point) != want || point[0] != 4 {
+    return why(ref s, "tls: the server's curve point is not an uncompressed one");
+  }
+  let sc = clone(s[A_K2 + K_SCALAR .. A_K2 + K_SCALAR + 48]);
+  let out = ecdh(curve, sc, point);
+  if len(out) == 0 { return why(ref s, "tls: the curve agreement failed"); }
+  return out;
+}
+
+// The signature over the ServerKeyExchange's parameters. A 1.2 scheme is written as two
+// bytes rather than one number and says the same thing — which hash, which algorithm —
+// and the four that can arrive are the four the ClientHello named. The RSA paths are
+// SHA-256 because that is the hash seed-lib/rsa was built around.
+fn tls_verify12(ref s: bytes, hash_alg: int, sign_alg: int, sig: bytes,
+                content: bytes, der: bytes, cert: X509Cert) -> int {
+  // The two bytes are read as one scheme number first. OpenSSL puts the TLS 1.3 value for
+  // rsa_pss_rsae_sha256, 0x0804, into a 1.2 ServerKeyExchange as well, and pulled apart
+  // as a 1.2 pair those octets are an unknown hash and DSS — one signature under two
+  // readings, so a client that knew only the older reading would refuse an honest peer.
+  let hash = hash_alg;
+  let sign = sign_alg;
+  if hash == 8 && sign == 4 {
+    hash = HASH_SHA256;
+    sign = SIGN_RSA_PSS;
+  }
+  if hash != HASH_SHA256 && hash != HASH_SHA384 {
+    return fail(ref s, "tls: the server hashed with something this client cannot check");
+  }
+  let key = clone(der[cert.key_start .. cert.key_start + cert.key_len]);
+  if sign == SIGN_ECDSA {
+    if cert.key_alg != oid_ec_public() {
+      return fail(ref s, "tls: an ECDSA signature needs an EC public key");
+    }
+    let digest = sha384(content);
+    if hash == HASH_SHA256 { digest = sha256(content); }
+    let point = ecdsa_new_point();
+    if !ecdsa_decode(key, ref point) {
+      return fail(ref s, "tls: the leaf key is not an uncompressed point of a known curve");
+    }
+    if !ecdsa_verify_der(ref point, digest, sig) {
+      return fail(ref s, "tls: the ServerKeyExchange signature does not check");
+    }
+    return TLS_OK;
+  }
+  if sign == SIGN_RSA || sign == SIGN_RSA_PSS {
+    if cert.key_alg != oid_rsa() {
+      return fail(ref s, "tls: an RSA signature needs an RSA public key");
+    }
+    if hash != HASH_SHA256 {
+      return fail(ref s, "tls: the server signed RSA with a hash this client cannot check");
+    }
+    let digest = sha256(content);
+    let pos = 0;
+    let e = 0;
+    let ctx = rsa_read_public(key, ref pos, ref e);
+    if len(ctx) == 0 { return fail(ref s, "tls: the leaf RSA key does not parse"); }
+    let ok = false;
+    if sign == SIGN_RSA {
+      ok = rsa_verify_sha256(ref ctx, e, digest, sig);
+    } else {
+      // saltLength is the hash length, as in 1.3: PSS with a salt of another size is a
+      // padding this verification does not define.
+      ok = rsa_verify_pss_sha256(ref ctx, e, digest, sig, TLS_SHA256);
+    }
+    if !ok { return fail(ref s, "tls: the ServerKeyExchange signature does not check"); }
+    return TLS_OK;
+  }
+  return fail(ref s, "tls: the server used a signature scheme this client cannot verify");
+}
+
+fn tls_hs_done12(ref s: bytes, dl: int) -> int {
+  // The one handshake message this client waits for that carries nothing, so an empty
+  // body is a success rather than the usual sign that no message arrived: the type byte
+  // says which of the two happened, and it says it for the message just returned.
+  let body = tls_next_message(ref s, dl);
+  if tls_message_type(ref s, body) != HS_DONE {
+    return last_or(ref s, "tls: no ServerHelloDone");
+  }
+  if len(body) > 0 { return fail(ref s, "tls: ServerHelloDone carries content"); }
+  // The message carries nothing, and its only work is to say that the server has
+  // finished. What it makes possible is the key block: the master secret stretched into
+  // both directions' keys and ivs. The two keys come first and the two four-byte salts
+  // last, because the stretch is the generic one and a mac key of zero length is what
+  // an AEAD suite pays for that generality; reading the salts from the front instead
+  // gives a connection whose every record fails to authenticate on both sides at once.
+  let ms = clone(s[A_K2 + K_MASTER .. A_K2 + K_MASTER + TLS_HASH]);
+  let crand = clone(s[A_K2 + K_CRAND .. A_K2 + K_CRAND + 32]);
+  let srand = clone(s[A_K2 + K_SRAND .. A_K2 + K_SRAND + 32]);
+  let block = prf_sha384(ms, bytes("key expansion"), concat(srand, crand),
+                         2 * TLS_KEY + 2 * TLS_SALT);
+  let cli_key = clone(block[0 .. TLS_KEY]);
+  let srv_key = clone(block[TLS_KEY .. 2 * TLS_KEY]);
+  let cli_salt = clone(block[2 * TLS_KEY .. 2 * TLS_KEY + TLS_SALT]);
+  let srv_salt = clone(block[2 * TLS_KEY + TLS_SALT .. 2 * TLS_KEY + 2 * TLS_SALT]);
+  // Installed now and used later: the sending side starts sealing when our own
+  // ChangeCipherSpec has gone out, the receiving side when theirs arrives. Both are
+  // records of this connection's own, and a session that sealed on the strength of a key
+  // it had merely computed would write a record the peer is not yet ready to read.
+  install_raw(ref s, A_TXC, A_IV + TLS_IV, cli_key, iv12(cli_salt));
+  install_raw(ref s, A_RXC, A_IV, srv_key, iv12(srv_salt));
+  si(ref s, S_HSTEP, STEP_12_REPLY);
+  return TLS_OK;
+}
+
+fn tls_hs_reply12(ref s: bytes, dl: int) -> int {
+  // Three sends out of one step, any of which can stop in the middle of a socket or in
+  // the middle of a caller that owns the transport. The marker names the send this call
+  // is still finishing and nothing marked done runs again: a ClientKeyExchange written
+  // twice is a second agreement, a ChangeCipherSpec sent twice is an unexpected message,
+  // and a Finished computed over a transcript the server does not have is a decrypt
+  // error three records later.
+  let base = gi(ref s, S_MSGEND);
+  if gi(ref s, S_SENT) == 0 {
+    si(ref s, S_SENT, 1);
+    let pub = our_value(ref s);
+    if len(pub) == 0 || len(pub) > 97 {
+      return fail(ref s, "tls: the client cannot say what curve it agreed on");
+    }
+    if gi(ref s, S_TRLEN) + 6 + len(pub) > TLS_TR {
+      return fail(ref s, "tls: the transcript is too full for the ClientKeyExchange");
+    }
+    let at = A_TR + gi(ref s, S_TRLEN);
+    s[at] = HS_CLIENT_KEX;
+    w24(ref s, at + 1, 1 + len(pub));
+    s[at + 4] = len(pub);
+    let i = 0;
+    while i < len(pub) { s[at + 5 + i] = pub[i]; i = i + 1; }
+    si(ref s, S_TRLEN, at + 5 + len(pub) - A_TR);
+    si(ref s, S_KEXLEN, gi(ref s, S_TRLEN) - base);
+  }
+  if gi(ref s, S_SENT) == 1 {
+    let c = tls_send_message(ref s, A_TR + base, gi(ref s, S_KEXLEN), dl);
+    if c != TLS_OK { return c; }
+    si(ref s, S_SENT, 2);
+    // The flag goes up before the octet is staged, because staging is not the peer
+    // having taken it, and the send that follows this one is what carries the byte out.
+    si(ref s, S_TXPROT, 1);
+    si(ref s, S_TXSEQ, 0);
+    let c2 = tls_ccs12(ref s, dl);
+    if c2 != TLS_OK { return c2; }
+  }
+  if gi(ref s, S_SENT) == 2 {
+    si(ref s, S_SENT, 3);
+    let ms = clone(s[A_K2 + K_MASTER .. A_K2 + K_MASTER + TLS_HASH]);
+    // Hashed before the Finished is appended, because the message authenticates what came
+    // before it and not itself. Twelve octets, which is the PRF's hash size and not the
+    // cipher's: a client that wrote forty-eight here would be refused by every server
+    // alive.
+    let verify = prf_sha384(ms, bytes("client finished"), tr_hash(ref s), TLS_VERIFY12);
+    let at = A_TR + gi(ref s, S_TRLEN);
+    s[at] = HS_FINISHED;
+    w24(ref s, at + 1, TLS_VERIFY12);
+    let j = 0;
+    while j < TLS_VERIFY12 { s[at + 4 + j] = verify[j]; j = j + 1; }
+    si(ref s, S_TRLEN, at + 4 + TLS_VERIFY12 - A_TR);
+  }
+  let c3 = tls_send_message(ref s, A_TR + base + gi(ref s, S_KEXLEN),
+                            4 + TLS_VERIFY12, dl);
+  if c3 != TLS_OK { return c3; }
+  si(ref s, S_SENT, 0);
+  // The reader's cursor has to be carried past the two messages this step wrote by hand.
+  // Left where the ServerHelloDone ended, the next read would find our own bytes waiting
+  // there and call them the message it was waiting for.
+  si(ref s, S_MSGPOS, gi(ref s, S_TRLEN));
+  si(ref s, S_MSGEND, gi(ref s, S_TRLEN));
+  si(ref s, S_HSTEP, STEP_12_FINISHED);
+  return TLS_OK;
+}
+
+fn tls_hs_fin12(ref s: bytes, dl: int) -> int {
+  // The server's ChangeCipherSpec is not a message, so it is swallowed by the read below
+  // after switching the receiving side onto the keys that were made for it several pumps
+  // ago. What comes out the other side is the Finished, and it is the first record this
+  // connection decrypts.
+  let body = tls_next_message(ref s, dl);
+  if len(body) == 0 { return last_or(ref s, "tls: no Finished"); }
+  if tls_message_type(ref s, body) != HS_FINISHED {
+    return fail(ref s, "tls: expected Finished");
+  }
+  if len(body) != TLS_VERIFY12 {
+    return fail(ref s, "tls: the server Finished is not the PRF's hash size");
+  }
+  // Up to but not including itself, which is every message of the handshake: the two
+  // hellos, the certificate, the parameters, the ServerHelloDone and the client's own two.
+  let ms = clone(s[A_K2 + K_MASTER .. A_K2 + K_MASTER + TLS_HASH]);
+  let th = tr_hash_at(ref s, gi(ref s, S_MSGEND) - len(body) - 4);
+  let want = prf_sha384(ms, bytes("server finished"), th, TLS_VERIFY12);
+  if !const_eq(want, body) {
+    alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+    return fail(ref s, "tls: the server Finished does not match the transcript");
+  }
+  si(ref s, S_KEYS, KS_APP);
+  si(ref s, S_TXPROT, 1);
+  si(ref s, S_RXPROT, 1);
+  si(ref s, S_STATE, ST_OPEN);
+  si(ref s, S_ERRLEN, 0);
+  si(ref s, S_HSTEP, STEP_DONE);
+  let ep = gi(ref s, S_EP);
+  if ep >= 0 {
+    io_close(ep);
+    si(ref s, S_EP, 0 - 1);
+  }
+  return TLS_OK;
+}
+
+// What a protected record means once it is open. The socket path and the
+// caller-driven path both land here, so an alert or a KeyUpdate changes the
+// session the same way whoever happened to read it.
+fn tls_note_record(ref s: bytes, ctype: int, pt: bytes) {
+  if ctype == RT_ALERT {
+    tls_got_alert(ref s, pt);
+    return;
+  }
+  if ctype == RT_HANDSHAKE && len(pt) >= 5 && pt[0] == HS_KEY_UPDATE && pt[4] == 1 {
+    // The receiving key changes now. Answering the request is the next
+    // write's business, never something that happens in the middle of one.
+    tls_key_update_rx(ref s);
+  }
+}
+
+// Decrypts the next application record. Post-handshake handshake messages are
+// handled here so that a caller never has to: a KeyUpdate moves the receiving
+// key, and tickets are dropped with the transcript already closed. An empty
+// buffer means nothing arrived; tls_is_eof and tls_error say why.
+pub fn tls_read(ref s: bytes, timeout_ms: int) -> bytes {
+  let dl = deadline_for(ref s, timeout_ms);
+  let guard = 0;
+  while guard < 4096 {
+    guard = guard + 1;
+    let pt = tls_next_record(ref s, dl);
+    if gi(ref s, S_LASTRC) != TLS_OK { return empty_bytes(); }
+    let ct = gi(ref s, S_CTYPE);
+    if ct == RT_APP { return pt; }
+    tls_note_record(ref s, ct, pt);
+    if ct == RT_ALERT { return empty_bytes(); }
+  }
+  return empty_bytes();
+}
+
+// One call seals whole records: the payload is split at 16384 bytes and each
+// record is written out before the next is made, so nothing is buffered past the
+// call. Returns the bytes handed to the kernel, or a negative result.
+pub fn tls_write(ref s: bytes, data: bytes, timeout_ms: int) -> int {
+  let dl = deadline_for(ref s, timeout_ms);
+  if gi(ref s, S_KEYS) != KS_APP { return fail(ref s, "tls: the handshake has not finished"); }
+  let c = tls_send_bytes(ref s, data, RT_APP, dl);
+  if c != TLS_OK { return c; }
+  return len(data);
+}
+
+// The two calls below are for the caller that owns the waiting: an event loop
+// carrying many connections through one poll, a proxy moving bytes between two
+// peers. They are tls_read and tls_write with the waiting taken out. Each does what
+// the socket can take this round and no more, and the session keeps the place it
+// reached, so the call that is made again after the poll says the descriptor is
+// ready picks up the same record rather than starting a new one. The records are
+// the same records, sealed and opened by the same code, and a KeyUpdate or an alert
+// that arrives in the middle changes the session exactly as it would on the socket
+// path.
+//
+// Handing over plaintext in parts is the reason for the two areas the session keeps:
+// A_REC for what is coming in and A_SEND for what is going out. Without them a
+// write that stopped half-done and a read that stopped half-done would live at the
+// same addresses, and one of them would be lost.
+
+/// Hands whatever plaintext the session already has to the caller, reading at most
+/// the records that are already on the socket: it never waits. Returns the number
+/// of bytes placed at `buf[at]`, which is 0 when nothing was ready — and then
+/// `tls_last_rc` says whether that was the socket (`TLS_AGAIN`), the peer going
+/// away (`TLS_EOF`) or an error. A record larger than what the caller had room for
+/// keeps its rest in the session and comes out on the next call.
+pub fn tls_read_now(ref s: bytes, ref buf: bytes, at: int, want: int) -> int {
+  if gi(ref s, S_KEYS) != KS_APP { return fail(ref s, "tls: the handshake has not finished"); }
+  let ask = want;
+  if ask > len(buf) - at { ask = len(buf) - at; }
+  if ask <= 0 {
+    si(ref s, S_LASTRC, TLS_OK);
+    return 0;
+  }
+  let got = 0;
+  let rounds = 0;
+  while got < ask && rounds < 8 {
+    rounds = rounds + 1;
+    if gi(ref s, S_PLAINLEN) <= gi(ref s, S_PLAIN) {
+      let c = tls_record_in(ref s, TLS_NOW);
+      if c != TLS_OK { return got; }
+      let ct = gi(ref s, S_CTYPE);
+      if ct != RT_APP {
+        let pt = mem_take(ref s, A_REC + TLS_HDR, gi(ref s, S_PLAINLEN));
+        // A record the caller never sees is still a record that has been read, so
+        // its cursors go with it: left alone, the next round would hand the same
+        // bytes over again as if they were the response.
+        si(ref s, S_PLAIN, 0);
+        si(ref s, S_PLAINLEN, 0);
+        tls_note_record(ref s, ct, pt);
+        if ct == RT_ALERT { return got; }
+        continue;
+      }
+    }
+    let left = gi(ref s, S_PLAINLEN) - gi(ref s, S_PLAIN);
+    if left > ask - got { left = ask - got; }
+    let from = A_REC + TLS_HDR + gi(ref s, S_PLAIN);
+    let i = 0;
+    while i < left {
+      buf[at + got + i] = s[from + i];
+      i = i + 1;
+    }
+    si(ref s, S_PLAIN, gi(ref s, S_PLAIN) + left);
+    if gi(ref s, S_PLAIN) >= gi(ref s, S_PLAINLEN) {
+      si(ref s, S_PLAIN, 0);
+      si(ref s, S_PLAINLEN, 0);
+    }
+    got = got + left;
+  }
+  return got;
+}
+
+/// Takes `size` plaintext bytes from `data[at..]` and puts as much of it on the
+/// socket as the kernel will accept now, without waiting. Returns the number of
+/// plaintext bytes the session has taken, which is what the caller moves its own
+/// cursor on: the rest of that span lives in the session, not in the caller's
+/// buffer, so the caller is free to overwrite what it handed over. Zero means the
+/// socket is full and the caller's span is untouched, which is also what
+/// `tls_write_pending` says. A span of none at all is a question rather than a
+/// write: it pushes whatever record the session has already sealed, which is how a
+/// caller finishes a message whose last bytes went into the session, not onto the
+/// wire.
+pub fn tls_write_now(ref s: bytes, ref data: bytes, at: int, size: int) -> int {
+  if gi(ref s, S_KEYS) != KS_APP { return fail(ref s, "tls: the handshake has not finished"); }
+  let left = size;
+  if at + left > len(data) { left = len(data) - at; }
+  if tls_write_pending(ref s) > 0 {
+    // The record already sealed owns the send area until the kernel has taken it.
+    if tls_push(ref s, TLS_NOW) != TLS_OK { return 0; }
+  }
+  if left <= 0 { return 0; }
+  let n = left;
+  if n > TLS_RECORD_MAX { n = TLS_RECORD_MAX; }
+  let c = tls_send_view(ref s, ref data, at, n, RT_APP, TLS_NOW);
+  if c == TLS_AGAIN { return n; }
+  if c != TLS_OK { return c; }
+  return n;
+}
+
+/// The result code of the last record the session read or wrote: `TLS_OK`,
+/// `TLS_AGAIN` for a socket that would not give or take anything this round,
+/// `TLS_EOF` for the peer going away, `TLS_FAIL` for an error that tls_error can
+/// name. The calls that return a value say no more than that it is empty; a caller
+/// that moves bytes between buffers needs the reason itself.
+pub fn tls_last_rc(ref s: bytes) -> int {
+  return gi(ref s, S_LASTRC);
+}
+
+// Says goodbye with a close_notify and lets go of the wait set the library made.
+// The socket is not touched: it belongs to the caller, which is free to close it
+// when it wants and would lose another connection if a recycled descriptor were
+// closed here. Calling this twice is harmless: the second time has no keys left
+// to speak with and no descriptor of its own to give back.
+pub fn tls_close(ref s: bytes) -> int {
+  let fd = gi(ref s, S_FD);
+  // A caller-owned session has no descriptor to speak through but the same
+  // goodbye to say, and it seals into the send area for the next pump to carry.
+  let moving = is_net(ref s);
+  if gi(ref s, S_KEYS) == KS_APP && (fd >= 0 || moving) {
+    alert_send(ref s, 1, AL_CLOSE_NOTIFY, deadline_for(ref s, 1000));
+  }
+  let ep = gi(ref s, S_EP);
+  if ep >= 0 { io_close(ep); }
+  si(ref s, S_FD, 0 - 1);
+  si(ref s, S_EP, 0 - 1);
+  si(ref s, S_KEYS, KS_NONE);
+  si(ref s, S_STATE, ST_CLOSED);
+  if !moving {
+    si(ref s, S_OUTAT, 0);
+    si(ref s, S_OUTLEN, 0);
+  }
+  si(ref s, S_PLAIN, 0);
+  si(ref s, S_PLAINLEN, 0);
+  return TLS_OK;
+}
+
+// --------------------------------------------------------------- records by hand
+// A client with its own transport — an event loop that polls many connections in
+// one wait, a proxy that carries bytes between two peers — needs the records and
+// not the socket. These two calls are the record layer that tls_read and
+// tls_write run over, applied to buffers the caller owns. The keys and the two
+// sequence numbers stay in the session, so a caller cannot pick a nonce and no
+// key material is ever returned; records have to be handled in the order they
+// arrive, exactly as on the wire.
+//
+// Both are only usable once the handshake is finished, which for a connection
+// the caller drives means tls_handshake has returned TLS_OK.
+//
+// A loop that registers both readability and writability is woken by the second
+// on every turn, because a socket with an empty send buffer is always writable.
+// Ask for writability only while a sealed record is still waiting to go out, and
+// drop it the moment the buffer has been handed over.
+
+// The length of the record that begins at `at`, counting only the first `have`
+// bytes of rec as real: five octets of header plus what the header claims, 0 when
+// the bytes so far do not make a whole record, and a negative when the header
+// cannot be a record at all. A caller that keeps several records in one buffer
+// needs it to know where the next one starts, and it is here rather than in the
+// caller because the answer belongs to the format. `have` matters because the size
+// of a buffer is not a count of what arrived: a loop that reuses its buffer sees
+// stale bytes past the cursor, and a record judged whole against them is opened
+// twice with the same number and fails.
+pub fn tls_record_span(ref rec: bytes, at: int, have: int) -> int {
+  if at < 0 || at + TLS_HDR > have { return 0; }
+  let rt = rec[at];
+  if rt != RT_APP && rt != RT_ALERT && rt != RT_HANDSHAKE && rt != RT_CCS {
+    return 0 - 1;
+  }
+  let l = r16(ref rec, at + 3);
+  // 2^14 of plaintext plus the 256 the protection is allowed to add: more than
+  // that is not a record, whatever the header says.
+  if l > TLS_RECORD_MAX + 256 { return 0 - 1; }
+  if at + TLS_HDR + l > have { return 0; }
+  return TLS_HDR + l;
+}
+
+// Seals the next application record from src[off .. off + n] into dst at `at`
+// and returns the bytes written there. A negative result means the payload was
+// too large or the destination has no room, and dst is unchanged.
+pub fn tls_seal_next(ref s: bytes, ref dst: bytes, at: int,
+                     ref src: bytes, off: int, n: int) -> int {
+  if gi(ref s, S_KEYS) != KS_APP {
+    return fail(ref s, "tls: the handshake has not finished");
+  }
+  let seq = gi(ref s, S_TXSEQ);
+  let out = TLS_HDR + n + 1 + TLS_TAG;
+  if is_12(ref s) {
+    if !tls12_seal_at(ref s[A_TXC .. A_TXC + TLS_CTX],
+                      ref s[A_IV + TLS_IV .. A_IV + 2 * TLS_IV], seq, RT_APP,
+                      ref src, off, n, ref dst, at) {
+      return fail(ref s, "tls: the record does not fit where it was asked to");
+    }
+    out = TLS_HDR + TLS_EXPL + n + TLS_TAG;
+  } else if !tls_seal_at(ref s[A_TXC .. A_TXC + TLS_CTX],
+                         ref s[A_IV + TLS_IV .. A_IV + 2 * TLS_IV], seq, RT_APP,
+                         ref src, off, n, ref dst, at) {
+    return fail(ref s, "tls: the record does not fit where it was asked to");
+  }
+  si(ref s, S_TXSEQ, seq + 1);
+  return out;
+}
+
+// Opens the record sitting in rec at `at`, leaving the plaintext where the
+// ciphertext was — five bytes past `at`, which is the header this record layer
+// always reads and never moves — and returns how many bytes of payload are there.
+// `have` is how many bytes of rec the caller has actually received; without it a
+// reused buffer would be judged full of records that are really yesterday's.
+// Zero means ask again: either the record has not arrived in full, or it carried
+// something that is not the caller's data — a ticket, a KeyUpdate or an alert,
+// all of which the session has dealt with. A negative result is fatal and rec is
+// untouched, and tls_error says why. The record is tls_record_span bytes from
+// `at`, which is how much to drop once the payload has been kept.
+pub fn tls_open_next(ref s: bytes, ref rec: bytes, at: int, have: int,
+                     ref ctype: int) -> int {
+  if gi(ref s, S_KEYS) != KS_APP {
+    ctype = 0 - 1;
+    return fail(ref s, "tls: the handshake has not finished");
+  }
+  let span = tls_record_span(ref rec, at, have);
+  if span == 0 {
+    ctype = 0;
+    return 0;
+  }
+  if span < 0 {
+    ctype = 0 - 1;
+    return fail(ref s, "tls: the peer sent a record the format does not allow");
+  }
+  let seq = gi(ref s, S_RXSEQ);
+  let n = 0;
+  if is_12(ref s) {
+    n = tls12_open_at(ref s[A_RXC .. A_RXC + TLS_CTX], ref s[A_IV .. A_IV + TLS_IV],
+                      seq, ref rec, at, ref ctype);
+  } else {
+    n = tls_open_at(ref s[A_RXC .. A_RXC + TLS_CTX], ref s[A_IV .. A_IV + TLS_IV],
+                    seq, ref rec, at, ref ctype);
+  }
+  if ctype < 0 {
+    return fail(ref s, "tls: a record did not authenticate");
+  }
+  if n < 0 { return 0; }
+  si(ref s, S_RXSEQ, seq + 1);
+  if ctype == RT_APP { return n; }
+  let pt = clone(rec[at + TLS_HDR .. at + TLS_HDR + n]);
+  tls_note_record(ref s, ctype, pt);
+  return 0;
+}

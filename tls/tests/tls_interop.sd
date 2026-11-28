@@ -1,0 +1,636 @@
+// A TLS client is only real when somebody else's server agrees to talk to it, so
+// this file is checked against python's ssl (that is, OpenSSL) endpoints rather
+// than against the library's own code. What a client can get wrong in
+// production is what is covered: a handshake that completes and moves bytes, a
+// leaf on the curve the gateway's certificates use, a chain that runs past the
+// certificate the caller trusts, the same bytes moved by hand and by a caller that
+// never waits, the same handshake with the transport entirely on the caller's side,
+// a chain it must refuse, a name it must refuse
+// and a peer that only speaks TLS 1.2, which has to be completed rather than
+// refused or waited on.
+import "../src/tls.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("tls interop failed");
+  }
+}
+
+fn from_hex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    let hi = 0;
+    if c >= 97 { hi = c - 97 + 10; } else { hi = c - 48; }
+    let d = byte_at(s, i + 1);
+    let lo = 0;
+    if d >= 97 { lo = d - 97 + 10; } else { lo = d - 48; }
+    out[i / 2] = hi * 16 + lo;
+    i = i + 2;
+  }
+  return out;
+}
+
+fn parse_ports(text: string) -> List[int] {
+  let ports = List[int]();
+  let start = 0;
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 44 {
+      push(ref ports, int(text[start..i]));
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return ports;
+}
+
+// Several anchors in one argument, because the command line has fewer slots than
+// a chain test has certificates and hex DER contains no commas to collide with.
+// A list of bytes is not a type this language has, so the fields are found by
+// counting the separators where they are asked for.
+fn field_count(text: string) -> int {
+  let n = 1;
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 44 {
+      n = n + 1;
+    }
+    i = i + 1;
+  }
+  return n;
+}
+
+fn field(text: string, index: int) -> string {
+  let start = 0;
+  let n = 0;
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 44 {
+      if n == index {
+        return text[start..i];
+      }
+      n = n + 1;
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return text[start..i];
+}
+
+fn connect(port: int) -> int {
+  let fd = io_connect_tcp(2130706433, port);       // 127.0.0.1
+  if fd < 0 {
+    die("tls interop: connect to port " + str(port) + " failed");
+  }
+  return fd;
+}
+
+// Handshakes and says why it could not; "" means the peer is trusted and named.
+fn attempt(port: int, name: string, anchor: bytes) -> string {
+  let fd = connect(port);
+  let s = tls_new();
+  let rc = tls_handshake(ref s, fd, name, anchor, 8000);
+  if rc == 0 {
+    tls_close(ref s);
+    io_close(fd);
+    return "";
+  }
+  let why = tls_error(ref s);
+  io_close(fd);
+  if why == "" {
+    return "tls: handshake failed with no reason given";
+  }
+  return why;
+}
+
+// One GET on a fresh connection, answered in full. The body arrives as records,
+// so the read loop runs until the server closes; "" is a failure of its own.
+fn fetch(port: int, name: string, anchor: bytes, path: string) -> string {
+  let fd = connect(port);
+  let s = tls_new();
+  if tls_handshake(ref s, fd, name, anchor, 8000) != 0 {
+    let why = tls_error(ref s);
+    io_close(fd);
+    die("tls interop: handshake to " + name + " failed: " + why);
+  }
+  check(tls_is_open(ref s), "open right after the handshake");
+  let request = "GET " + path + " HTTP/1.1\r\nHost: " + name +
+                "\r\nConnection: close\r\n\r\n";
+  let data = bytes(request);
+  if tls_write(ref s, data, 8000) != len(data) {
+    let why = tls_error(ref s);
+    tls_close(ref s);
+    io_close(fd);
+    die("tls interop: write failed: " + why);
+  }
+  let text = "";
+  let guard = 0;
+  while guard < 512 {
+    guard = guard + 1;
+    let part = tls_read(ref s, 8000);
+    if len(part) == 0 {
+      break;
+    }
+    text = text + str(part);
+  }
+  let read_why = tls_error(ref s);
+  tls_close(ref s);
+  io_close(fd);
+  if text == "" {
+    // An empty fetch is the one failure this file cannot diagnose from the
+    // response alone, so the session says what it knows before dying.
+    print("read nothing from " + name + ": " + read_why + "\n");
+    die("tls interop: empty response");
+  }
+  return text;
+}
+
+// The same connection with the records driven by hand: the library protects the
+// bytes and this file moves them. That is the shape a client needs when it serves
+// many streams from one poll, because tls_read and tls_write each wait for a
+// record of their own and one connection cannot hold the round up.
+fn by_hand(port: int, name: string, anchor: bytes, path: string) -> string {
+  let fd = connect(port);
+  let s = tls_new();
+  if tls_handshake(ref s, fd, name, anchor, 8000) != 0 {
+    die("tls interop: handshake for the records by hand failed: " + tls_error(ref s));
+  }
+  let ep = io_epoll_new();
+  io_epoll_add(ep, fd, true, true, 0);
+  let wire = buffer(8192);
+  let events = buffer(12);
+
+  let request = bytes("GET " + path + " HTTP/1.1\r\nHost: " + name +
+                      "\r\nConnection: close\r\n\r\n");
+  let sealed = tls_seal_next(ref s, ref wire, 0, ref request, 0, len(request));
+  check(sealed == len(request) + 22, "the size of a record sealed by hand");
+  let wrote = 0;
+  let rounds = 0;
+  while wrote < sealed {
+    rounds = rounds + 1;
+    if rounds > 512 {
+      die("tls interop: the record sealed by hand never went out");
+    }
+    let rc = io_write_from(fd, ref wire, wrote, sealed - wrote);
+    if rc > 0 {
+      wrote = wrote + rc;
+    } else if rc < 0 && !io_would_block(rc) {
+      die("tls interop: raw write of a sealed record: " + io_error_name(rc));
+    } else if io_epoll_wait(ep, ref events, 1, 8000) <= 0 {
+      // Either the kernel would not take the bytes or its buffer is full; both
+      // mean the same thing, which is to ask again once the socket says so.
+      die("tls interop: the socket would not take the record");
+    }
+  }
+
+  // Nothing is going out from here on, so the wait is for reading only: a socket
+  // that is always writable would wake this loop on every turn and spend its
+  // rounds before the answer arrives.
+  io_epoll_mod(ep, fd, true, false, 0);
+
+  let text = "";
+  let have = 0;
+  let eof = false;
+  rounds = 0;
+  while rounds < 512 && !tls_is_eof(ref s) {
+    rounds = rounds + 1;
+    let rc = io_read_into(fd, ref wire, have, len(wire) - have);
+    if rc > 0 {
+      have = have + rc;
+    } else if io_end_of_stream(rc) {
+      eof = true;
+    } else if io_would_block(rc) {
+      if eof { break; }
+      if io_epoll_wait(ep, ref events, 1, 8000) <= 0 {
+        die("tls interop: the server sent nothing on the hand-driven record: " +
+            tls_error(ref s));
+      }
+    } else {
+      die("tls interop: raw read of a sealed record: " + io_error_name(rc));
+    }
+    // Everything whole in the buffer is opened, not just what this one read
+    // brought: a server that answers and closes can put two records in the last
+    // packet, and the bytes already here are not less theirs for arriving early.
+    let more = true;
+    while more {
+      more = false;
+      let ctype = 0;
+      let n = tls_open_next(ref s, ref wire, 0, have, ref ctype);
+      if n < 0 {
+        die("tls interop: a record read by hand did not open: " + tls_error(ref s));
+      }
+      if n == 0 && ctype == 0 {
+        if eof && have > 0 {
+          die("tls interop: the server closed in the middle of a record");
+        }
+        continue;
+      }
+      if n > 0 {
+        // The payload stays where the ciphertext was, five bytes into the record.
+        let payload = clone(wire[5 .. 5 + n]);
+        text = text + str(payload);
+      }
+      let used = tls_record_span(ref wire, 0, have);
+      have = have - used;
+      let i = 0;
+      while i < have {
+        wire[i] = wire[used + i];
+        i = i + 1;
+      }
+      more = true;
+    }
+    if eof { break; }
+  }
+  tls_close(ref s);
+  io_close(ep);
+  io_close(fd);
+  return text;
+}
+
+// The same connection driven by the pair that never waits: the session keeps its
+// own records and this file only says when the socket is ready. The window is much
+// smaller than a record on purpose, so an answer can only arrive in parts and every
+// part has to be the next one in order, which is what the cursors a session holds
+// for a caller like this are for.
+fn by_poll(port: int, name: string, anchor: bytes, path: string) -> string {
+  let fd = connect(port);
+  let s = tls_new();
+  if tls_handshake(ref s, fd, name, anchor, 8000) != 0 {
+    die("tls interop: handshake for the nonblocking pair failed: " + tls_error(ref s));
+  }
+  let ep = io_epoll_new();
+  io_epoll_add(ep, fd, true, true, 0);
+  let events = buffer(12);
+  let window = buffer(64);
+  let request = bytes("GET " + path + " HTTP/1.1\r\nHost: " + name +
+                      "\r\nConnection: close\r\n\r\n");
+  let text = "";
+  let sent = 0;
+  let rounds = 0;
+  let watching_write = 1;
+  while rounds < 4000 && !tls_is_eof(ref s) {
+    rounds = rounds + 1;
+    while sent < len(request) && tls_write_pending(ref s) == 0 {
+      let n = tls_write_now(ref s, ref request, sent, len(request) - sent);
+      if n < 0 {
+        die("tls interop: nonblocking write: " + tls_error(ref s));
+      }
+      if n == 0 { break; }
+      sent = sent + n;
+    }
+    let got = tls_read_now(ref s, ref window, 0, len(window));
+    if got < 0 {
+      die("tls interop: nonblocking read: " + tls_error(ref s));
+    }
+    if got > 0 {
+      let part = clone(window[0 .. got]);
+      text = text + str(part);
+      continue;
+    }
+    if tls_is_eof(ref s) { break; }
+    // A zero that is not the peer going away has to mean "nothing yet". Anything
+    // else is a session that is finished with, and this loop would be spinning.
+    check(tls_last_rc(ref s) != TLS_FAIL,
+          "a read that took nothing still has the session open: " + tls_error(ref s));
+    // A loop that is really doing this for a living watches writability for exactly
+    // as long as a record is still going out: a connected socket is otherwise always
+    // writable and the wait would return at once, spending the rounds before the
+    // answer arrives.
+    let now_write = 0;
+    if sent < len(request) || tls_write_pending(ref s) > 0 { now_write = 1; }
+    if now_write != watching_write {
+      io_epoll_mod(ep, fd, true, now_write == 1, 0);
+      watching_write = now_write;
+    }
+    io_epoll_wait(ep, ref events, 1, 1000);
+  }
+  check(sent == len(request), "the request went out through the nonblocking write");
+  check(tls_write_pending(ref s) == 0, "nothing was left sealed and unflushed");
+  tls_close(ref s);
+  io_close(ep);
+  io_close(fd);
+  return text;
+}
+
+// One turn of the transport on the caller's side: what the library sealed goes out,
+// as much as the record area asks for comes in, and a turn that moved nothing is the
+// turn that waits. Reading straight into the session at the address the library named
+// is the point of the exercise — a pump that copied the wire twice would be a pump
+// with an extra buffer and no more uses.
+fn pump(ref s: bytes, fd: int, ep: int, ref events: bytes, ref window: bytes) -> int {
+  let moved = 0;
+  let left = tls_write_pending(ref s);
+  while left > 0 {
+    let rc = io_write_from(fd, ref s, tls_net_out_at(ref s), left);
+    if rc > 0 {
+      moved = moved + 1;
+      left = tls_net_sent(ref s, rc);
+      continue;
+    }
+    if rc != 0 && !io_would_block(rc) {
+      die("tls interop: raw write of a staged record: " + io_error_name(rc));
+    }
+  }
+  let room = tls_net_room(ref s);
+  if room > len(window) { room = len(window); }
+  if room > 0 {
+    let rc = io_read_into(fd, ref s, tls_net_in_at(ref s), room);
+    if rc > 0 {
+      moved = moved + tls_net_got(ref s, rc);
+    } else if io_end_of_stream(rc) {
+      tls_net_eof(ref s);
+    } else if !io_would_block(rc) {
+      die("tls interop: raw read of a staged record: " + io_error_name(rc));
+    }
+  }
+  if moved == 0 && !tls_is_eof(ref s) {
+    // Watch only what this round still needs. A socket with nothing to send is
+    // always writable, and a wait that includes writability returns at once for a
+    // loop that has nothing outstanding, which is a spin with a poll inside it.
+    io_epoll_mod(ep, fd, true, tls_write_pending(ref s) > 0, 0);
+    io_epoll_wait(ep, ref events, 1, 8000);
+  }
+  return moved;
+}
+
+// A caller-owned handshake driven to an answer. TLS_OK is a finished handshake;
+// anything else comes with the library's own reason for it.
+fn net_drive(ref s: bytes, fd: int, ep: int, ref events: bytes, ref window: bytes,
+             name: string, anchor: bytes, entropy: bytes) -> int {
+  let step = TLS_AGAIN;
+  let rounds = 0;
+  while step == TLS_AGAIN {
+    step = tls_net_handshake(ref s, name, anchor, entropy, io_now_seconds());
+    if step != TLS_OK && step != TLS_AGAIN { return step; }
+    rounds = rounds + 1;
+    if rounds > 4000 {
+      die("tls interop: the caller-owned handshake never finished");
+    }
+    if step == TLS_AGAIN { pump(ref s, fd, ep, ref events, ref window); }
+  }
+  return step;
+}
+
+// The whole connection with the library owning nothing but the protocol: the
+// handshake is pumped as well as the records, and this file is the socket. That is
+// the shape a client needs on a system where the library cannot read a descriptor
+// at all, which is the one thing that lets the windows agent drop OpenSSL.
+fn by_transport(port: int, name: string, anchor: bytes, path: string) -> string {
+  let fd = connect(port);
+  io_set_nonblock(fd);
+  let s = tls_net_new();
+  let entropy = buffer(TLS_ENTROPY);
+  io_random(ref entropy);
+  let ep = io_epoll_new();
+  io_epoll_add(ep, fd, true, true, 0);
+  let events = buffer(12);
+  let window = buffer(2048);
+  if net_drive(ref s, fd, ep, ref events, ref window, name, anchor, entropy) != TLS_OK {
+    die("tls interop: caller-owned handshake failed: " + tls_error(ref s));
+  }
+  check(tls_is_open(ref s), "open after a handshake the caller moved");
+  check(tls_write_pending(ref s) == 0, "the handshake left nothing still going out");
+
+  let request = bytes("GET " + path + " HTTP/1.1\r\nHost: " + name +
+                      "\r\nConnection: close\r\n\r\n");
+  let text = "";
+  let sent = 0;
+  let rounds = 0;
+  while rounds < 4000 && !tls_is_eof(ref s) {
+    rounds = rounds + 1;
+    while sent < len(request) && tls_write_pending(ref s) == 0 {
+      let n = tls_write_now(ref s, ref request, sent, len(request) - sent);
+      if n < 0 {
+        die("tls interop: caller-owned write: " + tls_error(ref s));
+      }
+      if n == 0 { break; }
+      sent = sent + n;
+    }
+    let got = tls_read_now(ref s, ref window, 0, len(window));
+    if got < 0 {
+      die("tls interop: caller-owned read: " + tls_error(ref s));
+    }
+    if got > 0 {
+      let part = clone(window[0 .. got]);
+      text = text + str(part);
+      continue;
+    }
+    pump(ref s, fd, ep, ref events, ref window);
+  }
+  check(sent == len(request), "the request went out through the caller-owned write");
+  io_close(ep);
+  io_close(fd);
+  return text;
+}
+
+// The same handshake against a peer that has to be refused, where the answer is the
+// reason rather than the bytes: a caller-owned transport has to report a failure
+// exactly as the socket one does, or the refusal is a hang with a different name.
+fn transport_refusal(port: int, name: string, anchor: bytes) -> string {
+  let fd = connect(port);
+  io_set_nonblock(fd);
+  let s = tls_net_new();
+  let entropy = buffer(TLS_ENTROPY);
+  io_random(ref entropy);
+  let ep = io_epoll_new();
+  io_epoll_add(ep, fd, true, true, 0);
+  let events = buffer(12);
+  let window = buffer(2048);
+  let step = net_drive(ref s, fd, ep, ref events, ref window, name, anchor, entropy);
+  let out = "";
+  if step != TLS_OK {
+    out = tls_error(ref s);
+    if out == "" { out = "tls: the caller-owned handshake failed with no reason given"; }
+  }
+  io_close(ep);
+  io_close(fd);
+  return out;
+}
+
+fn contains(text: string, needle: string) -> bool {
+  // Byte by byte rather than by slicing, because a slice that cuts a character
+  // is an error and an HTTP response arrives in records, not at its boundaries.
+  let m = len(needle);
+  let i = 0;
+  while i + m <= len(text) {
+    let j = 0;
+    while j < m && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == m {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 2 {
+    die("usage: tls_interop <tls13-port,tls12-port,ec-port,deep-port> " +
+        "<ca-hex,other-ca-hex,ec-ca-hex,deep-int-hex,leaf-hex>");
+  }
+  let ports = parse_ports(get(ref arguments, 0));
+  if len(ports) != 4 {
+    die("tls interop: expected a TLS 1.3, a TLS 1.2, an EC P-384 and a deep chain port");
+  }
+  let anchors = get(ref arguments, 1);
+  if field_count(anchors) != 5 {
+    die("tls interop: expected five anchors, an intermediate and a leaf among them");
+  }
+  let port = get(ref ports, 0);
+  let old_port = get(ref ports, 1);
+  let ec_port = get(ref ports, 2);
+  let deep_port = get(ref ports, 3);
+  let trusted = from_hex(field(anchors, 0));
+  let other = from_hex(field(anchors, 1));
+  let ec_anchor = from_hex(field(anchors, 2));
+  let deep_anchor = from_hex(field(anchors, 3));
+  let leaf = from_hex(field(anchors, 4));
+
+  // ------------------------------------------------- a handshake that completes
+  let body = fetch(port, "localhost", trusted, "/ok");
+  check(contains(body, "200 OK"), "the response status line: " + body);
+  check(contains(body, "tls interop ok"), "the response body: " + body);
+
+  // A second connection in the same process uses the same library state by
+  // layout, so a session that leaked bytes from the first would show up here as
+  // a failed handshake rather than as a slow test.
+  let again = fetch(port, "localhost", trusted, "/second");
+  check(contains(again, "200 OK") && contains(again, "second"), "the second connection: " + again);
+
+  // Two connections alive at once: the record counters of one must not reach
+  // the other, which is what makes a proxy of several streams possible at all.
+  let fd_a = connect(port);
+  let sa = tls_new();
+  let fd_b = connect(port);
+  let sb = tls_new();
+  check(tls_handshake(ref sa, fd_a, "localhost", trusted, 8000) == 0,
+        "first of two live sessions: " + tls_error(ref sa));
+  check(tls_handshake(ref sb, fd_b, "localhost", trusted, 8000) == 0,
+        "second of two live sessions: " + tls_error(ref sb));
+  let one = bytes("GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  check(tls_write(ref sb, one, 8000) == len(one),
+        "write on the later session: " + tls_error(ref sb));
+  let rb = tls_read(ref sb, 8000);
+  check(len(rb) > 0 && contains(str(rb), "200 OK"),
+        "read on the later session: " + tls_error(ref sb));
+  check(tls_write(ref sa, one, 8000) == len(one),
+        "write on the earlier session: " + tls_error(ref sa));
+  let ra = tls_read(ref sa, 8000);
+  check(len(ra) > 0 && contains(str(ra), "200 OK"),
+        "read on the earlier session: " + tls_error(ref sa));
+  tls_close(ref sa);
+  tls_close(ref sb);
+  // The library speaks on the socket and never owns it. Closing a session has to
+  // leave its descriptor open for the caller: a client that recycles descriptors
+  // would otherwise have tls_close shut whichever connection had since been given
+  // the number. A close of a socket the library had already closed comes back as
+  // an error rather than as 0, so this line is the whole proof.
+  check(io_close(fd_a) == 0, "the socket of the earlier session is still the caller's");
+  check(io_close(fd_b) == 0, "the socket of the later session is still the caller's");
+
+  // ------------------------------------------- records with no socket involved
+  // One request whose bytes this file moves itself, sealing and opening around its
+  // own wait: what a proxy that carries many streams in one thread has to do, and
+  // the only proof that the hand-driven records are the same records.
+  let hand = by_hand(port, "localhost", trusted, "/ok");
+  check(contains(hand, "200 OK") && contains(hand, "tls interop ok"),
+        "the connection driven by hand: " + hand);
+
+  // The same request with the session reading and writing without ever waiting.
+  // The byte count is compared with the blocking fetch above because a response
+  // that arrived twice, or with a record missing, would still hold the same words:
+  // only the length says the hand-over cursors kept their place.
+  let polled = by_poll(port, "localhost", trusted, "/ok");
+  check(contains(polled, "200 OK") && contains(polled, "tls interop ok"),
+        "the nonblocking pair: " + polled);
+  check(len(polled) == len(body), "the nonblocking pair over another connection: " +
+        str(len(polled)) + " against " + str(len(body)));
+
+  // ------------------------------------- a handshake with no socket in the library
+  // Everything above still lets the library read and wait on a descriptor of its
+  // own. Here it may not: the pumps are the only way bytes cross and the only io
+  // calls this file makes are the socket's. A handshake that completes this way is
+  // what a windows agent needs, where a trap the library takes on its own is a
+  // process that dies before it can say why.
+  let carried = by_transport(port, "localhost", trusted, "/ok");
+  check(contains(carried, "200 OK") && contains(carried, "tls interop ok"),
+        "the caller-owned transport: " + carried);
+  check(len(carried) == len(body), "the caller-owned transport over another connection: " +
+        str(len(carried)) + " against " + str(len(body)));
+  // The same for a leaf on the curve the gateway uses, because a step machine that
+  // only works for one signature scheme is a step machine that has not been run.
+  let carried_ec = by_transport(ec_port, "localhost", ec_anchor, "/ok");
+  check(contains(carried_ec, "tls interop ok"),
+        "the p384 connection with the transport the caller owns: " + carried_ec);
+
+  // ------------------------------------------------ a leaf of the other curve
+  // The certificates the production gateway serves are ECDSA over P-384, which is
+  // signature scheme 0x0503 and a SHA-384 digest under the CertificateVerify, so
+  // the same request has to work against a leaf of that curve as well.
+  let ec_body = fetch(ec_port, "localhost", ec_anchor, "/ok");
+  check(contains(ec_body, "200 OK") && contains(ec_body, "tls interop ok"),
+        "the p384 handshake: " + ec_body);
+  let ec_hand = by_hand(ec_port, "localhost", ec_anchor, "/ok");
+  check(contains(ec_hand, "tls interop ok"),
+        "the p384 connection driven by hand: " + ec_hand);
+
+  // --------------------------------------------------- a chain past the anchor
+  // The peer sends leaf, intermediate and root, and the key the caller named is
+  // the intermediate. Servers append roots and cross-certificates nobody asked
+  // for, so one of those has to be allowed to sit past the trusted key instead of
+  // becoming a link the client cannot verify.
+  let deep_body = fetch(deep_port, "localhost", deep_anchor, "/ok");
+  check(contains(deep_body, "200 OK") && contains(deep_body, "tls interop ok"),
+        "the chain that runs past the anchor: " + deep_body);
+  // The same leaf pinned by its own certificate: what the chain says about its
+  // issuer is beside the point once the caller named this exact key.
+  let pinned = fetch(port, "localhost", leaf, "/ok");
+  check(contains(pinned, "tls interop ok"), "a handshake pinned to the leaf: " + pinned);
+
+  // ------------------------------------------------------------- what it refuses
+  // The chain does not reach the anchor, so the peer is a stranger whatever the
+  // bytes say: an untrusted CA has to stop the handshake before any request.
+  let bad_anchor = attempt(port, "localhost", other);
+  check(bad_anchor != "", "a chain the anchor does not vouch for was accepted");
+  // The certificate is trusted but issued for another name, which is the whole
+  // point of checking the name: a trusted issuer on the wrong host is still the
+  // wrong host.
+  let bad_name = attempt(port, "wrong.example", trusted);
+  check(bad_name != "", "a certificate for localhost was accepted as wrong.example");
+  // A peer frozen at TLS 1.2, so completing means the older record format, the older
+  // key schedule and the ServerKeyExchange all worked: there is no way to fall back to
+  // 1.3 here. A hang rather than an answer would be a deadline bug, not a crypto one,
+  // and it is the failure mode that shows up as a stuck worker.
+  let old12 = fetch(old_port, "localhost", trusted, "/ok");
+  check(contains(old12, "tls interop ok"), "a TLS 1.2-only peer answered: " + old12);
+  let old12_again = fetch(old_port, "localhost", trusted, "/second");
+  check(contains(old12_again, "second response"),
+        "the second request on a TLS 1.2 connection: " + old12_again);
+  // The same handshake with the transport on the caller's side: a step machine that
+  // completes over a socket it owns and hangs on a pump it does not is the same bug
+  // with a different name.
+  let old_carried = by_transport(old_port, "localhost", trusted, "/ok");
+  check(contains(old_carried, "tls interop ok"),
+        "a TLS 1.2-only peer answered the caller's pumps: " + old_carried);
+  let stranger_carried = transport_refusal(port, "localhost", other);
+  check(stranger_carried != "", "an untrusted chain was accepted by the caller's pumps");
+  // The same stranger in front of the EC leaf: the curve changes the signature,
+  // not who is trusted.
+  let ec_other = attempt(ec_port, "localhost", other);
+  check(ec_other != "", "a p384 chain the anchor does not vouch for was accepted");
+  // The extra certificates of a deep chain are not a second chance to be trusted:
+  // a stranger at the top still stops the handshake.
+  let deep_other = attempt(deep_port, "localhost", other);
+  check(deep_other != "", "a deep chain the anchor does not vouch for was accepted");
+  // Pinning a leaf says nothing about the name it was issued for.
+  let pinned_wrong = attempt(port, "wrong.example", leaf);
+  check(pinned_wrong != "", "a pinned leaf was accepted under another name");
+
+  print("ok");
+}

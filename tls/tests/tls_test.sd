@@ -1,0 +1,219 @@
+// The record layer is the part of TLS that a peer can only answer to with bytes,
+// so it is checked against records produced by an independent implementation
+// (Python's cryptography: AES-256-GCM over the 5-byte header as AAD) rather than
+// against itself. A round trip that agrees only with itself would still talk to
+// nobody.
+//
+// Two imports: tls.sd reaches crypto through "../crypto/src/crypto.sd" and this
+// file writes the same spelling, so the parser normalizes both to one module and
+// the AEAD context here is the code the client uses on the wire.
+import "../src/tls.sd";
+import "../../crypto/src/crypto.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("tls test failed");
+  }
+}
+
+fn hex(b: bytes) -> string {
+  let digits = "0123456789abcdef";
+  let s = "";
+  let i = 0;
+  while i < len(b) {
+    let v = b[i] & 255;
+    s = s + digits[v / 16 .. v / 16 + 1] + digits[v % 16 .. v % 16 + 1];
+    i = i + 1;
+  }
+  return s;
+}
+
+fn from_hex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    let hi = 0;
+    if c >= 97 { hi = c - 97 + 10; } else { hi = c - 48; }
+    let d = byte_at(s, i + 1);
+    let lo = 0;
+    if d >= 97 { lo = d - 97 + 10; } else { lo = d - 48; }
+    out[i / 2] = hi * 16 + lo;
+    i = i + 2;
+  }
+  return out;
+}
+
+fn main() {
+  // The key is 00..1f and the write iv 9b3d1f77a55c0e2b48c69f13, whose left half
+  // never moves: a sequence number folded into the wrong place shows up as a
+  // record that encrypts under a different nonce and so cannot be opened.
+  let key = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  let iv = from_hex("9b3d1f77a55c0e2b48c69f13");
+  let ctx = gcm_key(key);
+  let ctype = 0;
+  let back = buffer(0);
+
+  // ---------------------------------------------------------------- the nonce
+  // 72057594037927935 is 2^56-1, whose big-endian form is 00 ff ff ff ff ff ff
+  // ff: the fold has to start at byte 4 and stop at byte 11.
+  check(hex(tls_nonce(ref iv, 0)) == "9b3d1f77a55c0e2b48c69f13", "nonce at zero");
+  check(hex(tls_nonce(ref iv, 1)) == "9b3d1f77a55c0e2b48c69f12", "nonce at one");
+  check(hex(tls_nonce(ref iv, 3)) == "9b3d1f77a55c0e2b48c69f10", "nonce at three");
+  check(hex(tls_nonce(ref iv, 72057594037927935)) == "9b3d1f77a5a3f1d4b73960ec",
+        "nonce at the top");
+  check(hex(iv) == "9b3d1f77a55c0e2b48c69f13", "nonce leaves the iv alone");
+
+  // ------------------------------------------------------- sealed, byte for byte
+  let a = tls_seal(ref ctx, ref iv, 0, 23, bytes("hello tls"));
+  check(hex(a) ==
+        "170303001a90c683dde99bfcd2f9728921fb212345f8df4532ea1adb4578db",
+        "record for a short request");
+  let b = tls_seal(ref ctx, ref iv, 1, 23,
+                   bytes("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"));
+  check(hex(b) ==
+        "1703030036eeb069568724f2c9faef8e2c0f1592a6bab7a8cd481e816ed5869ede" +
+        "99be43cd1be03e8f7906347919bb110af9059f39bfe27d524ccd",
+        "record over two aes blocks");
+  let c = tls_seal(ref ctx, ref iv, 72057594037927935, 23, bytes("x"));
+  check(hex(c) == "1703030012c8a7398edaca0a985db69e0acb80c7b67be9", "record at the top");
+  // An alert carries no content, and a record with no content is still a record.
+  let d = tls_seal(ref ctx, ref iv, 3, 21, buffer(0));
+  check(hex(d) == "17030300112be6033b412e2ec2fa9b08eb7c8d1497d5", "empty alert record");
+
+  // The header is 23, 3, 3 and the length of ciphertext plus tag - never the
+  // plaintext length, which would both leak buffering and break the framing.
+  check(a[0] == 23 && a[1] == 3 && a[2] == 3, "header claims application data");
+  check(a[3] * 256 + a[4] == len(a) - 5, "header length is the body");
+  check(len(a) == 31, "short record size");
+
+  // ------------------------------------------------------------------ opened
+  back = tls_open(ref ctx, ref iv, 0, ref a, ref ctype);
+  check(ctype == 23 && str(back) == "hello tls", "open the short record");
+  back = tls_open(ref ctx, ref iv, 1, ref b, ref ctype);
+  check(ctype == 23 && str(back) == "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        "open the multi-block record");
+  back = tls_open(ref ctx, ref iv, 72057594037927935, ref c, ref ctype);
+  check(ctype == 23 && str(back) == "x", "open at the top");
+  back = tls_open(ref ctx, ref iv, 3, ref d, ref ctype);
+  check(ctype == 21 && len(back) == 0, "open an empty alert");
+
+  // ------------------------------------------------------- what must be refused
+  // One bit of ciphertext: the tag covers the whole record, so nothing decrypts.
+  let tampered = clone(a);
+  tampered[7] = tampered[7] ^ 1;
+  back = tls_open(ref ctx, ref iv, 0, ref tampered, ref ctype);
+  check(ctype == 0 - 1 && len(back) == 0, "tampered ciphertext");
+  // One byte of the header: the header is the AAD, so it is authenticated too.
+  // The low length byte, because a record of 26 body bytes says 00 1a and
+  // rewriting the 00 with a 00 would tamper with nothing.
+  let bad_len = clone(a);
+  bad_len[4] = 24;
+  back = tls_open(ref ctx, ref iv, 0, ref bad_len, ref ctype);
+  check(ctype == 0 - 1, "tampered length");
+  // The right bytes under the wrong sequence number: a replay is not a new record.
+  back = tls_open(ref ctx, ref iv, 1, ref a, ref ctype);
+  check(ctype == 0 - 1 && len(back) == 0, "replayed record");
+  // A different key, which is what a peer that changed keys mid-stream looks like.
+  let other = gcm_key(from_hex(
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1e"));
+  back = tls_open(ref other, ref iv, 0, ref a, ref ctype);
+  check(ctype == 0 - 1, "wrong key");
+  // A protected record must say application data; a sealed handshake message is
+  // a protocol error, not something to decrypt and ignore.
+  let bad_type = clone(a);
+  bad_type[0] = 22;
+  back = tls_open(ref ctx, ref iv, 0, ref bad_type, ref ctype);
+  check(ctype == 0 - 1, "sealed handshake record");
+  // Nothing but padding: a peer that does not know where the content type goes.
+  let pad = tls_seal(ref ctx, ref iv, 5, 0, buffer(8));
+  back = tls_open(ref ctx, ref iv, 5, ref pad, ref ctype);
+  check(ctype == 0 - 1, "record of only padding");
+  // Too short to hold a tag is malformed whatever the length field says.
+  let tiny = from_hex("1703030001ff");
+  back = tls_open(ref ctx, ref iv, 0, ref tiny, ref ctype);
+  check(ctype == 0 - 1, "record shorter than a tag");
+  // A record that has not fully arrived is not a failure: ctype stays 0 and the
+  // caller reads more, which is the whole basis of streaming into one buffer.
+  let part = clone(a[0 .. 9]);
+  back = tls_open(ref ctx, ref iv, 0, ref part, ref ctype);
+  check(ctype == 0 && len(back) == 0, "partial record is not a failure");
+
+  // ------------------------------------------------------------- session shape
+  // 86301 bytes per connection: two AEAD contexts of 9216, the record coming in
+  // and the record going out at 16896 each, the transcript, the secrets and the
+  // flags. That number is the memory budget for a client, so a change to the
+  // layout has to be a deliberate one.
+  let s = tls_new();
+  check(len(s) == 86301, "session size");
+  check(s[0] == 0xff && s[7] == 0xff, "starts with no fd");
+  check(s[8 * 14] == 0xff, "starts with no message in progress");
+  check(s[8 * 3] == 0, "starts with no keys");
+  // The transport cursors start at nothing outstanding: no record sealed and not
+  // yet flushed, no plaintext handed over in parts.
+  check(s[8 * 16] == 0 && s[8 * 17] == 0, "nothing is going out");
+  check(s[8 * 18] == 0 && s[8 * 19] == 0, "no plaintext is waiting");
+  // The slots are the first 280 bytes and the contexts begin there, so a fresh
+  // session has a zeroed key area rather than an fd sitting inside a key.
+  check(s[280] == 0 && s[287] == 0, "no slot reaches the receive context");
+  check(!tls_is_open(ref s), "not open yet");
+  check(!tls_is_eof(ref s), "not closed either");
+  check(tls_alert(ref s) == 0, "no alert yet");
+  check(tls_error(ref s) == "", "no reason yet");
+
+  // The session is a plain buffer, so a client keeps them in a table; writing
+  // into one must not be visible in another, which is what makes a second
+  // connection possible at all.
+  let s2 = tls_new();
+  s[300] = 7;
+  check(s2[300] == 0, "sessions do not share a buffer");
+  check(len(s2) == 86301, "second session size");
+
+  // ------------------------------------------------- the session with no socket
+  // The same shape with the transport taken out, for a caller whose I/O lives
+  // somewhere else — a winsock handle, a pipe, a test that feeds the wire by hand.
+  // The mode slot is the only difference in the buffer, and the two handshakes
+  // refuse each other's sessions by that slot alone: the wrong call would wait on
+  // a descriptor that was never given, so the refusal has to be a reason and not a
+  // hang.
+  let n = tls_net_new();
+  check(len(n) == 86301, "caller-owned session size");
+  check(n[8 * 20] == 1 && s[8 * 20] == 0, "the mode slot is the difference");
+  check(tls_net_room(ref n) == 5, "a fresh session wants a record header");
+  check(tls_net_in_at(ref n) == 19020, "and wants it in the record area");
+  check(tls_net_out_at(ref n) == 69132, "what goes out goes from the send area");
+  check(tls_write_pending(ref n) == 0, "nothing is outstanding");
+  check(tls_handshake(ref n, 0 - 1, "localhost", buffer(0), 100) == TLS_FAIL,
+        "a caller-owned session is not handshaken over a descriptor");
+  check(tls_error(ref n) != "", "and says why");
+  check(tls_net_handshake(ref s, "localhost", buffer(0), buffer(0), 0) == TLS_FAIL,
+        "a socket session is not handshaken by hand");
+
+  // ------------------------------------------------ the extensions an answer
+  // What a server may put in EncryptedExtensions is a rule the wire cannot show,
+  // because the message is already protected by the time it is read, and a
+  // production terminator does break it: the gateway answers with an empty
+  // server_name, which is the TLS 1.2 acknowledgement that TLS 1.3 dropped. The
+  // two inert echoes are therefore accepted, an extension that would change the
+  // negotiation is refused, and so is either echo with bytes in it — a peer that
+  // claims something has to be argued with, not tolerated.
+  check(tls_encrypted_ok(ref s, from_hex("000400000000")) == TLS_OK,
+        "an empty server_name echo");
+  check(tls_encrypted_ok(ref s, from_hex("0004ff010000")) == TLS_OK,
+        "an empty renegotiation_info echo");
+  check(tls_encrypted_ok(ref s, from_hex("0006002b00020304")) == TLS_OK,
+        "the version this client negotiated");
+  check(tls_encrypted_ok(ref s, from_hex("0006002b00020303")) == TLS_FAIL,
+        "a version this client did not offer");
+  check(tls_encrypted_ok(ref s, from_hex("0004000a0000")) == TLS_OK,
+        "the server's supported groups");
+  check(tls_encrypted_ok(ref s, from_hex("000400100000")) == TLS_FAIL,
+        "an alpn offer that was never asked for");
+  check(tls_encrypted_ok(ref s, from_hex("00080000000474657374")) == TLS_FAIL,
+        "a name sent back with bytes in it");
+  check(tls_encrypted_ok(ref s, from_hex("0006ff010002abcd")) == TLS_FAIL,
+        "renegotiation_info that says something");
+  check(tls_error(ref s) != "", "and a refusal says why");
+  print("ok");
+}
