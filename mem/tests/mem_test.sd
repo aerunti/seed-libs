@@ -1,0 +1,114 @@
+// The gate that matters is the one a broken runtime cannot pass by accident: a
+// task that allocates a 70 KiB buffer once per turn, 600 turns, has asked for
+// 42 MB of arena while never holding more than 70 KB live. Before the segment
+// reuse in `rt_alloc` this test did not fail an assertion, it died -- the
+// carves are eight times the task's whole 8 MiB budget and the runtime panics
+// with `seedc: out of memory or invalid size`. The arithmetic half checks that
+// the numbers a caller plans against are the numbers the runtime really uses.
+import "../src/mem.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("mem test failed");
+  }
+}
+
+// `turns` allocations of `bytes`, each dead before the next one starts. The
+// result is the checksum; the peak is what the desk had to hold.
+fn churn(turns: int, bytes: int, ref peak: int) -> int {
+  let i = 0;
+  let seen = 0;
+  while i < turns {
+    let b = buffer(bytes);
+    b[0] = i % 251;
+    seen = seen + b[0];
+    if arena_peak() > peak { peak = arena_peak(); }
+    i = i + 1;
+  }
+  return seen;
+}
+
+fn churn_task(turns: int, bytes: int) -> int {
+  let top = 0;
+  let got = churn(turns, bytes, ref top);
+  if got != expect_sum(turns) { die("mem test: churn lost a turn"); }
+  return top;
+}
+
+// The shape the reuse walk cannot prove: a second buffer that stays live for the
+// whole loop, so every turn needs its own segment next to it. Two live buffers
+// cost two segments -- honest live memory, not a leak -- and the point of the
+// gate is that the cost stays at two no matter how long the loop runs.
+fn hold(turns: int, bytes: int, ref peak: int) -> int {
+  let a = buffer(bytes);
+  a[0] = 7;
+  let i = 0;
+  let seen = 0;
+  while i < turns {
+    let b = buffer(bytes);
+    b[0] = i % 251;
+    seen = seen + b[0];
+    if arena_peak() > peak { peak = arena_peak(); }
+    i = i + 1;
+  }
+  seen = seen + a[0];
+  return seen;
+}
+
+fn hold_task(turns: int, bytes: int) -> int {
+  let top = 0;
+  let got = hold(turns, bytes, ref top);
+  if got != expect_sum(turns) + 7 { die("mem test: hold lost a turn"); }
+  return top;
+}
+
+// The reference for `churn`: the same modulo the writer uses, summed outside it.
+fn expect_sum(turns: int) -> int {
+  let i = 0;
+  let seen = 0;
+  while i < turns {
+    seen = seen + i % 251;
+    i = i + 1;
+  }
+  return seen;
+}
+
+fn main() {
+  check(arena_chunk(0) == ARENA_CHUNK, "chunk floor");
+  check(arena_chunk(1000) == ARENA_CHUNK, "chunk small");
+  check(arena_chunk(ARENA_CHUNK - ARENA_HEADER) == ARENA_CHUNK, "chunk at floor");
+  check(arena_chunk(ARENA_CHUNK) == 69632, "chunk pushed a page over by the header");
+  check(arena_chunk(60000) == ARENA_CHUNK, "chunk under floor");
+  check(arena_chunk(70000) == 73728, "chunk one page over");
+  check(arena_chunk(200000) == 200704, "chunk big");
+  check(arena_chunk(0 - 1) == ARENA_CHUNK, "chunk negative");
+
+  check(arena_fits(70000), "fits 70 KiB");
+  check(arena_fits(ARENA_BUDGET - ARENA_HEADER), "fits the budget");
+  check(!arena_fits(ARENA_BUDGET), "does not fit over the budget");
+  check(arena_slots(70000) == 113, "slots of 70 KiB");
+  check(arena_slots(1000) == 128, "slots of a small request");
+
+  // A task, not the main desk: the main desk mmaps and cannot hit this wall.
+  let t = spawn churn_task(600, 70000);
+  let peak = join(t);
+  check(peak <= 70000 + ARENA_CHUNK, "task peak after 600 x 70 KiB");
+
+  // Two passes in the same task: the second must not need memory the first has
+  // already let go of.
+  let u = spawn churn_task(200, 200000);
+  let wide = join(u);
+  check(wide <= 200000 + ARENA_CHUNK, "task peak after 200 x 200 KiB");
+
+  check(arena_live() >= 0, "live is a count");
+
+  // The measured cost of the one shape the walk cannot reclaim: a 70 KiB buffer
+  // per turn, 200 turns, beside a 70 KiB buffer held for the whole loop. Two
+  // segments, never three -- the peak is the live set and not the turn count.
+  let v = spawn hold_task(200, 70000);
+  let both = join(v);
+  check(both <= 2 * (70000 + ARENA_HEADER), "task peak with two live 70 KiB buffers");
+
+  print("ok");
+}

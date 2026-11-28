@@ -1,0 +1,121 @@
+// mem.sd — what an allocation costs the arena it lands in.
+//
+// Seed grows memory by desks. The main desk mmaps whole regions and grows them
+// on demand, so a long-lived main flow cannot run out as long as the machine
+// has address space. A task desk cannot mmap: it is given a CHAIN OF SEGMENTS
+// carved out of its parent's arena, one segment per request that does not fit
+// the current one, each `max(64 KiB, round_up(bytes + 16, 4096))`, and the whole
+// chain goes back to the parent only when the task EXITS. A task that exits is
+// fine. A pool worker that never exits has a life budget of `ARENA_BUDGET` bytes
+// of carved segments, and when the budget is spent the program does not get an
+// error -- it panics with `seedc: out of memory or invalid size` at a resident
+// set far below what the machine has. That panic is the budget, not the machine,
+// and it is what killed the MeshProxies agent on a 41-minute cycle.
+//
+// The runtime now reuses a segment whose allocations are all dead before it
+// carves another one (a header-by-header walk of the current segment, the same
+// proof the scope scan uses, in `rt_alloc`), so a loop that allocates a
+// segment-sized buffer per turn and lets it die at the end of the turn holds ONE
+// segment for its whole life. What this library adds is the arithmetic to plan
+// around the cases that walk cannot prove: buffers held live at the same time.
+//
+//   arena_chunk(n)   bytes of segment a request of n needs
+//   arena_fits(n)    whether one request alone stays inside a task's budget
+//   arena_live()     bytes alive on THIS desk right now
+//   arena_peak()     the most that has ever been alive on THIS desk
+//
+// `arena_live`/`arena_peak` read the desk of the thread that calls them: in a
+// spawned task they report the task's arena, not the spawner's, which is exactly
+// the number wanted when a worker is being sized.
+//
+// The rule a caller should follow, in one sentence: allocate a big buffer once
+// and reuse it, because N big buffers live at the same time are N segments out
+// of a budget of 8 MiB, while one buffer in a loop is nothing at all.
+
+// The numbers mirror the runtime: TASK_CHUNK and TASK_CHUNK_MAX in
+// `seed-core/compiler/runtime.sd`, and the 16-byte allocation header the bump
+// allocator puts in front of every payload.
+const ARENA_CHUNK = 65536;
+const ARENA_PAGE = 4096;
+const ARENA_HEADER = 16;
+// A task's segment budget on a hosted target. A bare-metal image caps lower.
+const ARENA_BUDGET = 8388608;
+
+// The size of the segment a request of `bytes` needs: the header, rounded up to
+// a page, never below the 64 KiB chunk. A 1000-byte request and a 60000-byte
+// request cost the same; a 70000-byte request costs one page more than itself.
+pub fn arena_chunk(bytes: int) -> int {
+  let need = bytes + ARENA_HEADER;
+  need = (need + ARENA_PAGE - 1) & (0 - ARENA_PAGE);
+  if need < ARENA_CHUNK { return ARENA_CHUNK; }
+  return need;
+}
+
+// Whether a single request of `bytes` is smaller than a whole task budget: a
+// request bigger than that can never be served inside a task, and the panic it
+// causes says nothing about the machine.
+pub fn arena_fits(bytes: int) -> bool {
+  return arena_chunk(bytes) <= ARENA_BUDGET;
+}
+
+// How many requests of `bytes` a task could hold live at once. The answer is
+// what a worker's slot count is sized against: eight streams each holding a
+// 1 MiB payload is eight segments of 1 MiB, which is over the budget.
+pub fn arena_slots(bytes: int) -> int {
+  let one = arena_chunk(bytes);
+  if one < 1 { return 0; }
+  return ARENA_BUDGET / one;
+}
+
+// Bytes alive on this desk. A task's own number, from inside that task.
+pub fn arena_live() -> int {
+  return mem_live();
+}
+
+// The high-water mark of `arena_live` on this desk.
+pub fn arena_peak() -> int {
+  return mem_peak();
+}
+
+// Moves `n` bytes of src into dst without making a buffer for them: eight bytes
+// per step where both ranges allow it, single bytes for the tail. Ranges are
+// checked, so a false result means nothing was written. The two ranges must not
+// overlap unless they start at the same distance in the same buffer, which is
+// what an in-place transform relies on.
+pub fn mem_copy_at(ref dst: bytes, dst_off: int, ref src: bytes,
+                   src_off: int, n: int) -> bool {
+  if n < 0 || dst_off < 0 || src_off < 0 { return false; }
+  if dst_off + n > len(dst) || src_off + n > len(src) { return false; }
+  let i = 0;
+  while i + 8 <= n {
+    store64be(ref dst, dst_off + i, load64be(src, src_off + i));
+    i = i + 8;
+  }
+  while i < n { dst[dst_off + i] = src[src_off + i]; i = i + 1; }
+  return true;
+}
+
+// Writes the same byte into a range, for the zero padding a record layer leaves
+// behind and for a buffer that has to start out identical.
+pub fn mem_fill_at(ref dst: bytes, dst_off: int, val: int, n: int) -> bool {
+  if n < 0 || dst_off < 0 || dst_off + n > len(dst) { return false; }
+  let i = 0;
+  let v = val & 255;
+  let word = v * 72340172838076673;
+  while i + 8 <= n {
+    store64be(ref dst, dst_off + i, word);
+    i = i + 8;
+  }
+  while i < n { dst[dst_off + i] = v; i = i + 1; }
+  return true;
+}
+
+// A copy of a range as a buffer of its own. `clone` is only legal as a `let`
+// initializer, so this is the one place that spells "give me these bytes"; a
+// range that does not fit answers with an empty buffer instead of a trap.
+pub fn mem_take(ref src: bytes, off: int, n: int) -> bytes {
+  let none = buffer(0);
+  if off < 0 || n < 0 || off + n > len(src) { return none; }
+  let v = clone(src[off .. off + n]);
+  return v;
+}

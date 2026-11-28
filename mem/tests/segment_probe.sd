@@ -1,0 +1,92 @@
+// segment_probe.sd — who returns a task's arena segments.
+//
+// The runtime gives a task its arena as a chain of segments carved from the
+// parent, each `max(64 KiB, round_up(request + 16, 4096))` bytes, and the chain
+// goes back to the parent only when the task EXITS (runtime.sd, N5.2 S11). A task
+// that never exits -- a pool worker, which is what the MeshProxies client runs --
+// therefore had a life budget of 8 MiB of carved segments, and the panic
+// `seedc: out of memory or invalid size` was that budget and not the machine: the
+// agent died at a 23 MB resident set after about 41 minutes.
+//
+// `rt_alloc` now walks the headers of the CURRENT segment before it carves, and
+// rewinds the cursor when they are all dead (the same proof the scope scan uses).
+// This probe is what measures that, and where it still stops short:
+//
+//   segment_probe [iterations] [bytes] [report_every] [prime_bytes] [copies]
+//
+// Read the numbers as:
+//   one dead buffer per turn   -> peak == bytes        (the walk rewinds each turn)
+//   a second buffer held live  -> peak == bytes+prime  (two segments, correct)
+//   `copies` dead buffers/turn -> what the single-segment walk cannot prove
+// If a run dies with `seedc: out of memory or invalid size`, the turns it
+// reached times `bytes` is what the 8 MiB budget was really worth for that shape.
+fn burn(tag: string, iters: int, size: int, every: int, prime: int, copies: int) -> int {
+  let keep = 3;
+  let pb = buffer(16);
+  let inner = copies;
+  if prime > 0 {
+    pb = buffer(prime);
+    // A primed buffer stays live for the whole loop, so the walk only ever has
+    // the segments after its own to reclaim.
+    inner = 1;
+  }
+  let i = 0;
+  let seen = 0;
+  while i < iters {
+    let n = 0;
+    while n < inner {
+      let b = buffer(size);
+      b[0] = (i + n) % 251;
+      seen = seen + b[0];
+      n = n + 1;
+    }
+    if every > 0 && (i % every == every - 1 || i == iters - 1) {
+      print(tag + " turn " + str(i + 1) + " live " + str(mem_live()) +
+              " peak " + str(mem_peak()));
+    }
+    i = i + 1;
+  }
+  // The primed buffer is read only AFTER the loop: reading it before the loop
+  // would let the desk treat it as dead, and that is the shape being measured.
+  if prime > 0 { pb[0] = 3; keep = pb[0]; }
+  return seen + keep - 3;
+}
+
+fn main() {
+  let arguments = args();
+  let iters = 200;
+  let size = 70000;
+  let every = 20;
+  let prime = 0;
+  let copies = 1;
+  if len(arguments) > 0 { iters = int(get(ref arguments, 0)); }
+  if len(arguments) > 1 { size = int(get(ref arguments, 1)); }
+  if len(arguments) > 2 { every = int(get(ref arguments, 2)); }
+  if len(arguments) > 3 { prime = int(get(ref arguments, 3)); }
+  // `args()` reaches four arguments, so a negative prime means "this many dead
+  // buffers per turn" instead of a primed live one.
+  if prime < 0 { copies = 0 - prime; prime = 0; }
+  if iters < 1 { iters = 1; }
+  if size < 16 { size = 16; }
+  if prime < 0 { prime = 0; }
+  if copies < 1 { copies = 1; }
+
+  let label = " prime " + str(prime) + " size " + str(size) +
+          " copies " + str(copies);
+  burn("main" + label, iters, size, every, prime, copies);
+  let expect = 0;
+  let k = 0;
+  while k < iters {
+    let n = 0;
+    let inner = copies;
+    if prime > 0 { inner = 1; }
+    while n < inner {
+      expect = expect + (k + n) % 251;
+      n = n + 1;
+    }
+    k = k + 1;
+  }
+  let t = spawn burn("task" + label, iters, size, every, prime, copies);
+  if join(t) != expect { die("segment probe: wrong sum"); }
+  print("done" + label + " live " + str(mem_live()) + " peak " + str(mem_peak()));
+}
