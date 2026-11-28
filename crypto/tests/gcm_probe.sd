@@ -1,0 +1,166 @@
+// Key-size probe of the GCM counter path. `aesni_encrypt_blocks` used to accept
+// only a 240-byte schedule, so AES-128 -- the usual TLS suite -- fell back to
+// scalar Seed AES. This instrument answers two things per (key size, extent):
+// does the hardware path accept the buffer, does it agree byte for byte with the
+// soft path, and what does it cost per block.
+//
+// Rows are `<kind> <key bits> <blocks> <ok> <ns per block>`; kind is aesni
+// (the builtin alone), soft (the same blocks through the table AES) and
+// stream/seal (gcm_stream, gcm_seal_at). A digest mismatch exits non-zero.
+
+fn pfill(ref d: bytes, ref st: int) {
+  let i = 0;
+  while i < len(d) {
+    st = (st * 1103515245 + 12345) & 0x7fffffff;
+    d[i] = (st >> 16) & 255;
+    i = i + 1;
+  }
+}
+
+fn key_len(i: int) -> int {
+  if i == 0 { return 16; }
+  if i == 1 { return 24; }
+  return 32;
+}
+
+fn extent(i: int) -> int {
+  if i == 0 { return 1; }
+  if i == 1 { return 8; }
+  if i == 2 { return 64; }
+  if i == 3 { return 256; }
+  return 1024;
+}
+
+fn main() {
+  let s = 0;
+  while s < 3 {
+    let kb = key_len(s);
+    let key = buffer(kb);
+    let st = 424242;
+    pfill(ref key, ref st);
+    let ctx = gcm_key(key);
+    let rks = (kb / 4 + 7) * 16;
+    let rk = buffer(rks);
+    let i = 0;
+    while i < rks { rk[i] = ctx[1 + i]; i = i + 1; }
+    let tb = buffer(768);
+    i = 0;
+    while i < 768 { tb[i] = ctx[1 + rks + i]; i = i + 1; }
+    let nonce = buffer(12);
+    pfill(ref nonce, ref st);
+    let aad = buffer(5);
+    pfill(ref aad, ref st);
+    print("ctx " + str(kb * 8) + " " + str(len(ctx)) + " " + str(rks) + " " + str(ctx[0]));
+
+    let e = 0;
+    while e < 5 {
+      let n = extent(e);
+      let states = buffer(n * 16);
+      pfill(ref states, ref st);
+      let want = buffer(n * 16);
+      i = 0;
+      while i < n * 16 { want[i] = states[i]; i = i + 1; }
+
+      let reps = 1;
+      let ms = 0;
+      let ok = 0;
+      while ms < 60 {
+        let t0 = clock_monotonic_ms();
+        let r = 0;
+        while r < reps {
+          if aesni_encrypt_blocks(ref states, ref rk) { ok = 1; }
+          r = r + 1;
+        }
+        ms = clock_monotonic_ms() - t0;
+        if ms < 60 { reps = reps * 2; }
+      }
+      print("aesni " + str(kb * 8) + " " + str(n) + " " + str(ok) + " " + str(ms * 1000000 / (reps * n)));
+
+      let soft_blk = buffer(16);
+      reps = 1;
+      ms = 0;
+      while ms < 60 {
+        let t0 = clock_monotonic_ms();
+        let r = 0;
+        while r < reps {
+          let k = 0;
+          while k < n {
+            let j = 0;
+            while j < 16 { soft_blk[j] = want[k * 16 + j]; j = j + 1; }
+            aes_block_soft(ref soft_blk, ref rk, ref tb);
+            k = k + 1;
+          }
+          r = r + 1;
+        }
+        ms = clock_monotonic_ms() - t0;
+        if ms < 60 { reps = reps * 2; }
+      }
+      print("soft " + str(kb * 8) + " " + str(n) + " 1 " + str(ms * 1000000 / (reps * n)));
+
+      // Parity: one round trip of the builtin against the scalar path on the
+      // same input. The timing loop above encrypts repeatedly, so it cannot be
+      // the subject of this comparison.
+      let hw = buffer(n * 16);
+      let sw = buffer(n * 16);
+      i = 0;
+      while i < n * 16 { hw[i] = want[i]; sw[i] = want[i]; i = i + 1; }
+      let hwok = 0;
+      if aesni_encrypt_blocks(ref hw, ref rk) { hwok = 1; }
+      let k = 0;
+      while k < n {
+        let j = 0;
+        while j < 16 { soft_blk[j] = sw[k * 16 + j]; j = j + 1; }
+        aes_block_soft(ref soft_blk, ref rk, ref tb);
+        j = 0;
+        while j < 16 { sw[k * 16 + j] = soft_blk[j]; j = j + 1; }
+        k = k + 1;
+      }
+      let diff = 0;
+      i = 0;
+      while i < n * 16 {
+        if hw[i] != sw[i] { diff = diff + 1; }
+        i = i + 1;
+      }
+      print("parity " + str(kb * 8) + " " + str(n) + " " + str(hwok) + " " + str(diff));
+      // A refusal is not a disagreement: the builtin promises to leave the
+      // buffer untouched, so only an accepted call has to match the scalar path.
+      if hwok == 1 && diff > 0 { die("aesni and soft AES disagree"); }
+
+      let src = buffer(n * 16);
+      pfill(ref src, ref st);
+      let out = buffer(n * 16);
+      reps = 1;
+      ms = 0;
+      while ms < 60 {
+        let t0 = clock_monotonic_ms();
+        let r = 0;
+        while r < reps {
+          gcm_stream(ref out, ref rk, ref tb, nonce, ref src, n * 16);
+          r = r + 1;
+        }
+        ms = clock_monotonic_ms() - t0;
+        if ms < 60 { reps = reps * 2; }
+      }
+      print("stream " + str(kb * 8) + " " + str(n) + " 1 " + str(ms * 1000000 / (reps * n)));
+
+      let dst = buffer(n * 16 + 16);
+      reps = 1;
+      ms = 0;
+      while ms < 60 {
+        let t0 = clock_monotonic_ms();
+        let r = 0;
+        while r < reps {
+          if !gcm_seal_at(ref ctx, nonce, ref aad, ref src, 0, n * 16, ref dst, 0) {
+            die("seal refused");
+          }
+          r = r + 1;
+        }
+        ms = clock_monotonic_ms() - t0;
+        if ms < 60 { reps = reps * 2; }
+      }
+      print("seal " + str(kb * 8) + " " + str(n) + " 1 " + str(ms * 1000000 / (reps * n)));
+      e = e + 1;
+    }
+    s = s + 1;
+  }
+}

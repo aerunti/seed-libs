@@ -1,0 +1,102 @@
+// Compare the Seed carryless GHASH reduction with the existing table path.
+// The test runner appends this fixture to crypto.sd to exercise private helpers.
+
+fn load64_be(ref data: bytes, off: int) -> int {
+  return load64be(data, off);
+}
+
+fn load64_le(ref data: bytes, off: int) -> int {
+  return load64le(data, off);
+}
+
+// Single-block GHASH using three 64-bit carryless products. The H twist,
+// Karatsuba cross term and field reduction are Seed operations.
+fn ghash_mul_clmul_fixture(ref acc: bytes, ref tab: bytes, off: int, ref scratch: bytes) -> bool {
+  let xhi = load64_be(ref acc, 0);
+  let xlo = load64_be(ref acc, 8);
+  // Entry 8 in the high-nibble table is the original hash subkey H.
+  let hhi = load64_be(ref tab, off + 128);
+  let hlo = load64_be(ref tab, off + 136);
+  let mask = 0 - (hhi >> 63);
+  hhi = (hhi << 1) | (hlo >> 63);
+  hlo = (hlo << 1) ^ (mask & 1);
+  hhi = hhi ^ (mask & 0xc200000000000000);
+  if !clmul64x3(ref scratch, xlo, hlo, xhi, hhi,
+                xlo ^ xhi, hlo ^ hhi) { return false; }
+  let p0 = load64_le(ref scratch, 0);
+  let p1 = load64_le(ref scratch, 8);
+  let p2 = load64_le(ref scratch, 16);
+  let p3 = load64_le(ref scratch, 24);
+  let m0 = load64_le(ref scratch, 32) ^ p0 ^ p2;
+  let m1 = load64_le(ref scratch, 40) ^ p1 ^ p3;
+  p1 = p1 ^ m0;
+  p2 = p2 ^ m1;
+  let t0 = ((p0 << 5) ^ (p0 << 6) ^ p0) << 57;
+  let t1 = ((p1 << 5) ^ (p1 << 6) ^ p1) << 57;
+  let lo0 = p0;
+  let lo1 = p1 ^ t0;
+  let hi0 = p2 ^ t1 ^ lo0;
+  let hi1 = p3 ^ lo1;
+  let r0 = lo0 >> 1;
+  let r1 = lo1 >> 1;
+  let s0 = lo0 ^ r0;
+  let s1 = lo1 ^ r1;
+  r0 = ((r0 >> 5) ^ s0) >> 1 ^ hi0;
+  r1 = ((r1 >> 5) ^ s1) >> 1 ^ hi1;
+  let i = 0;
+  while i < 8 {
+    acc[i] = (r1 >> (56 - 8 * i)) & 255;
+    acc[i + 8] = (r0 >> (56 - 8 * i)) & 255;
+    i = i + 1;
+  }
+  return true;
+}
+
+fn main() {
+  let short = buffer(47);
+  short[0] = 0xa5;
+  if clmul64x3(ref short, 1, 1, 2, 2, 3, 3) {
+    die("clmul64x3 accepted short output");
+  }
+  if short[0] != 0xa5 { die("clmul64x3 mutated short output"); }
+  let state = 123456789;
+  let h = buffer(16);
+  let acc_table = buffer(16);
+  let acc_clmul = buffer(16);
+  let scratch_table = buffer(16);
+  let scratch_clmul = buffer(48);
+  let key = 0;
+  while key < 32 {
+    let i = 0;
+    while i < 16 {
+      state = (state * 1103515245 + 12345) & 0x7fffffff;
+      h[i] = (state >> 16) & 255;
+      i = i + 1;
+    }
+    let table = ghash_table(h);
+    let block = 0;
+    while block < 64 {
+      i = 0;
+      while i < 16 {
+        state = (state * 1103515245 + 12345) & 0x7fffffff;
+        let b = (state >> 16) & 255;
+        acc_table[i] = acc_table[i] ^ b;
+        acc_clmul[i] = acc_clmul[i] ^ b;
+        i = i + 1;
+      }
+      ghash_mul(ref acc_table, ref table, 0, ref scratch_table);
+      if !ghash_mul_clmul_fixture(ref acc_clmul, ref table, 0, ref scratch_clmul) {
+        print("clmul unavailable");
+        return;
+      }
+      i = 0;
+      while i < 16 {
+        if acc_table[i] != acc_clmul[i] { die("GHASH carryless mismatch"); }
+        i = i + 1;
+      }
+      block = block + 1;
+    }
+    key = key + 1;
+  }
+  print("GHASH carryless ok");
+}

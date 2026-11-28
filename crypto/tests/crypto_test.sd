@@ -1,0 +1,274 @@
+// Published vectors: FIPS 180-4 SHA-256/384/512, RFC 2104 HMAC, RFC 5869 HKDF,
+// gcm-spec Appendix B AES-128/192/256-GCM, RFC 7748 X25519. A primitive that passes only
+// its own round-trip is not a primitive; these are the numbers the wire expects.
+import "../src/crypto.sd";
+
+fn hex(b: bytes) -> string {
+  let digits = "0123456789abcdef";
+  let s = "";
+  let i = 0;
+  while i < len(b) {
+    let v = b[i] & 255;
+    s = s + digits[v / 16 .. v / 16 + 1] + digits[v % 16 .. v % 16 + 1];
+    i = i + 1;
+  }
+  return s;
+}
+
+fn from_hex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    let hi = 0;
+    if c >= 97 { hi = c - 97 + 10; } else { hi = c - 48; }
+    let d = byte_at(s, i + 1);
+    let lo = 0;
+    if d >= 97 { lo = d - 97 + 10; } else { lo = d - 48; }
+    out[i / 2] = hi * 16 + lo;
+    i = i + 2;
+  }
+  return out;
+}
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("crypto test failed");
+  }
+}
+
+fn main() {
+  let i = 0;
+  check(hex(sha256(buffer(0))) ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty");
+  check(hex(sha256(bytes("abc"))) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 abc");
+  check(hex(sha256(bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 two blocks");
+
+  // FIPS 180-4 vectors, the same three messages the SHA-256 checks above use.
+  check(hex(sha1(buffer(0))) ==
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709", "sha1 empty");
+  check(hex(sha1(bytes("abc"))) ==
+        "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1 abc");
+  check(hex(sha1(bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) ==
+        "84983e441c3bd26ebaae4aa1f95129e5e54670f1", "sha1 two blocks");
+
+  check(hex(hmac_sha256(bytes("key"),
+                         bytes("The quick brown fox jumps over the lazy dog"))) ==
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", "hmac");
+  // RFC 2104: a key longer than the 64-byte block is hashed before use.
+  let long_key = buffer(100);
+  i = 0;
+  while i < 100 { long_key[i] = 97; i = i + 1; }
+  check(hex(hmac_sha256(long_key, bytes("abc"))) ==
+        "c661b9f4ae9d1a9e9bd6ad956d01d63f91809f83039431a3a362ab665652adfe", "hmac over-long key");
+
+  // RFC 5869 test case 1 and test case 3 (empty salt and info).
+  let ikm = from_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+  let salt = from_hex("000102030405060708090a0b0c");
+  check(hex(hkdf_sha256(ikm, salt, from_hex("f0f1f2f3f4f5f6f7f8f9"), 42)) ==
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+        "hkdf rfc 5869 tc1");
+  check(hex(hkdf_sha256(ikm, buffer(0), buffer(0), 42)) ==
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+        "hkdf rfc 5869 tc3");
+
+  // FIPS 180-4 SHA-512 and SHA-384 (the same core with other IVs and a
+  // truncated output) plus their 128-byte-block HMAC and RFC 5869 TC4. The
+  // 888-byte case is the one whose padding crosses a block boundary.
+  check(hex(sha512(buffer(0))) ==
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+        "sha512 empty");
+  check(hex(sha512(bytes("abc"))) ==
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        "sha512 abc");
+  check(hex(sha512(bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) ==
+        "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445",
+        "sha512 two blocks");
+  check(hex(sha384(buffer(0))) ==
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+        "sha384 empty");
+  check(hex(sha384(bytes("abc"))) ==
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+        "sha384 abc");
+  check(hex(sha384(bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) ==
+        "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b",
+        "sha384 two blocks");
+  let many = buffer(888);
+  i = 0;
+  while i < 888 { many[i] = 97; i = i + 1; }
+  check(hex(sha384(many)) ==
+        "95900db9b8d47d4a00d6247cb0327930e30d0b3a48df37456ad3d27964cf2c7f418fde283806ea4d2ed947b78d456140",
+        "sha384 888 bytes");
+
+  check(hex(hmac_sha384(bytes("key"),
+                         bytes("The quick brown fox jumps over the lazy dog"))) ==
+        "d7f4727e2c0b39ae0f1e40cc96f60242d5b7801841cea6fc592c5d3e1ae50700582a96cf35e1e554995fe4e03381c237",
+        "hmac sha384");
+  check(hex(hmac_sha512(bytes("key"),
+                         bytes("The quick brown fox jumps over the lazy dog"))) ==
+        "b42af09057bac1e2d41708e48a902e09b5ff7f12ab428a4fe86653c73dd248fb82f948a549f7b791a5b41915ee4d1ec3935357e4e2317250d0372afa2ebeeb3a",
+        "hmac sha512");
+  // A key past the 128-byte block is hashed before use.
+  let big_key = buffer(131);
+  i = 0;
+  while i < 131 { big_key[i] = 97; i = i + 1; }
+  check(hex(hmac_sha384(big_key, bytes("abc"))) ==
+        "b8dd0f1fbdd03fc134136ebd922ae6e0be441a4fdcea9b472a286d57878e0968dbccce52658c91c8db89bfcec6f2e795",
+        "hmac sha384 over-long key");
+  check(hex(hmac_sha512(big_key, bytes("abc"))) ==
+        "064b8d175d6a52a3c53672050001770335bce4570ae8f29ee01b53127d23fc2688756730c760688bb3e4274f314aba8f1c99ba430d1696a497ef0fbd8f795de7",
+        "hmac sha512 over-long key");
+
+  // RFC 5869 TC4 with SHA-384; 82 octets asks for two expand rounds.
+  check(hex(hkdf_sha384(ikm, salt, from_hex("f0f1f2f3f4f5f6f7f8f9"), 82)) ==
+        "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5d95d1da3e62587b22eb8943d0fab6bb631a2fe9df1a68c6ce5d56116a52005b3f122b88b39b7251f",
+        "hkdf rfc 5869 tc4");
+
+  // RFC 8446 7.1 HKDF-Expand-Label. The values come from an HKDF-Expand of RFC
+  // 5869 over the HkdfLabel of 7.1, which is uint16 length, one octet label
+  // length, "tls13 " and the name, one octet context length and the context.
+  // Both python's cryptography and `openssl kdf -kdfopt mode:EXPAND_ONLY`
+  // produce them, so a label that omits the space in "tls13 " cannot pass: it
+  // gives a schedule that is self-consistent and matches no peer at all.
+  let lbl256 = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  let ctx32 = buffer(32);
+  i = 0;
+  while i < 32 { ctx32[i] = 171; i = i + 1; }
+  check(hex(hkdf_expand_label_sha256(lbl256, bytes("c hs traffic"), buffer(0), 32)) ==
+        "00c9e2b54b4af68e70416dbd2fbeda91ba24a60f754d3b6e13829314820d09ac",
+        "expand label sha256");
+  check(hex(hkdf_expand_label_sha256(lbl256, bytes("finished"), ctx32, 32)) ==
+        "f9b9d0136c5097ebdfeb92d4b98bb49d9f5cd71272b37e97c85c5ff758bdbac3",
+        "expand label sha256 with context");
+  let lbl384 = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f");
+  let ctx48 = buffer(48);
+  i = 0;
+  while i < 48 { ctx48[i] = 205; i = i + 1; }
+  check(hex(hkdf_expand_label_sha384(lbl384, bytes("c ap traffic"), ctx48, 48)) ==
+        "919bae392fda6525bf256941d91e68314a1d4ad42d24f0b94713ad9c38497711fc1e79aae2141e616cae8426b8d73533",
+        "expand label sha384");
+  // 80 octets is more than one SHA-384 block, so the counter must roll.
+  check(hex(hkdf_expand_label_sha384(lbl384, bytes("exp master"), ctx48, 80)) ==
+        "26c0e67aae221ab1344f2e91900912db59b803a9522f00a5555ee908a86104f10a1157362ebc18a7125d12a727f8a9659606d6f3a03439a759e69955ca97be170cced09ad5c79c29f17129f066cae202",
+        "expand label sha384 two rounds");
+  // The ratchet between two extractions is "derived" with the hash of an empty
+  // message as its context — not an empty context, and not the running
+  // transcript. A schedule built either way is internally consistent and simply
+  // belongs to nobody else, which is why it needs a value from outside.
+  let empty_hash = sha256(buffer(0));
+  check(hex(empty_hash) ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "the hash of nothing at all");
+  check(hex(hkdf_expand_label_sha256(
+        from_hex("33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"),
+        bytes("derived"), empty_hash, 32)) ==
+        "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba",
+        "rfc 8448 derived into the handshake secret");
+  check(hex(hkdf_expand_label_sha256(
+        from_hex("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"),
+        bytes("derived"), empty_hash, 32)) ==
+        "43de77e0c77713859a944db9db2590b53190a65b3ee2e4f12dd7a0bb7ce254b4",
+        "rfc 8448 derived into the master secret");
+
+  // ------------------------------------------------------------------ TLS 1.2 PRF
+  // RFC 5246 section 5's P_SHA-384, checked against a python hmac implementation
+  // of the same recurrence rather than against hkdf, which it looks like and is
+  // not. The 72-octet case is the TLS 1.2 key_block of an AES-256-GCM suite, so it
+  // crosses four rounds and is the one a wrong counter would show up in.
+  check(hex(prf_sha384(from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
+                       bytes("master secret"), from_hex(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" +
+        "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"), 48)) ==
+        "21975a01bfd0f7b63cafba31ff1eba146c31e12c1ed7a68d156084f97198a5e5" +
+        "ce3c630f65e4ae09c7f5fa82e8d8439d", "prf sha384 master secret");
+  check(hex(prf_sha384(buffer(48), bytes("key expansion"), from_hex(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" +
+        "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"), 72)) ==
+        "25292333b7120efbc2a3033110f621838a9ccc3c7f20f1fa3aebe69c03b52e1e" +
+        "20a2ac9eb75a95cda3cf055f916a2be62788ec56eea6dca08e3f568ec1eb67c7" +
+        "0342dca3869954d5", "prf sha384 key block, four rounds");
+  check(hex(prf_sha384(bytes("secret"), bytes("client finished"), sha384(bytes("hello")), 12)) ==
+        "75d1564dc41e1fdeeb07f6e7", "prf sha384 truncated to a finished");
+  check(len(prf_sha384(bytes("secret"), bytes("x"), buffer(0), 0)) == 0,
+        "prf of nothing is nothing");
+
+  // gcm-spec Appendix B: test case 13 (empty message), 15 (64-byte message) and
+  // 16 (60-byte message with 20 bytes of AAD), all AES-256.
+  let key = from_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
+  let iv = from_hex("cafebabefacedbaddecaf888");
+  let aad = from_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+  let pt64 = from_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255");
+  let pt60 = from_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+
+  check(hex(gcm_encrypt(from_hex("0000000000000000000000000000000000000000000000000000000000000000"),
+                        buffer(12), buffer(0), buffer(0))) ==
+        "530f8afbc74536b9a963b4f1c4cb738b", "gcm spec test case 13");
+
+  let sealed = gcm_encrypt(key, iv, buffer(0), pt64);
+  check(hex(sealed) ==
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad" +
+        "b094dac5d93471bdec1a502270e3cc6c", "gcm spec test case 15");
+  sealed = gcm_encrypt(key, iv, aad, pt60);
+  check(hex(sealed) ==
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662" +
+        "76fc6ece0f4e1768cddf8853bb2d551b", "gcm spec test case 16");
+  check(hex(gcm_decrypt(key, iv, aad, sealed)) == hex(pt60), "gcm round trip");
+  // Same appendix, AES-128 (1-4) and AES-192 (7-10): one empty message, one
+  // 64-byte message and one 60-byte message with 20 bytes of AAD each.
+  let k128 = from_hex("feffe9928665731c6d6a8f9467308308");
+  let k192 = from_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c");
+  check(hex(gcm_encrypt(from_hex("00000000000000000000000000000000"), buffer(12), buffer(0), buffer(0))) ==
+        "58e2fccefa7e3061367f1d57a4e7455a", "gcm test case 1");
+  check(hex(gcm_encrypt(from_hex("000000000000000000000000000000000000000000000000"), buffer(12), buffer(0), buffer(0))) ==
+        "cd33b28ac773f74ba00ed1f312572435", "gcm test case 7");
+  check(hex(gcm_encrypt(k128, iv, buffer(0), pt64)) ==
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985" +
+        "4d5c2af327cd64a62cf35abd2ba6fab4", "gcm test case 3");
+  check(hex(gcm_encrypt(k128, iv, aad, pt60)) ==
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091" +
+        "5bc94fbc3221a5db94fae95ae7121a47", "gcm test case 4");
+  check(hex(gcm_encrypt(k192, iv, buffer(0), pt64)) ==
+        "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710acade256" +
+        "9924a7c8587336bfb118024db8674a14", "gcm test case 9");
+  check(hex(gcm_encrypt(k192, iv, aad, pt60)) ==
+        "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710" +
+        "2519498e80f1478f37ba55bd6d27618c", "gcm test case 10");
+  let tampered = buffer(len(sealed));
+  i = 0;
+  while i < len(sealed) { tampered[i] = sealed[i]; i = i + 1; }
+  tampered[0] = tampered[0] ^ 1;
+  check(len(gcm_decrypt(key, iv, aad, tampered)) == 0, "gcm rejects a tampered ciphertext");
+  tampered[0] = sealed[0];
+  tampered[len(sealed) - 1] = tampered[len(sealed) - 1] ^ 1;
+  check(len(gcm_decrypt(key, iv, aad, tampered)) == 0, "gcm rejects a tampered tag");
+  check(len(gcm_decrypt(key, iv, aad, pt60)) == 0, "gcm rejects a short frame");
+
+  let alice = from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+  check(hex(x25519_public(alice)) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", "x25519 alice public");
+  let bob_pub = from_hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+  check(hex(x25519(alice, bob_pub)) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", "x25519 shared secret");
+  check(hex(x25519(from_hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
+                   from_hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))) ==
+        "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552", "x25519 rfc 7748 vector 1");
+  // RFC 7748 iteration vector: one round with k = u = 9.
+  check(hex(x25519_public(from_hex("0900000000000000000000000000000000000000000000000000000000000000"))) ==
+        "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079", "x25519 first iteration");
+
+  // MGF1, RFC 8017 B.2.1 with SHA-256: the 60-octet case crosses the block
+  // boundary, so the counter is in front of both hashes it names.
+  let mgf_seed = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  check(hex(mgf1_sha256(mgf_seed, 60)) ==
+        "70f4003d52b6eb03da852e93256b5986b5d4883098bb7973bc5318cc66637a84" +
+        "04a6950a06d3e3308ad7d3606ef810eb124e3943404ca746a12c51c7", "mgf1 60 octets");
+  check(hex(mgf1_sha256(from_hex(""), 16)) == "df3f619804a92fdb4057192dc43dd748",
+        "mgf1 of an empty seed");
+  check(len(mgf1_sha256(mgf_seed, 0)) == 0, "mgf1 of nothing is nothing");
+  check(len(mgf1_sha256(mgf_seed, 31)) == 31, "mgf1 truncates to the length asked for");
+
+  check(const_eq(bytes("abc"), bytes("abc")), "const_eq");
+  check(!const_eq(bytes("abc"), bytes("abd")), "const_eq differs");
+  print("ok");
+}
