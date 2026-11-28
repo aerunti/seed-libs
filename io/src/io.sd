@@ -1,0 +1,724 @@
+// io.sd — the event-loop substrate (roadmap F0).
+//
+// Everything here is a thin, named description of one Linux x86-64 trap. The
+// core language gained exactly one builtin for this layer, `syscall`, so the
+// numbers, the event bits and the socket families stay *library* constants and
+// never become language names. Nothing is exported as a constant either: the
+// subset only exports `pub fn`, so the API is functions and predicates, and a
+// consumer of this module never writes `unsafe`.
+//
+// Shape of the execution model this serves (roadmap D5): one single-threaded
+// epoll loop per process, a fixed connection table with a free list, one
+// preallocated arena holding a fixed window per connection, timers driven by
+// the epoll_wait timeout, signals delivered through a signalfd. No threads, no
+// locks, no allocation on the per-request path.
+
+// ------------------------------------------------------------- kernel numbers
+// Mirrored from the Linux x86-64 ABI (/usr/include/asm/unistd_64.h), not
+// invented: a wrong number is not an error, it is another syscall. 231 instead
+// of 232 is exit_group, which ends the process with the epoll fd as its status.
+const SYS_READ = 0;
+const SYS_WRITE = 1;
+const SYS_CLOSE = 3;
+const SYS_SOCKET = 41;
+const SYS_CONNECT = 42;
+const SYS_BIND = 49;
+const SYS_LISTEN = 50;
+const SYS_GETSOCKNAME = 51;
+const SYS_GETPEERNAME = 52;
+const SYS_FCNTL = 72;
+const SYS_SETSOCKOPT = 54;
+const SYS_SHUTDOWN = 48;
+const SYS_CLOCK_GETTIME = 228;
+const SYS_EPOLL_WAIT = 232;
+const SYS_EPOLL_CTL = 233;
+const SYS_ACCEPT4 = 288;
+const SYS_SIGNALFD4 = 289;
+const SYS_EPOLL_CREATE1 = 291;
+const SYS_GETRANDOM = 318;
+const SYS_RT_SIGPROCMASK = 14;
+const SYS_GETPID = 39;
+const SYS_KILL = 62;
+
+const AF_INET = 2;
+const AF_INET6 = 10;
+const SOCK_STREAM = 1;
+const SOL_SOCKET = 1;
+const SO_REUSEADDR = 2;
+const SO_REUSEPORT = 15;
+const O_NONBLOCK = 2048;
+const F_SETFL = 4;
+// SOCK_NONBLOCK | SOCK_CLOEXEC, the only way to get a listening socket whose
+// accepted children are already nonblocking: no window where a descriptor is
+// in the table but not yet armed.
+const SOCK_NONBLOCK_CLOEXEC = 526336;
+const EPOLLIN = 1;
+const EPOLLOUT = 4;
+const EPOLLERR = 8;
+const EPOLLHUP = 16;
+const EPOLL_CTL_ADD = 1;
+const EPOLL_CTL_MOD = 3;
+const EPOLL_CTL_DEL = 2;
+const EPOLL_CLOEXEC = 524288;
+const SFD_CLOEXEC = 524288;
+// SFD_NONBLOCK | SFD_CLOEXEC: a drain loop reads until EAGAIN, so the descriptor
+// must answer instead of blocking when no signal is queued.
+const SFD_NONBLOCK_CLOEXEC = 526336;
+// rt_sigprocmask's `how`: block 0, unblock 1, setmask 2. A wrong value here
+// still returns 0 and does the opposite of what the caller meant, which is how
+// a self-raise of SIGTERM ends the process instead of landing on the signalfd.
+const SIG_BLOCK = 0;
+const SIGHUP = 1;
+const SIGTERM = 15;
+const CLOCK_MONOTONIC = 1;
+const SHUT_WR = 1;
+
+// errno comes back as the negated value in rax; there is no libc errno here.
+// These are magnitudes on purpose: the parser reads a `const` initializer as an
+// unsigned literal, so `const EINTR = -4;` is refused with an internal message.
+// Every comparison against a kernel answer subtracts from zero instead.
+const EINTR = 4;
+const EAGAIN = 11;
+const EBADF = 9;
+const EINVAL = 22;
+const ENOENT = 2;
+const EPIPE = 32;
+const ECONNRESET = 104;
+const ECONNREFUSED = 111;
+const EINPROGRESS = 115;
+const ETIMEDOUT = 110;
+const ENOSYS = 38;
+
+// An epoll_event is 12 bytes: u32 events, then the u64 data member unaligned at
+// +4 (the kernel struct is packed). Reading it through byte_at is the only
+// portable way to touch that field in this language.
+const EVENT_BYTES = 12;
+
+// --------------------------------------------------------------- predicates
+pub fn io_would_block(rc: int) -> bool {
+  return rc == 0 - EAGAIN;
+}
+
+pub fn io_interrupted(rc: int) -> bool {
+  return rc == 0 - EINTR;
+}
+
+// A read that returns 0 is the peer closing its write side, not an error and
+// not "nothing to do": with a nonblocking descriptor the no-data case is
+// -EAGAIN, so 0 can only be end of stream.
+pub fn io_end_of_stream(rc: int) -> bool {
+  return rc == 0;
+}
+
+pub fn io_reset(rc: int) -> bool {
+  return rc == 0 - ECONNRESET || rc == 0 - EPIPE || rc == 0 - EBADF;
+}
+
+pub fn io_unsupported(rc: int) -> bool {
+  return rc == 0 - ENOSYS;
+}
+
+pub fn io_error_name(rc: int) -> string {
+  if rc == 0 - EAGAIN { return "EAGAIN"; }
+  if rc == 0 - EINTR { return "EINTR"; }
+  if rc == 0 - EBADF { return "EBADF"; }
+  if rc == 0 - EINVAL { return "EINVAL"; }
+  if rc == 0 - ENOENT { return "ENOENT"; }
+  if rc == 0 - EPIPE { return "EPIPE"; }
+  if rc == 0 - ECONNRESET { return "ECONNRESET"; }
+  if rc == 0 - ECONNREFUSED { return "ECONNREFUSED"; }
+  if rc == 0 - EINPROGRESS { return "EINPROGRESS"; }
+  if rc == 0 - ETIMEDOUT { return "ETIMEDOUT"; }
+  if rc == 0 - ENOSYS { return "ENOSYS"; }
+  if rc == 0 { return "OK"; }
+  return "errno";
+}
+
+// ------------------------------------------------------------- small numeric
+fn u64_at(ref b: bytes, off: int) -> int {
+  let v = 0;
+  let i = 7;
+  while i >= 0 {
+    v = v * 256 + b[off + i];
+    i = i - 1;
+  }
+  return v;
+}
+
+fn put_u64(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  let rest = v;
+  while i < 8 {
+    b[off + i] = rest % 256;
+    rest = rest / 256;
+    i = i + 1;
+  }
+}
+
+fn put_u32(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  let rest = v;
+  while i < 4 {
+    b[off + i] = rest % 256;
+    rest = rest / 256;
+    i = i + 1;
+  }
+}
+
+fn u32_at(ref b: bytes, off: int) -> int {
+  let v = 0;
+  let i = 3;
+  while i >= 0 {
+    v = v * 256 + b[off + i];
+    i = i - 1;
+  }
+  return v;
+}
+
+// Network order is big endian, and a port is the only field a caller ever
+// supplies as a number: the two bytes go in the fixed order the kernel wants.
+fn put_port(ref b: bytes, off: int, port: int) {
+  if port < 0 || port > 65535 {
+    die("io: port out of range");
+  }
+  b[off] = port / 256;
+  b[off + 1] = port % 256;
+}
+
+// A trap that touches no memory can be factored: the arguments are plain ints,
+// so they survive being passed through a function. Anything with a pointer
+// argument traps in place, because the address of a view is only meaningful
+// inside the expression that built it.
+fn io_sys2(num: int, a1: int, a2: int) -> int {
+  let rc = 0;
+  unsafe {
+    rc = syscall(num, a1, a2, 0, 0, 0, 0);
+  }
+  return rc;
+}
+
+fn io_sys3(num: int, a1: int, a2: int, a3: int) -> int {
+  let rc = 0;
+  unsafe {
+    rc = syscall(num, a1, a2, a3, 0, 0, 0);
+  }
+  return rc;
+}
+
+fn io_sys4(num: int, a1: int, a2: int, a3: int, a4: int) -> int {
+  let rc = 0;
+  unsafe {
+    rc = syscall(num, a1, a2, a3, a4, 0, 0);
+  }
+  return rc;
+}
+
+// ----------------------------------------------------------------- descriptors
+pub fn io_close(fd: int) -> int {
+  let rc = io_sys2(SYS_CLOSE, fd, 0);
+  // A close of an unshared descriptor under -EINTR on Linux is either a
+  // success or an EBADF; retrying would close an unrelated descriptor that
+  // reused the number, so the first answer is the answer.
+  if rc == 0 - EINTR { return 0; }
+  return rc;
+}
+
+pub fn io_shutdown_write(fd: int) -> int {
+  return io_sys2(SYS_SHUTDOWN, fd, SHUT_WR);
+}
+
+pub fn io_set_nonblock(fd: int) -> int {
+  let cur = io_sys2(SYS_FCNTL, fd, 3);            // F_GETFL
+  if cur < 0 { return cur; }
+  return io_sys3(SYS_FCNTL, fd, F_SETFL, cur | O_NONBLOCK);
+}
+
+// ----------------------------------------------------------------------- clock
+// Monotonic milliseconds. The timespec is 16 bytes; tv_sec at +0, tv_nsec at +8.
+pub fn io_now_ms() -> int {
+  let ts = buffer(16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, bytes_ptr(ts), 16, 0, 0, 0);
+  }
+  if rc != 0 {
+    die("io: clock_gettime failed");
+  }
+  return u64_at(ref ts, 0) * 1000 + u64_at(ref ts, 8) / 1000000;
+}
+
+// Wall-clock seconds since the epoch, for the things that are dated in the real
+// world rather than measured: a certificate's validity window is the case, and a
+// monotonic millisecond clock cannot answer "is it Tuesday". The clock can jump
+// (an NTP step moves it), so nothing that schedules work may read it.
+pub fn io_now_seconds() -> int {
+  let ts = buffer(16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CLOCK_GETTIME, 0, bytes_ptr(ts), 16, 0, 0, 0);
+  }
+  if rc != 0 {
+    die("io: clock_gettime failed");
+  }
+  return u64_at(ref ts, 0);
+}
+
+// Deadline arithmetic on one clock: a timer is a number in the connection
+// table, and the loop converts the nearest one into the epoll_wait timeout.
+pub fn io_deadline_after(ms: int) -> int {
+  return io_now_ms() + ms;
+}
+
+// The timeout a wait should use, in milliseconds: -1 blocks forever, 0 polls,
+// and anything else is clamped so a far future deadline cannot wrap into a
+// negative timeout, which the kernel reads as an invalid argument.
+pub fn io_wait_timeout(next_deadline: int, now: int) -> int {
+  if next_deadline < 0 { return -1; }
+  let left = next_deadline - now;
+  if left < 0 { return 0; }
+  if left > 86400000 { return 86400000; }
+  return left;
+}
+
+// ---------------------------------------------------------------------- random
+// getrandom with a caller-chosen size: it fills the whole window, looping over
+// short returns and EINTR, because a partially random buffer is a defect and a
+// loop that assumes one trap always fills is how truncation hides.
+pub fn io_random(ref into: bytes) {
+  let done = 0;
+  while done < len(into) {
+    let want = len(into) - done;
+    if want > 256 { want = 256; }
+    let rc = 0;
+    unsafe {
+      rc = syscall(SYS_GETRANDOM, bytes_ptr(into[done .. done + want]), want,
+                   0, 0, 0, 0);
+    }
+    if rc == 0 - EINTR { continue; }
+    if rc < 0 {
+      die("io: getrandom failed");
+    }
+    done = done + rc;
+  }
+}
+
+// A uniform number in [0, n) without a modulo bias and without a global
+// generator: draw four bytes and reject the values that would skew the range.
+pub fn io_random_below(n: int) -> int {
+  if n <= 0 {
+    die("io: random_below needs a positive bound");
+  }
+  let limit = 4294967296 - 4294967296 % n;
+  let word = buffer(4);
+  let v = 0;
+  while true {
+    io_random(ref word);
+    v = u32_at(ref word, 0);
+    if v < limit {
+      return v % n;
+    }
+  }
+  return 0;
+}
+
+// ----------------------------------------------------------------------- epoll
+pub fn io_epoll_new() -> int {
+  let rc = io_sys2(SYS_EPOLL_CREATE1, EPOLL_CLOEXEC, 0);
+  if rc < 0 {
+    die("io: epoll_create1 failed: " + io_error_name(rc));
+  }
+  return rc;
+}
+
+// An epoll_event for epoll_ctl: 12 bytes, allocated here because the kernel
+// reads it as a struct pointer. Control operations happen on accept, modify
+// and close, never inside the request path.
+fn event_pack(events: int, token: int) -> bytes {
+  let e = buffer(EVENT_BYTES);
+  put_u32(ref e, 0, events);
+  put_u64(ref e, 4, token);
+  return e;
+}
+
+fn epoll_ctl(op: int, ep: int, fd: int, events: int, token: int) -> int {
+  let e = event_pack(events, token);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_EPOLL_CTL, ep, op, fd, bytes_ptr(e), 0, 0);
+  }
+  if rc == 0 - EINTR {
+    // The control operation either happened or did not; the kernel does not
+    // leave epoll_ctl half done, so a retry of the same op is the answer.
+    rc = 0;
+    unsafe {
+      rc = syscall(SYS_EPOLL_CTL, ep, op, fd, bytes_ptr(e), 0, 0);
+    }
+  }
+  return rc;
+}
+
+pub fn io_epoll_add(ep: int, fd: int, want_read: bool, want_write: bool,
+                    token: int) -> int {
+  let bits = 0;
+  if want_read { bits = bits | EPOLLIN; }
+  if want_write { bits = bits | EPOLLOUT; }
+  return epoll_ctl(EPOLL_CTL_ADD, ep, fd, bits | EPOLLERR | EPOLLHUP, token);
+}
+
+pub fn io_epoll_mod(ep: int, fd: int, want_read: bool, want_write: bool,
+                    token: int) -> int {
+  let bits = 0;
+  if want_read { bits = bits | EPOLLIN; }
+  if want_write { bits = bits | EPOLLOUT; }
+  return epoll_ctl(EPOLL_CTL_MOD, ep, fd, bits | EPOLLERR | EPOLLHUP, token);
+}
+
+pub fn io_epoll_del(ep: int, fd: int) -> int {
+  return epoll_ctl(EPOLL_CTL_DEL, ep, fd, 0, 0);
+}
+
+// The wait returns the number of records written into `events` (which must be
+// at least max_events * 12 bytes), 0 on timeout, and -1 when interrupted: the
+// loop treats a signal as "come back and look at the deadline again", not as
+// work.
+pub fn io_epoll_wait(ep: int, ref events: bytes, max_events: int,
+                     timeout_ms: int) -> int {
+  let need = max_events * EVENT_BYTES;
+  if len(events) < need {
+    die("io: epoll_wait buffer is smaller than max_events records");
+  }
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_EPOLL_WAIT, ep, bytes_ptr(events[0 .. need]), need,
+                 timeout_ms, 0, 0);
+  }
+  if rc == 0 - EINTR { return -1; }
+  if rc < 0 {
+    die("io: epoll_wait failed: " + io_error_name(rc));
+  }
+  return rc;
+}
+
+pub fn io_event_ready(ref events: bytes, index: int) -> int {
+  return u32_at(ref events, index * EVENT_BYTES);
+}
+
+pub fn io_event_token(ref events: bytes, index: int) -> int {
+  return u64_at(ref events, index * EVENT_BYTES + 4);
+}
+
+pub fn io_can_read(bits: int) -> bool {
+  return (bits & EPOLLIN) != 0;
+}
+
+pub fn io_can_write(bits: int) -> bool {
+  return (bits & EPOLLOUT) != 0;
+}
+
+pub fn io_is_hup(bits: int) -> bool {
+  return (bits & (EPOLLHUP | EPOLLERR)) != 0;
+}
+
+// -------------------------------------------------------------------- sockets
+fn sock_set_int(fd: int, opt: int, value: int) -> int {
+  let word = buffer(4);
+  put_u32(ref word, 0, value);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET, opt, bytes_ptr(word), 4, 0);
+  }
+  return rc;
+}
+
+// A listening socket on IPv4, nonblocking from the first instant, with
+// SO_REUSEPORT when several processes are meant to share the port (each one
+// then accepts from its own queue and the kernel spreads new connections).
+pub fn io_listen_tcp(port: int, backlog: int, share_port: bool) -> int {
+  return io_listen_tcp_at(0, port, backlog, share_port);
+}
+
+// address is the four IPv4 octets packed host-order first: 127.0.0.1 is
+// 127 * 16777216 + 1.
+pub fn io_listen_tcp_at(address: int, port: int, backlog: int,
+                        share_port: bool) -> int {
+  let fd = io_sys3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK_CLOEXEC, 0);
+  if fd < 0 {
+    die("io: socket failed: " + io_error_name(fd));
+  }
+  if sock_set_int(fd, SO_REUSEADDR, 1) != 0 {
+    die("io: SO_REUSEADDR failed");
+  }
+  if share_port && sock_set_int(fd, SO_REUSEPORT, 1) != 0 {
+    die("io: SO_REUSEPORT failed");
+  }
+  let sa = buffer(16);
+  sa[0] = AF_INET % 256;
+  sa[1] = AF_INET / 256;
+  put_port(ref sa, 2, port);
+  sa[4] = address / 16777216 % 256;
+  sa[5] = address / 65536 % 256;
+  sa[6] = address / 256 % 256;
+  sa[7] = address % 256;
+  let bound = 0;
+  unsafe {
+    bound = syscall(SYS_BIND, fd, bytes_ptr(sa), 16, 0, 0, 0);
+  }
+  if bound != 0 {
+    die("io: bind failed: " + io_error_name(bound));
+  }
+  let lst = io_sys2(SYS_LISTEN, fd, backlog);
+  if lst != 0 {
+    die("io: listen failed: " + io_error_name(lst));
+  }
+  return fd;
+}
+
+pub fn io_listen_tcp6(port: int, backlog: int, share_port: bool) -> int {
+  // sockaddr_in6 is 28 bytes; the address stays all-zero (the wildcard) and
+  // flowinfo/scope are zero as well.
+  let fd = io_sys3(SYS_SOCKET, AF_INET6, SOCK_STREAM | SOCK_NONBLOCK_CLOEXEC, 0);
+  if fd < 0 {
+    die("io: socket6 failed: " + io_error_name(fd));
+  }
+  if sock_set_int(fd, SO_REUSEADDR, 1) != 0 {
+    die("io: SO_REUSEADDR failed");
+  }
+  if share_port && sock_set_int(fd, SO_REUSEPORT, 1) != 0 {
+    die("io: SO_REUSEPORT failed");
+  }
+  let sa = buffer(28);
+  sa[0] = AF_INET6 % 256;
+  sa[1] = AF_INET6 / 256;
+  put_port(ref sa, 2, port);
+  let bound = 0;
+  unsafe {
+    bound = syscall(SYS_BIND, fd, bytes_ptr(sa), 28, 0, 0, 0);
+  }
+  if bound != 0 {
+    die("io: bind6 failed: " + io_error_name(bound));
+  }
+  let lst = io_sys2(SYS_LISTEN, fd, backlog);
+  if lst != 0 {
+    die("io: listen6 failed: " + io_error_name(lst));
+  }
+  return fd;
+}
+
+// One accept, or -1 when the queue is momentarily empty. accept4 hands back a
+// descriptor that is already nonblocking and close-on-exec, so there is no
+// window in which a peer can be served with a blocking socket or the fd leaks
+// into a child.
+pub fn io_accept(ep: int, listen_fd: int, token: int) -> int {
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_ACCEPT4, listen_fd, 0, 0, SOCK_NONBLOCK_CLOEXEC, 0, 0);
+  }
+  if rc == 0 - EAGAIN || rc == 0 - EINTR { return -1; }
+  if rc < 0 {
+    die("io: accept4 failed: " + io_error_name(rc));
+  }
+  let armed = epoll_ctl(EPOLL_CTL_ADD, ep, rc, EPOLLIN | EPOLLERR | EPOLLHUP,
+                        token);
+  if armed != 0 {
+    // An accepted descriptor that cannot be armed would sit in the table
+    // unread forever; closing it is the only honest answer.
+    io_close(rc);
+    return -1;
+  }
+  return rc;
+}
+
+// Nonblocking connect: EINPROGRESS means the handshake is running and the
+// caller must wait for writability, so it is returned as the value it is
+// rather than folded into a failure.
+pub fn io_connect_tcp(address: int, port: int) -> int {
+  let fd = io_sys3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK_CLOEXEC, 0);
+  if fd < 0 {
+    die("io: socket failed: " + io_error_name(fd));
+  }
+  let sa = buffer(16);
+  sa[0] = AF_INET % 256;
+  sa[1] = AF_INET / 256;
+  put_port(ref sa, 2, port);
+  sa[4] = address / 16777216 % 256;
+  sa[5] = address / 65536 % 256;
+  sa[6] = address / 256 % 256;
+  sa[7] = address % 256;
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CONNECT, fd, bytes_ptr(sa), 16, 0, 0, 0);
+  }
+  if rc == 0 || rc == 0 - EINPROGRESS { return fd; }
+  io_close(fd);
+  return rc;
+}
+
+// The port the peer came from, or -1. The sockaddr is 16 bytes and the port is
+// the two big-endian bytes at +2.
+pub fn io_peer_port(fd: int) -> int {
+  let sa = buffer(16);
+  let len = buffer(4);
+  put_u32(ref len, 0, 16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_GETPEERNAME, fd, bytes_ptr(sa), bytes_ptr(len),
+                 0, 0, 0);
+  }
+  if rc != 0 { return -1; }
+  return sa[2] * 256 + sa[3];
+}
+
+// ----------------------------------------------------------------- byte paths
+// read into one connection's window of the arena. The window is the only
+// address the kernel ever sees, and it comes from a view, so nothing is copied
+// and nothing is allocated: off + want must stay inside the arena, which the
+// caller guarantees by construction (slot index * capacity + capacity).
+pub fn io_read_into(fd: int, ref arena: bytes, off: int, want: int) -> int {
+  if want == 0 { return 0; }
+  if off < 0 || off + want > len(arena) {
+    die("io: read window outside the arena");
+  }
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_READ, fd, bytes_ptr(arena[off .. off + want]), want,
+                 0, 0, 0);
+  }
+  if rc == 0 - EINTR { return 0; }
+  return rc;
+}
+
+// write from one connection's window; returns how many bytes went, 0 for
+// "kernel is full, come back on EPOLLOUT", and a negative errno otherwise.
+// Partial writes are normal on a nonblocking descriptor, and the caller keeps
+// the cursor.
+pub fn io_write_from(fd: int, ref arena: bytes, off: int, have: int) -> int {
+  if have == 0 { return 0; }
+  if off < 0 || off + have > len(arena) {
+    die("io: write window outside the arena");
+  }
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_WRITE, fd, bytes_ptr(arena[off .. off + have]), have,
+                 0, 0, 0);
+  }
+  if rc == 0 - EINTR { return 0; }
+  return rc;
+}
+
+// --------------------------------------------------------------------- signals
+// Block SIGTERM and SIGHUP in every thread, so the only place they can be
+// delivered is the signalfd: a handler that runs in the middle of a drain
+// would restart a read on a descriptor we are closing, and a default action
+// would end the process before the drain.
+pub fn io_block_signals() -> int {
+  let mask = buffer(8);
+  // bit (signo - 1): SIGHUP is bit 0, SIGTERM is bit 14.
+  put_u64(ref mask, 0, 1 + 16384);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_RT_SIGPROCMASK, SIG_BLOCK, bytes_ptr(mask), 0, 8, 0, 0);
+  }
+  if rc != 0 {
+    die("io: sigprocmask failed: " + io_error_name(rc));
+  }
+  return rc;
+}
+
+pub fn io_signalfd(ep: int, token: int) -> int {
+  let mask = buffer(8);
+  put_u64(ref mask, 0, 1 + 16384);
+  let fd = 0;
+  unsafe {
+    fd = syscall(SYS_SIGNALFD4, -1, bytes_ptr(mask), 8, SFD_NONBLOCK_CLOEXEC, 0, 0);
+  }
+  if fd < 0 {
+    die("io: signalfd4 failed: " + io_error_name(fd));
+  }
+  if epoll_ctl(EPOLL_CTL_ADD, ep, fd, EPOLLIN, token) != 0 {
+    die("io: signalfd could not be armed");
+  }
+  return fd;
+}
+
+// signalfd_siginfo is 128 bytes and ssi_signo is its first u32. One signal per
+// read: the loop calls this until it returns 0, which is what keeps a burst of
+// signals from being drained as one event.
+pub fn io_signal_next(fd: int) -> int {
+  let info = buffer(128);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_READ, fd, bytes_ptr(info), 128, 0, 0, 0);
+  }
+  if rc < 4 { return 0; }
+  return u32_at(ref info, 0);
+}
+
+// ---------------------------------------------------------- slots and the arena
+// A fixed table: the arena is one allocation of slots * capacity bytes, the
+// window of connection i is [i * capacity, i * capacity + capacity), and the
+// free list holds the slot numbers that no connection owns. Taking and
+// releasing a slot moves one int, so the request path allocates nothing.
+pub fn io_arena(slots: int, capacity: int) -> bytes {
+  if slots <= 0 || capacity <= 0 {
+    die("io: arena needs positive slots and capacity");
+  }
+  let arena = buffer(slots * capacity);
+  return arena;
+}
+
+pub fn io_window_off(slot: int, capacity: int) -> int {
+  return slot * capacity;
+}
+
+pub fn io_free_list(slots: int) -> List[int] {
+  let free = List[int]();
+  let i = 0;
+  while i < slots {
+    push(ref free, i);
+    i = i + 1;
+  }
+  return free;
+}
+
+// -1 is "at capacity": the caller closes the new descriptor instead of
+// accepting work it cannot buffer.
+pub fn io_slot_take(ref free: List[int]) -> int {
+  if len(free) == 0 { return -1; }
+  return pop(ref free);
+}
+
+pub fn io_slot_release(ref free: List[int], slot: int) {
+  push(ref free, slot);
+}
+
+// Which port the kernel picked for a socket bound to 0: a harness must be
+// able to report and reconnect to it without a reserved port range.
+pub fn io_listen_port(fd: int) -> int {
+  let sa = buffer(16);
+  let len = buffer(4);
+  put_u32(ref len, 0, 16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_GETSOCKNAME, fd, bytes_ptr(sa), bytes_ptr(len),
+                 0, 0, 0);
+  }
+  if rc != 0 { return -1; }
+  return sa[2] * 256 + sa[3];
+}
+
+// Send a signal to this process: the drain test needs to be able to raise its
+// own SIGTERM, and a harness must not depend on /bin/kill to be present.
+pub fn io_raise(sig: int) -> int {
+  let pid = io_sys2(SYS_GETPID, 0, 0);
+  return io_sys2(SYS_KILL, pid, sig);
+}
+
+pub fn io_table(slots: int) -> List[int] {
+  let t = List[int]();
+  let i = 0;
+  while i < slots {
+    push(ref t, -1);
+    i = i + 1;
+  }
+  return t;
+}

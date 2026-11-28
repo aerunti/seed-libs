@@ -1,0 +1,223 @@
+// io_test.sd — the semantic evidence for the F0 substrate. Everything runs in
+// one process against the loopback interface: the gates the roadmap names
+// (errno/EAGAIN/EINTR, epoll timeout correctness, nonblocking connect/accept/
+// read/write, signalfd delivery, zero allocation on the echo path) are all
+// observable without a load generator, so this file is the fast half of the
+// evidence and tests/seedc_epoll.sh is the scale half.
+import "../src/io.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("io test failed: " + msg); }
+}
+
+// Wait for one event carrying `token`, up to `tries` waits of 100 ms. Returns
+// the record index, or -1 when the events never arrived.
+fn wait_token(ep: int, ref evs: bytes, maxev: int, token: int,
+              tries: int) -> int {
+  let left = tries;
+  while left > 0 {
+    let n = io_epoll_wait(ep, ref evs, maxev, 100);
+    left = left - 1;
+    let i = 0;
+    while i < n {
+      if io_event_token(ref evs, i) == token {
+        return i;
+      }
+      i = i + 1;
+    }
+  }
+  return -1;
+}
+
+fn main() {
+  // --- errno surface: the values a caller must be able to tell apart
+  check(io_would_block(-11), "EAGAIN is would-block");
+  check(!io_would_block(0), "a full read is not would-block");
+  check(io_interrupted(-4), "EINTR is interrupted");
+  check(io_end_of_stream(0), "zero bytes is end of stream");
+  check(io_reset(-104) && io_reset(-32) && io_reset(-9), "reset family");
+  check(io_error_name(-11) == "EAGAIN", "EAGAIN is named");
+  check(io_error_name(-4) == "EINTR", "EINTR is named");
+  check(io_error_name(-38) == "ENOSYS", "ENOSYS is named");
+  check(io_error_name(-7) == "errno", "an unnamed errno stays a number");
+
+  // --- the timeout a loop computes from a deadline
+  check(io_wait_timeout(-1, 5) == -1, "no deadline blocks");
+  check(io_wait_timeout(1000, 900) == 100, "the remainder is the timeout");
+  check(io_wait_timeout(1000, 1000) == 0, "due now means poll");
+  check(io_wait_timeout(500, 900) == 0, "past is never negative");
+  check(io_wait_timeout(9999999999, 0) == 86400000, "far future is clamped");
+
+  // --- clock
+  let t0 = io_now_ms();
+  let t1 = io_now_ms();
+  check(t1 >= t0, "monotonic does not go back");
+
+  // --- epoll: create, and the timeout gate (W0-02). A wait with nothing
+  // armed must return 0 after roughly the timeout it was given: neither
+  // spinning early nor overshooting.
+  let ep = io_epoll_new();
+  check(ep >= 0, "epoll fd");
+  let evs = buffer(12 * 16);
+  let before = io_now_ms();
+  let n = io_epoll_wait(ep, ref evs, 16, 150);
+  let spent = io_now_ms() - before;
+  check(n == 0, "an idle wait times out");
+  check(spent >= 120, "the timeout was honored");
+  check(spent < 400, "the timeout did not overrun");
+  before = io_now_ms();
+  n = io_epoll_wait(ep, ref evs, 16, 0);
+  check(n == 0 && io_now_ms() - before < 50, "a zero timeout polls");
+
+  // --- slots and one arena (W0-05)
+  let arena = io_arena(4, 16);
+  check(len(arena) == 64, "arena is slots times capacity");
+  check(io_window_off(3, 16) == 48, "a slot window is addressed by index");
+  let free = io_free_list(4);
+  check(len(free) == 4, "every slot starts free");
+  let s1 = io_slot_take(ref free);
+  let s2 = io_slot_take(ref free);
+  check(s1 != s2 && s1 >= 0 && s2 >= 0, "distinct slots");
+  io_slot_release(ref free, s1);
+  check(io_slot_take(ref free) == s1, "a released slot comes back");
+  check(io_slot_take(ref free) >= 0, "second");
+  check(io_slot_take(ref free) >= 0, "third");
+  check(io_slot_take(ref free) == -1, "capacity is reported as -1");
+
+  // --- random: variable size, and a bounded draw in range
+  let r1 = buffer(16);
+  let r2 = buffer(16);
+  io_random(ref r1);
+  io_random(ref r2);
+  check(r1[0] != r2[0] || r1[15] != r2[15], "two draws differ");
+  let small = buffer(1);
+  io_random(ref small);
+  check(small[0] >= 0 && small[0] < 256, "one byte is a byte");
+  let bad = 0;
+  let k = 0;
+  while k < 500 {
+    let v = io_random_below(6);
+    if v < 0 || v > 5 { bad = bad + 1; }
+    k = k + 1;
+  }
+  check(bad == 0, "random_below stays in range");
+
+  // --- signalfd (W0-04): after blocking the signals, the fd is the only place
+  // they arrive, and one read yields exactly one siginfo.
+  io_block_signals();
+  let sfd = io_signalfd(ep, 999);
+  check(sfd >= 0, "signalfd");
+  check(io_raise(15) == 0, "SIGTERM raised");
+  let idx = wait_token(ep, ref evs, 16, 999, 10);
+  check(idx >= 0, "the signal reached the loop");
+  check(io_can_read(io_event_ready(ref evs, idx)), "signalfd is readable");
+  check(io_signal_next(sfd) == 15, "the siginfo carries SIGTERM");
+  check(io_signal_next(sfd) == 0, "one signal is not two events");
+
+  // --- nonblocking listen/connect/accept/read/write (W0-03)
+  let port = 20000 + io_random_below(20000);
+  let lfd = io_listen_tcp(port, 64, false);
+  check(lfd >= 0, "listener");
+  check(io_listen_port(lfd) == port, "the socket kept the port");
+  check(io_epoll_add(ep, lfd, true, false, 1) == 0, "listener armed");
+  let cfd = io_connect_tcp(2130706433, port);       // 127.0.0.1
+  check(cfd >= 0, "connect began");
+  check(io_epoll_add(ep, cfd, true, false, 2) == 0, "client armed");
+  let srv = -1;
+  let guard = 0;
+  while srv < 0 && guard < 40 {
+    idx = wait_token(ep, ref evs, 16, 1, 1);
+    guard = guard + 1;
+    if idx >= 0 { srv = io_accept(ep, lfd, 3); }
+  }
+  check(srv >= 0, "accepted");
+  let peer = io_peer_port(srv);
+  check(peer > 0, "getpeername gives the client's port");
+
+  // Stage the request in slot 0's window and push it out of the arena.
+  let off = io_window_off(0, 16);
+  arena[off] = 104;
+  arena[off + 1] = 101;   // "hello" staged in slot 0
+  arena[off + 2] = 108;
+  arena[off + 3] = 108;
+  arena[off + 4] = 111;
+  // Five bytes to loopback always fit the socket buffer, so the write either
+  // lands now or the substrate is wrong; EAGAIN is exercised on the read side.
+  let wrote = io_write_from(cfd, ref arena, off, 5);
+  check(wrote == 5, "the request went out");
+
+  idx = wait_token(ep, ref evs, 16, 3, 40);
+  check(idx >= 0, "the server was woken");
+  let got = io_read_into(srv, ref arena, io_window_off(1, 16), 16);
+  check(got == 5, "read into slot 1's window");
+  let echo = io_window_off(1, 16);
+  check(arena[echo] == 104 && arena[echo + 4] == 111, "payload is where it was put");
+
+  // EAGAIN must be immediate, not a wait: the gate "EAGAIN sem busy-loop".
+  let idle = io_now_ms();
+  let again = io_read_into(srv, ref arena, echo, 16);
+  let waited = io_now_ms() - idle;
+  check(io_would_block(again), "an empty socket answers EAGAIN");
+  check(waited < 50, "EAGAIN did not block or spin");
+
+  // Echo back, read on the client, then close and see end of stream.
+  let nback = io_write_from(srv, ref arena, echo, got);
+  check(nback == got, "the echo went back out");
+  idx = wait_token(ep, ref evs, 16, 2, 40);
+  check(idx >= 0, "the client was woken to read");
+  let back = io_read_into(cfd, ref arena, io_window_off(2, 16), 16);
+  check(back == 5, "the echo came back");
+  check(arena[io_window_off(2, 16) + 1] == 101, "echoed byte intact");
+  io_close(srv);
+  idx = wait_token(ep, ref evs, 16, 2, 40);
+  check(idx >= 0, "the close woke the client");
+  let fin = io_read_into(cfd, ref arena, io_window_off(2, 16), 16);
+  check(io_end_of_stream(fin), "a closed peer reads as end of stream");
+  io_close(cfd);
+  io_close(lfd);
+
+  // --- zero allocation on the echo path (W0-05). The same request/response
+  // cycle, run against a second connection, must not move the live bytes.
+  lfd = io_listen_tcp(port + 1, 64, false);
+  check(lfd >= 0, "second listener");
+  check(io_epoll_add(ep, lfd, true, false, 1) == 0, "second listener armed");
+  cfd = io_connect_tcp(2130706433, port + 1);
+  check(cfd >= 0, "second connect");
+  srv = -1;
+  guard = 0;
+  while srv < 0 && guard < 40 {
+    idx = wait_token(ep, ref evs, 16, 1, 1);
+    guard = guard + 1;
+    if idx >= 0 { srv = io_accept(ep, lfd, 3); }
+  }
+  check(srv >= 0, "second accepted");
+  let live0 = mem_live();
+  let turn = 0;
+  while turn < 64 {
+    let sent = io_write_from(cfd, ref arena, off, 5);
+    check(sent == 5 || io_would_block(sent), "write during the soak");
+    if io_would_block(sent) {
+      wait_token(ep, ref evs, 16, 3, 40);
+      sent = io_write_from(cfd, ref arena, off, 5);
+      check(sent == 5, "write after writability");
+    }
+    wait_token(ep, ref evs, 16, 3, 40);
+    got = io_read_into(srv, ref arena, echo, 16);
+    check(got == 5, "read during the soak");
+    let nback = io_write_from(srv, ref arena, echo, got);
+    check(nback == 5, "echo write during the soak");
+    wait_token(ep, ref evs, 16, 2, 40);
+    back = io_read_into(cfd, ref arena, io_window_off(2, 16), 16);
+    check(back == 5, "echo read during the soak");
+    turn = turn + 1;
+  }
+  check(live0 == mem_live(), "the echo path allocated nothing");
+
+  io_epoll_del(ep, cfd);
+  io_close(cfd);
+  io_close(srv);
+  io_close(lfd);
+  io_close(sfd);
+  io_close(ep);
+  print("ok");
+}
