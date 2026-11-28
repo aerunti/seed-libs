@@ -1,0 +1,491 @@
+// sync.sd — shared memory, atomic words and kernel waits between Seed tasks.
+//
+// Seed copies a task's arguments and refuses `ref` across the boundary, so two
+// tasks have exactly one place to meet: memory the program maps for itself and
+// hands over as an integer address. This library is that meeting place, plus the
+// three things real coordination needs on top of it — a word that cannot be read
+// half-written, a wait that costs no CPU, and a lock that blocks instead of
+// burning a core.
+//
+// Linux x86-64 only, for one reason with two halves: the shared word is reached
+// with `peek64`/`poke64` and the waits are `futex` traps, and the Windows target
+// refuses both (`spec/surface.txt` unsafe builtins, `docs/WINDOWS_PORT.md`). The
+// Windows form of the same API is `WaitOnAddress` plus
+// `InterlockedCompareExchange`, under the same names, in phase P5.
+//
+// Layout of the shared memory: one region, split into 8-byte slots. A slot's
+// word is its low 4 bytes, because 4 bytes is what the kernel and libatomic
+// touch (`futex` compares four bytes at the address, `__atomic_*_4` is a 4-byte
+// operation) while `peek64`/`poke64` are the only raw accesses the language has.
+// Every store here writes the zero-extended 32-bit pattern, so the upper half of
+// a slot stays zero and the two views of the slot are always the same number.
+// A caller that means a negative number reads it back through `sync_signed`.
+//
+// Nothing here has process state: no global, no registry, no init function. All
+// of it is an operation on an address the caller owns, which is what lets a
+// spawned task call it — a task function that touched a mutable global is a
+// compile error, and a lock table would be exactly that.
+
+// ------------------------------------------------------------- kernel numbers
+// Mirrored from the Linux x86-64 ABI and <linux/futex.h>, not invented: 202 vs
+// 203 is the difference between waiting and setting up an io_uring ring.
+const SYS_MMAP = 9;
+const SYS_MUNMAP = 11;
+const SYS_FUTEX = 202;
+const SYS_NANOSLEEP = 35;
+const SYS_CLOCK_GETTIME = 228;
+
+const PROT_READ = 1;
+const PROT_WRITE = 2;
+// MAP_SHARED, not MAP_PRIVATE: with `clone(CLONE_THREAD)` either would work,
+// because the address space is shared, but MAP_PRIVATE is a promise that a write
+// is copied-on-write and that is not what a synchronization word is.
+const MAP_SHARED = 1;
+const MAP_ANONYMOUS = 32;
+const MAP_SHARED_ANON = 33;
+
+// The _PRIVATE forms wait on the mm, not on a file-backed key: every word here
+// belongs to one process, and the private hash is both smaller and immune to a
+// stale shared-memory key from an earlier run of the same binary.
+const FUTEX_WAIT = 0;
+const FUTEX_WAKE = 1;
+const FUTEX_PRIVATE_FLAG = 128;
+const FUTEX_WAIT_PRIVATE = 128;
+const FUTEX_WAKE_PRIVATE = 129;
+const SYNC_WAKE_ALL = 2147483647;
+
+const CLOCK_MONOTONIC = 1;
+const PAGE_BYTES = 4096;
+const SYNC_PAGE_MASK = 4095;
+
+// libatomic's memory-model constants, from gcc's documentation: acquire,
+// release, and the sequentially consistent default. Relaxed is deliberately not
+// offered — a word that only publishes a wakeup is a bug waiting for the next
+// architecture, and the cost difference on x86-64 is nothing.
+const SYNC_ORDER_SEQ = 5;
+
+// errno magnitudes (the parser takes an unsigned literal in a `const`, so the
+// comparisons subtract).
+const EINTR = 4;
+const EAGAIN = 11;
+const ENOMEM = 12;
+const EINVAL = 22;
+const ETIMEDOUT = 110;
+
+// Answers of `sync_park`, so a caller never has to read an errno to know whether
+// it slept.
+const SYNC_PARKED = 0;
+const SYNC_CHANGED = 1;
+const SYNC_TIMEDOUT = 2;
+
+// ------------------------------------------------------------------ externals
+// The three 4-byte operations that cannot be expressed as a trap, named by their
+// real symbols. `mem` is the shared slot (an integer address).
+//
+// libatomic's sized entry points are not the shape of the builtins they are named
+// after. Disassembled on this host, `__atomic_compare_exchange_4` is
+//   mov (%rsi),%eax ; lock cmpxchg %edx,(%rdi) ; sete %dl ; mov %eax,(%rsi)
+// which takes `expected` as a pointer and `desired` as a *value*, and reads no
+// fourth argument at all. Passing a pointer for `desired` stores the pointer in
+// the word: the compare still succeeds, so the damage only shows up as a shared
+// counter holding an address.
+extern fn __atomic_fetch_add_4(mem: int, val: int, model: int) -> int from "libatomic.so.1";
+extern fn __atomic_exchange_4(mem: int, val: int, model: int) -> int from "libatomic.so.1";
+extern fn __atomic_compare_exchange_4(mem: int, expected: ptr u8,
+                                      desired: int) -> int
+  from "libatomic.so.1";
+
+// ------------------------------------------------------------------ small bits
+fn le64(ref b: bytes, off: int) -> int {
+  let v = 0;
+  let i = 7;
+  while i >= 0 {
+    v = v * 256 + b[off + i];
+    i = i - 1;
+  }
+  return v;
+}
+
+fn put_le64(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  let rest = v;
+  while i < 8 {
+    b[off + i] = rest % 256;
+    rest = rest / 256;
+    i = i + 1;
+  }
+}
+
+// A 32-bit pattern, least significant byte first, from a value that may be
+// negative or already wider than 32 bits.
+fn put_word(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  let rest = v & 4294967295;
+  while i < 4 {
+    b[off + i] = rest % 256;
+    rest = rest / 256;
+    i = i + 1;
+  }
+}
+
+// The low 32 bits of a register: libatomic and the kernel return a `uint32_t` in
+// eax, and the upper half of rax is undefined by the ABI, so an unmasked read of
+// one of these is a random large number, not a compile error.
+fn u32_of(v: int) -> int {
+  return v & 4294967295;
+}
+
+fn ts_after(ref ts: bytes, ms: int) {
+  put_le64(ref ts, 0, ms / 1000);
+  put_le64(ref ts, 8, (ms % 1000) * 1000000);
+}
+
+// ------------------------------------------------------------------- the page
+/// `min_bytes` of shared memory, as an integer address, or a negative errno.
+/// Round up to whole pages: a partial mapping is still a whole page in the
+/// kernel's eyes, and `mmap` refuses a length that is not page-aligned only when
+/// the flags make it so — rounding here keeps the request honest either way.
+pub fn sync_page_open(min_bytes: int) -> int {
+  if min_bytes < 8 {
+    die("sync: a shared page needs at least one word");
+  }
+  let bytes = ((min_bytes + SYNC_PAGE_MASK) / PAGE_BYTES) * PAGE_BYTES;
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_MMAP, 0, bytes, PROT_READ | PROT_WRITE, MAP_SHARED_ANON,
+                 0 - 1, 0);
+  }
+  if rc == 0 - 1 { return 0 - ENOMEM; }
+  if rc < 0 { return rc; }
+  return rc;
+}
+
+/// How many words fit in a page opened with `sync_page_open(min_bytes)`.
+pub fn sync_page_words(min_bytes: int) -> int {
+  return ((min_bytes + SYNC_PAGE_MASK) / PAGE_BYTES) * PAGE_BYTES / 8;
+}
+
+/// Returns the mapping. `min_bytes` must be the same value that opened it.
+pub fn sync_page_close(addr: int, min_bytes: int) -> int {
+  let bytes = ((min_bytes + SYNC_PAGE_MASK) / PAGE_BYTES) * PAGE_BYTES;
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_MUNMAP, addr, bytes, 0, 0, 0, 0);
+  }
+  return rc;
+}
+
+/// The address of word `index` in a page. Words are 8 bytes apart even though
+/// only 4 are the word: an atomic and a `pause`-free neighbour sharing a
+/// 64-byte line make every contended increment a cache-line handover.
+pub fn sync_word(addr: int, index: int) -> int {
+  return addr + index * 8;
+}
+
+// ------------------------------------------------------------- plain accesses
+/// The word as a 32-bit pattern. Not atomic in the sense of a lock-free
+/// algorithm, but a single aligned 4-byte load on x86-64 is never torn: what
+/// this cannot do is order anything around it, which is why the loops below all
+/// re-read after waking.
+pub fn sync_get(word: int) -> int {
+  let v = 0;
+  unsafe {
+    v = peek64(word);
+  }
+  return u32_of(v);
+}
+
+/// One whole 64-bit word, for a payload that needs more than a counter and is
+/// only ever written by one task. A slot is 8 bytes, so this cannot reach into
+/// the neighbour's word.
+pub fn sync_get64(word: int) -> int {
+  let v = 0;
+  unsafe {
+    v = peek64(word);
+  }
+  return v;
+}
+
+pub fn sync_set64(word: int, v: int) {
+  unsafe {
+    poke64(word, v);
+  }
+}
+
+/// The same value through the ordinary 4-byte view, so a 64-bit payload and a
+/// flag word can never be confused: the upper half of a slot written here is
+/// always zero.
+pub fn sync_set(word: int, v: int) {
+  unsafe {
+    poke64(word, u32_of(v));
+  }
+}
+
+/// A 32-bit pattern as the number a person would have written, negative when the
+/// high bit is set. Semaphore-style words go negative on purpose.
+pub fn sync_signed(v: int) -> int {
+  let p = u32_of(v);
+  if p >= 2147483648 { return p - 4294967296; }
+  return p;
+}
+
+// ------------------------------------------------------------------- atomics
+/// Add `delta` and return the value that was there before. This one call is a
+/// whole reservation: a counter, a ticket, or the "is anyone home" test of a
+/// semaphore never needs a compare-and-swap loop.
+pub fn sync_add(word: int, delta: int) -> int {
+  let v = 0;
+  unsafe {
+    v = __atomic_fetch_add_4(word, delta, SYNC_ORDER_SEQ);
+  }
+  return u32_of(v);
+}
+
+pub fn sync_xchg(word: int, v: int) -> int {
+  let old = 0;
+  unsafe {
+    old = __atomic_exchange_4(word, v, SYNC_ORDER_SEQ);
+  }
+  return u32_of(old);
+}
+
+/// Set the word to `want` only if it is still exactly `expect`.
+///
+/// The expectation travels as a pointer, so this one call allocates a scratch
+/// cell in the calling task's arena: nothing shared, and nothing another task
+/// can rewrite while libatomic is reading it. A loop that takes a lock a million
+/// times must not use this, which is why the mutex below is built from the two
+/// pointer-free operations instead.
+pub fn sync_cas(word: int, expect: int, want: int) -> bool {
+  let exp = buffer(8);
+  put_word(ref exp, 0, expect);
+  let rc = 0;
+  unsafe {
+    rc = __atomic_compare_exchange_4(word, bytes_ptr(exp), u32_of(want));
+  }
+  // The answer is the byte the `sete` wrote; the rest of rax is whatever the
+  // desired value's upper half left behind.
+  return (rc & 255) != 0;
+}
+
+/// Read-modify-write compare-and-swap: on failure the scratch cell now holds the
+/// value the word actually had, which is what a waiter needs before it decides
+/// to sleep. On success that value is `expect`, and no memory is read.
+pub fn sync_cas_read(word: int, expect: int, want: int) -> int {
+  let exp = buffer(8);
+  put_word(ref exp, 0, expect);
+  let rc = 0;
+  unsafe {
+    rc = __atomic_compare_exchange_4(word, bytes_ptr(exp), u32_of(want));
+  }
+  if (rc & 255) != 0 { return u32_of(expect); }
+  return u32_of(le64(ref exp, 0));
+}
+
+// ------------------------------------------------------------------ park/wake
+/// Sleep if, and only if, the word still holds `expect`. The kernel re-checks
+/// the value while it enqueues, which is the whole reason a futex needs no
+/// atomic flag of its own: a wake that happens between the caller's load and
+/// this trap makes the trap answer "the value changed" instead of losing the
+/// wakeup. `ms` < 0 waits without a deadline.
+pub fn sync_park(word: int, expect: int, ms: int) -> int {
+  if ms < 0 {
+    let rc = 0;
+    unsafe {
+      rc = syscall(SYS_FUTEX, word, FUTEX_WAIT_PRIVATE, u32_of(expect), 0, 0, 0);
+    }
+    return sync_park_answer(rc);
+  }
+  if ms == 0 {
+    return SYNC_CHANGED;
+  }
+  let ts = buffer(16);
+  ts_after(ref ts, ms);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_FUTEX, word, FUTEX_WAIT_PRIVATE, u32_of(expect),
+                 bytes_ptr(ts), 0, 0);
+  }
+  return sync_park_answer(rc);
+}
+
+fn sync_park_answer(rc: int) -> int {
+  if rc == 0 { return SYNC_PARKED; }
+  if rc == 0 - EAGAIN { return SYNC_CHANGED; }
+  if rc == 0 - ETIMEDOUT { return SYNC_TIMEDOUT; }
+  if rc == 0 - EINTR { return SYNC_CHANGED; }
+  return rc;
+}
+
+/// Wake up to `count` tasks parked on the word; answers how many were woken.
+/// A count of 0 wakes nobody, which is the correct answer to a request to wake
+/// nobody rather than a request to wake everyone.
+pub fn sync_wake(word: int, count: int) -> int {
+  if count < 1 { return 0; }
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_FUTEX, word, FUTEX_WAKE_PRIVATE, count, 0, 0, 0);
+  }
+  if rc == 0 - EINTR { return 0; }
+  return rc;
+}
+
+/// Wait until the word equals `want`. False means the deadline passed.
+pub fn sync_wait_eq(word: int, want: int, ms: int) -> bool {
+  let deadline = 0 - 1;
+  if ms >= 0 { deadline = sync_now_ms() + ms; }
+  while true {
+    // The value handed to `sync_park` is the one just observed, so the kernel's
+    // recheck is the same test this loop is.
+    let v = sync_get(word);
+    if v == u32_of(want) { return true; }
+    if ms >= 0 && sync_now_ms() >= deadline { return false; }
+    let left = 0 - 1;
+    if ms >= 0 { left = sync_deadline_left(deadline); }
+    sync_park(word, v, left);
+  }
+  return false;
+}
+
+/// Wait until the word is no longer `skip`. The usual shape of "somebody has
+/// published something", where the value itself is the message.
+pub fn sync_wait_ne(word: int, skip: int, ms: int) -> bool {
+  let deadline = 0 - 1;
+  if ms >= 0 { deadline = sync_now_ms() + ms; }
+  while true {
+    let v = sync_get(word);
+    if v != u32_of(skip) { return true; }
+    if ms >= 0 && sync_now_ms() >= deadline { return false; }
+    let left = 0 - 1;
+    if ms >= 0 {
+      left = sync_deadline_left(deadline);
+    }
+    sync_park(word, v, left);
+  }
+  return false;
+}
+
+fn sync_deadline_left(deadline: int) -> int {
+  let left = deadline - sync_now_ms();
+  if left < 1 { return 1; }
+  return left;
+}
+
+/// Publish `value` and wake everyone waiting on the word. One call instead of a
+/// store plus a wake, because a store that forgets the wake is the bug this whole
+/// file exists to avoid.
+pub fn sync_publish(word: int, value: int) -> int {
+  sync_set(word, value);
+  return sync_wake(word, SYNC_WAKE_ALL);
+}
+
+// ------------------------------------------------------------------ the mutex
+// A lock is two words: the state at `lock` (0 free, 1 held) and, eight bytes
+// later, how many tasks have announced that they are about to wait. Both halves
+// are reached with the pointer-free atomics, so taking a lock allocates nothing
+// and an uncontended lock/unlock pair costs two atomics and no trap.
+//
+// The waiter announces *before* it looks at the state word and the releaser
+// clears the state word *before* it looks at the count, so the two orders cannot
+// both miss each other: either the releaser sees a waiter and traps, or the
+// waiter sees a free lock and never sleeps. A `lock`ed exchange is a full
+// barrier on x86-64, which is what makes those two program orders real ones.
+pub fn sync_lock_word(addr: int, index: int) -> int {
+  return addr + index * 16;
+}
+
+/// How many locks fit in a page opened with `sync_page_open(min_bytes)`.
+pub fn sync_page_locks(min_bytes: int) -> int {
+  return ((min_bytes + SYNC_PAGE_MASK) / PAGE_BYTES) * PAGE_BYTES / 16;
+}
+
+/// Take the lock if it is free, and answer either way without sleeping.
+pub fn sync_trylock(lock: int) -> bool {
+  let old = 0;
+  unsafe {
+    old = __atomic_exchange_4(lock, 1, SYNC_ORDER_SEQ);
+  }
+  return u32_of(old) == 0;
+}
+
+pub fn sync_lock(lock: int) {
+  if sync_trylock(lock) { return; }
+  let waiters = lock + 8;
+  sync_add(waiters, 1);
+  while true {
+    if sync_trylock(lock) { break; }
+    // Only sleep on a word that still says "held". This load is the whole reason
+    // the park cannot lose a wakeup: a release that landed first is visible here,
+    // and a release that lands during the trap makes the kernel answer instead
+    // of enqueueing.
+    if sync_get(lock) == 0 { continue; }
+    sync_park(lock, 1, 0 - 1);
+  }
+  sync_add(waiters, 0 - 1);
+}
+
+pub fn sync_unlock(lock: int) {
+  let old = 0;
+  unsafe {
+    old = __atomic_exchange_4(lock, 0, SYNC_ORDER_SEQ);
+  }
+  if u32_of(old) == 0 {
+    die("sync: unlocked a lock that was already free");
+  }
+  if sync_get(lock + 8) != 0 {
+    sync_wake(lock, SYNC_WAKE_ALL);
+  }
+}
+
+// ---------------------------------------------------------------- clock/sleep
+pub fn sync_now_ms() -> int {
+  let ts = buffer(16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, bytes_ptr(ts), 0, 0, 0, 0);
+  }
+  if rc != 0 {
+    die("sync: clock_gettime failed");
+  }
+  return le64(ref ts, 0) * 1000 + le64(ref ts, 8) / 1000000;
+}
+
+/// Microseconds, for measuring the thing this library exists to make cheap: a
+/// handoff is a few microseconds, and a millisecond clock cannot see it.
+pub fn sync_now_us() -> int {
+  let ts = buffer(16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, bytes_ptr(ts), 0, 0, 0, 0);
+  }
+  if rc != 0 {
+    die("sync: clock_gettime failed");
+  }
+  return le64(ref ts, 0) * 1000000 + le64(ref ts, 8) / 1000;
+}
+
+/// Sleep without touching a word. Linux updates the same timespec in place with
+/// what is left, so an interrupted sleep re-issues against the same buffer and
+/// still sleeps for the remainder.
+pub fn sync_sleep(ms: int) {
+  if ms < 1 { return; }
+  let ts = buffer(16);
+  ts_after(ref ts, ms);
+  let rc = 0;
+  while true {
+    unsafe {
+      rc = syscall(SYS_NANOSLEEP, bytes_ptr(ts), 0, 0, 0, 0, 0);
+    }
+    if rc != 0 - EINTR { return; }
+  }
+}
+
+pub fn sync_error_name(rc: int) -> string {
+  if rc == 0 { return "ok"; }
+  if rc == 0 - ENOMEM { return "no memory"; }
+  if rc == 0 - EAGAIN { return "would block"; }
+  if rc == 0 - ETIMEDOUT { return "timed out"; }
+  if rc == 0 - EINTR { return "interrupted"; }
+  if rc == 0 - EINVAL { return "bad argument"; }
+  return "errno " + str(0 - rc);
+}

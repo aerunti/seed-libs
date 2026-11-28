@@ -1,0 +1,167 @@
+// The gates of this library are the ones a wrong answer would break silently:
+// an atomic that loses an increment, a lock that lets two tasks in, a futex that
+// sleeps on a stale value and never wakes, and a wake that arrives after a
+// caller has already given up. Each is tested across a real `spawn` boundary,
+// because a single-threaded test of a synchronization library proves nothing
+// except that the arithmetic works.
+import "../src/sync.sd";
+
+const L_LOCK = 0;
+const W_TOTAL = 2;
+const W_STATE = 3;
+const W_TICKET = 4;
+const W_PAYLOAD = 5;
+const PAGE_BYTES = 4096;
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("sync test failed");
+  }
+}
+
+fn add_many(word: int, rounds: int) -> int {
+  let i = 0;
+  while i < rounds {
+    sync_add(word, 1);
+    i = i + 1;
+  }
+  return rounds;
+}
+
+// The read-modify-write of a plain word is only safe under the lock, so a lost
+// update here is a lost lock and nothing else.
+fn bump_under_lock(lock: int, payload: int, rounds: int) -> int {
+  let i = 0;
+  while i < rounds {
+    sync_lock(lock);
+    sync_set64(payload, sync_get64(payload) + 1);
+    sync_unlock(lock);
+    i = i + 1;
+  }
+  return rounds;
+}
+
+// Parks until the publisher publishes, and answers with what it saw: the value
+// itself, so the main task can tell a wake from a timeout.
+fn park_until_state(state: int, want: int) -> int {
+  if sync_wait_ne(state, want, 5000) { return sync_get(state); }
+  return 0 - 1;
+}
+
+// Takes a ticket and then holds the lock, so a task that ever ran two of these
+// at once shows up as a repeated ticket.
+fn ticket_order(lock: int, counter: int, rounds: int) -> int {
+  let bad = 0;
+  let i = 0;
+  while i < rounds {
+    sync_lock(lock);
+    let seen = sync_get(counter);
+    sync_sleep(0);
+    sync_set(counter, seen + 1);
+    if sync_get(counter) != seen + 1 { bad = bad + 1; }
+    sync_unlock(lock);
+    i = i + 1;
+  }
+  return bad;
+}
+
+fn main() {
+  let base = sync_page_open(PAGE_BYTES);
+  check(base > 0, "shared page: " + sync_error_name(base));
+  let total = sync_word(base, W_TOTAL);
+  let lock = sync_lock_word(base, L_LOCK);
+  let state = sync_word(base, W_STATE);
+  let ticket = sync_word(base, W_TICKET);
+  let payload = sync_word(base, W_PAYLOAD);
+
+  // A word is the same number through the 4-byte and 8-byte views, and an
+  // address survives the trip into a task.
+  sync_set(state, 1234);
+  check(sync_get(state) == 1234, "set/get");
+  check(sync_get64(state) == 1234, "the upper half of a slot stays zero");
+  sync_set(state, 0 - 7);
+  check(sync_signed(sync_get(state)) == 0 - 7, "signed view");
+  check(sync_page_words(64) == 512, "word count from a page request");
+  check(sync_page_locks(64) == 256, "lock count from a page request");
+  check(sync_lock_word(base, 3) == base + 48, "a lock is two words");
+
+  // compare-and-swap, both answers.
+  sync_set(total, 10);
+  check(sync_cas(total, 10, 11), "cas on a matching value");
+  check(!sync_cas(total, 10, 12), "cas refuses a stale expectation");
+  let found = sync_cas_read(total, 10, 13);
+  check(found == 11, "cas reports the value it found: " + str(found));
+  check(sync_get(total) == 11, "a failed cas leaves the word alone");
+
+  // The clock: monotonic, and a sleep that actually sleeps.
+  let t0 = sync_now_ms();
+  sync_sleep(25);
+  let t1 = sync_now_ms();
+  check(t1 - t0 >= 20, "sleep of 25 ms measured " + str(t1 - t0));
+
+  // An atomic that loses increments is the classic bug; two tasks that disagree
+  // on the total are a torn add.
+  sync_set(total, 0);
+  let a = spawn add_many(total, 20000);
+  let b = spawn add_many(total, 20000);
+  check(join(a) == 20000 && join(b) == 20000, "add tasks returned");
+  check(sync_get(total) == 40000, "two tasks, no lost increment: " +
+        str(sync_get(total)));
+
+  // Mutual exclusion over a non-atomic update.
+  sync_set64(payload, 0);
+  sync_set(lock, 0);
+  sync_set(lock + 8, 0);
+  let c = spawn bump_under_lock(lock, payload, 4000);
+  let d = spawn bump_under_lock(lock, payload, 4000);
+  check(join(c) == 4000 && join(d) == 4000, "lock tasks returned");
+  check(sync_get64(payload) == 8000, "no update under the lock was lost: " +
+        str(sync_get64(payload)));
+  check(sync_get(lock) == 0, "the lock is free again");
+
+  // The lock really excludes: a section that reads, yields and re-reads can only
+  // stay consistent if nobody else got in.
+  sync_set(ticket, 0);
+  let e = spawn ticket_order(lock, ticket, 300);
+  let f = spawn ticket_order(lock, ticket, 300);
+  check(join(e) == 0 && join(f) == 0, "the critical section was never shared");
+  check(sync_get(ticket) == 600, "ticket count: " + str(sync_get(ticket)));
+
+  // trylock answers without sleeping, and a held lock is refused.
+  check(sync_trylock(lock), "trylock on a free lock");
+  check(!sync_trylock(lock), "trylock refuses a held lock");
+  sync_unlock(lock);
+
+  // Park and wake: the task sleeps on the word and only the publish ends it.
+  sync_set(state, 0);
+  let g = spawn park_until_state(state, 0);
+  sync_sleep(20);
+  check(sync_get(state) == 0, "the parked task has not given up yet");
+  let wake_start = sync_now_ms();
+  sync_publish(state, 7);
+  let saw = join(g);
+  let wake_ms = sync_now_ms() - wake_start;
+  check(saw == 7, "the parked task saw the published value");
+  check(wake_ms < 100, "wake latency " + str(wake_ms) + " ms");
+
+  // A park nobody wakes times out instead of hanging, and reports that it did.
+  sync_set(state, 5);
+  let before = sync_now_ms();
+  check(sync_park(state, 5, 30) == SYNC_TIMEDOUT, "park times out on a dead word");
+  check(sync_now_ms() - before >= 25, "the timeout was actually waited out");
+
+  // Waiting on a value that has already changed must not sleep at all: this is
+  // the lost-wakeup case, where a naive park would hang forever.
+  sync_set(state, 9);
+  sync_publish(state, 0);
+  check(sync_wait_eq(state, 0, 5000), "wait sees a value that changed already");
+
+  // A deadline that passes answers false rather than blocking the caller.
+  sync_set(state, 3);
+  check(!sync_wait_eq(state, 4, 25), "wait_eq gives up at its deadline");
+  check(!sync_wait_ne(state, 3, 25), "wait_ne gives up at its deadline");
+
+  check(sync_page_close(base, PAGE_BYTES) == 0, "page returned to the kernel");
+  print("ok");
+}

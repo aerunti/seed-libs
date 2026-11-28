@@ -1,0 +1,51 @@
+// What waiting for a task costs. `join(t)` and the implicit join at the end of
+// a scope are compiler-emitted loops, not library calls, so this measures the
+// runtime: a spinning wait burns one CPU second per wall second, a parked one
+// burns about none. The agent sits in exactly this wait for its whole life
+// (main spawns the pool and only its frame end joins), so the difference is the
+// difference between an idle core and an idle agent.
+//
+// The round trip says what the park costs the other way: a task that is already
+// finished must not pay for the sleep it never needed.
+//
+//   wait_cost [ms] [pairs]
+import "../src/sync.sd";
+
+fn nap(ms: int) -> int {
+  sync_sleep(ms);
+  return ms;
+}
+
+// A task that does nothing: the cheapest possible thread, so the number is the
+// cost of the spawn/join machinery and of the wake, not of any work.
+fn nothing(v: int) -> int { return v; }
+
+fn main() {
+  let arguments = args();
+  let ms = 1000;
+  let pairs = 2000;
+  if len(arguments) > 0 { ms = int(get(ref arguments, 0)); }
+  if len(arguments) > 1 { pairs = int(get(ref arguments, 1)); }
+  if ms < 1 { ms = 1; }
+  if pairs < 1 { pairs = 1; }
+  let t0 = sync_now_us();
+  let t = spawn nap(ms);
+  let r = join(t);
+  let waited = (sync_now_us() - t0) / 1000;
+  // Then the scope drain: four tasks this frame never names, joined on the way
+  // out. Their wait is the other emitted loop.
+  let a = spawn nap(ms / 10);
+  let b = spawn nap(ms / 10);
+  let c = spawn nap(ms / 10);
+  let d = spawn nap(ms / 10);
+  let u0 = sync_now_us();
+  let i = 0;
+  while i < pairs {
+    let quick = spawn nothing(i);
+    if join(quick) != i { die("wait cost: wrong result"); }
+    i = i + 1;
+  }
+  let pair_ns = (sync_now_us() - u0) * 1000 / pairs;
+  print("joined " + str(r) + "ms waited " + str(waited) + "ms pair_us " +
+          str(pair_ns / 1000));
+}

@@ -1,0 +1,109 @@
+// What a park costs, next to what the spin it replaces costs. The test proves
+// the primitives are correct; only these numbers decide whether the change is
+// worth the dependency, and they are the numbers the roadmap gate asks for.
+//
+//   sync_bench [hops] — handoff latency, uncontended lock cost, contended add.
+import "../src/sync.sd";
+
+const PAGE_BYTES = 4096;
+const W_A = 0;
+const W_B = 1;
+const L_LOCK = 1;
+const W_ADD = 4;
+
+fn hopper(wait_word: int, post_word: int, hops: int) -> int {
+  let i = 1;
+  while i <= hops {
+    sync_wait_eq(wait_word, i, 0 - 1);
+    sync_publish(post_word, i);
+    i = i + 1;
+  }
+  return hops;
+}
+
+// One task, no contention: the price of the primitives themselves, which is what
+// a per-request path pays.
+fn solo_ops(lock: int, add: int, rounds: int) -> int {
+  let i = 0;
+  while i < rounds {
+    sync_lock(lock);
+    sync_add(add, 1);
+    sync_unlock(lock);
+    i = i + 1;
+  }
+  return rounds;
+}
+
+fn add_many(word: int, rounds: int) -> int {
+  let i = 0;
+  while i < rounds {
+    sync_add(word, 1);
+    i = i + 1;
+  }
+  return rounds;
+}
+
+fn main() {
+  let arguments = args();
+  let hops = 2000;
+  if len(arguments) > 0 { hops = int(get(ref arguments, 0)); }
+  if hops < 1 { hops = 1; }
+  let base = sync_page_open(PAGE_BYTES);
+  if base < 0 {
+    die("sync bench: no shared page: " + sync_error_name(base));
+  }
+  let a = sync_word(base, W_A);
+  let b = sync_word(base, W_B);
+  let lock = sync_lock_word(base, L_LOCK);
+  let add = sync_word(base, W_ADD);
+
+  sync_set(a, 0);
+  sync_set(b, 0);
+  let t0 = sync_now_us();
+  let h = spawn hopper(b, a, hops);
+  let i = 1;
+  while i <= hops {
+    sync_publish(b, i);
+    sync_wait_eq(a, i, 0 - 1);
+    i = i + 1;
+  }
+  join(h);
+  let handoff_us = (sync_now_us() - t0) / hops;
+
+  // Uncontended: one task, so the lock is a single successful swap and the add
+  // is one locked instruction.
+  sync_set(lock, 0);
+  sync_set(lock + 8, 0);
+  sync_set(add, 0);
+  t0 = sync_now_us();
+  let rounds = 200000;
+  solo_ops(lock, add, rounds);
+  let op_ns = (sync_now_us() - t0) * 1000 / rounds;
+
+  // Two tasks on the same lock: the queue path, what a pool pays when every
+  // stream wants the one counter. No spinning here — the loser sleeps.
+  sync_set(lock, 0);
+  sync_set(lock + 8, 0);
+  t0 = sync_now_us();
+  let e = spawn solo_ops(lock, add, 100000);
+  let f = spawn solo_ops(lock, add, 100000);
+  join(e);
+  join(f);
+  let queue_ns = (sync_now_us() - t0) * 1000 / 200000;
+
+  // Contended: the same add from two tasks, which is the cache-line handover the
+  // client pays when every stream bumps one counter.
+  sync_set(add, 0);
+  t0 = sync_now_us();
+  let c = spawn add_many(add, 200000);
+  let d = spawn add_many(add, 200000);
+  join(c);
+  join(d);
+  let pairs_ns = (sync_now_us() - t0) * 1000 / 400000;
+
+  print("handoff_us " + str(handoff_us));
+  print("lock_add_unlock_ns " + str(op_ns));
+  print("lock_queued_ns " + str(queue_ns));
+  print("contended_add_ns " + str(pairs_ns));
+  print("total " + str(sync_get(add)));
+}
