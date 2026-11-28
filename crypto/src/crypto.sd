@@ -1,7 +1,12 @@
 // Pure-Seed primitives for the TLS 1.3 record layer and key exchange.
-// SHA-256, HMAC, HKDF, AES-256, GCM and X25519 are implemented here against
-// the kernel only: no OpenSSL, no libcrypto, no C shim is linked.
+// SHA-1, SHA-256, HMAC, HKDF, AES-256, GCM and X25519 are implemented here
+// against the kernel only: no OpenSSL, no libcrypto, no C shim is linked.
 // Every primitive is checked against published vectors (see tests/).
+//
+// SHA-1 has no place in a handshake and is not used in one. It is here because
+// the WebSocket opening handshake names it (RFC 6455 hashes the key with it),
+// and a language whose client speaks WebSocket should not need a crypto library
+// installed on the machine to answer that one question.
 
 fn rotr(x: int, n: int) -> int {
   return ((x >> n) | (x << (32 - n))) & 0xffffffff;
@@ -97,6 +102,253 @@ pub fn sha256(data: bytes) -> bytes {
   return out;
 }
 
+// ---------------------------------------------------------------- SHA-1
+// FIPS 180-4 again, the 32-bit core: the same padding, four round functions
+// chosen by the word index instead of a table, and a message schedule that
+// rotates instead of mixing. The digest is 20 bytes. Nothing in a handshake
+// should trust it; RFC 6455's opening line does, and that is the use here.
+pub fn sha1(data: bytes) -> bytes {
+  let h: [5]int = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+  let total = len(data);
+  let need = 64 - total % 64;
+  if need < 9 { need = need + 64; }
+  let msg = cat(data, buffer(need));
+  msg[total] = 0x80;
+  let bitlen = total * 8;
+  msg[total + need - 8] = (bitlen >> 56) & 255;
+  msg[total + need - 7] = (bitlen >> 48) & 255;
+  msg[total + need - 6] = (bitlen >> 40) & 255;
+  msg[total + need - 5] = (bitlen >> 32) & 255;
+  msg[total + need - 4] = (bitlen >> 24) & 255;
+  msg[total + need - 3] = (bitlen >> 16) & 255;
+  msg[total + need - 2] = (bitlen >> 8) & 255;
+  msg[total + need - 1] = bitlen & 255;
+  let blocks = len(msg) / 64;
+  let w: [80]int = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  let b = 0;
+  while b < blocks {
+    let i = 0;
+    while i < 16 {
+      let o = b * 64 + i * 4;
+      w[i] = (msg[o] << 24) | (msg[o + 1] << 16) | (msg[o + 2] << 8) | msg[o + 3];
+      i = i + 1;
+    }
+    i = 16;
+    while i < 80 {
+      // rotl by 1; rotr(x, 32 - n) is the same turn.
+      w[i] = rotr(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 31);
+      i = i + 1;
+    }
+    let a = h[0];
+    let bb = h[1];
+    let c = h[2];
+    let d = h[3];
+    let e = h[4];
+    i = 0;
+    while i < 80 {
+      let f = 0;
+      let k = 0;
+      if i < 20 {
+        f = (bb & c) ^ ((bb ^ 0xffffffff) & d);
+        k = 0x5a827999;
+      } else if i < 40 {
+        f = bb ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if i < 60 {
+        f = (bb & c) | (bb & d) | (c & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = bb ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+      // SHA-1 turns left where SHA-256 turns right, so each rotl becomes
+      // rotr(x, 32 - n): a by 5, b by 30.
+      let t = (rotr(a, 27) + f + e + k + w[i]) & 0xffffffff;
+      e = d;
+      d = c;
+      c = rotr(bb, 2);
+      bb = a;
+      a = t;
+      i = i + 1;
+    }
+    h[0] = (h[0] + a) & 0xffffffff;
+    h[1] = (h[1] + bb) & 0xffffffff;
+    h[2] = (h[2] + c) & 0xffffffff;
+    h[3] = (h[3] + d) & 0xffffffff;
+    h[4] = (h[4] + e) & 0xffffffff;
+    b = b + 1;
+  }
+  let out = buffer(20);
+  let i = 0;
+  while i < 5 {
+    out[i * 4] = (h[i] >> 24) & 255;
+    out[i * 4 + 1] = (h[i] >> 16) & 255;
+    out[i * 4 + 2] = (h[i] >> 8) & 255;
+    out[i * 4 + 3] = h[i] & 255;
+    i = i + 1;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- SHA-512/384
+
+// FIPS 180-4 says these words are added, rotated and shifted modulo 2^64. Seed's
+// `>>` is the logical shift and its `+` and `<<` wrap on the same machine word,
+// so no masking is needed anywhere below -- unlike the 32-bit core above, which
+// has to cut the word back down after every step.
+fn rotr64(x: int, n: int) -> int {
+  return (x >> n) | (x << (64 - n));
+}
+
+// One core, two hashes: SHA-384 is SHA-512 with different initial values and the
+// first 48 bytes of the digest. TLS 1.3's AES-256-GCM-SHA384 suite is the reason
+// this is here; SHA-512 shares the rounds and costs nothing to keep.
+fn sha512_run(data: bytes, is384: int) -> bytes {
+  let h: [8]int = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b,
+                   0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f,
+                   0x1f83d9abfb41bd6b, 0x5be0cd19137e2179];
+  let outlen = 64;
+  if is384 == 1 {
+    h[0] = 0xcbbb9d5dc1059ed8; h[1] = 0x629a292a367cd507;
+    h[2] = 0x9159015a3070dd17; h[3] = 0x152fecd8f70e5939;
+    h[4] = 0x67332667ffc00b31; h[5] = 0x8eb44a8768581511;
+    h[6] = 0xdb0c2e0d64f98fa7; h[7] = 0x47b5481dbefa4fa4;
+    outlen = 48;
+  }
+  let k: [80]int = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+  ];
+  // A 16-word ring: w[i-16], w[i-15], w[i-7] and w[i-2] are all reachable as
+  // `(i + k) & 15`, so the schedule never needs 80 slots.
+  let w: [16]int = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  let total = len(data);
+  let need = 128 - total % 128;
+  if need < 17 { need = need + 128; }
+  let msg = cat(data, buffer(need));
+  msg[total] = 0x80;
+  let bitlen = total * 8;
+  // The length field is 128 bits; the high word is left at zero, since a
+  // message of 2^64 bits is not something this library is handed.
+  msg[total + need - 8] = (bitlen >> 56) & 255;
+  msg[total + need - 7] = (bitlen >> 48) & 255;
+  msg[total + need - 6] = (bitlen >> 40) & 255;
+  msg[total + need - 5] = (bitlen >> 32) & 255;
+  msg[total + need - 4] = (bitlen >> 24) & 255;
+  msg[total + need - 3] = (bitlen >> 16) & 255;
+  msg[total + need - 2] = (bitlen >> 8) & 255;
+  msg[total + need - 1] = bitlen & 255;
+  let blocks = len(msg) / 128;
+  let b = 0;
+  while b < blocks {
+    let i = 0;
+    while i < 16 {
+      let o = b * 128 + i * 8;
+      w[i] = (msg[o] << 56) | (msg[o + 1] << 48) | (msg[o + 2] << 40) | (msg[o + 3] << 32) |
+             (msg[o + 4] << 24) | (msg[o + 5] << 16) | (msg[o + 6] << 8) | msg[o + 7];
+      i = i + 1;
+    }
+    let a = h[0];
+    let bb = h[1];
+    let c = h[2];
+    let d = h[3];
+    let e = h[4];
+    let f = h[5];
+    let g = h[6];
+    let hh = h[7];
+    i = 0;
+    while i < 80 {
+      if i >= 16 {
+        let w15 = w[(i + 1) & 15];
+        let w2 = w[(i + 14) & 15];
+        let s0 = rotr64(w15, 1) ^ rotr64(w15, 8) ^ (w15 >> 7);
+        let s1 = rotr64(w2, 19) ^ rotr64(w2, 61) ^ (w2 >> 6);
+        w[i & 15] = w[i & 15] + s0 + w[(i + 9) & 15] + s1;
+      }
+      let s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+      let ch = (e & f) ^ ((e ^ (0 - 1)) & g);
+      let t1 = hh + s1 + ch + k[i] + w[i & 15];
+      let s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+      let maj = (a & bb) ^ (a & c) ^ (bb & c);
+      let t2 = s0 + maj;
+      hh = g; g = f; f = e; e = d + t1;
+      d = c; c = bb; bb = a; a = t1 + t2;
+      i = i + 1;
+    }
+    h[0] = h[0] + a; h[1] = h[1] + bb; h[2] = h[2] + c; h[3] = h[3] + d;
+    h[4] = h[4] + e; h[5] = h[5] + f; h[6] = h[6] + g; h[7] = h[7] + hh;
+    b = b + 1;
+  }
+  let out = buffer(outlen);
+  let words = outlen / 8;
+  let i = 0;
+  while i < words {
+    let j = 0;
+    while j < 8 {
+      out[i * 8 + j] = (h[i] >> (56 - j * 8)) & 255;
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn sha512(data: bytes) -> bytes {
+  return sha512_run(data, 0);
+}
+
+pub fn sha384(data: bytes) -> bytes {
+  return sha512_run(data, 1);
+}
+
+pub fn hmac_sha512(key: bytes, data: bytes) -> bytes {
+  return hmac_block(key, data, 0);
+}
+
+pub fn hmac_sha384(key: bytes, data: bytes) -> bytes {
+  return hmac_block(key, data, 1);
+}
+
+// RFC 2104 over the 128-octet block of SHA-512. Both hashes pad and XOR the key
+// the same way; only the digest function and its length differ.
+fn hmac_block(key: bytes, data: bytes, is384: int) -> bytes {
+  let k = key;
+  if len(k) > 128 { k = sha512_run(k, is384); }
+  if len(k) < 128 { k = cat(k, buffer(128 - len(k))); }
+  let o = buffer(128);
+  let i = 0;
+  while i < 128 {
+    o[i] = k[i] ^ 0x5c;
+    i = i + 1;
+  }
+  let inner = buffer(128);
+  i = 0;
+  while i < 128 { inner[i] = k[i] ^ 0x36; i = i + 1; }
+  return sha512_run(cat(o, sha512_run(cat(inner, data), is384)), is384);
+}
+
 pub fn hmac_sha256(key: bytes, data: bytes) -> bytes {
   let k = key;
   if len(k) > 64 { k = sha256(k); }
@@ -113,8 +365,9 @@ pub fn hmac_sha256(key: bytes, data: bytes) -> bytes {
   return sha256(cat(o, sha256(cat(inner, data))));   // outer uses opad, not ipad
 }
 
-pub fn hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, out_len: int) -> bytes {
-  let prk = hmac_sha256(salt, ikm);
+// RFC 5869 2.3 expand on its own. TLS 1.3 calls it with a secret that is already
+// the shape of a PRK, so forcing the extract half on every caller would be wrong.
+fn hkdf_expand(prk: bytes, info: bytes, out_len: int, is384: int) -> bytes {
   let out = buffer(0);
   let t = buffer(0);
   let n = 0;
@@ -122,13 +375,96 @@ pub fn hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, out_len: int) -> bytes 
     n = n + 1;
     let ctr = buffer(1);           // RFC 5869 expands with a single octet, not a 32-bit counter
     ctr[0] = n;
-    t = hmac_sha256(prk, cat(cat(t, info), ctr));   // RFC 5869: T(n) = HMAC(PRK, T(n-1) | info | counter)
+    if is384 != 0 {
+      t = hmac_sha384(prk, cat(cat(t, info), ctr));
+    } else {
+      t = hmac_sha256(prk, cat(cat(t, info), ctr));   // RFC 5869: T(n) = HMAC(PRK, T(n-1) | info | counter)
+    }
     out = cat(out, t);
   }
   let res = buffer(out_len);
   let i = 0;
   while i < out_len { res[i] = out[i]; i = i + 1; }
   return res;
+}
+
+pub fn hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, out_len: int) -> bytes {
+  return hkdf_expand(hmac_sha256(salt, ikm), info, out_len, 0);
+}
+
+// HKDF (RFC 5869) over SHA-384: the extract/expand shape is identical, only the
+// MAC and so the block/digest sizes differ. TLS 1.3 with the AES-256-GCM-SHA384
+// suite derives its whole key schedule from this and nothing else.
+pub fn hkdf_sha384(ikm: bytes, salt: bytes, info: bytes, out_len: int) -> bytes {
+  return hkdf_expand(hmac_sha384(salt, ikm), info, out_len, 1);
+}
+
+// The HkdfLabel of RFC 8446 7.1: uint16 length, then the label "tls13 " prefixed
+// to the name, then the context. The space is part of the prefix, and leaving it
+// out gives a schedule that is self-consistent and matches no peer at all, so
+// the label is written here once, next to the length that counts it.
+fn hkdf_label(name: bytes, context: bytes, out_len: int) -> bytes {
+  let head = buffer(2);
+  head[0] = (out_len >> 8) & 255;
+  head[1] = out_len & 255;
+  let nlen = buffer(1);
+  nlen[0] = 6 + len(name);
+  let clen = buffer(1);
+  clen[0] = len(context);
+  return cat(cat(cat(cat(head, nlen), cat(bytes("tls13 "), name)), clen), context);
+}
+
+pub fn hkdf_expand_label_sha256(secret: bytes, name: bytes, context: bytes, out_len: int) -> bytes {
+  return hkdf_expand(secret, hkdf_label(name, context, out_len), out_len, 0);
+}
+
+pub fn hkdf_expand_label_sha384(secret: bytes, name: bytes, context: bytes, out_len: int) -> bytes {
+  return hkdf_expand(secret, hkdf_label(name, context, out_len), out_len, 1);
+}
+
+// The pseudo-random function of RFC 5246 section 5, with SHA-384 behind it — the
+// pair the AES-256-GCM-SHA384 cipher suites of TLS 1.2 name. It is HKDF-Expand's
+// older sibling and not the same thing: the counter is replaced by iterating the
+// MAC over the previous block (A(i) = HMAC(secret, A(i-1)), A(0) = seed) and the
+// label is joined to the seed rather than to a length prefix. Getting the order of
+// the two arguments wrong gives a key schedule that agrees with nobody, so the
+// iteration is written out here in the order the RFC writes it.
+pub fn prf_sha384(secret: bytes, label: bytes, seed: bytes, out_len: int) -> bytes {
+  let full = cat(label, seed);
+  let a = full;
+  let out = buffer(out_len);
+  let made = 0;
+  while made < out_len {
+    a = hmac_sha384(secret, a);
+    let block = hmac_sha384(secret, cat(a, full));
+    let i = 0;
+    while i < 48 && made + i < out_len {
+      out[made + i] = block[i];
+      i = i + 1;
+    }
+    made = made + 48;
+  }
+  return out;
+}
+
+// MGF1 of RFC 8017 section B.2.1 with SHA-256: the mask RSA's PSS and OAEP
+// paddings are defined with, and nothing else here uses it. Counter mode over
+// the seed, one 32-octet hash per block, the last one truncated to fit.
+pub fn mgf1_sha256(seed: bytes, length: int) -> bytes {
+  let out = buffer(length);
+  let made = 0;
+  let i = 0;
+  while made < length {
+    let h = sha256(cat(seed, be32(i)));
+    let j = 0;
+    while j < 32 && made + j < length {
+      out[made + j] = h[j];
+      j = j + 1;
+    }
+    made = made + 32;
+    i = i + 1;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- AES-256
@@ -375,12 +711,14 @@ fn ghash_window_mul(ref acc: bytes, ref tab: bytes, off: int, ref scratch: bytes
   }
 }
 
-// Write the counter-mode stream directly into caller-owned storage. Encryption
-// uses a ciphertext view inside its final output, avoiding a second full copy.
-fn gcm_xor_into(ref out: bytes, ref rk: bytes, ref tb: bytes,
-                nonce: bytes, data: bytes) {
-  if len(out) < len(data) { die("gcm_xor_into: output too short"); }
-  let block_count = (len(data) + 15) / 16;
+// Write the counter-mode stream directly into caller-owned storage. Both ends
+// are views of the buffers they belong to, so encrypting a record in place costs
+// one pass over the bytes and no allocation beyond the counter blocks.
+fn gcm_stream(ref out: bytes, ref rk: bytes, ref tb: bytes,
+              nonce: bytes, ref src: bytes, count: int) {
+  if len(out) < count { die("gcm_stream: output too short"); }
+  if count == 0 { return; }
+  let block_count = (count + 15) / 16;
   let states = buffer(block_count * 16);
   let n = 0;
   if !gcm_counter_blocks(ref states, ref nonce, 2) {
@@ -407,10 +745,19 @@ fn gcm_xor_into(ref out: bytes, ref rk: bytes, ref tb: bytes,
       n = n + 1;
     }
   }
-  if !xor_bytes3(ref out, ref data, ref states, len(data)) {
+  // The keystream is XORed one byte at a time against the source, so an output
+  // range that overlaps its input range still reads each byte before it moves.
+  if !xor_bytes3(ref out, ref src, ref states, count) {
     let i = 0;
-    while i < len(data) { out[i] = data[i] ^ states[i]; i = i + 1; }
+    while i < count { out[i] = src[i] ^ states[i]; i = i + 1; }
   }
+}
+
+// The same with the source in a value: kept because the plain-text forms of
+// gcm_xor below are what the rest of this library is written against.
+fn gcm_xor_into(ref out: bytes, ref rk: bytes, ref tb: bytes,
+                nonce: bytes, data: bytes) {
+  gcm_stream(ref out, ref rk, ref tb, nonce, ref data, len(data));
 }
 
 // GCM encrypt and decrypt are the same pass over the counter blocks.
@@ -421,9 +768,10 @@ pub fn gcm_xor(ref rk: bytes, ref tb: bytes, nonce: bytes, data: bytes) -> bytes
 }
 
 // GHASH over the AAD blocks, then the ciphertext blocks, then the two 64-bit
-// lengths; the tag is that XOR E(IV || 00000001).
+// lengths; the tag is that XOR E(IV || 00000001). The ciphertext is a range, the
+// AAD a view or a value: a record layer keeps its header where the frame is.
 fn gcm_tag(ref rk: bytes, ref tb: bytes, ref ctx: bytes, tab_off: int,
-           nonce: bytes, aad: bytes, ref ct: bytes,
+           nonce: bytes, ref aad: bytes, ref ct: bytes,
            ct_off: int, ct_len: int) -> bytes {
   let acc = buffer(16);
   let scratch = buffer(16);
@@ -486,38 +834,112 @@ fn ctx_tab_off(ref ctx: bytes) -> int {
   return 1 + 16 * (ctx[0] + 7) + 768;
 }
 
-pub fn gcm_encrypt_ctx(ref ctx: bytes, nonce: bytes, aad: bytes, plain: bytes) -> bytes {
+// Seals src[src_off .. src_off + src_len) into dst at dst_off: ciphertext first,
+// then the 16-byte tag. Nothing is allocated and no byte is copied twice, which is
+// what a record layer needs when the framing already lives in the destination.
+// Ranges are checked rather than trusted, so false means "did not touch dst".
+pub fn gcm_seal_at(ref ctx: bytes, nonce: bytes, ref aad: bytes,
+                   ref src: bytes, src_off: int, src_len: int,
+                   ref dst: bytes, dst_off: int) -> bool {
+  if src_off < 0 || src_len < 0 || dst_off < 0 { return false; }
+  if src_off + src_len > len(src) { return false; }
+  if dst_off + src_len + 16 > len(dst) { return false; }
   let key_end = 1 + 16 * (ctx[0] + 7);
-  return gcm_encrypt_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768], nonce, aad, plain);
+  gcm_seal_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768],
+                 nonce, ref aad, ref src, src_off, src_len, ref dst, dst_off);
+  return true;
 }
 
-fn gcm_encrypt_views(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
-                     nonce: bytes, aad: bytes, plain: bytes) -> bytes {
-  let sealed = buffer(len(plain) + 16);
-  gcm_xor_into(ref sealed, ref rk, ref tb, nonce, plain);
+fn gcm_seal_views(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
+                  nonce: bytes, ref aad: bytes,
+                  ref src: bytes, src_off: int, src_len: int,
+                  ref dst: bytes, dst_off: int) {
+  gcm_stream(ref dst[dst_off .. dst_off + src_len], ref rk, ref tb,
+             nonce, ref src[src_off .. src_off + src_len], src_len);
   let tag = gcm_tag(ref rk, ref tb, ref ctx, ctx_tab_off(ref ctx),
-                    nonce, aad, ref sealed, 0, len(plain));
+                    nonce, ref aad, ref dst, dst_off, src_len);
   let i = 0;
-  while i < 16 { sealed[len(plain) + i] = tag[i]; i = i + 1; }
+  while i < 16 { dst[dst_off + src_len + i] = tag[i]; i = i + 1; }
+}
+
+// Opens src[src_off .. src_off + src_len) (ciphertext then tag) into dst at
+// dst_off. The tag is verified before a plaintext byte is written, so a false
+// result leaves dst exactly as it was.
+pub fn gcm_open_at(ref ctx: bytes, nonce: bytes, ref aad: bytes,
+                   ref src: bytes, src_off: int, src_len: int,
+                   ref dst: bytes, dst_off: int) -> bool {
+  if src_off < 0 || src_len < 16 || dst_off < 0 { return false; }
+  if src_off + src_len > len(src) { return false; }
+  if dst_off + src_len - 16 > len(dst) { return false; }
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  let ok = gcm_open_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768],
+                          nonce, ref aad, ref src, src_off, src_len, ref dst, dst_off);
+  return ok;
+}
+
+fn gcm_open_views(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
+                  nonce: bytes, ref aad: bytes,
+                  ref src: bytes, src_off: int, src_len: int,
+                  ref dst: bytes, dst_off: int) -> bool {
+  let ct_len = src_len - 16;
+  let tag = gcm_tag(ref rk, ref tb, ref ctx, ctx_tab_off(ref ctx),
+                    nonce, ref aad, ref src, src_off, ct_len);
+  if !const_eq_at(ref tag, 0, ref src, src_off + ct_len, 16) { return false; }
+  gcm_stream(ref dst[dst_off .. dst_off + ct_len], ref rk, ref tb,
+             nonce, ref src[src_off .. src_off + ct_len], ct_len);
+  return true;
+}
+
+// Seals b[off .. off + n) over itself: the ciphertext replaces the plaintext and
+// the tag lands right after it. A record layer that has already framed its
+// payload in the destination uses this instead of copying it somewhere to seal it.
+pub fn gcm_seal_here(ref ctx: bytes, nonce: bytes, ref aad: bytes,
+                     ref b: bytes, off: int, n: int) -> bool {
+  if off < 0 || n < 0 || off + n + 16 > len(b) { return false; }
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  gcm_seal_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768],
+                 nonce, ref aad, ref b[off .. off + n], 0, n, ref b, off);
+  return true;
+}
+
+// The same for opening: b[ct_off .. ct_off + ct_len] is the ciphertext, the tag
+// follows it, and the plaintext replaces the ciphertext.
+pub fn gcm_open_here(ref ctx: bytes, nonce: bytes, ref aad: bytes,
+                     ref b: bytes, ct_off: int, ct_len: int) -> bool {
+  if ct_off < 0 || ct_len < 0 || ct_off + ct_len + 16 > len(b) { return false; }
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  let ok = gcm_open_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768],
+                          nonce, ref aad, ref b, ct_off, ct_len + 16,
+                          ref b[ct_off .. ct_off + ct_len], 0);
+  return ok;
+}
+
+// The same compare as const_eq, on a range, so that a tag living inside a frame
+// is checked without copying it out first.
+fn const_eq_at(ref a: bytes, a_off: int, ref b: bytes, b_off: int, n: int) -> bool {
+  let diff = 0;
+  let i = 0;
+  while i < n { diff = diff | (a[a_off + i] ^ b[b_off + i]); i = i + 1; }
+  return diff == 0;
+}
+
+pub fn gcm_encrypt_ctx(ref ctx: bytes, nonce: bytes, aad: bytes, plain: bytes) -> bytes {
+  let sealed = buffer(len(plain) + 16);
+  let none = buffer(0);
+  if !gcm_seal_at(ref ctx, nonce, ref aad, ref plain, 0, len(plain), ref sealed, 0) {
+    return none;
+  }
   return sealed;
 }
 
 pub fn gcm_decrypt_ctx(ref ctx: bytes, nonce: bytes, aad: bytes, sealed: bytes) -> bytes {
-  let key_end = 1 + 16 * (ctx[0] + 7);
-  return gcm_decrypt_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768], nonce, aad, sealed);
-}
-
-fn gcm_decrypt_views(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
-                     nonce: bytes, aad: bytes, sealed: bytes) -> bytes {
   let none = buffer(0);
   if len(sealed) < 16 { return none; }
-  let ct = buffer(len(sealed) - 16);
-  let i = 0;
-  while i < len(ct) { ct[i] = sealed[i]; i = i + 1; }
-  let tag = gcm_tag(ref rk, ref tb, ref ctx, ctx_tab_off(ref ctx),
-                    nonce, aad, ref ct, 0, len(ct));
-  if !const_eq(tag, sealed[len(sealed) - 16..len(sealed)]) { return none; }
-  return gcm_xor(ref rk, ref tb, nonce, ct);
+  let plain = buffer(len(sealed) - 16);
+  if !gcm_open_at(ref ctx, nonce, ref aad, ref sealed, 0, len(sealed), ref plain, 0) {
+    return none;
+  }
+  return plain;
 }
 
 // sealed = ciphertext || 16-byte tag. Key is 16, 24 or 32 bytes.
