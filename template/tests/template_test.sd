@@ -1,0 +1,47 @@
+import "../src/template.sd";
+
+fn expect(has: bool, label: string) {
+  if !has { die("template test failed: " + label); }
+}
+
+fn tpl_contains(hay: string, needle: string) -> bool {
+  let n = len(needle);
+  let i = 0;
+  while i + n <= len(hay) {
+    let j = 0;
+    while j < n && byte_at(hay, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == n { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn main() {
+  let keys = List[string]();
+  push(ref keys, "title");
+  push(ref keys, "body");
+  let vals = List[string]();
+  push(ref vals, "Home");
+  push(ref vals, "<p>hi</p>");
+
+  let out = tpl_fill("<h1>{{title}}</h1>{{body}}[{{missing}}]", keys, vals);
+  expect(tpl_contains(out, "<h1>Home</h1>"), "fill title");
+  expect(tpl_contains(out, "<p>hi</p>"), "fill body");
+  expect(tpl_contains(out, "[]"), "missing key empty");
+  expect(!tpl_contains(out, "{{title}}"), "no leftover placeholder");
+
+  // a lone brace / unclosed open is copied verbatim
+  let raw = tpl_fill("a{b{{title}}c{{d", keys, vals);
+  expect(tpl_contains(raw, "a{b"), "lone brace kept");
+  expect(tpl_contains(raw, "Home"), "good placeholder still filled");
+  expect(tpl_contains(raw, "{{d"), "unclosed kept");
+
+  // repeated placeholder all replaced
+  let twice = tpl_fill("{{title}}-{{title}}", keys, vals);
+  expect(twice == "Home-Home", "repeat");
+
+  // escape
+  expect(tpl_escape("<a & b>") == "&lt;a &amp; b&gt;", "escape");
+
+  print("ok");
+}

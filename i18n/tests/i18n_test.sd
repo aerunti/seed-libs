@@ -1,0 +1,23 @@
+import "../src/i18n.sd";
+
+fn expect(has: bool, label: string) {
+  if !has { die("i18n test failed: " + label); }
+}
+
+fn main() {
+  let avail = List[string]();
+  push(ref avail, "en");
+  push(ref avail, "pt-BR");
+
+  expect(i18n_pick("pt-BR,pt;q=0.9,en;q=0.8", avail, "en") == "pt-BR", "pick pt-BR");
+  expect(i18n_pick("en-US,en;q=0.9", avail, "pt-BR") == "en", "pick en");
+  expect(i18n_pick("fr-FR,fr;q=0.9", avail, "en") == "en", "fallback fr");
+  expect(i18n_pick("", avail, "en") == "en", "empty header fallback");
+  expect(i18n_pick("PT-br", avail, "en") == "pt-BR", "case-insensitive");
+
+  let cat = "{\"nav_docs\": \"Documentos\", \"tagline\": \"Zero espera.\"}";
+  expect(i18n_message(cat, "nav_docs") == "Documentos", "message pt");
+  expect(i18n_message(cat, "missing") == "missing", "missing key returns key");
+
+  print("ok");
+}

@@ -1,0 +1,100 @@
+// i18n.sd — locale selection and message lookup for a content site.
+//
+// Two small jobs, both driven by the app (the language has no function values,
+// so there is no middleware hook — main calls these):
+//
+//   1. pick a locale from a request's Accept-Language header, restricted to the
+//      locales the site actually ships; and
+//   2. read one message out of a JSON catalog that the app has already loaded.
+//
+// A catalog is a flat JSON object of string values, e.g.
+//   {"nav_docs": "Docs", "tagline": "Zero waiting."}
+// The app reads the matching `<locale>.json` from disk and hands the text here,
+// so this module never touches the filesystem and stays trivially testable.
+//
+// Imports json.sd for parsing. Its names are all `json_*`/`j_*` and do not
+// collide with the http framework or the markdown/template renderers, so a
+// program may import i18n beside them.
+
+// json.sd is imported by path rather than name: it lives in a sibling package,
+// not beside this file, so the resolver has no directory to search otherwise.
+import "../../json/src/json.sd";
+
+// ---- scanning helpers ------------------------------------------------------
+fn i18n_find(hay: string, needle: string, from: int) -> int {
+  let n = len(needle);
+  if n == 0 { return from; }
+  let i = from;
+  while i + n <= len(hay) {
+    let j = 0;
+    while j < n && byte_at(hay, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == n { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn i18n_ascii_lower(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { out = out + str(rune(c + 32)); }
+    else { out = out + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}
+
+// The base subtag of a locale: everything before the first '-' (or '_').
+fn i18n_base(loc: string) -> string {
+  let d = i18n_find(loc, "-", 0);
+  let u = i18n_find(loc, "_", 0);
+  if u >= 0 && (d < 0 || u < d) { d = u; }
+  if d < 0 { return loc; }
+  return loc[0 .. d];
+}
+
+// Choose which shipped locale to serve. `header` is the raw Accept-Language
+// value (may be empty); `available` lists the locale tags the site ships (e.g.
+// "en", "pt-BR"); `fallback` is used when nothing matches. Matching is on the
+// primary subtag only and takes the best-ranked candidate the client accepts:
+// we walk the header left to right (browsers order it by quality) and return
+// the first available locale whose base appears in a token.
+pub fn i18n_pick(header: string, available: List[string], fallback: string) -> string {
+  if len(header) == 0 { return fallback; }
+  let h = i18n_ascii_lower(header);
+  // Walk header tokens (comma-separated), honoring client order.
+  let t = 0;
+  while t < len(h) {
+    let comma = i18n_find(h, ",", t);
+    let stop = len(h);
+    if comma >= 0 { stop = comma; }
+    let token = h[t .. stop];
+    let semi = i18n_find(token, ";", 0);
+    if semi >= 0 { token = token[0 .. semi]; }
+    let i = 0;
+    while i < len(available) {
+      let base = i18n_base(i18n_ascii_lower(get(ref available, i)));
+      if len(base) > 0 && i18n_find(token, base, 0) >= 0 {
+        return get(ref available, i);
+      }
+      i = i + 1;
+    }
+    t = stop + 1;
+  }
+  return fallback;
+}
+
+// Look up `key` in a flat JSON string catalog. Returns the message, or `key`
+// itself when the catalog is malformed, the key is absent, or its value is not
+// a string — so a missing translation degrades to the readable key instead of
+// aborting the request.
+pub fn i18n_message(catalog: string, key: string) -> string {
+  if len(catalog) == 0 { return key; }
+  let d = json_new();
+  json_parse_into(ref d, catalog);
+  let idx = json_object_get(ref d, 0, key);
+  if idx < 0 { return key; }
+  return json_string(ref d, idx);
+}
