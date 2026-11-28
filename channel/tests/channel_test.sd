@@ -1,0 +1,275 @@
+// channel_test.sd - the gates of a queue that two tasks can disagree about.
+//
+// A single-threaded test of this library only proves the ring arithmetic. Every
+// case that matters - a wake that lands between a look and a sleep, a message
+// that arrives twice, a reader that never finds out the channel closed - needs
+// two tasks, so the file spawns them and waits for the answers. The answers come
+// back as integers: a count that is short, an id seen twice, a value that is not
+// the one that was sent. Each says which rule broke.
+import "../src/channel.sd";
+import "../../sync/src/sync.sd";
+
+const PAGE = 4096;
+const W_IDS = 0;               // the id reservation counter
+const W_IDS2 = 8;
+const W_BLOCKED = 16;          // the producer has entered its blocking send
+const SEEN_ONE = 256;          // a byte per id, for the single-consumer walk
+const SEEN_TWO = 1536;         // and for the two-consumer one
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("channel test failed");
+  }
+}
+
+// ------------------------------------------------------------------ the tasks
+// Sends `count` messages, each the eight bytes of a number the task reserved from
+// a shared counter before it sent, and answers how many it got through. A send
+// that returns anything but success ends the walk, so a queue nobody drains shows
+// up as a short count rather than a hang.
+fn produce(addr: int, count: int, ids: int) -> int {
+  let c = chan_wrap(addr);
+  let buf = buffer(8);
+  let sent = 0;
+  let i = 0;
+  while i < count {
+    let id = sync_add(ids, 1) + 1;
+    store64be(ref buf, 0, id);
+    if chan_send(ref c, ref buf, 0, 8, 5000) != CHAN_OK { break; }
+    sent = sent + 1;
+    i = i + 1;
+  }
+  return sent;
+}
+
+// Reads `limit` messages and marks the id of each in a table of bytes. An id that
+// was already marked ends the walk with a number that cannot be mistaken for a
+// count, so a message delivered twice is never counted as two messages.
+fn consume(addr: int, limit: int, seen: int) -> int {
+  let c = chan_wrap(addr);
+  let buf = buffer(8);
+  let got = 0;
+  while got < limit {
+    let n = chan_recv(ref c, ref buf, 0, 8, 5000);
+    if n != 8 { return 0 - 1000000 + n; }
+    let id = load64be(buf, 0);
+    if id < 1 || id > 1500 { return 0 - 2000000 - id; }
+    let was = 0;
+    unsafe {
+      was = peek8(seen + id);
+    }
+    if was != 0 { return 0 - 3000000 - id; }
+    unsafe {
+      poke8(seen + id, 1);
+    }
+    got = got + 1;
+  }
+  return got;
+}
+
+// Sleeps in a receive until either a message or a close ends it, and answers with
+// what the receive said.
+fn recv_once(addr: int) -> int {
+  let c = chan_wrap(addr);
+  let buf = buffer(16);
+  return chan_recv(ref c, ref buf, 0, 16, 0 - 1);
+}
+
+// Announces that it is about to block, and then blocks: the caller has the order
+// because the announcement is under the same lock the send is not holding.
+fn send_blocked(addr: int, word: int) -> int {
+  let c = chan_wrap(addr);
+  let buf = buffer(8);
+  sync_publish(word, 1);
+  return chan_send(ref c, ref buf, 0, 8, 0 - 1);
+}
+
+fn fd_read(fd: int) -> int {
+  let buf = buffer(8);
+  let rc = 0;
+  unsafe {
+    rc = syscall(0, fd, bytes_ptr(buf), 8, 0, 0, 0);
+  }
+  if rc < 0 { return 0; }
+  return rc;
+}
+
+fn main() {
+  let page = sync_page_open(PAGE);
+  check(page > 0, "a page for the tallies: " + sync_error_name(page));
+  sync_set(page, 0);
+  sync_set(page + W_IDS2, 0);
+  sync_set(page + W_BLOCKED, 0);
+
+  // Geometry: the slot the caller asked for is the slot the caller gets, and a
+  // handle for someone else's page reads the same numbers off the page.
+  let c = chan_new(8, 64);
+  check(len(c) == CHAN_HANDLE, "a handle is a descriptor");
+  check(chan_slot(ref c) == 64, "slot bytes");
+  check(chan_cap(ref c) == 8, "capacity");
+  check(chan_pending(ref c) == 0, "a new queue is empty");
+  let other = chan_wrap(chan_addr(ref c));
+  check(len(other) == CHAN_HANDLE, "attach by address");
+  check(chan_slot(ref other) == 64, "and the geometry is the page's, not the handle's");
+
+  // One message, in and out, and the order of three is the order they went.
+  let a = buffer(64);
+  a[0] = 7;
+  a[1] = 8;
+  a[2] = 9;
+  check(chan_send(ref c, ref a, 0, 3, 0) == CHAN_OK, "send of three bytes");
+  check(chan_pending(ref c) == 1, "one message queued");
+  check(chan_peek(ref c) == 3, "peek says three without taking it");
+  check(chan_pending(ref c) == 1, "and the queue is unchanged");
+  let b = buffer(64);
+  check(chan_recv(ref c, ref b, 0, 3, 0) == 3, "receive of three bytes");
+  check(b[0] == 7 && b[1] == 8 && b[2] == 9, "the bytes are the bytes");
+  check(chan_recv(ref c, ref b, 0, 3, 0) == CHAN_EMPTY, "and then nothing");
+
+  store64be(ref a, 0, 1234567890123);
+  check(chan_send(ref c, ref a, 0, 8, 0) == CHAN_OK, "send of a word");
+  store64be(ref b, 0, 0);
+  check(chan_recv(ref c, ref b, 0, 8, 0) == 8, "receive of a word");
+  check(load64be(b, 0) == 1234567890123, "sixty-four bits cross the queue");
+
+  // Refusals that leave the queue alone. A message longer than a slot cannot be
+  // part-delivered, and a buffer with too little room cannot eat one.
+  let wide = buffer(200);
+  check(chan_send(ref c, ref wide, 0, 65, 0) == CHAN_BAD, "a slot is a limit");
+  check(chan_send(ref c, ref wide, 0, 64, 0) == CHAN_OK, "and exactly a slot is not");
+  check(chan_send(ref c, ref wide, 0, 8, 0) == CHAN_OK, "a second message queued");
+  let small = buffer(10);
+  check(chan_recv(ref c, ref small, 0, 10, 0) == CHAN_BAD, "too little room refuses");
+  check(chan_pending(ref c) == 2, "and leaves both messages where they were");
+  check(chan_recv(ref c, ref small, 0, 64, 0) == CHAN_BAD, "reading past the buffer");
+  let big = buffer(128);
+  check(chan_recv(ref c, ref big, 0, 64, 0) == 64, "taken with the room asked for");
+  check(chan_recv(ref c, ref big, 0, 8, 0) == 8, "and the short one after it");
+  check(chan_pending(ref c) == 0, "the queue is empty again");
+
+  // The bound: eight slots, and the ninth send with no time to wait says empty.
+  let d = buffer(8);
+  let i = 0;
+  while i < 8 {
+    store64be(ref d, 0, 100 + i);
+    check(chan_send(ref c, ref d, 0, 8, 0) == CHAN_OK, "fill " + str(i));
+    i = i + 1;
+  }
+  check(chan_pending(ref c) == 8, "eight queued");
+  check(chan_send(ref c, ref d, 0, 8, 0) == CHAN_EMPTY, "a full queue refuses");
+  i = 0;
+  while i < 7 {
+    check(chan_recv(ref c, ref big, 0, 8, 0) == 8, "drain " + str(i));
+    i = i + 1;
+  }
+  check(load64be(big, 0) == 106, "in the order they went");
+
+  // Closing drains first: what is queued is still readable, and only then does a
+  // reader learn there is no more.
+  store64be(ref d, 0, 4242);
+  check(chan_send(ref c, ref d, 0, 8, 0) == CHAN_OK, "send before close");
+  chan_close(ref c);
+  check(chan_is_closed(ref c), "closed");
+  check(chan_recv(ref c, ref big, 0, 8, 0) == 8, "the queued messages still arrive");
+  check(chan_recv(ref c, ref big, 0, 8, 0) == 8, "all of them");
+  check(chan_recv(ref c, ref big, 0, 8, 0) == CHAN_CLOSED, "and then the end");
+  check(chan_send(ref c, ref d, 0, 8, 0) == CHAN_CLOSED, "a closed queue refuses");
+  chan_free(ref c);
+
+  // Two tasks over one queue. The consumer starts first: a queue of four slots and
+  // a thousand messages is a walk that only finishes if somebody is reading while
+  // the producers run.
+  let p = chan_new(4, 8);
+  let g = spawn consume(chan_addr(ref p), 1000, page + SEEN_ONE);
+  let t1 = spawn produce(chan_addr(ref p), 500, page + W_IDS);
+  let t2 = spawn produce(chan_addr(ref p), 500, page + W_IDS);
+  check(join(t1) == 500 && join(t2) == 500, "both producers sent all of it");
+  check(join(g) == 1000, "one consumer took 1000 messages, once each");
+  check(sync_get(page + W_IDS) == 1000, "and reserved 1000 ids");
+  check(chan_pending(ref p) == 0, "the queue is empty again");
+  chan_free(ref p);
+
+  // A receive that is asleep when the message arrives wakes in milliseconds, not
+  // at its deadline: this is the case a queue built on polling gets wrong slowly.
+  let q = chan_new(4, 64);
+  let slow = spawn recv_once(chan_addr(ref q));
+  sync_sleep(20);
+  let began = sync_now_ms();
+  store64be(ref d, 0, 99);
+  check(chan_send(ref q, ref d, 0, 8, 0) == CHAN_OK, "send to a sleeping reader");
+  let saw = join(slow);
+  let woke = sync_now_ms() - began;
+  check(saw == 8, "the sleeping reader took the message");
+  check(woke < 50, "wake latency " + str(woke) + " ms");
+  chan_free(ref q);
+
+  // A close is a wake-up too: nobody waits out a deadline for a channel that will
+  // never have another message.
+  let r = chan_new(4, 64);
+  let waiter = spawn recv_once(chan_addr(ref r));
+  sync_sleep(20);
+  chan_close(ref r);
+  check(join(waiter) == CHAN_CLOSED, "a blocked reader learns the channel closed");
+  chan_free(ref r);
+
+  // The other direction of blocking: a producer held by a full queue is released
+  // by the consumer that takes one message, and not by its deadline.
+  let s = chan_new(2, 8);
+  store64be(ref d, 0, 1);
+  check(chan_send(ref s, ref d, 0, 8, 0) == CHAN_OK, "fill one");
+  check(chan_send(ref s, ref d, 0, 8, 0) == CHAN_OK, "fill two");
+  let blocked = spawn send_blocked(chan_addr(ref s), page + W_BLOCKED);
+  check(sync_wait_eq(page + W_BLOCKED, 1, 2000), "the producer is inside its send");
+  let began2 = sync_now_ms();
+  check(chan_recv(ref s, ref big, 0, 8, 0) == 8, "the reader takes one");
+  check(join(blocked) == CHAN_OK, "and the held send goes through");
+  check(sync_now_ms() - began2 < 100, "unblocked, not timed out");
+  chan_free(ref s);
+
+  // Four producers, two consumers: nothing is delivered twice and nothing is
+  // lost, which is the claim the lock across the copy is there to keep.
+  let m = chan_new(8, 8);
+  let g1 = spawn consume(chan_addr(ref m), 500, page + SEEN_TWO);
+  let g2 = spawn consume(chan_addr(ref m), 500, page + SEEN_TWO);
+  let u1 = spawn produce(chan_addr(ref m), 250, page + W_IDS2);
+  let u2 = spawn produce(chan_addr(ref m), 250, page + W_IDS2);
+  let u3 = spawn produce(chan_addr(ref m), 250, page + W_IDS2);
+  let u4 = spawn produce(chan_addr(ref m), 250, page + W_IDS2);
+  let n1 = join(u1);
+  let n2 = join(u2);
+  let n3 = join(u3);
+  let n4 = join(u4);
+  check(n1 + n2 + n3 + n4 == 1000, "four producers, " + str(n1) + " " + str(n2) +
+        " " + str(n3) + " " + str(n4));
+  let c1 = join(g1);
+  let c2 = join(g2);
+  check(c1 + c2 == 1000, "two consumers took everything: " + str(c1) + " + " + str(c2));
+  check(chan_pending(ref m) == 0, "and left nothing");
+  chan_free(ref m);
+
+  // The descriptor bridge: armed, a push signals it; disarmed, it is silent and
+  // drained, so a poll that went to sleep cannot miss a message. The descriptor
+  // itself is a latecomer - a queue nobody polls holds no file descriptor.
+  let f = chan_new(4, 8);
+  check(chan_fd(ref f) < 0, "an unarmed queue holds no descriptor");
+  chan_arm(ref f);
+  check(chan_fd(ref f) >= 0, "the first arm opens the eventfd");
+  chan_disarm(ref f);
+  check(fd_read(chan_fd(ref f)) == 0, "a drained descriptor reads nothing");
+  chan_arm(ref f);
+  store64be(ref d, 0, 7);
+  check(chan_send(ref f, ref d, 0, 8, 0) == CHAN_OK, "send while armed");
+  check(fd_read(chan_fd(ref f)) == 8, "the armed push signalled the descriptor");
+  chan_arm(ref f);
+  chan_disarm(ref f);
+  chan_arm(ref f);
+  check(chan_pending(ref f) == 1, "the message is still queued");
+  check(chan_recv(ref f, ref big, 0, 8, 0) == 8, "and readable after the arm cycle");
+  chan_disarm(ref f);
+  check(fd_read(chan_fd(ref f)) == 0, "disarmed again");
+  chan_free(ref f);
+
+  check(sync_page_close(page, PAGE) == 0, "the tallies go back");
+  print("ok");
+}

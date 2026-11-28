@@ -1,0 +1,604 @@
+// channel.sd - a queue of messages between tasks, in memory the tasks share.
+//
+// A channel replaces a socketpair. The pair was the first thing this library
+// collection had no answer for: to hand a message to another task you wrote it
+// down one end of a pipe and the other task read it up the other, which costs two
+// traps, two file descriptors per direction, and a `select`/`poll` set that stops
+// at 64 descriptors on Winsock and costs a syscall per message at any size. A
+// channel costs one copy of the message into a shared page and, when nobody is
+// asleep, no trap at all.
+//
+// The queue is bounded and the bound is the point. A producer that finds it full
+// either waits or is told, which is the same backpressure a socket gives: an
+// unbounded queue turns a stalled reader into an out-of-memory panic three pages
+// of the way into a run, and a panic that arrives late is a worse report than a
+// wait.
+//
+// Rules a caller can rely on:
+// - a message is bytes, and it arrives as it was sent: whole, in order, and to one
+// reader. Nothing is interleaved, because a slot is either written or read, and
+// the lock that hands it over is held across the copy.
+// - the copy is real. A buffer does not travel by reference: the sender's arena is
+// freed when the sender's scope ends, which by the language's rule is when its
+// task ends, and a reader still holding the pointer would be reading memory the
+// runtime has already handed to someone else. Copying once at the boundary is what
+// makes the rest of the program's ownership rules ordinary.
+// - `cap` messages of up to `slot` bytes each fit. `chan_send` of a longer message
+// is a refusal, never a truncation, and a full queue is a timeout rather than a
+// partial write: the queue is all of a message or none of it.
+// - a closed channel drains and then says so. Messages already queued are still
+// readable, which is what lets a producer stop and a consumer finish its work
+// instead of losing the last message in the race.
+// - blocking is a futex wait on one word, so a parked reader costs no CPU. Where a
+// caller has to wait on a channel and a socket in the same call, `chan_arm` makes
+// pushes also signal an eventfd that `chan_fd` reports, and one `poll` over that
+// descriptor plus the sockets serves any number of channels. The descriptor is
+// opened by the first arm, not by `chan_new`, so a table of queues that nobody
+// polls costs no file descriptors at all.
+// - Linux only, for the same reason seed-lib/sync is: the waits are `futex` traps
+// and the shared page is an `mmap`. `chan_fd` answers -1 where eventfd2 is missing,
+// and a caller that cannot live without the descriptor falls back to a timed poll
+// of `chan_pending`, which is correct and slower.
+//
+// Measured by `tests/channel_bench.sd`, outside the suite, on the validation host:
+// two tasks echoing each other, 20000 round trips, against a socketpair wired the
+// same way. An eight-byte round trip is 3.4 µs against 8.5 µs, which is the whole
+// argument: the handoff is a copy and, when the other side is not parked, no trap.
+// A sixteen-hundred-byte round trip is 10.5 µs against 8.7 - the copy itself is
+// 490 ns of that, so what is left is two context switches, and the kernel's copy
+// lands in a cache the queue page spread over sixteen kilobytes does not. Batched
+// four messages deep the eight bytes cost 3.2 µs a message against 4.2 and the
+// sixteen hundred 8.0 against 4.7. Inside one task, with nobody to wake, a push and
+// a pop are 376 ns, the lock is 33 ns and a receive from an empty queue is 86 ns.
+// So: control messages and stream handoffs go through the channel, and a bulk body
+// stays on the socket it arrived on. What does not depend on the size is the
+// descriptor count - a stream stops needing two file descriptors and a place in the
+// poll set, which is the reason the client caps its slots at sixteen today.
+
+import "../../sync/src/sync.sd";
+
+// Answers.
+const CHAN_OK = 0;             // sent, or received
+const CHAN_EMPTY = 0 - 1;      // nothing queued, the caller's time is up
+const CHAN_CLOSED = 0 - 2;     // drained and closed: no more will arrive
+const CHAN_BAD = 0 - 3;        // too long, too little room, or a broken call
+
+// The shared page. The first sixteen bytes are a sync lock, the words after it are
+// read and written with the pointer-free atomics, and the four sixty-four-bit
+// slots describe the ring so that a task that only knows the address can attach.
+const CHAN_LOCK = 0;
+const CHAN_STATE = 32;         // 0 open, 1 closed
+const CHAN_HEAD = 40;          // next slot a reader takes
+const CHAN_TAIL = 48;          // next slot a writer fills
+const CHAN_NOTIFY = 56;        // bumped by every change a waiter sleeps on
+const CHAN_PARKED = 64;        // tasks that have announced a sleep
+const CHAN_ARMED = 72;         // pushes must signal the descriptor until drained
+const CHAN_CAP = 88;           // slots
+const CHAN_STRIDE = 96;        // bytes per slot, length word included
+const CHAN_PAGE = 104;         // bytes mapped, for the unmap
+const CHAN_FD = 112;           // the eventfd, or -1
+const CHAN_SLOT = 120;         // bytes a message may be
+const CHAN_DATA = 512;         // the ring begins here
+
+// The handle: the address, and whether this task owns the mapping.
+const CHAN_REF = 0;
+const CHAN_OWNED = 8;
+const CHAN_HANDLE = 24;
+
+const CHAN_WORD = 4294967296;  // 2^32: the span of two wrapped cursors
+const CHAN_WAKE_ALL = 2147483647;  // INT_MAX: `sync_wake` wakes none on a negative
+
+const CHAN_SYS_READ = 0;
+const CHAN_SYS_WRITE = 1;
+const CHAN_SYS_CLOSE = 3;
+const CHAN_SYS_EVENTFD2 = 290;
+const CHAN_EFD = 526336;       // EFD_NONBLOCK | EFD_CLOEXEC
+
+// ------------------------------------------------------------ the handle shape
+fn chan_at(ref c: bytes) -> int {
+  return load64be(c, CHAN_REF);
+}
+
+/// The shared page's address, which is all another task needs to attach to the
+/// same queue. Tasks do not pass buffers to each other; they pass this.
+pub fn chan_addr(ref c: bytes) -> int {
+  return chan_at(ref c);
+}
+
+fn peek64_at(addr: int) -> int {
+  let v = 0;
+  unsafe {
+    v = peek64(addr);
+  }
+  return v;
+}
+
+/// Slots in the queue: how many messages can be outstanding at once.
+pub fn chan_cap(ref c: bytes) -> int {
+  return chan_cap_at(chan_at(ref c));
+}
+
+fn chan_cap_at(addr: int) -> int {
+  return peek64_at(addr + CHAN_CAP);
+}
+
+/// Bytes a single message may be. The slot keeps a length word of its own.
+pub fn chan_slot(ref c: bytes) -> int {
+  return peek64_at(chan_at(ref c) + CHAN_SLOT);
+}
+
+/// The descriptor a `poll` can wait on, or -1 while nobody has armed the channel
+/// yet. It belongs to the channel, not to this handle: every task that attached
+/// sees the same one.
+pub fn chan_fd(ref c: bytes) -> int {
+  return chan_fd_at(chan_at(ref c));
+}
+
+fn chan_handle(addr: int, owned: int) -> bytes {
+  let c = buffer(CHAN_HANDLE);
+  store64be(ref c, CHAN_REF, addr);
+  store64be(ref c, CHAN_OWNED, owned);
+  return c;
+}
+
+/// A handle for a page another task opened, given only its address. Nothing is
+/// allocated but a descriptor, and the mapping is shared: the two tasks see the
+/// same cursors because they are looking at the same bytes.
+pub fn chan_wrap(addr: int) -> bytes {
+  let none = buffer(0);
+  let out = none;
+  if addr > 0 && peek64_at(addr + CHAN_CAP) >= 1 {
+    out = chan_handle(addr, 0);
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ the ring
+// One slot is a length word and then the payload, padded to whole words so that
+// every copy in and out is eight bytes at a time. The length travels with the
+// data because a reader has to know where the message ends, and a slot that is
+// half-written is never visible: the cursor that reveals it moves after the copy.
+fn chan_slot_at(ref c: bytes, index: int) -> int {
+  return chan_slot_addr(chan_at(ref c), index);
+}
+
+fn chan_slot_addr(addr: int, index: int) -> int {
+  let cap = chan_cap_at(addr);
+  return addr + CHAN_DATA + (index % cap) * peek64_at(addr + CHAN_STRIDE);
+}
+
+// The copies go through raw addresses rather than the `load64be`/`store64be` pair
+// because those spell a big-endian read, which the compiler makes out of eight
+// byte loads and a shift each. A slot is not a number, it is bytes, and what has
+// to be fast is moving them. The two ends are exact inverses, so any word order
+// that `poke64` and `peek64` agree on is a correct one.
+fn chan_store(at: int, ref src: bytes, off: int, n: int) {
+  let i = 0;
+  unsafe {
+    let from = bytes_ptr(src) + off;
+    poke64(at, n);
+    while i + 8 <= n {
+      poke64(at + 8 + i, peek64(from + i));
+      i = i + 8;
+    }
+    while i < n {
+      poke8(at + 8 + i, peek8(from + i));
+      i = i + 1;
+    }
+  }
+}
+
+fn chan_load(ref dst: bytes, off: int, at: int, n: int) {
+  let i = 0;
+  unsafe {
+    let into = bytes_ptr(dst) + off;
+    while i + 8 <= n {
+      poke64(into + i, peek64(at + 8 + i));
+      i = i + 8;
+    }
+    while i < n {
+      poke8(into + i, peek8(at + 8 + i));
+      i = i + 1;
+    }
+  }
+}
+
+fn chan_len(at: int) -> int {
+  let v = 0;
+  unsafe {
+    v = peek64(at);
+  }
+  return v;
+}
+
+// The cursors are free-running thirty-two-bit counters, so the span is a
+// subtraction that may have wrapped once. Modulo arithmetic says the difference
+// is right whichever side of zero it lands on.
+fn chan_span(head: int, tail: int) -> int {
+  let d = tail - head;
+  if d < 0 { return d + CHAN_WORD; }
+  return d;
+}
+
+// The eventfd, made the first time a reader says it will poll. Under the lock
+// because two readers arming at once would otherwise leak one descriptor each;
+// uncontended, it is a trap-free pair of atomics.
+fn chan_make_fd(addr: int) {
+  let fd = 0;
+  unsafe {
+    fd = syscall(CHAN_SYS_EVENTFD2, 0, CHAN_EFD, 0, 0, 0, 0);
+  }
+  if fd < 0 { return; }
+  unsafe {
+    poke64(addr + CHAN_FD, fd);
+  }
+}
+
+// Every change a sleeper could be waiting for: bump the value first, because the
+// trap compares it, and wake only if somebody announced. The wake is a trap, so
+// the announcement is what keeps an uncontended channel out of the kernel.
+fn chan_signal(addr: int) {
+  sync_add(addr + CHAN_NOTIFY, 1);
+  if sync_get(addr + CHAN_PARKED) != 0 {
+    sync_wake(addr + CHAN_NOTIFY, CHAN_WAKE_ALL);
+  }
+  if sync_get(addr + CHAN_ARMED) != 0 && peek64_at(addr + CHAN_FD) >= 0 {
+    chan_kick(addr);
+  }
+}
+
+// The counter is what a poll-driven reader is waiting for, not this message, so
+// one write per arm covers any number of pushes and a full eventfd counter is
+// simply the answer of "already awake".
+fn chan_kick(addr: int) {
+  let one = buffer(8);
+  let rc = 0;
+  unsafe {
+    // The kernel reads this word as a native counter, so it is a `poke64` and not
+    // the big-endian store the handle fields use.
+    poke64(bytes_ptr(one), 1);
+    rc = syscall(CHAN_SYS_WRITE, peek64_at(addr + CHAN_FD), bytes_ptr(one), 8, 0, 0, 0);
+  }
+}
+
+fn chan_drain_fd(fd: int) {
+  let sink = buffer(8);
+  let rc = 0;
+  unsafe {
+    rc = syscall(CHAN_SYS_READ, fd, bytes_ptr(sink), 8, 0, 0, 0);
+  }
+}
+
+// The count says "someone here might still sleep on this word", not "someone is
+// asleep": it is raised while the lock is held, before the value goes in front of
+// the kernel, and dropped when the wait ends. A wake aimed at a task that took the
+// message is wasted, which costs a syscall and no correctness; a wake that never
+// happens because the count was zero cannot happen, because the push that changed
+// the value is a change the trap compares against.
+fn chan_unpark(addr: int) {
+  sync_add(addr + CHAN_PARKED, 0 - 1);
+}
+
+// Wait for the word to move. The wake may already have landed while this task was
+// holding the lock, and the kernel would answer such a trap with "the value
+// changed" straight away, so the word is looked at first: the same decision with
+// the syscall left out. A spin in front of that was measured and is slower - the
+// other task is not running late, it is parked, and burning a core to find that
+// out costs more than the trap.
+fn chan_sleep(addr: int, seen: int, left: int) {
+  if sync_get(addr + CHAN_NOTIFY) == seen {
+    sync_park(addr + CHAN_NOTIFY, seen, left);
+  }
+}
+
+fn chan_left(deadline: int) -> int {
+  let left = deadline - sync_now_ms();
+  if left < 1 { return 1; }
+  return left;
+}
+
+// ------------------------------------------------------------------ create
+/// `cap` messages of up to `slot` bytes, in a mapping every task of the process
+/// can see. The handle it answers with owns the mapping, and `chan_free` of that
+/// handle is the only thing that returns it; handles from `chan_wrap` do not.
+pub fn chan_new(cap: int, slot: int) -> bytes {
+  if cap < 1 || cap > 1048576 || slot < 0 || slot > 16777216 {
+    die("chan: a queue needs a slot count and a slot size");
+  }
+  let stride = ((slot + 15) / 8) * 8;
+  let need = CHAN_DATA + cap * stride;
+  let addr = sync_page_open(need);
+  if addr < 0 {
+    die("chan: no shared memory: " + sync_error_name(addr));
+  }
+  unsafe {
+    poke64(addr + CHAN_CAP, cap);
+    poke64(addr + CHAN_STRIDE, stride);
+    poke64(addr + CHAN_SLOT, slot);
+    poke64(addr + CHAN_PAGE, need);
+  }
+  sync_set(addr + CHAN_STATE, 0);
+  sync_set(addr + CHAN_HEAD, 0);
+  sync_set(addr + CHAN_TAIL, 0);
+  sync_set(addr + CHAN_NOTIFY, 0);
+  sync_set(addr + CHAN_PARKED, 0);
+  sync_set(addr + CHAN_ARMED, 0);
+  // The descriptor is a convenience and it is a file descriptor, so it comes into
+  // existence with the first `chan_arm` rather than here: a table of forty queues
+  // that nobody polls costs no descriptors at all. A caller that needs one and
+  // finds `chan_fd` at -1 learns that eventfd2 is missing.
+  unsafe {
+    poke64(addr + CHAN_FD, 0 - 1);
+  }
+  let h = chan_handle(addr, 1);
+  return h;
+}
+
+/// Returns the mapping a page address names, whether or not the caller holds the
+/// handle that opened it. A table that keeps addresses instead of handles needs
+/// this to close what it opened.
+pub fn chan_close_at(addr: int) -> int {
+  if addr <= 0 { return CHAN_BAD; }
+  if peek64_at(addr + CHAN_CAP) < 1 { return CHAN_BAD; }
+  let fd = peek64_at(addr + CHAN_FD);
+  if fd >= 0 {
+    let rc = 0;
+    unsafe {
+      rc = syscall(CHAN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    }
+  }
+  return sync_page_close(addr, peek64_at(addr + CHAN_PAGE));
+}
+
+/// Returns the mapping. Only a handle from `chan_new` has one to return, and a
+/// channel with live tasks still reading it is the caller's mistake, not this
+/// call's: nothing here waits for them.
+pub fn chan_free(ref c: bytes) -> int {
+  if len(c) < CHAN_HANDLE { return CHAN_BAD; }
+  let addr = chan_at(ref c);
+  if load64be(c, CHAN_OWNED) == 0 || addr <= 0 { return CHAN_OK; }
+  let fd = peek64_at(addr + CHAN_FD);
+  if fd >= 0 {
+    let rc = 0;
+    unsafe {
+      rc = syscall(CHAN_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    }
+  }
+  return sync_page_close(addr, peek64_at(addr + CHAN_PAGE));
+}
+
+// ------------------------------------------------------------------ state
+/// Messages waiting to be read.
+pub fn chan_pending(ref c: bytes) -> int {
+  if len(c) < CHAN_HANDLE { return 0; }
+  return chan_pending_at(chan_at(ref c));
+}
+
+/// Bytes in the message at the head, without taking it. -1 when the queue is
+/// empty, which is how a reader sizes a buffer before it copies.
+pub fn chan_peek(ref c: bytes) -> int {
+  if len(c) < CHAN_HANDLE { return 0 - 1; }
+  let addr = chan_at(ref c);
+  sync_lock(addr + CHAN_LOCK);
+  let head = sync_get(addr + CHAN_HEAD);
+  let tail = sync_get(addr + CHAN_TAIL);
+  if chan_span(head, tail) == 0 {
+    sync_unlock(addr + CHAN_LOCK);
+    return 0 - 1;
+  }
+  let n = chan_len(chan_slot_at(ref c, head));
+  sync_unlock(addr + CHAN_LOCK);
+  return n;
+}
+
+/// No more messages arrive after this. Anything already queued is still readable,
+/// and everyone asleep wakes up to find out.
+pub fn chan_close(ref c: bytes) {
+  chan_shut(chan_at(ref c));
+}
+
+/// `chan_close` for a queue named by address. A table that hands its workers out
+/// by number shuts them down the same way it gave them work.
+pub fn chan_shut(addr: int) {
+  if addr <= 0 { return; }
+  sync_lock(addr + CHAN_LOCK);
+  sync_set(addr + CHAN_STATE, 1);
+  chan_signal(addr);
+  sync_unlock(addr + CHAN_LOCK);
+}
+
+pub fn chan_is_closed(ref c: bytes) -> bool {
+  return sync_get(chan_at(ref c) + CHAN_STATE) != 0;
+}
+
+// ------------------------------------------------------------------ send
+// The lock is held across the copy on purpose. It is a short copy, and the
+// alternative - a reservation that another writer could fill past - means a
+// reader sees a message whose bytes are still arriving.
+/// Appends `n` bytes of `src` from `off`. `ms` < 0 waits as long as the queue
+/// stays full, `ms` == 0 does not wait at all.
+pub fn chan_send(ref c: bytes, ref src: bytes, off: int, n: int, ms: int) -> int {
+  if len(c) < CHAN_HANDLE { return CHAN_BAD; }
+  return chan_send_at(chan_at(ref c), ref src, off, n, ms);
+}
+
+/// The same call for a queue named by its page address. A table that hands work
+/// out many times a second wants this and not the handle form: a handle is 24
+/// bytes of the caller's own arena, and an arena buffer only goes back when the
+/// frame ends, which for a long-lived hub means every call retains one.
+pub fn chan_send_at(addr: int, ref src: bytes, off: int, n: int, ms: int) -> int {
+  if addr <= 0 { return CHAN_BAD; }
+  if n < 0 || off < 0 || off + n > len(src) { return CHAN_BAD; }
+  if n > peek64_at(addr + CHAN_SLOT) { return CHAN_BAD; }
+  let cap = chan_cap_at(addr);
+  // The deadline is worked out on the first round the queue is full, not before:
+  // a message that goes straight in has no use for a clock, and `sync_now_ms` is
+  // a trap.
+  let deadline = 0 - 1;
+  while true {
+    sync_lock(addr + CHAN_LOCK);
+    if sync_get(addr + CHAN_STATE) != 0 {
+      sync_unlock(addr + CHAN_LOCK);
+      return CHAN_CLOSED;
+    }
+    let tail = sync_get(addr + CHAN_TAIL);
+    if chan_span(sync_get(addr + CHAN_HEAD), tail) < cap {
+      chan_store(chan_slot_addr(addr, tail), ref src, off, n);
+      sync_set(addr + CHAN_TAIL, tail + 1);
+      chan_signal(addr);
+      sync_unlock(addr + CHAN_LOCK);
+      return CHAN_OK;
+    }
+    if ms == 0 {
+      sync_unlock(addr + CHAN_LOCK);
+      return CHAN_EMPTY;
+    }
+    // The value is read and the sleep then announced, both under the lock. A push
+    // that lands in between changes the value the trap is about to compare, so the
+    // trap answers "changed" rather than sleeping through the wake-up.
+    let seen = sync_get(addr + CHAN_NOTIFY);
+    sync_add(addr + CHAN_PARKED, 1);
+    sync_unlock(addr + CHAN_LOCK);
+    let left = 0 - 1;
+    if ms >= 0 {
+      let now = sync_now_ms();
+      if deadline < 0 { deadline = now + ms; }
+      if now >= deadline {
+        chan_unpark(addr);
+        return CHAN_EMPTY;
+      }
+      left = chan_left(deadline);
+    }
+    chan_sleep(addr, seen, left);
+    chan_unpark(addr);
+  }
+  return CHAN_BAD;
+}
+
+// ------------------------------------------------------------------ receive
+/// Takes the oldest message into `dst` at `off`. The answer is its length, or
+/// CHAN_EMPTY when the caller's time is up, or CHAN_CLOSED once the queue has
+/// drained and the channel is shut. A message longer than the room offered is an
+/// error that leaves the queue alone: the reader asked for less than the sender
+/// sent, and dropping the message would hide that.
+pub fn chan_recv(ref c: bytes, ref dst: bytes, off: int, want: int, ms: int) -> int {
+  if len(c) < CHAN_HANDLE { return CHAN_BAD; }
+  return chan_recv_at(chan_at(ref c), ref dst, off, want, ms);
+}
+
+/// The address form of `chan_recv`, for a caller that keeps a table of queues and
+/// does not want a handle per take.
+pub fn chan_recv_at(addr: int, ref dst: bytes, off: int, want: int, ms: int) -> int {
+  if addr <= 0 { return CHAN_BAD; }
+  if off < 0 || want < 0 || off + want > len(dst) { return CHAN_BAD; }
+  // As in `chan_send`, the clock is only read once the queue has proved it is
+  // empty; the common case of a message already waiting costs no trap.
+  let deadline = 0 - 1;
+  while true {
+    sync_lock(addr + CHAN_LOCK);
+    let head = sync_get(addr + CHAN_HEAD);
+    let tail = sync_get(addr + CHAN_TAIL);
+    if chan_span(head, tail) > 0 {
+      let at = chan_slot_addr(addr, head);
+      let n = chan_len(at);
+      if n > want {
+        sync_unlock(addr + CHAN_LOCK);
+        return CHAN_BAD;
+      }
+      chan_load(ref dst, off, at, n);
+      sync_set(addr + CHAN_HEAD, head + 1);
+      chan_signal(addr);
+      sync_unlock(addr + CHAN_LOCK);
+      return n;
+    }
+    if sync_get(addr + CHAN_STATE) != 0 {
+      sync_unlock(addr + CHAN_LOCK);
+      return CHAN_CLOSED;
+    }
+    if ms == 0 {
+      sync_unlock(addr + CHAN_LOCK);
+      return CHAN_EMPTY;
+    }
+    let seen = sync_get(addr + CHAN_NOTIFY);
+    sync_add(addr + CHAN_PARKED, 1);
+    sync_unlock(addr + CHAN_LOCK);
+    let left = 0 - 1;
+    if ms >= 0 {
+      let now = sync_now_ms();
+      if deadline < 0 { deadline = now + ms; }
+      if now >= deadline {
+        chan_unpark(addr);
+        return CHAN_EMPTY;
+      }
+      left = chan_left(deadline);
+    }
+    chan_sleep(addr, seen, left);
+    chan_unpark(addr);
+  }
+  return CHAN_BAD;
+}
+
+// ------------------------------------------------------- the descriptor bridge
+/// Messages waiting to be read, from a queue named by address. A table of queues
+/// is addressed by number, so the address forms are what it uses.
+pub fn chan_pending_at(addr: int) -> int {
+  if addr <= 0 { return 0; }
+  let head = sync_get(addr + CHAN_HEAD);
+  let tail = sync_get(addr + CHAN_TAIL);
+  return chan_span(head, tail);
+}
+
+/// The descriptor of a queue named by address, or -1 before its first arm.
+pub fn chan_fd_at(addr: int) -> int {
+  if addr <= 0 { return 0 - 1; }
+  return peek64_at(addr + CHAN_FD);
+}
+
+/// Make pushes signal the descriptor, and hand back the descriptor. A reader that
+/// is about to `poll` calls this, and nothing is written unless it does: an unarmed
+/// channel never traps and, until the first arm, holds no file descriptor at all.
+/// Arm after the last read and before the wait, or a message that arrives in
+/// between is a message nobody will be woken for. `chan_fd` answers -1 when the
+/// kernel refused eventfd2, which is the only way this can fail.
+pub fn chan_arm(ref c: bytes) {
+  if len(c) < CHAN_HANDLE { return; }
+  chan_arm_at(chan_at(ref c));
+}
+
+/// The address form of `chan_arm`.
+pub fn chan_arm_at(addr: int) {
+  if addr <= 0 { return; }
+  sync_lock(addr + CHAN_LOCK);
+  if peek64_at(addr + CHAN_FD) < 0 {
+    chan_make_fd(addr);
+  }
+  sync_set(addr + CHAN_ARMED, 1);
+  let head = sync_get(addr + CHAN_HEAD);
+  let tail = sync_get(addr + CHAN_TAIL);
+  sync_unlock(addr + CHAN_LOCK);
+  // Two pushes can have landed and gone unread since the reader looked: signal
+  // once now so the wait either does not happen or ends at once. The kick goes
+  // outside the lock because it is a syscall, and a push that arrives after the
+  // unlock sees the armed flag and signals for itself.
+  if chan_span(head, tail) > 0 {
+    chan_kick(addr);
+  }
+}
+
+/// Stop signalling and empty the counter, so that the next arm starts from zero.
+/// Read before the arm of the next round, not after: this is where a message the
+/// reader has not looked at yet is turned from a pending kick into a queue scan.
+pub fn chan_disarm(ref c: bytes) {
+  if len(c) < CHAN_HANDLE { return; }
+  chan_disarm_at(chan_at(ref c));
+}
+
+/// The address form of `chan_disarm`.
+pub fn chan_disarm_at(addr: int) {
+  if addr <= 0 { return; }
+  sync_set(addr + CHAN_ARMED, 0);
+  let fd = peek64_at(addr + CHAN_FD);
+  if fd >= 0 {
+    chan_drain_fd(fd);
+  }
+}

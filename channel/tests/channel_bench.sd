@@ -1,0 +1,327 @@
+// channel_bench.sd - what a message costs across a task boundary, measured two
+// ways. Not part of the suite: run it with
+// `seedc channel/tests/channel_bench.sd out && ./out` on the validation host.
+//
+// The two ways are the two the MeshProxies client knows. A socketpair is what the
+// port started with because the language had nothing else: the writer traps into
+// the kernel, the reader traps out of it, and the pair costs two descriptors per
+// direction. A channel is a copy into memory both tasks already share and a wake
+// that only traps if somebody announced they were asleep.
+//
+// The round trip is the number that matters, not the one-way push: a stream in the
+// agent is a request out and an answer back, and the queue is only interesting for
+// what that costs. Each leg is measured with an eight-byte message and with a
+// sixteen-hundred-byte one, because the second is the size of a chunk of proxied
+// body and shows what the copy costs next to the trap.
+//
+// Two queues, one each way, for the reason a socketpair needs two descriptors: in
+// one queue shared by both directions a sender can be handed back its own message.
+import "../src/channel.sd";
+import "../../sync/src/sync.sd";
+
+const SYS_SOCKETPAIR = 53;
+const AF_UNIX = 1;
+const SOCK_STREAM = 1;
+const SYS_WRITE = 1;
+const SYS_READ = 0;
+
+fn pair_new() -> bytes {
+  let sv = buffer(16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_SOCKETPAIR, AF_UNIX, SOCK_STREAM, 0, bytes_ptr(sv), 0, 0);
+  }
+  if rc != 0 { die("bench: no socketpair"); }
+  return sv;
+}
+
+fn pair_write(fd: int, ref b: bytes, off: int, n: int) {
+  let sent = 0;
+  while sent < n {
+    let rc = 0;
+    unsafe {
+      rc = syscall(SYS_WRITE, fd, bytes_ptr(b) + off + sent, n - sent, 0, 0, 0);
+    }
+    if rc < 1 { die("bench: pair write"); }
+    sent = sent + rc;
+  }
+}
+
+fn pair_read(fd: int, ref b: bytes, off: int, n: int) {
+  let got = 0;
+  while got < n {
+    let rc = 0;
+    unsafe {
+      rc = syscall(SYS_READ, fd, bytes_ptr(b) + off + got, n - got, 0, 0, 0);
+    }
+    if rc < 1 { die("bench: pair read"); }
+    got = got + rc;
+  }
+}
+
+// The echo tasks: one per transport, each reading a message and sending the same
+// bytes back, for as long as the main task keeps the round trips coming. A
+// negative answer is the code of the call that gave up.
+fn echo_chan(inaddr: int, outaddr: int, rounds: int) -> int {
+  let cin = chan_wrap(inaddr);
+  let cout = chan_wrap(outaddr);
+  let buf = buffer(2048);
+  let i = 0;
+  while i < rounds {
+    let n = chan_recv(ref cin, ref buf, 0, 2048, 5000);
+    if n < 1 { return n; }
+    let rc = chan_send(ref cout, ref buf, 0, n, 5000);
+    if rc != CHAN_OK { return rc; }
+    i = i + 1;
+  }
+  return i;
+}
+
+fn echo_pair(infd: int, outfd: int, size: int, rounds: int) -> int {
+  let buf = buffer(size);
+  let i = 0;
+  while i < rounds {
+    pair_read(infd, ref buf, 0, size);
+    pair_write(outfd, ref buf, 0, size);
+    i = i + 1;
+  }
+  return i;
+}
+
+fn chan_leg(ref req: bytes, ref rep: bytes, ref src: bytes, ref dst: bytes,
+            size: int, rounds: int) -> int {
+  let e = spawn echo_chan(chan_addr(ref req), chan_addr(ref rep), rounds);
+  let t0 = sync_now_us();
+  let i = 0;
+  while i < rounds {
+    if chan_send(ref req, ref src, 0, size, 5000) != CHAN_OK { die("chan send"); }
+    let g = chan_recv(ref rep, ref dst, 0, size, 5000);
+    if g != size { die("chan recv " + str(g)); }
+    i = i + 1;
+  }
+  let t1 = sync_now_us();
+  let n = join(e);
+  if n != rounds { die("chan echo short " + str(n)); }
+  if dst[0] != src[0] { die("the bytes are not the bytes"); }
+  return (t1 - t0) * 1000 / rounds;
+}
+
+fn pair_leg(a: int, b: int, ref src: bytes, ref dst: bytes,
+            size: int, rounds: int) -> int {
+  // One end each: what main writes to `a` is readable on `b`, so main reads back
+  // `a` and the echo, holding `b`, reads and writes only `b`.
+  let e = spawn echo_pair(b, b, size, rounds);
+  let t0 = sync_now_us();
+  let i = 0;
+  while i < rounds {
+    pair_write(a, ref src, 0, size);
+    pair_read(a, ref dst, 0, size);
+    i = i + 1;
+  }
+  let t1 = sync_now_us();
+  let n = join(e);
+  if n != rounds { die("pair echo short " + str(n)); }
+  return (t1 - t0) * 1000 / rounds;
+}
+
+// The same legs with a queue depth: each task pushes the whole batch and only then
+// pops it, so the pair of tasks traps once per batch instead of once per message.
+// This is what a stream that carries several records in one read costs.
+fn echo_chan_batch(inaddr: int, outaddr: int, size: int, depth: int,
+                   rounds: int) -> int {
+  let cin = chan_wrap(inaddr);
+  let cout = chan_wrap(outaddr);
+  let buf = buffer(2048);
+  let i = 0;
+  while i < rounds {
+    let j = 0;
+    while j < depth {
+      let n = chan_recv(ref cin, ref buf, 0, 2048, 5000);
+      if n < 1 { return n; }
+      j = j + 1;
+    }
+    let k = 0;
+    while k < depth {
+      if chan_send(ref cout, ref buf, 0, size, 5000) != CHAN_OK { return CHAN_BAD; }
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  return i;
+}
+
+fn echo_pair_batch(infd: int, outfd: int, size: int, depth: int,
+                   rounds: int) -> int {
+  let buf = buffer(size);
+  let i = 0;
+  while i < rounds {
+    let j = 0;
+    while j < depth {
+      pair_read(infd, ref buf, 0, size);
+      j = j + 1;
+    }
+    let k = 0;
+    while k < depth {
+      pair_write(outfd, ref buf, 0, size);
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  return i;
+}
+
+fn chan_batch(ref req: bytes, ref rep: bytes, ref src: bytes, ref dst: bytes,
+              size: int, depth: int, batches: int) -> int {
+  let e = spawn echo_chan_batch(chan_addr(ref req), chan_addr(ref rep), size,
+                                depth, batches);
+  let t0 = sync_now_us();
+  let i = 0;
+  while i < batches {
+    let j = 0;
+    while j < depth {
+      if chan_send(ref req, ref src, 0, size, 5000) != CHAN_OK { die("batch send"); }
+      j = j + 1;
+    }
+    let k = 0;
+    while k < depth {
+      let g = chan_recv(ref rep, ref dst, 0, size, 5000);
+      if g != size { die("batch recv " + str(g)); }
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  let t1 = sync_now_us();
+  let n = join(e);
+  if n != batches { die("batch echo short " + str(n)); }
+  return (t1 - t0) * 1000 / (batches * depth);
+}
+
+fn pair_batch(a: int, b: int, ref src: bytes, ref dst: bytes,
+              size: int, depth: int, batches: int) -> int {
+  let e = spawn echo_pair_batch(b, b, size, depth, batches);
+  let t0 = sync_now_us();
+  let i = 0;
+  while i < batches {
+    let j = 0;
+    while j < depth {
+      pair_write(a, ref src, 0, size);
+      j = j + 1;
+    }
+    let k = 0;
+    while k < depth {
+      pair_read(a, ref dst, 0, size);
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  let t1 = sync_now_us();
+  let n = join(e);
+  if n != batches { die("pair batch short " + str(n)); }
+  return (t1 - t0) * 1000 / (batches * depth);
+}
+
+fn main() {
+  let rounds = 20000;
+  print("rounds");
+  print(rounds);
+
+  let src = buffer(2048);
+  let dst = buffer(2048);
+  let i = 0;
+  while i < 2048 {
+    src[i] = 65 + (i % 26);
+    i = i + 1;
+  }
+
+  let req = chan_new(8, 2048);
+  let rep = chan_new(8, 2048);
+
+  // Eight bytes is the shape of a control message, sixteen hundred the shape of a
+  // chunk of proxied body.
+  print("chan eight bytes round trip ns");
+  print(chan_leg(ref req, ref rep, ref src, ref dst, 8, rounds));
+  print("chan sixteen hundred bytes round trip ns");
+  print(chan_leg(ref req, ref rep, ref src, ref dst, 1600, rounds));
+
+  // The same two shapes over a socketpair, which is what the client does today.
+  let sv = pair_new();
+  let a = sv[0] + 256 * sv[1] + 65536 * sv[2] + 16777216 * sv[3];
+  let b = sv[4] + 256 * sv[5] + 65536 * sv[6] + 16777216 * sv[7];
+  print("pair eight bytes round trip ns");
+  print(pair_leg(a, b, ref src, ref dst, 8, rounds));
+  print("pair sixteen hundred bytes round trip ns");
+  print(pair_leg(a, b, ref src, ref dst, 1600, rounds));
+
+  // Four messages in flight before either task waits, which is what the queue buys
+  // over the socketpair: the wake is paid once per batch, not once per message.
+  let batches = rounds / 4;
+  print("chan eight bytes batched ns");
+  print(chan_batch(ref req, ref rep, ref src, ref dst, 8, 4, batches));
+  print("chan sixteen hundred bytes batched ns");
+  print(chan_batch(ref req, ref rep, ref src, ref dst, 1600, 4, batches));
+  print("pair eight bytes batched ns");
+  print(pair_batch(a, b, ref src, ref dst, 8, 4, batches));
+  print("pair sixteen hundred bytes batched ns");
+  print(pair_batch(a, b, ref src, ref dst, 1600, 4, batches));
+
+  // A push and a pop by one task, with nobody asleep, to separate the copy and the
+  // lock from the wake.
+  let x0 = sync_now_us();
+  i = 0;
+  while i < rounds {
+    if chan_send(ref req, ref src, 0, 8, 5000) != CHAN_OK { break; }
+    if chan_recv(ref req, ref dst, 0, 8, 0) != 8 { break; }
+    i = i + 1;
+  }
+  let x1 = sync_now_us();
+  print("chan same task push pop ns");
+  print((x1 - x0) * 1000 / rounds);
+  print("messages");
+  print(i);
+  // What the calls themselves cost, with the queue empty and nobody asleep, so
+  // that a slow handoff can be told apart from a slow wait.
+  let lk = chan_addr(ref req);
+  let y0 = sync_now_us();
+  i = 0;
+  while i < rounds {
+    sync_lock(lk);
+    sync_unlock(lk);
+    i = i + 1;
+  }
+  let y1 = sync_now_us();
+  print("lock unlock ns");
+  print((y1 - y0) * 1000 / rounds);
+
+  let z0 = sync_now_us();
+  i = 0;
+  while i < rounds {
+    if chan_recv(ref req, ref dst, 0, 8, 0) != CHAN_EMPTY { break; }
+    i = i + 1;
+  }
+  let z1 = sync_now_us();
+  print("empty receive ns");
+  print((z1 - z0) * 1000 / rounds);
+
+  // The floor under the copy: the same sixteen hundred bytes moved word by word
+  // with nothing around it. If a queue full of them costs more than this times
+  // four, the wait is what is being paid for, not the bytes.
+  let m0 = sync_now_us();
+  i = 0;
+  while i < rounds {
+    let j = 0;
+    unsafe {
+      while j + 8 <= 1600 {
+        poke64(bytes_ptr(dst) + j, peek64(bytes_ptr(src) + j));
+        j = j + 8;
+      }
+    }
+    i = i + 1;
+  }
+  let m1 = sync_now_us();
+  print("word copy sixteen hundred ns");
+  print((m1 - m0) * 1000 / rounds);
+
+  chan_free(ref req);
+  chan_free(ref rep);
+  print("bench done");
+}
