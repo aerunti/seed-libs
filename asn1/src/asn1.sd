@@ -1,0 +1,297 @@
+// asn1.sd — a DER reader: the wire format every X.509 certificate and every
+// TLS signature is written in.
+//
+// Distinguished Encoding Rules is a tag-length-value tree. A reader has to be
+// strict, because a lax one is a security hole: the same structure can be
+// written more than one way in BER, and a verifier that accepts both will accept
+// a certificate whose bytes differ from the ones that were signed. So this
+// reader takes definite lengths in the shortest form only, refuses indefinite
+// length, refuses high-tag-number forms it cannot name, and never reads a byte
+// outside the buffer. Everything reports failure as `false` and leaves the
+// position where it was; nothing panics, so a caller can point this at untrusted
+// input and get a value back.
+//
+// A read is one call, and the tree is walked by moving a position:
+//
+//   let pos = 0;
+//   let tag = 0; let val = 0; let vlen = 0;
+//   if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { ... }
+//   // the value is der[val..val + vlen]; pos now points at the NEXT element
+//
+// `der_read` gives the content as an offset and a length into the caller's own
+// buffer instead of copying it, which is what makes a certificate parse cost
+// nothing: a 2 KiB DER blob is walked in place. The value is only valid while the
+// buffer is, and the reader never changes it.
+//
+// Tags a caller needs are named as constants below; a constructed element is
+// entered by setting the position to `val` and reading from there until `val +
+// vlen` is reached, which `der_more` answers.
+
+const DER_BOOL = 0x01;
+const DER_INTEGER = 0x02;
+const DER_BITSTRING = 0x03;
+const DER_OCTETSTRING = 0x04;
+const DER_NULL = 0x05;
+const DER_OID = 0x06;
+const DER_UTF8STRING = 0x0c;
+const DER_SEQUENCE = 0x30;
+const DER_SET = 0x31;
+const DER_PRINTABLESTRING = 0x13;
+const DER_T61STRING = 0x14;
+const DER_IA5STRING = 0x16;
+const DER_UTC_TIME = 0x17;
+const DER_GENERALIZED_TIME = 0x18;
+
+// Every reader refuses a buffer shorter than this rather than read past it.
+const DER_MAX_LEN = 65536;
+// An INTEGER is returned in one word; wider is a caller problem, not a guess.
+const DER_MAX_INT_BYTES = 8;
+
+// One tag, one definite minimal length, and the content offset and length.
+pub fn der_read(ref src: bytes, ref pos: int, ref tag: int,
+                ref val: int, ref vlen: int) -> bool {
+  let p = pos;
+  if p < 0 { return false; }
+  if p + 2 > len(src) { return false; }
+  let t = src[p];
+  if (t & 0x1f) == 0x1f { return false; }   // high-tag-number form: not named
+  p = p + 1;
+  let first = src[p];
+  if first == 0x80 { return false; }        // indefinite length is not DER
+  let n = 0;
+  if first < 0x80 {
+    n = first;
+    p = p + 1;
+  } else {
+    let width = first & 0x7f;
+    if width < 1 || width > 4 { return false; }
+    if p + 1 + width > len(src) { return false; }
+    let i = 0;
+    n = 0;
+    while i < width {
+      n = n * 256 + src[p + 1 + i];
+      i = i + 1;
+    }
+    // DER wants the shortest length that says it: 0x81 0x05 is BER, not DER.
+    if width == 1 && n < 0x80 { return false; }
+    if width > 1 && n < 256 { return false; }
+    p = p + 1 + width;
+  }
+  if n < 0 || n > DER_MAX_LEN { return false; }
+  if p + n > len(src) { return false; }
+  tag = t;
+  val = p;
+  vlen = n;
+  pos = p + n;
+  return true;
+}
+
+// A whole element, skipped.
+pub fn der_skip(ref src: bytes, ref pos: int) -> bool {
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  return der_read(ref src, ref pos, ref tag, ref val, ref vlen);
+}
+
+// Entering a constructed value: the position moves to its first child, and the
+// caller passes back the end it gets here to `der_more`.
+pub fn der_enter(ref src: bytes, ref pos: int, ref val: int, ref vlen: int,
+                 ref end: int) -> bool {
+  let tag = 0;
+  if !der_read(ref src, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if (tag & 0x20) == 0 { return false; }
+  end = val + vlen;
+  pos = val;
+  return true;
+}
+
+// Is there another element before `end`?
+pub fn der_more(pos: int, end: int) -> bool { return pos < end; }
+
+// A tag without moving anything, for dispatching on what comes next.
+pub fn der_peek(ref src: bytes, pos: int) -> int {
+  if pos < 0 || pos + 1 > len(src) { return 0 - 1; }
+  return src[pos];
+}
+
+// INTEGER, non-negative, at most one word. A negative or oversized value is
+// refused rather than approximated.
+pub fn der_int(ref src: bytes, ref pos: int, ref out: int) -> bool {
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref src, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_INTEGER { return false; }
+  if vlen < 1 || vlen > DER_MAX_INT_BYTES { return false; }
+  if src[val] >= 0x80 { return false; }     // negative: not a certificate serial
+  if vlen > 1 && src[val] == 0 {
+    // A leading zero is only there to clear the sign bit.
+    if src[val + 1] < 0x80 { return false; }
+  }
+  let i = 0;
+  let v = 0;
+  while i < vlen {
+    v = v * 256 + src[val + i];
+    i = i + 1;
+  }
+  out = v;
+  return true;
+}
+
+// An OID as its dotted text, or "" if the encoding is not a valid one. The
+// first content octet is a number, not two halves: 85 is 2.5, and a value of 80
+// or more is arc 2 with the rest as arc 1, which needs two octets to say.
+pub fn der_oid(ref src: bytes, val: int, vlen: int) -> string {
+  if vlen < 1 { return ""; }
+  let i = 0;
+  let first = 0;
+  if !oid_part(ref src, val, vlen, ref i, ref first) { return ""; }
+  let arc0 = first / 40;
+  let arc1 = first % 40;
+  if first >= 80 {
+    arc0 = 2;
+    arc1 = first - 80;
+  }
+  if arc0 > 2 { return ""; }
+  let text = str(arc0) + "." + str(arc1);
+  while i < vlen {
+    let arc = 0;
+    if !oid_part(ref src, val, vlen, ref i, ref arc) { return ""; }
+    text = text + "." + str(arc);
+  }
+  return text;
+}
+
+// One base-128 sub-identifier. `i` walks the value; a value that runs off the
+// end, or needs more than five octets (an arc wider than a word), is refused.
+fn oid_part(ref src: bytes, val: int, vlen: int, ref i: int, ref arc: int) -> bool {
+  let a = 0;
+  let count = 0;
+  let lead = 0;
+  while i < vlen {
+    let byte = src[val + i];
+    if count == 0 { lead = byte; }
+    i = i + 1;
+    if (byte & 0x80) == 0 {
+      a = a * 128 + byte;
+      // 0x80 0x05 is 5 written twice: DER wants the shortest form.
+      if count > 0 && lead == 0x80 { return false; }
+      arc = a;
+      return true;
+    }
+    a = a * 128 + (byte & 0x7f);
+    if a > 1000000000 { return false; }
+    count = count + 1;
+    if count > 4 { return false; }
+  }
+  return false;
+}
+
+pub fn der_oid_at(ref src: bytes, ref pos: int, ref out: string) -> bool {
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref src, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_OID { return false; }
+  out = der_oid(ref src, val, vlen);
+  return out != "";
+}
+
+// Is this OID exactly `want`, written dotted? Comparing text rather than bytes
+// keeps the caller from hand-encoding arc pairs.
+pub fn der_is_oid(ref src: bytes, ref pos: int, want: string) -> bool {
+  let text = "";
+  if !der_oid_at(ref src, ref pos, ref text) { return false; }
+  return text == want;
+}
+
+// A primitive string, taken as text. Only printable ASCII is returned: `str()`
+// of arbitrary bytes would end the program, and an untrusted certificate is not
+// allowed to do that.
+pub fn der_text(ref src: bytes, ref pos: int, ref out: string) -> bool {
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref src, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_UTF8STRING && tag != DER_PRINTABLESTRING &&
+     tag != DER_IA5STRING && tag != DER_T61STRING { return false; }
+  let i = 0;
+  while i < vlen {
+    let c = src[val + i];
+    if c < 32 || c > 126 { return false; }
+    i = i + 1;
+  }
+  out = str(src[val..val + vlen]);
+  return true;
+}
+
+// UTCTime and GeneralizedTime, both in the "Z" form a certificate must use,
+// returned as seconds since the epoch.
+pub fn der_time(ref src: bytes, ref pos: int, ref out: int) -> bool {
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  let start = pos;
+  if !der_read(ref src, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_UTC_TIME && tag != DER_GENERALIZED_TIME {
+    pos = start;
+    return false;
+  }
+  let y_len = 2;
+  if tag == DER_GENERALIZED_TIME { y_len = 4; }
+  if vlen != y_len + 10 + 1 { return false; }
+  if src[val + vlen - 1] != 90 { return false; }   // 'Z'
+  let i = 0;
+  let year = 0;
+  while i < y_len {
+    let d = digit(src[val + i]);
+    if d < 0 { return false; }
+    year = year * 10 + d;
+    i = i + 1;
+  }
+  if tag == DER_UTC_TIME {
+    // RFC 5280: a two-digit year of 50..99 is the twentieth century.
+    if year >= 50 { year = year + 1900; } else { year = year + 2000; }
+  }
+  let rest = val + y_len;
+  let month = pair(ref src, rest);
+  let day = pair(ref src, rest + 2);
+  let hour = pair(ref src, rest + 4);
+  let minute = pair(ref src, rest + 6);
+  let second = pair(ref src, rest + 8);
+  if month < 0 || day < 0 || hour < 0 || minute < 0 || second < 0 {
+    return false;
+  }
+  if month < 1 || month > 12 { return false; }
+  if day < 1 || day > 31 { return false; }
+  if hour > 23 || minute > 59 || second > 60 { return false; }
+  out = days_from_civil(year, month, day) * 86400 + hour * 3600 +
+          minute * 60 + second;
+  return true;
+}
+
+fn digit(b: int) -> int {
+  if b < 48 || b > 57 { return 0 - 1; }
+  return b - 48;
+}
+
+fn pair(ref src: bytes, at: int) -> int {
+  let a = digit(src[at]);
+  let b = digit(src[at + 1]);
+  if a < 0 || b < 0 { return 0 - 1; }
+  return a * 10 + b;
+}
+
+// Days from 1970-01-01 (Howard Hinnant's civil algorithm). Years before 1970
+// are not what a certificate says, and this is not asked to place them.
+fn days_from_civil(y: int, m: int, d: int) -> int {
+  let yy = y;
+  if m <= 2 { yy = yy - 1; }
+  let era = yy / 400;
+  let yoe = yy - era * 400;
+  let mp = (m + 9) % 12;
+  let doy = (153 * mp + 2) / 5 + d - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}

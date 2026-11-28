@@ -1,0 +1,408 @@
+// The gate a DER reader needs is the refusal half: an accept-only test passes
+// with a reader that accepts anything, and a reader that accepts anything is how
+// a certificate stops meaning what it says. Every shape below is the bytes as a
+// real certificate would carry them, and every refusal is a BER encoding that
+// would decode to the same tree by another route.
+import "../src/asn1.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("asn1 test failed");
+  }
+}
+
+fn nope(ok: bool, msg: string) {
+  if ok {
+    print(msg);
+    die("asn1 test accepted a forgery");
+  }
+}
+
+fn put(ref b: bytes, ref n: int, v: int) {
+  b[n] = v;
+  n = n + 1;
+}
+
+// SEQUENCE { INTEGER 42, NULL } -- 30 05 02 01 2A 05 00
+fn seq_case() {
+  let b = buffer(7);
+  let n = 0;
+  put(ref b, ref n, 0x30);
+  put(ref b, ref n, 5);
+  put(ref b, ref n, 0x02);
+  put(ref b, ref n, 1);
+  put(ref b, ref n, 42);
+  put(ref b, ref n, 0x05);
+  put(ref b, ref n, 0);
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  check(der_read(ref b, ref pos, ref tag, ref val, ref vlen), "sequence read");
+  check(tag == DER_SEQUENCE, "sequence tag");
+  check(val == 2 && vlen == 5, "sequence content");
+  check(pos == 7, "sequence moves past itself");
+  pos = val;
+  let inner = val + vlen;
+  let serial = 0;
+  check(der_int(ref b, ref pos, ref serial), "integer read");
+  check(serial == 42, "integer value");
+  check(der_more(pos, inner), "still inside the sequence");
+  check(der_skip(ref b, ref pos), "null skipped");
+  check(!der_more(pos, inner), "sequence walked to its end");
+}
+
+// OBJECT IDENTIFIER 2.5.4.3 (commonName) -- 06 03 55 04 03
+// and 1.2.840.113549.1.1.11 (sha256WithRSAEncryption), whose arcs need
+// two-byte sub-identifiers: 06 09 2A 86 48 86 F7 0D 01 01 0B
+fn oid_case() {
+  let b = buffer(11);
+  let n = 0;
+  put(ref b, ref n, 0x06);
+  put(ref b, ref n, 3);
+  put(ref b, ref n, 0x55);
+  put(ref b, ref n, 0x04);
+  put(ref b, ref n, 0x03);
+  let pos = 0;
+  let text = "";
+  check(der_oid_at(ref b, ref pos, ref text), "short oid read");
+  check(text == "2.5.4.3", "short oid text");
+  let back = pos - 5;
+  check(der_is_oid(ref b, ref back, "2.5.4.3"), "short oid compare");
+
+  let c = buffer(11);
+  n = 0;
+  put(ref c, ref n, 0x06);
+  put(ref c, ref n, 9);
+  put(ref c, ref n, 0x2a);
+  put(ref c, ref n, 0x86);
+  put(ref c, ref n, 0x48);
+  put(ref c, ref n, 0x86);
+  put(ref c, ref n, 0xf7);
+  put(ref c, ref n, 0x0d);
+  put(ref c, ref n, 0x01);
+  put(ref c, ref n, 0x01);
+  put(ref c, ref n, 0x0b);
+  pos = 0;
+  check(der_oid_at(ref c, ref pos, ref text), "long oid read");
+  check(text == "1.2.840.113549.1.1.11", "long oid text");
+  back = pos - 11;
+  check(der_is_oid(ref c, ref back, "1.2.840.113549.1.1.11"),
+          "long oid compare");
+  back = pos - 11;
+  check(!der_is_oid(ref c, ref back, "1.2.840.113549.1.1.5"),
+          "a different oid does not compare equal");
+
+  // A sub-identifier whose continuation byte is the last byte of the value is
+  // truncated, not an arc.
+  let d = buffer(4);
+  n = 0;
+  put(ref d, ref n, 0x06);
+  put(ref d, ref n, 2);
+  put(ref d, ref n, 0x55);
+  put(ref d, ref n, 0x81);
+  pos = 0;
+  check(!der_oid_at(ref d, ref pos, ref text), "truncated oid refused");
+}
+
+// The lengths DER allows are the short form and the long form with the shortest
+// width that says the number. Anything else is a different message.
+fn length_case() {
+  // 24 82 01 2C then 300 bytes: OCTET STRING, long form, two width bytes.
+  let b = buffer(304);
+  let n = 0;
+  put(ref b, ref n, 0x04);
+  put(ref b, ref n, 0x82);
+  put(ref b, ref n, 0x01);
+  put(ref b, ref n, 0x2c);
+  while n < 304 { b[n] = 65; n = n + 1; }
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  check(der_read(ref b, ref pos, ref tag, ref val, ref vlen), "long length read");
+  check(tag == DER_OCTETSTRING, "long length tag");
+  check(vlen == 300 && val == 4 && pos == 304, "long length content");
+
+  // 24 81 05 is the same message as 24 05 written wider than needed.
+  let c = buffer(7);
+  n = 0;
+  put(ref c, ref n, 0x04);
+  put(ref c, ref n, 0x81);
+  put(ref c, ref n, 5);
+  put(ref c, ref n, 1);
+  put(ref c, ref n, 2);
+  put(ref c, ref n, 3);
+  put(ref c, ref n, 4);
+  pos = 0;
+  nope(der_read(ref c, ref pos, ref tag, ref val, ref vlen),
+       "non-minimal length accepted");
+
+  // 30 80 is indefinite length: no end, so no certificate.
+  let d = buffer(4);
+  n = 0;
+  put(ref d, ref n, 0x30);
+  put(ref d, ref n, 0x80);
+  put(ref d, ref n, 0x00);
+  put(ref d, ref n, 0x00);
+  pos = 0;
+  nope(der_read(ref d, ref pos, ref tag, ref val, ref vlen),
+       "indefinite length accepted");
+
+  // A length that reaches past the buffer.
+  let e = buffer(4);
+  n = 0;
+  put(ref e, ref n, 0x04);
+  put(ref e, ref n, 0x7f);
+  put(ref e, ref n, 1);
+  put(ref e, ref n, 2);
+  pos = 0;
+  nope(der_read(ref e, ref pos, ref tag, ref val, ref vlen),
+       "overrunning length accepted");
+
+  // High-tag-number form, which this reader does not name.
+  let f = buffer(4);
+  n = 0;
+  put(ref f, ref n, 0x1f);
+  put(ref f, ref n, 0x81);
+  put(ref f, ref n, 0x02);
+  put(ref f, ref n, 0x00);
+  pos = 0;
+  nope(der_read(ref f, ref pos, ref tag, ref val, ref vlen),
+       "high-tag-number form accepted");
+
+  // A header whose content is not there, and half a header.
+  let g = buffer(2);
+  n = 0;
+  put(ref g, ref n, 0x04);
+  put(ref g, ref n, 1);
+  pos = 0;
+  nope(der_read(ref g, ref pos, ref tag, ref val, ref vlen), "missing content read");
+  let h = buffer(1);
+  h[0] = 0x30;
+  pos = 0;
+  nope(der_read(ref h, ref pos, ref tag, ref val, ref vlen), "half a header read");
+  check(der_peek(ref h, 0) == DER_SEQUENCE, "peek names the tag");
+  check(der_peek(ref h, 1) == 0 - 1, "peek past the end refuses");
+}
+
+// INTEGER is a signed magnitude in DER; a certificate serial is never negative
+// and never wider than a word.
+fn int_case() {
+  let b = buffer(6);
+  let n = 0;
+  put(ref b, ref n, 0x02);
+  put(ref b, ref n, 4);
+  put(ref b, ref n, 0x01);
+  put(ref b, ref n, 0x02);
+  put(ref b, ref n, 0x03);
+  put(ref b, ref n, 0x04);
+  let pos = 0;
+  let out = 0;
+  check(der_int(ref b, ref pos, ref out), "wide integer read");
+  check(out == 16909060, "wide integer value");
+
+  let c = buffer(3);
+  n = 0;
+  put(ref c, ref n, 0x02);
+  put(ref c, ref n, 1);
+  put(ref c, ref n, 0x80);
+  pos = 0;
+  nope(der_int(ref c, ref pos, ref out), "negative integer accepted");
+
+  // 02 02 00 05 is 5 written with a byte too many.
+  let d = buffer(4);
+  n = 0;
+  put(ref d, ref n, 0x02);
+  put(ref d, ref n, 2);
+  put(ref d, ref n, 0x00);
+  put(ref d, ref n, 0x05);
+  pos = 0;
+  nope(der_int(ref d, ref pos, ref out), "non-minimal integer accepted");
+
+  // Zero is one byte, and is not refused for it.
+  let e = buffer(3);
+  n = 0;
+  put(ref e, ref n, 0x02);
+  put(ref e, ref n, 1);
+  put(ref e, ref n, 0);
+  pos = 0;
+  check(der_int(ref e, ref pos, ref out), "zero integer read");
+  check(out == 0, "zero integer value");
+
+  // A serial wider than a word is refused rather than truncated.
+  let f = buffer(12);
+  n = 0;
+  put(ref f, ref n, 0x02);
+  put(ref f, ref n, 10);
+  while n < 12 { f[n] = 1; n = n + 1; }
+  pos = 0;
+  nope(der_int(ref f, ref pos, ref out), "oversized integer accepted");
+}
+
+fn text_case() {
+  // 0C 07 65 78 61 6D 70 6C 65 : UTF8String "example"
+  let b = buffer(9);
+  let n = 0;
+  put(ref b, ref n, DER_UTF8STRING);
+  put(ref b, ref n, 7);
+  put(ref b, ref n, 101);
+  put(ref b, ref n, 120);
+  put(ref b, ref n, 97);
+  put(ref b, ref n, 109);
+  put(ref b, ref n, 112);
+  put(ref b, ref n, 108);
+  put(ref b, ref n, 101);
+  let pos = 0;
+  let out = "";
+  check(der_text(ref b, ref pos, ref out), "utf8 string read");
+  check(out == "example", "utf8 string text");
+
+  // Control bytes and a NUL are not text a caller may print.
+  let c = buffer(4);
+  n = 0;
+  put(ref c, ref n, DER_UTF8STRING);
+  put(ref c, ref n, 2);
+  put(ref c, ref n, 7);
+  put(ref c, ref n, 65);
+  pos = 0;
+  nope(der_text(ref c, ref pos, ref out), "control byte accepted as text");
+  let d = buffer(4);
+  n = 0;
+  put(ref d, ref n, DER_UTF8STRING);
+  put(ref d, ref n, 2);
+  put(ref d, ref n, 195);
+  put(ref d, ref n, 169);
+  pos = 0;
+  nope(der_text(ref d, ref pos, ref out), "non-ascii bytes read as text");
+}
+
+// UTCTime is the two-digit-year form RFC 5280 requires up to 2049, and
+// GeneralizedTime the four-digit form. Both must say "Z".
+fn time_case() {
+  // 17 0D 32 34 30 31 30 32 30 33 30 34 30 35 5A : "240102030405Z"
+  // A string has no byte indexing, so the digits are copied through `bytes`.
+  let stamp = bytes("240102030405Z");
+  let b = buffer(15);
+  let n = 0;
+  put(ref b, ref n, DER_UTC_TIME);
+  put(ref b, ref n, 13);
+  let i = 0;
+  while i < 13 { b[2 + i] = stamp[i]; i = i + 1; }
+  let pos = 0;
+  let out = 0;
+  check(der_time(ref b, ref pos, ref out), "utctime read");
+  check(out == 1704164645, "utctime epoch (2024-01-02T03:04:05Z)");
+
+  // GeneralizedTime "20350102030405Z" is the same instant a century later.
+  let c = buffer(20);
+  n = 0;
+  put(ref c, ref n, DER_GENERALIZED_TIME);
+  put(ref c, ref n, 15);
+  let wide = bytes("20350102030405Z");
+  i = 0;
+  while i < 15 { c[2 + i] = wide[i]; i = i + 1; }
+  pos = 0;
+  check(der_time(ref c, ref pos, ref out), "generalized time read");
+  check(out == 2051319845, "generalized epoch (2035-01-02T03:04:05Z)");
+
+  // A two-digit year of 50 or more is the twentieth century.
+  let d = buffer(15);
+  n = 0;
+  put(ref d, ref n, DER_UTC_TIME);
+  put(ref d, ref n, 13);
+  let old = bytes("500102030405Z");
+  i = 0;
+  while i < 13 { d[2 + i] = old[i]; i = i + 1; }
+  pos = 0;
+  check(der_time(ref d, ref pos, ref out), "utctime 1950 read");
+  check(out == -631054555, "utctime 1950 epoch");
+
+  // Local time without an offset, a leap second beyond 60, and a month that
+  // does not exist are all refused.
+  let e = buffer(15);
+  n = 0;
+  put(ref e, ref n, DER_UTC_TIME);
+  put(ref e, ref n, 13);
+  let loose = bytes("240102030405 ");
+  i = 0;
+  while i < 13 { e[2 + i] = loose[i]; i = i + 1; }
+  pos = 0;
+  nope(der_time(ref e, ref pos, ref out), "time without Z accepted");
+  let f = buffer(15);
+  n = 0;
+  put(ref f, ref n, DER_UTC_TIME);
+  put(ref f, ref n, 13);
+  let month = bytes("241302030405Z");
+  i = 0;
+  while i < 13 { f[2 + i] = month[i]; i = i + 1; }
+  pos = 0;
+  nope(der_time(ref f, ref pos, ref out), "month 13 accepted");
+  let g = buffer(15);
+  n = 0;
+  put(ref g, ref n, DER_UTC_TIME);
+  put(ref g, ref n, 13);
+  let clock = bytes("240102240405Z");
+  i = 0;
+  while i < 13 { g[2 + i] = clock[i]; i = i + 1; }
+  pos = 0;
+  nope(der_time(ref g, ref pos, ref out), "hour 24 accepted");
+
+  // A GeneralizedTime in the two-digit form is the wrong tag's shape.
+  let h = buffer(15);
+  n = 0;
+  put(ref h, ref n, DER_GENERALIZED_TIME);
+  put(ref h, ref n, 13);
+  i = 0;
+  while i < 13 { h[2 + i] = stamp[i]; i = i + 1; }
+  pos = 0;
+  nope(der_time(ref h, ref pos, ref out), "short generalized time accepted");
+}
+
+// Entering a constructed value is the only way down a certificate tree.
+fn enter_case() {
+  // SEQUENCE { SEQUENCE { OID 2.5.4.3 } }
+  let b = buffer(9);
+  let n = 0;
+  put(ref b, ref n, 0x30);
+  put(ref b, ref n, 7);
+  put(ref b, ref n, 0x30);
+  put(ref b, ref n, 5);
+  put(ref b, ref n, 0x06);
+  put(ref b, ref n, 3);
+  put(ref b, ref n, 0x55);
+  put(ref b, ref n, 0x04);
+  put(ref b, ref n, 0x03);
+  let pos = 0;
+  let val = 0;
+  let vlen = 0;
+  let end = 0;
+  check(der_enter(ref b, ref pos, ref val, ref vlen, ref end), "outer entered");
+  check(end == 9, "outer end");
+  let inner_end = 0;
+  check(der_enter(ref b, ref pos, ref val, ref vlen, ref inner_end),
+          "inner entered");
+  check(inner_end == 9, "inner end");
+  let text = "";
+  check(der_oid_at(ref b, ref pos, ref text), "nested oid read");
+  check(text == "2.5.4.3", "nested oid text");
+  check(!der_more(pos, inner_end), "nested walk finished");
+
+  // A primitive is not something to enter: the OID element inside the nested
+  // sequence is at 4, and entering it is a shape error.
+  pos = 4;
+  nope(der_enter(ref b, ref pos, ref val, ref vlen, ref end),
+       "primitive entered as constructed");
+}
+
+fn main() {
+  seq_case();
+  oid_case();
+  length_case();
+  int_case();
+  text_case();
+  time_case();
+  enter_case();
+  print("ok");
+}
