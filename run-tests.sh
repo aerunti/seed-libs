@@ -91,7 +91,7 @@ unset SEED_STORE XDG_CACHE_HOME
 
 pass=1
 fail=0
-for name in text cli fs scan json net http web; do
+for name in text cli fs scan json net http web markdown template i18n crypto sync channel task mem asn1 x509 bignum rsa ecdsa tls; do
   src="$ROOT/$name/tests/${name}_test.sd"
   elf="$TMP/${name}_test"
   if ! "$TMP/seedc" "$src" "$elf" 2>"$TMP/$name.err"; then
@@ -115,6 +115,147 @@ for name in text cli fs scan json net http web; do
   echo "ok $name"
   pass=$((pass + 1))
 done
+
+echo "seed-lib: DNS wire protocol integration"
+if bash "$ROOT/net/tests/net_dns_wire.sh" "$TMP/seedc"; then
+  pass=$((pass + 1))
+else
+  echo "FAIL DNS wire protocol integration"
+  fail=$((fail + 1))
+fi
+
+if command -v python3 >/dev/null; then
+  echo "seed-lib: bounded HTTP route server"
+  if bash "$ROOT/http/tests/http_route_server.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL bounded HTTP route server"
+    fail=$((fail + 1))
+  fi
+  if command -v unshare >/dev/null && \
+     unshare --user --map-root-user --net --mount --fork /bin/true \
+       >/dev/null 2>&1; then
+    echo "seed-lib: IPv6-only installed HTTP consumer"
+    if bash "$ROOT/http/tests/http_ipv6_only_consumer.sh" "$TMP/seedc"; then
+      pass=$((pass + 1))
+    else
+      echo "FAIL IPv6-only installed HTTP consumer"
+      fail=$((fail + 1))
+    fi
+  else
+    echo "skip IPv6-only HTTP consumer (rootless network namespace unavailable)"
+  fi
+  echo "seed-lib: controlled HTTP shutdown"
+  if bash "$ROOT/http/tests/http_shutdown.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL controlled HTTP shutdown"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: HTTP SIGTERM shutdown"
+  if bash "$ROOT/http/tests/http_signal_shutdown.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL HTTP SIGTERM shutdown"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: HTTP SIGINT shutdown"
+  if bash "$ROOT/http/tests/http_signal_shutdown.sh" "$TMP/seedc" SIGINT; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL HTTP SIGINT shutdown"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: HTTP accept failure cleanup"
+  if bash "$ROOT/http/tests/http_accept_failure.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL HTTP accept failure cleanup"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: HTTP listener duplication failure"
+  if bash "$ROOT/http/tests/http_dup_failure.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL HTTP listener duplication failure"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: HTTP total write deadline"
+  if bash "$ROOT/http/tests/http_write_deadline.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL HTTP total write deadline"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: static HTTP root confinement"
+  if bash "$ROOT/http/tests/http_static_security.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL static HTTP root confinement"
+    fail=$((fail + 1))
+  fi
+else
+  echo "skip static HTTP security integration (python3 is optional test dependency)"
+fi
+
+# HTTPS is an optional OpenSSL 3 integration. Exercise verified TLS whenever
+# the host provides the matching runtime and certificate tooling.
+if command -v openssl >/dev/null && command -v python3 >/dev/null &&
+   openssl version 2>/dev/null | grep -q '^OpenSSL 3\.'; then
+  echo "seed-lib: HTTPS client — OpenSSL 3"
+  if bash "$ROOT/http/tests/http_tls.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: controlled HTTPS shutdown"
+  if bash "$ROOT/http/tests/https_shutdown.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL controlled HTTPS shutdown"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: HTTPS accept and listener duplication failures"
+  if bash "$ROOT/http/tests/https_supervisor_failure.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL HTTPS accept and listener duplication failures"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: HTTPS SIGTERM shutdown"
+  if bash "$ROOT/http/tests/https_signal_shutdown.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL HTTPS SIGTERM shutdown"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: HTTPS total write deadline"
+  if bash "$ROOT/http/tests/https_write_deadline.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL HTTPS total write deadline"
+    fail=$((fail + 1))
+  fi
+  echo "seed-lib: installed HTTPS consumer — client + server"
+  if bash "$ROOT/http/tests/https_installed_consumer.sh" "$TMP/prefix/bin/seed"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL installed HTTPS consumer"
+    fail=$((fail + 1))
+  fi
+  # The native TLS client is only proven against somebody else's server, so it gets
+  # its own interop gate rather than being covered by the http tests, which reach for
+  # OpenSSL's library instead of this one.
+  echo "seed-lib: native TLS 1.3 and 1.2 interop — OpenSSL server"
+  if bash "$ROOT/tls/tests/tls_interop.sh" "$TMP/seedc"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL native TLS interop"
+    fail=$((fail + 1))
+  fi
+else
+  echo "skip HTTPS integration (OpenSSL 3 and python3 are optional test dependencies)"
+fi
 
 # The N7a CLI consumer, built twice through seedbuild: the first build must be a
 # miss and the second a hit. It is also exercised through installed `seed`
