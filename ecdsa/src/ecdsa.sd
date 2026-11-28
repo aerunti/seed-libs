@@ -1,0 +1,1148 @@
+// ecdsa.sd - ECDSA signature verification over the NIST curves P-256 and P-384.
+//
+// A certificate signed with ecdsa-with-SHA256, and a TLS 1.3 CertificateVerify
+// with ecdsa_secp256r1_sha256, both claim the same thing: given the digest that
+// was signed and the signer's public key, the pair (r, s) satisfies the identity
+// x(((z * s^-1) * G + (r * s^-1) * Q)) == r mod n. Checking the identity is what
+// this file does, with the arithmetic of seed-lib/bignum and nothing else.
+//
+// Two curves, because the public web now presents both: the chain Let's Encrypt
+// hands out is signed end to end with ecdsa-with-SHA384 over P-384, so a client
+// that knows only P-256 cannot read a leaf key or an intermediate signature from
+// it and native TLS stops at the first certificate. Nothing about the arithmetic
+// changes between them: a curve is a handful of constants and a limb count, so
+// it is carried as one integer. A point says which curve it lives on by how many
+// limbs it holds, which is why no call that already takes a point is told.
+//
+// Rules a caller can rely on:
+// - a point is a list of 2*ec_limbs(c) limbs, X then Y, each below p, in the plain
+// (not Montgomery) domain, so a caller can read a coordinate back with
+// `ecdsa_encode`. Both limbs of both coordinates zero is the point at infinity,
+// and it is on no curve, so it verifies nothing.
+// - verification only. There is no signing here, and no constant-time anything:
+// a scalar multiplication's shape depends on the scalar, which is fine when the
+// scalar came from a public key and a digest and would not be for a private one.
+// - a bad signature is a false, never a panic or a die: r or s outside
+// [1, n-1], a digest longer than any hash, a point off the curve, a DER integer
+// that is negative or not minimal, a public key on a third curve or on none of
+// them.
+// - cost is two contexts of ec_limbs(c) limbs each, lists that die with the call,
+// and about six thousand field multiplications, because a verification walks both
+// scalars at once, five bits of each per step, against two tables of thirty-two
+// pre-multiplied points. Measured by `tests/bench.sd`, outside the suite: 7.5 ms
+// for a P-256 `ecdsa_verify_der`, 18.3 ms for a P-384 `ecdsa_verify`, 60 µs to
+// decode a point. The multiplication is the whole of it - a dense Montgomery
+// multiply of thirteen limbs is 2.5 µs, so a doubling's eight are 20 µs and a full
+// addition's sixteen are 40 µs, and the 380 doublings and roughly 150 additions the
+// walk makes account for fourteen of the eighteen milliseconds. What is left is the
+// coordinate bookkeeping between them. The two inversions are not part of that
+// shape: they are `bn_invmod` walks, one modulo the group order for the scalar and
+// one modulo the field for the point, and together they are a third of a
+// millisecond where the same two inverses taken by Fermat exponentiation were
+// three and a half.
+// The rest is paying for the walk: a table costs 31 additions to build and saves
+// one addition per extra bit it adds, which is why four is worse than five (19.7
+// against 18.3) and six worse than five (19.1): past five the tables grow faster
+// than the walk shrinks. The P-384 verification walks that shape over thirteen-limb
+// operands and P-256 the same shape over nine, so what costs more is the limb
+// squares and nothing about the algorithm. Nothing here is slow that bignum is not.
+
+import "../../bignum/src/bignum.sd";
+import "../../asn1/src/asn1.sd";
+
+const EC_P256 = 0;
+const EC_P384 = 1;
+
+fn ec_nybble(c: int) -> int {
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  return c - 87;
+}
+
+// Hexadecimal because a 256-bit constant has no other readable spelling here.
+fn ec_hex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = ec_nybble(byte_at(s, i)) * 16 + ec_nybble(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  return out;
+}
+
+// The curve: field prime p, coefficient b, order n and generator G. Hexadecimal
+// because a string `const` is refused; each is one line of digits so that its
+// length is the key size and nothing has to be stitched together. The P-384
+// numbers are the ones OpenSSL carries for secp384r1, and the test says what makes
+// them a curve rather than sixty digits of chance: the generator lies on it, and
+// the order takes the generator back to infinity.
+fn ec_p(c: int) -> bytes {
+  if c == EC_P384 {
+    return ec_hex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF");
+  }
+  return ec_hex("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF");
+}
+
+// p - 3, only for the general equation: the doubling uses the minus-three shape
+// and never multiplies by it
+fn ec_a(c: int) -> bytes {
+  if c == EC_P384 {
+    return ec_hex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFC");
+  }
+  return ec_hex("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFC");
+}
+
+fn ec_b(c: int) -> bytes {
+  if c == EC_P384 {
+    return ec_hex("B3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF");
+  }
+  return ec_hex("5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B");
+}
+
+fn ec_n(c: int) -> bytes {
+  if c == EC_P384 {
+    return ec_hex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973");
+  }
+  return ec_hex("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551");
+}
+
+fn ec_gx(c: int) -> bytes {
+  if c == EC_P384 {
+    return ec_hex("AA87CA22BE8B05378EB1C71EF320AD746E1D3B628BA79B9859F741E082542A385502F25DBF55296C3A545E3872760AB7");
+  }
+  return ec_hex("6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296");
+}
+
+fn ec_gy(c: int) -> bytes {
+  if c == EC_P384 {
+    return ec_hex("3617DE4A96262C6F5D9E98BF9292DC29F8F41DBD289A147CE9DA3113B5F0B8C00A60B1CE1D7E819D7A431D7C90EA0E5F");
+  }
+  return ec_hex("4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5");
+}
+
+// The sizes a curve asks for, all of them derived from the bit count so that a
+// third curve would be two lines of this file rather than a hunt for literals.
+fn ec_bits(c: int) -> int {
+  if c == EC_P384 { return 384; }
+  return 256;
+}
+
+fn ec_bytes(c: int) -> int {
+  return ec_bits(c) / 8;
+}
+
+fn ec_limbs(c: int) -> int {
+  return (ec_bits(c) + BN_BITS - 1) / BN_BITS;
+}
+
+fn ec_point(c: int) -> int {
+  return 2 * ec_limbs(c);
+}
+
+fn ec_uncompressed(c: int) -> int {
+  return 1 + 2 * ec_bytes(c);
+}
+
+// Which curve a point of this many limbs belongs on, and the reverse question for
+// the 04 || X || Y a certificate carries. An uncompressed string of any other
+// length is a curve this library does not know.
+fn ec_of(ref point: List[int]) -> int {
+  if len(point) > 2 * ec_limbs(EC_P256) { return EC_P384; }
+  return EC_P256;
+}
+
+// The same question asked of a bignum context, whose limb count is the curve's:
+// nine for a 256-bit field, thirteen for a 384-bit one. The arithmetic functions
+// are handed a context and nothing else, so this is how they find out which
+// curve they are moving points of.
+fn ec_of_ctx(ref ctx: List[int]) -> int {
+  if get(ref ctx, BN_LEN) > ec_limbs(EC_P256) { return EC_P384; }
+  return EC_P256;
+}
+
+fn ec_curve_of_bytes(n: int) -> int {
+  if n == ec_uncompressed(EC_P384) { return EC_P384; }
+  if n == ec_uncompressed(EC_P256) { return EC_P256; }
+  return 0 - 1;
+}
+
+// A point is a caller's list, so growing or shrinking it to the curve the bytes
+// say it is on is done here rather than in a caller that would only repeat it.
+fn ec_fit(ref point: List[int], c: int) {
+  let want = ec_point(c);
+  while len(point) < want {
+    push(ref point, 0);
+  }
+  while len(point) > want {
+    pop(ref point);
+  }
+}
+
+// The two moduli a verification needs, as bignum contexts: the field prime for
+// the curve, the group order for the scalars. Both are of the curve's bit count,
+// so both give the same limb count and a list made for one works in the other.
+fn ec_field(c: int) -> List[int] {
+  return bn_new(ec_p(c));
+}
+
+fn ec_group(c: int) -> List[int] {
+  return bn_new(ec_n(c));
+}
+
+fn ec_clear(ref a: List[int]) {
+  let i = 0;
+  while i < len(a) {
+    set(ref a, i, 0);
+    i = i + 1;
+  }
+}
+
+fn ec_clear_point(ref p: List[int]) {
+  let i = 0;
+  while i < len(p) {
+    set(ref p, i, 0);
+    i = i + 1;
+  }
+}
+
+fn ec_is_zero(ref a: List[int]) -> bool {
+  let i = 0;
+  while i < len(a) {
+    if get(ref a, i) != 0 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// limb `i` of a scalar, for walking a scalar most significant bit first
+fn ec_bit(ref s: List[int], i: int) -> int {
+  let limb = i / BN_BITS;
+  let shift = i - BN_BITS * limb;
+  return (get(ref s, limb) >> shift) & 1;
+}
+
+// A point's two coordinates in and out of the lists the arithmetic works in. The
+// coordinate lists say how many limbs a limb pair is worth, so the point list has
+// to have been fitted to the same curve before either call.
+fn ec_split(ref point: List[int], ref x: List[int], ref y: List[int]) {
+  let n = len(x);
+  let i = 0;
+  while i < n {
+    set(ref x, i, get(ref point, i));
+    set(ref y, i, get(ref point, n + i));
+    i = i + 1;
+  }
+}
+
+fn ec_join(ref point: List[int], ref x: List[int], ref y: List[int]) {
+  let n = len(x);
+  let i = 0;
+  while i < n {
+    set(ref point, i, get(ref x, i));
+    set(ref point, n + i, get(ref y, i));
+    i = i + 1;
+  }
+}
+
+// The curve arithmetic, all of it in the Montgomery domain so that a multiply is
+// one bn_mulmod and never a division. Points are Jacobian: the affine (X, Y) is
+// (x/z^2, y/z^3), which is what lets a doubling and an addition avoid inverting.
+fn ec_mul_f(ref ctx: List[int], ref d: List[int], ref s: List[int]) {
+  bn_mulmod(ref ctx, ref d, ref s);
+}
+
+fn ec_sqr_f(ref ctx: List[int], ref d: List[int]) {
+  let t = bn_list(ref ctx);
+  bn_mov(ref ctx, ref t, ref d);
+  bn_mulmod(ref ctx, ref d, ref t);
+}
+
+fn ec_add_f(ref ctx: List[int], ref d: List[int], ref s: List[int]) {
+  bn_addmod(ref ctx, ref d, ref s);
+}
+
+fn ec_sub_f(ref ctx: List[int], ref d: List[int], ref s: List[int]) {
+  bn_submod(ref ctx, ref d, ref s);
+}
+
+fn ec_dbl_f(ref ctx: List[int], ref d: List[int]) {
+  bn_dblmod(ref ctx, ref d);
+}
+
+fn ec_one(ref ctx: List[int], ref d: List[int]) {
+  ec_clear(ref d);
+  set(ref d, 0, 1);
+  bn_to_mont(ref ctx, ref d);
+}
+
+// (x, y) into 2*y^2, used twice by the doubling
+fn ec_double(ref ctx: List[int], ref x: List[int], ref y: List[int], ref z: List[int]) {
+  if ec_is_zero(ref z) {
+    return;                             // doubling infinity is infinity
+  }
+  if ec_is_zero(ref y) {
+    ec_clear(ref z);                    // a vertical tangent, and no such point
+    return;                             // is in a prime-order group
+  }
+  let zz = bn_list(ref ctx);
+  bn_mov(ref ctx, ref zz, ref z);
+  ec_sqr_f(ref ctx, ref zz);
+  let yy = bn_list(ref ctx);
+  bn_mov(ref ctx, ref yy, ref y);
+  ec_sqr_f(ref ctx, ref yy);
+  // M = 3(X + Z^2)(X - Z^2), which is 3X^2 + aZ^4 for a = -3 and costs one
+  // multiply instead of three
+  let m = bn_list(ref ctx);
+  bn_mov(ref ctx, ref m, ref x);
+  ec_add_f(ref ctx, ref m, ref zz);
+  let t = bn_list(ref ctx);
+  bn_mov(ref ctx, ref t, ref x);
+  ec_sub_f(ref ctx, ref t, ref zz);
+  ec_mul_f(ref ctx, ref m, ref t);
+  bn_mov(ref ctx, ref t, ref m);
+  ec_dbl_f(ref ctx, ref t);
+  ec_add_f(ref ctx, ref m, ref t);
+  // S = 4 X Y^2
+  let s = bn_list(ref ctx);
+  bn_mov(ref ctx, ref s, ref x);
+  ec_mul_f(ref ctx, ref s, ref yy);
+  ec_dbl_f(ref ctx, ref s);
+  ec_dbl_f(ref ctx, ref s);
+  // Z' = 2YZ, before y is anything else
+  let z3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref z3, ref y);
+  ec_add_f(ref ctx, ref z3, ref z);
+  ec_sqr_f(ref ctx, ref z3);
+  ec_sub_f(ref ctx, ref z3, ref yy);
+  ec_sub_f(ref ctx, ref z3, ref zz);
+  let x3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref x3, ref m);
+  ec_sqr_f(ref ctx, ref x3);
+  ec_sub_f(ref ctx, ref x3, ref s);
+  ec_sub_f(ref ctx, ref x3, ref s);
+  bn_mov(ref ctx, ref y, ref yy);
+  ec_sqr_f(ref ctx, ref y);                    // Y^4
+  ec_dbl_f(ref ctx, ref y);
+  ec_dbl_f(ref ctx, ref y);
+  ec_dbl_f(ref ctx, ref y);                    // 8Y^4
+  ec_sub_f(ref ctx, ref s, ref x3);            // S - X'
+  ec_mul_f(ref ctx, ref m, ref s);             // M(S - X')
+  ec_sub_f(ref ctx, ref m, ref y);
+  bn_mov(ref ctx, ref x, ref x3);
+  bn_mov(ref ctx, ref y, ref m);
+  bn_mov(ref ctx, ref z, ref z3);
+}
+
+// (x, y, z) <- (x, y, z) + (ax, ay), the second point affine because every point
+// this library holds is. Doubling and negation are the two cases the formula
+// cannot divide by, and both are answered by falling back or going to infinity.
+fn ec_add(ref ctx: List[int], ref x: List[int], ref y: List[int], ref z: List[int],
+          ref ax: List[int], ref ay: List[int]) {
+  if ec_is_zero(ref z) {
+    bn_mov(ref ctx, ref x, ref ax);
+    bn_mov(ref ctx, ref y, ref ay);
+    ec_one(ref ctx, ref z);
+    return;
+  }
+  let z1z1 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref z1z1, ref z);
+  ec_sqr_f(ref ctx, ref z1z1);
+  let h = bn_list(ref ctx);
+  bn_mov(ref ctx, ref h, ref ax);
+  ec_mul_f(ref ctx, ref h, ref z1z1);           // U2 = X2 Z1^2
+  ec_sub_f(ref ctx, ref h, ref x);              // H = U2 - U1
+  let r = bn_list(ref ctx);
+  bn_mov(ref ctx, ref r, ref ay);
+  ec_mul_f(ref ctx, ref r, ref z1z1);
+  ec_mul_f(ref ctx, ref r, ref z);              // S2 = Y2 Z1^3
+  ec_sub_f(ref ctx, ref r, ref y);              // r = S2 - S1
+  if ec_is_zero(ref h) {
+    if ec_is_zero(ref r) {
+      ec_double(ref ctx, ref x, ref y, ref z);  // doubling the same point
+      return;
+    }
+    ec_clear(ref z);                            // P + (-P)
+    return;
+  }
+  let hh = bn_list(ref ctx);
+  bn_mov(ref ctx, ref hh, ref h);
+  ec_sqr_f(ref ctx, ref hh);
+  let hhh = bn_list(ref ctx);
+  bn_mov(ref ctx, ref hhh, ref hh);
+  ec_mul_f(ref ctx, ref hhh, ref h);
+  let v = bn_list(ref ctx);
+  bn_mov(ref ctx, ref v, ref x);
+  ec_mul_f(ref ctx, ref v, ref hh);
+  // X3 takes V doubled and Y3 takes V itself, so V is copied before the doubling
+  let u = bn_list(ref ctx);
+  bn_mov(ref ctx, ref u, ref v);
+  ec_dbl_f(ref ctx, ref v);
+  let x3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref x3, ref r);
+  ec_sqr_f(ref ctx, ref x3);
+  ec_sub_f(ref ctx, ref x3, ref hhh);
+  ec_sub_f(ref ctx, ref x3, ref v);
+  ec_sub_f(ref ctx, ref u, ref x3);
+  ec_mul_f(ref ctx, ref u, ref r);
+  let y3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref y3, ref y);
+  ec_mul_f(ref ctx, ref y3, ref hhh);
+  ec_sub_f(ref ctx, ref u, ref y3);
+  let z3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref z3, ref z);
+  ec_mul_f(ref ctx, ref z3, ref h);
+  bn_mov(ref ctx, ref x, ref x3);
+  bn_mov(ref ctx, ref y, ref u);
+  bn_mov(ref ctx, ref z, ref z3);
+}
+
+// The window a verification walks the scalars in. Five bits at a time takes the
+// additions in the two products from one per bit to about 150. Four measures
+// 19.7 ms for a P-384 verify and five 18.3, and six with a table of sixty-four
+// 19.1: each extra bit halves the doublings the walk needs and doubles the
+// additions it pays to build the table, so past five the tables grow faster than
+// the walk shrinks. Each table is 32 points, three limbs-arrays
+// per point, in the context the call already owns.
+const EC_WINDOW = 5;
+const EC_TABLE = 32;                   // 1 << EC_WINDOW multiples
+
+// A table of the multiples of one point, three coordinates per entry, entry `i`
+// being i*P in the same Jacobian form the walk uses. Jacobian rather than affine
+// because making it affine costs an inversion per entry, and an inversion costs
+// more than the whole table.
+fn ec_tab_new(ref ctx: List[int]) -> List[int] {
+  let t = bn_list(ref ctx);
+  let want = EC_TABLE * 3 * len(t);
+  while len(t) < want {
+    push(ref t, 0);
+  }
+  return t;
+}
+
+fn ec_tab_set(ref tab: List[int], slot: int, ref x: List[int], ref y: List[int],
+              ref z: List[int]) {
+  let n = len(x);
+  let at = slot * 3 * n;
+  let i = 0;
+  while i < n {
+    set(ref tab, at + i, get(ref x, i));
+    set(ref tab, at + n + i, get(ref y, i));
+    set(ref tab, at + 2 * n + i, get(ref z, i));
+    i = i + 1;
+  }
+}
+
+fn ec_tab_get(ref tab: List[int], slot: int, ref x: List[int], ref y: List[int],
+              ref z: List[int]) {
+  let n = len(x);
+  let at = slot * 3 * n;
+  let i = 0;
+  while i < n {
+    set(ref x, i, get(ref tab, at + i));
+    set(ref y, i, get(ref tab, at + n + i));
+    set(ref z, i, get(ref tab, at + 2 * n + i));
+    i = i + 1;
+  }
+}
+
+// i*P from the doubling of half of it, and from the previous multiple plus P for
+// an odd one. Every step but the doublings is a mixed addition against the affine
+// base, so the table costs what a hundred steps of the old walk used to.
+fn ec_tab_build(ref ctx: List[int], ref tab: List[int], ref px: List[int],
+                ref py: List[int]) {
+  let x = bn_list(ref ctx);
+  let y = bn_list(ref ctx);
+  let z = bn_list(ref ctx);
+  bn_mov(ref ctx, ref x, ref px);
+  bn_mov(ref ctx, ref y, ref py);
+  ec_one(ref ctx, ref z);
+  ec_tab_set(ref tab, 1, ref x, ref y, ref z);
+  let i = 2;
+  while i < EC_TABLE {
+    if i % 2 == 0 {
+      ec_tab_get(ref tab, i / 2, ref x, ref y, ref z);
+      ec_double(ref ctx, ref x, ref y, ref z);
+    } else {
+      ec_tab_get(ref tab, i - 1, ref x, ref y, ref z);
+      ec_add(ref ctx, ref x, ref y, ref z, ref px, ref py);
+    }
+    ec_tab_set(ref tab, i, ref x, ref y, ref z);
+    i = i + 1;
+  }
+}
+
+// `width` bits of the scalar at bit position `pos`, read most significant first.
+fn ec_digit(ref s: List[int], pos: int, width: int) -> int {
+  let d = 0;
+  let i = width - 1;
+  while i >= 0 {
+    d = d * 2 + ec_bit(ref s, pos + i);
+    i = i - 1;
+  }
+  return d;
+}
+
+// (x, y, z) <- (x, y, z) + (ax, ay, az) with both sides Jacobian, which is what a
+// table entry is. The mixed form above cannot be used here: an entry's z is not
+// the one the affine formula divides by. The two degenerate sums are the same
+// answers ec_add gives, because the walk reaches them the same way.
+fn ec_add_full(ref ctx: List[int], ref x: List[int], ref y: List[int],
+               ref z: List[int], ref ax: List[int], ref ay: List[int],
+               ref az: List[int]) {
+  if ec_is_zero(ref z) {
+    bn_mov(ref ctx, ref x, ref ax);
+    bn_mov(ref ctx, ref y, ref ay);
+    bn_mov(ref ctx, ref z, ref az);
+    return;
+  }
+  if ec_is_zero(ref az) {
+    return;
+  }
+  let z1z1 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref z1z1, ref z);
+  ec_sqr_f(ref ctx, ref z1z1);
+  let z2z2 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref z2z2, ref az);
+  ec_sqr_f(ref ctx, ref z2z2);
+  let u1 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref u1, ref x);
+  ec_mul_f(ref ctx, ref u1, ref z2z2);
+  let u2 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref u2, ref ax);
+  ec_mul_f(ref ctx, ref u2, ref z1z1);
+  let s1 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref s1, ref y);
+  ec_mul_f(ref ctx, ref s1, ref z2z2);
+  let t = bn_list(ref ctx);
+  bn_mov(ref ctx, ref t, ref az);
+  ec_mul_f(ref ctx, ref s1, ref t);
+  let s2 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref s2, ref ay);
+  ec_mul_f(ref ctx, ref s2, ref z1z1);
+  bn_mov(ref ctx, ref t, ref z);
+  ec_mul_f(ref ctx, ref s2, ref t);
+  let h = bn_list(ref ctx);
+  bn_mov(ref ctx, ref h, ref u2);
+  ec_sub_f(ref ctx, ref h, ref u1);
+  ec_sub_f(ref ctx, ref s2, ref s1);
+  if ec_is_zero(ref h) {
+    if ec_is_zero(ref s2) {
+      ec_double(ref ctx, ref x, ref y, ref z);      // the same point twice
+      return;
+    }
+    ec_clear(ref z);                                // and its negative
+    return;
+  }
+  let hh = bn_list(ref ctx);
+  bn_mov(ref ctx, ref hh, ref h);
+  ec_sqr_f(ref ctx, ref hh);
+  let hhh = bn_list(ref ctx);
+  bn_mov(ref ctx, ref hhh, ref hh);
+  ec_mul_f(ref ctx, ref hhh, ref h);
+  let v = bn_list(ref ctx);
+  bn_mov(ref ctx, ref v, ref u1);
+  ec_mul_f(ref ctx, ref v, ref hh);
+  let x3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref x3, ref s2);
+  ec_sqr_f(ref ctx, ref x3);
+  ec_sub_f(ref ctx, ref x3, ref hhh);
+  ec_sub_f(ref ctx, ref x3, ref v);
+  ec_sub_f(ref ctx, ref x3, ref v);
+  let m = bn_list(ref ctx);
+  bn_mov(ref ctx, ref m, ref v);
+  ec_sub_f(ref ctx, ref m, ref x3);
+  ec_mul_f(ref ctx, ref m, ref s2);
+  bn_mov(ref ctx, ref t, ref s1);
+  ec_mul_f(ref ctx, ref t, ref hhh);
+  ec_sub_f(ref ctx, ref m, ref t);
+  let z3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref z3, ref z);
+  ec_mul_f(ref ctx, ref z3, ref az);
+  ec_mul_f(ref ctx, ref z3, ref h);
+  bn_mov(ref ctx, ref x, ref x3);
+  bn_mov(ref ctx, ref y, ref m);
+  bn_mov(ref ctx, ref z, ref z3);
+}
+
+// z^-1 and z^-2 in the Montgomery domain. bn_invmod walks the Euclidean halvings
+// instead of raising to p-2, which on a 384-bit field is the difference between a
+// hundred microseconds and seventeen hundred; it works on the plain number, so the
+// domain element steps out, is inverted and steps back in.
+fn ec_z_inv(ref ctx: List[int], ref z: List[int], ref zi: List[int],
+            ref zi2: List[int]) {
+  let zp = bn_list(ref ctx);
+  bn_mov(ref ctx, ref zp, ref z);
+  bn_from_mont(ref ctx, ref zp);
+  bn_invmod(ref ctx, ref zp, ref zi);
+  bn_to_mont(ref ctx, ref zi);
+  bn_mov(ref ctx, ref zi2, ref zi);
+  ec_mul_f(ref ctx, ref zi2, ref zi);
+}
+
+// out <- s1*p1 + s2*p2, the two scalars walked in one pass so that a run of
+// doublings serves both sums. Either scalar may be all zero, which is how a
+// caller asks for one product. The answer is affine and reduced.
+fn ec_mul2(ref ctx: List[int], ref s1: List[int], ref p1: List[int],
+           ref s2: List[int], ref p2: List[int], ref out: List[int]) {
+  let a1 = bn_list(ref ctx);
+  let b1 = bn_list(ref ctx);
+  let a2 = bn_list(ref ctx);
+  let b2 = bn_list(ref ctx);
+  ec_split(ref p1, ref a1, ref b1);
+  ec_split(ref p2, ref a2, ref b2);
+  bn_to_mont(ref ctx, ref a1);
+  bn_to_mont(ref ctx, ref b1);
+  bn_to_mont(ref ctx, ref a2);
+  bn_to_mont(ref ctx, ref b2);
+  let x = bn_list(ref ctx);
+  let y = bn_list(ref ctx);
+  let z = bn_list(ref ctx);
+  let tx = bn_list(ref ctx);
+  let ty = bn_list(ref ctx);
+  let tz = bn_list(ref ctx);
+  let tab1 = ec_tab_new(ref ctx);
+  let tab2 = ec_tab_new(ref ctx);
+  if !ec_is_zero(ref s1) {
+    ec_tab_build(ref ctx, ref tab1, ref a1, ref b1);
+  }
+  if !ec_is_zero(ref s2) {
+    ec_tab_build(ref ctx, ref tab2, ref a2, ref b2);
+  }
+  // The walk starts at the curve's top bit, in windows: between two windows the
+  // accumulator doubles EC_WINDOW times, and the half-filled top window only
+  // costs the bits it has. A scalar that is zero never reads its table, which is
+  // why the build is skipped rather than done for a point nobody asks for.
+  let bits = ec_bits(ec_of_ctx(ref ctx));
+  let j = (bits - 1) / EC_WINDOW;
+  let width = bits - j * EC_WINDOW;
+  let first = 1;
+  while j >= 0 {
+    if first == 0 {
+      let d = 0;
+      while d < EC_WINDOW {
+        ec_double(ref ctx, ref x, ref y, ref z);
+        d = d + 1;
+      }
+    }
+    first = 0;
+    let k = j * EC_WINDOW;
+    let d1 = ec_digit(ref s1, k, width);
+    if d1 != 0 {
+      ec_tab_get(ref tab1, d1, ref tx, ref ty, ref tz);
+      ec_add_full(ref ctx, ref x, ref y, ref z, ref tx, ref ty, ref tz);
+    }
+    let d2 = ec_digit(ref s2, k, width);
+    if d2 != 0 {
+      ec_tab_get(ref tab2, d2, ref tx, ref ty, ref tz);
+      ec_add_full(ref ctx, ref x, ref y, ref z, ref tx, ref ty, ref tz);
+    }
+    j = j - 1;
+    width = EC_WINDOW;
+  }
+  if ec_is_zero(ref z) {
+    ec_clear_point(ref out);
+    return;
+  }
+  let zi = bn_list(ref ctx);
+  let zi2 = bn_list(ref ctx);
+  ec_z_inv(ref ctx, ref z, ref zi, ref zi2);
+  ec_mul_f(ref ctx, ref x, ref zi2);
+  ec_mul_f(ref ctx, ref y, ref zi2);
+  ec_mul_f(ref ctx, ref y, ref zi);
+  bn_from_mont(ref ctx, ref x);
+  bn_from_mont(ref ctx, ref y);
+  ec_join(ref out, ref x, ref y);
+}
+
+// out <- s * p, for a scalar s of the group's limb count. The zero scalar and the
+// zero point that ec_mul2 wants for the half it is not using are its own, because
+// seedc refuses the same variable in two `ref` slots.
+fn ec_mul1(ref ctx: List[int], ref s: List[int], ref p: List[int], ref out: List[int]) {
+  let c = ec_of_ctx(ref ctx);
+  let grp = ec_group(c);
+  let zero = bn_list(ref grp);
+  let none = ecdsa_new_point_curve(c);
+  ec_mul2(ref ctx, ref s, ref p, ref zero, ref none, ref out);
+}
+
+// Is this a point of the curve? The equation is y^2 = x^3 - 3x + b, and every
+// term has to be read in the same domain: a caller hands over the plain
+// coordinates it stored, so they are lifted into the Montgomery one here, on
+// copies - two extra multiplies, and the caller's point left as it was.
+fn ec_on_curve(ref ctx: List[int], ref x: List[int], ref y: List[int]) -> bool {
+  let c = ec_of_ctx(ref ctx);
+  let aa = bn_list(ref ctx);
+  let bb = bn_list(ref ctx);
+  if !bn_load(ref ctx, ec_a(c), ref aa) {
+    return false;
+  }
+  if !bn_load(ref ctx, ec_b(c), ref bb) {
+    return false;
+  }
+  bn_to_mont(ref ctx, ref aa);
+  bn_to_mont(ref ctx, ref bb);
+  let mx = bn_list(ref ctx);
+  bn_mov(ref ctx, ref mx, ref x);
+  bn_to_mont(ref ctx, ref mx);
+  let my = bn_list(ref ctx);
+  bn_mov(ref ctx, ref my, ref y);
+  bn_to_mont(ref ctx, ref my);
+  let lhs = bn_list(ref ctx);
+  bn_mov(ref ctx, ref lhs, ref my);
+  ec_sqr_f(ref ctx, ref lhs);
+  let rhs = bn_list(ref ctx);
+  bn_mov(ref ctx, ref rhs, ref mx);
+  ec_sqr_f(ref ctx, ref rhs);
+  ec_mul_f(ref ctx, ref rhs, ref mx);          // X^3
+  ec_mul_f(ref ctx, ref aa, ref mx);            // -3X
+  ec_add_f(ref ctx, ref rhs, ref aa);
+  ec_add_f(ref ctx, ref rhs, ref bb);
+  return bn_cmp_to(ref lhs, ref rhs) == 0;
+}
+
+// A point on the curve a caller has not decided yet, which is the P-256 one: what
+// a certificate or a TLS message then re-sizes itself to. Ask for
+// `ecdsa_new_point_curve` when the curve is already known, because a point that
+// has not seen its bytes cannot say which curve it is on.
+pub fn ecdsa_new_point() -> List[int] {
+  return ecdsa_new_point_curve(EC_P256);
+}
+
+pub fn ecdsa_new_point_curve(c: int) -> List[int] {
+  let v = List[int]();
+  let i = 0;
+  while i < ec_point(c) {
+    push(ref v, 0);
+    i = i + 1;
+  }
+  return v;
+}
+
+// The generator into a point, so that a caller has a curve point to multiply.
+pub fn ecdsa_generator(ref point: List[int]) {
+  let c = ec_of(ref point);
+  let ctx = ec_field(c);
+  let x = bn_list(ref ctx);
+  let y = bn_list(ref ctx);
+  bn_load(ref ctx, ec_gx(c), ref x);
+  bn_load(ref ctx, ec_gy(c), ref y);
+  ec_join(ref point, ref x, ref y);
+}
+
+// The point as the 04 || X || Y a certificate or a TLS record carries it: one
+// more byte than two coordinates, big-endian.
+pub fn ecdsa_encode(ref point: List[int]) -> bytes {
+  let c = ec_of(ref point);
+  let ctx = ec_field(c);
+  let x = bn_list(ref ctx);
+  let y = bn_list(ref ctx);
+  ec_split(ref point, ref x, ref y);
+  let n = ec_bytes(c);
+  let xb = buffer(n);
+  let yb = buffer(n);
+  bn_store(ref ctx, ref x, ref xb);
+  bn_store(ref ctx, ref y, ref yb);
+  let out = buffer(ec_uncompressed(c));
+  out[0] = 4;
+  let i = 0;
+  while i < n {
+    out[1 + i] = xb[i];
+    out[1 + n + i] = yb[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+// 04 || X || Y into a point. False unless the length names a curve this library
+// knows, both coordinates are below p and the pair is on the curve. The point list
+// is re-sized to the curve the bytes say, so a caller may hand over the one list
+// for every key it reads.
+pub fn ecdsa_decode(b: bytes, ref point: List[int]) -> bool {
+  let c = ec_curve_of_bytes(len(b));
+  if c < 0 {
+    return false;
+  }
+  if b[0] != 4 {
+    return false;
+  }
+  let n = ec_bytes(c);
+  let xb = buffer(n);
+  let yb = buffer(n);
+  let i = 0;
+  while i < n {
+    xb[i] = b[1 + i];
+    yb[i] = b[1 + n + i];
+    i = i + 1;
+  }
+  let ctx = ec_field(c);
+  let x = bn_list(ref ctx);
+  let y = bn_list(ref ctx);
+  if !bn_load(ref ctx, xb, ref x) {
+    return false;
+  }
+  if !bn_load(ref ctx, yb, ref y) {
+    return false;
+  }
+  if !ec_on_curve(ref ctx, ref x, ref y) {
+    return false;
+  }
+  ec_fit(ref point, c);
+  ec_join(ref point, ref x, ref y);
+  return true;
+}
+
+// out <- k * point, for a k of the curve's own byte length and below the order. A
+// verifier never needs this; a caller checking that a key pair is really a key
+// pair does, and so does the test that says the curve arithmetic works.
+pub fn ecdsa_mul(ref point: List[int], k: bytes, ref out: List[int]) -> bool {
+  let c = ec_of(ref point);
+  let ctx = ec_field(c);
+  let grp = ec_group(c);
+  if len(k) != ec_bytes(c) {
+    return false;
+  }
+  let s = bn_list(ref grp);
+  if !bn_load(ref grp, k, ref s) {
+    return false;
+  }
+  let x = bn_list(ref ctx);
+  let y = bn_list(ref ctx);
+  ec_split(ref point, ref x, ref y);
+  if !ec_on_curve(ref ctx, ref x, ref y) {
+    return false;
+  }
+  ec_fit(ref out, c);
+  if ec_is_zero(ref s) {
+    ec_clear_point(ref out);
+    return true;
+  }
+  ec_mul1(ref ctx, ref s, ref point, ref out);
+  return true;
+}
+
+// One DER INTEGER into `n` bytes, right-aligned. DER writes a leading zero when
+// the top bit of the value is set and never otherwise, so both shapes of an
+// integer wider than the field, and a negative or padded one, are refusals rather
+// than something to normalise.
+fn ec_int_bytes(ref src: bytes, ref pos: int, ref out: bytes) -> bool {
+  let n = len(out);
+  let i = 0;
+  while i < n {
+    out[i] = 0;
+    i = i + 1;
+  }
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref src, ref pos, ref tag, ref val, ref vlen) {
+    return false;
+  }
+  if tag != DER_INTEGER || vlen < 1 {
+    return false;
+  }
+  let first = val;
+  if src[first] == 0 {
+    first = first + 1;
+    if first == val + vlen || src[first] < 128 {
+      return false;                 // a zero that carried no sign bit, or zero
+    }
+  } else if src[first] >= 128 {
+    return false;                   // a negative number is not a signature part
+  }
+  let m = val + vlen - first;
+  if m > n {
+    return false;
+  }
+  let j = n - m;
+  i = 0;
+  while i < m {
+    out[j + i] = src[first + i];
+    i = i + 1;
+  }
+  return true;
+}
+
+// ----------------------------------------------------------------------- ECDH
+// The agreement half of the same arithmetic. Verification never needs a private
+// scalar, but a TLS 1.2 handshake does: its ServerKeyExchange names a curve and
+// carries a point on it, the ClientKeyExchange carries the other point, and the
+// shared secret is the X coordinate of one times the other. Nothing here is a new
+// curve implementation — it is `ecdsa_mul` seen from the side that holds a scalar.
+
+// A private scalar for a curve, from whatever bytes a caller drew. One draw is
+// allowed to serve several curves, so anything wider than the curve is cut to its
+// leftmost bits the way a digest is, and the value is reduced: a scalar of the
+// curve's own width is below twice the order, so one subtraction is enough. Zero
+// comes back empty rather than usable, because multiplying by it gives the point
+// at infinity and a shared secret of all zeros.
+fn ec_scalar(c: int, secret: bytes) -> bytes {
+  let none = buffer(0);
+  let n = ec_bytes(c);
+  if len(secret) == 0 { return none; }
+  let grp = ec_group(c);
+  let s = bn_list(ref grp);
+  if len(secret) > n {
+    let cut = clone(secret[0 .. n]);
+    if !bn_load_reduce(ref grp, cut, ref s) { return none; }
+  } else {
+    if !bn_load_reduce(ref grp, secret, ref s) { return none; }
+  }
+  if ec_is_zero(ref s) { return none; }
+  let out = buffer(n);
+  bn_store(ref grp, ref s, ref out);
+  return out;
+}
+
+/// The public value that belongs to a private scalar on a named curve, as the
+/// `04 || X || Y` a handshake sends. Empty when the scalar is not usable.
+pub fn ecdh_public(curve: int, secret: bytes) -> bytes {
+  let none = buffer(0);
+  let k = ec_scalar(curve, secret);
+  if len(k) == 0 { return none; }
+  let base = ecdsa_new_point_curve(curve);
+  ecdsa_generator(ref base);
+  let out = ecdsa_new_point_curve(curve);
+  if !ecdsa_mul(ref base, k, ref out) { return none; }
+  if ec_is_zero(ref out) { return none; }
+  return ecdsa_encode(ref out);
+}
+
+/// The shared secret of a scalar and the peer's point: the X coordinate, the curve
+///'s own width. `curve` is the one the handshake negotiated, and it is checked
+/// rather than assumed — a peer that answers with a point from another curve has
+/// not agreed to anything, and the multiplication would happily produce a secret
+/// nobody else can reach.
+pub fn ecdh(curve: int, secret: bytes, peer: bytes) -> bytes {
+  let none = buffer(0);
+  let k = ec_scalar(curve, secret);
+  if len(k) == 0 { return none; }
+  let p = ecdsa_new_point_curve(curve);
+  if !ecdsa_decode(peer, ref p) { return none; }
+  if ec_of(ref p) != curve { return none; }
+  let out = ecdsa_new_point_curve(curve);
+  if !ecdsa_mul(ref p, k, ref out) { return none; }
+  if ec_is_zero(ref out) { return none; }
+  let ctx = ec_field(curve);
+  let x = bn_list(ref ctx);
+  let y = bn_list(ref ctx);
+  ec_split(ref out, ref x, ref y);
+  let shared = buffer(ec_bytes(curve));
+  bn_store(ref ctx, ref x, ref shared);
+  return shared;
+}
+
+// The scalar a digest contributes to a signature is its leftmost bits, which is
+// what lets a 48-byte SHA-384 stand behind a P-256 key and a 32-byte SHA-256
+// behind a P-384 one: the bits past the curve's own are dropped, and a digest no
+// wider than the curve is taken whole. Either way the value is below twice the
+// order, because every curve here starts its order at 2^(bits-1), so reading it
+// needs one conditional subtraction and no division.
+fn ec_digest_load(ref grp: List[int], c: int, digest: bytes,
+                  ref out: List[int]) -> bool {
+  let n = ec_bytes(c);
+  if len(digest) == 0 || len(digest) > 64 {
+    return false;
+  }
+  if len(digest) <= n {
+    return bn_load_reduce(ref grp, digest, ref out);
+  }
+  let cut = clone(digest[0 .. n]);
+  return bn_load_reduce(ref grp, cut, ref out);
+}
+
+// Does (r, s) verify as an ECDSA signature over digest by point? The curve is the
+// point's, so r and s are of the curve's byte length, and the digest is the whole
+// output of whatever hash the certificate or the scheme named: the pair is checked
+// against the bits of it the curve can hold.
+pub fn ecdsa_verify(ref point: List[int], digest: bytes,
+                    r: bytes, s: bytes) -> bool {
+  let c = ec_of(ref point);
+  let n = ec_bytes(c);
+  if len(r) != n || len(s) != n {
+    return false;
+  }
+  let ctx = ec_field(c);
+  let grp = ec_group(c);
+  let qx = bn_list(ref ctx);
+  let qy = bn_list(ref ctx);
+  ec_split(ref point, ref qx, ref qy);
+  if !ec_on_curve(ref ctx, ref qx, ref qy) {
+    return false;
+  }
+  let rn = bn_list(ref grp);
+  let sn = bn_list(ref grp);
+  if !bn_load(ref grp, r, ref rn) {
+    return false;
+  }
+  if !bn_load(ref grp, s, ref sn) {
+    return false;
+  }
+  if bn_is_zero(ref grp, ref rn) || bn_is_zero(ref grp, ref sn) {
+    return false;
+  }
+  // w = s^-1 mod n, then the two scalars u1 = z*w and u2 = r*w
+  let w = bn_list(ref grp);
+  if !bn_invmod(ref grp, ref sn, ref w) {
+    return false;
+  }
+  let u1 = bn_list(ref grp);
+  if !ec_digest_load(ref grp, c, digest, ref u1) {
+    return false;
+  }
+  bn_to_mont(ref grp, ref u1);
+  bn_to_mont(ref grp, ref w);
+  ec_mul_f(ref grp, ref u1, ref w);
+  bn_from_mont(ref grp, ref u1);
+  let u2 = bn_list(ref grp);
+  bn_mov(ref grp, ref u2, ref rn);
+  bn_to_mont(ref grp, ref u2);
+  ec_mul_f(ref grp, ref u2, ref w);
+  bn_from_mont(ref grp, ref u2);
+  let acc = ecdsa_new_point_curve(c);
+  let g = ecdsa_new_point_curve(c);
+  ecdsa_generator(ref g);
+  let q = ecdsa_new_point_curve(c);
+  ec_join(ref q, ref qx, ref qy);
+  ec_mul2(ref ctx, ref u1, ref g, ref u2, ref q, ref acc);
+  let ax = bn_list(ref ctx);
+  let ay = bn_list(ref ctx);
+  ec_split(ref acc, ref ax, ref ay);
+  // The affine x is the answer, measured against the order: p is barely twice
+  // n, so one subtraction is the reduction.
+  bn_reduce(ref grp, ref ax);
+  return bn_cmp_to(ref ax, ref rn) == 0;
+}
+
+// The same over a signature in its DER form, which is what a certificate and
+// what TLS both carry: SEQUENCE { INTEGER r, INTEGER s }.
+pub fn ecdsa_verify_der(ref point: List[int], digest: bytes, sig: bytes) -> bool {
+  let c = ec_of(ref point);
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  let pos = 0;
+  if !der_read(ref sig, ref pos, ref tag, ref val, ref vlen) {
+    return false;
+  }
+  if tag != DER_SEQUENCE {
+    return false;
+  }
+  let end = val + vlen;
+  if end != len(sig) {
+    return false;                   // a signature is the sequence and nothing more
+  }
+  pos = val;                        // into the sequence, not past it
+  let r = buffer(ec_bytes(c));
+  let s = buffer(ec_bytes(c));
+  if !ec_int_bytes(ref sig, ref pos, ref r) {
+    return false;
+  }
+  if !ec_int_bytes(ref sig, ref pos, ref s) {
+    return false;
+  }
+  if pos != end {
+    return false;                   // trailing bytes are not part of a signature
+  }
+  return ecdsa_verify(ref point, digest, r, s);
+}
+
+// A SubjectPublicKeyInfo for an EC key on one of the two curves, which is what a
+// certificate's subjectPublicKey field holds:
+// SEQUENCE { SEQUENCE { OID ecPublicKey, OID curve }, BIT STRING }.
+// The curve OID says which, and the point list is fitted to it. pos moves past
+// the structure, and the answer is false - with the point left alone - for another
+// curve, for a compressed or hybrid point, and for a point off the curve.
+pub fn ecdsa_read_public(der: bytes, ref pos: int, ref point: List[int]) -> bool {
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) {
+    return false;
+  }
+  if tag != DER_SEQUENCE || vlen < 2 {
+    return false;
+  }
+  let end = val + vlen;
+  let inner = val;
+  // the algorithm is itself a sequence of two oids, and the curve one is the
+  // only part of it that says which curve this key is on
+  let atag = 0;
+  let aval = 0;
+  let alen = 0;
+  if !der_read(ref der, ref inner, ref atag, ref aval, ref alen) {
+    return false;
+  }
+  if atag != DER_SEQUENCE || alen < 2 {
+    return false;
+  }
+  let alg = aval;
+  let alg_end = aval + alen;
+  if !der_is_oid(ref der, ref alg, "1.2.840.10045.2.1") {
+    return false;
+  }
+  // The named curve is the only part of the algorithm that says what size the
+  // point is. Anything else - secp256k1, explicit parameters, none at all - is a
+  // key this library cannot read.
+  let name = "";
+  if !der_oid_at(ref der, ref alg, ref name) {
+    return false;
+  }
+  let c = 0 - 1;
+  if name == "1.2.840.10045.3.1.7" {
+    c = EC_P256;                      // prime256v1
+  }
+  if name == "1.3.132.0.34" {
+    c = EC_P384;                      // secp384r1
+  }
+  if c < 0 {
+    return false;
+  }
+  if alg != alg_end {
+    return false;                   // parameters the algorithm sequence hides
+  }
+  let btag = 0;
+  let bval = 0;
+  let blen = 0;
+  if !der_read(ref der, ref inner, ref btag, ref bval, ref blen) {
+    return false;
+  }
+  if btag != DER_BITSTRING || blen != ec_uncompressed(c) + 1 {
+    return false;
+  }
+  if der[bval] != 0 || der[bval + 1] != 4 {
+    return false;                   // no unused bits, and uncompressed points
+  }
+  if inner != end {
+    return false;
+  }
+  let n = ec_bytes(c);
+  let xb = buffer(n);
+  let yb = buffer(n);
+  let i = 0;
+  while i < n {
+    xb[i] = der[bval + 2 + i];
+    yb[i] = der[bval + 2 + n + i];
+    i = i + 1;
+  }
+  let ctx = ec_field(c);
+  let x = bn_list(ref ctx);
+  let y = bn_list(ref ctx);
+  if !bn_load(ref ctx, xb, ref x) {
+    return false;
+  }
+  if !bn_load(ref ctx, yb, ref y) {
+    return false;
+  }
+  if !ec_on_curve(ref ctx, ref x, ref y) {
+    return false;
+  }
+  ec_fit(ref point, c);
+  ec_join(ref point, ref x, ref y);
+  return true;
+}

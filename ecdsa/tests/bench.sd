@@ -1,0 +1,170 @@
+// bench.sd - the measured cost of the ecdsa library, not part of the suite.
+//
+// One round is what a P-256 certificate verification pays: the two Montgomery
+// contexts the curve and the order need, the Shamir walk of the two scalar
+// products, and the Fermat inversion that reads the answer back as an x. The same
+// round on P-384 runs beside it: the walk is the same and only the limbs are more.
+// `seedc ecdsa/tests/bench.sd out && ./out` prints microseconds.
+import "../src/ecdsa.sd";
+import "../../crypto/src/crypto.sd";
+import "../../x509/src/x509.sd";
+
+fn nib(c: int) -> int {
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  return c - 87;
+}
+
+fn hx(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = nib(byte_at(s, i)) * 16 + nib(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  return out;
+}
+
+fn cert_der() -> bytes {
+  let s = "308201F63082019BA003020102021426C0AFEF87783A0CF40626C1D140F12022";
+  s = s + "3E1B03300A06082A8648CE3D0403023050310B30090603550406130242523112";
+  s = s + "301006035504080C0953616F205061756C6F31123010060355040A0C09536565";
+  s = s + "6420546573743119301706035504030C10746573742E6578616D706C652E636F";
+  s = s + "6D301E170D3236313132383031353434365A170D323930353136303135343436";
+  s = s + "5A3050310B30090603550406130242523112301006035504080C0953616F2050";
+  s = s + "61756C6F31123010060355040A0C095365656420546573743119301706035504";
+  s = s + "030C10746573742E6578616D706C652E636F6D3059301306072A8648CE3D0201";
+  s = s + "06082A8648CE3D03010703420004B8B29482EA11590CA00671D52D136D1CECFB";
+  s = s + "7EC5617EF7A7E3FD38117E40671A80295AC6654D65F3CDFC5F96339A598E3400";
+  s = s + "1A90CF9E3145065BE0BE766CF673A3533051301D0603551D0E041604145A4004";
+  s = s + "5511189ECE62B1E2AB05E5F649212E1FC9301F0603551D230418301680145A40";
+  s = s + "045511189ECE62B1E2AB05E5F649212E1FC9300F0603551D130101FF04053003";
+  s = s + "0101FF300A06082A8648CE3D0403020349003046022100A212AF72D9E3B0CCEE";
+  s = s + "ACD831174F9843CAABCBC5DCC7C9E551078E94B06820830221009F0982835D0F";
+  s = s + "73E29699CB8A58BA188DA95C9945794A798F14A3B137207116FA";
+  return hx(s);
+}
+
+// the RFC 6979 P-384 key and its signature of "sample", so that the second curve
+// is measured on a vector the suite already proves
+fn p384_key() -> bytes {
+  let s = "04EC3A4E415B4E19A4568618029F427FA5";
+  s = s + "DA9A8BC4AE92E02E06AAE5286B300C64";
+  s = s + "DEF8F0EA9055866064A254515480BC13";
+  s = s + "8015D9B72D7D57244EA8EF9AC0C62189";
+  s = s + "6708A59367F9DFB9F54CA84B3F1C9DB1";
+  s = s + "288B231C3AE0D4FE7344FD2533264720";
+  return hx(s);
+}
+
+fn p384_r() -> bytes {
+  let s = "94EDBB92A5ECB8AAD4736E56C691916B";
+  s = s + "3F88140666CE9FA73D64C4EA95AD133C";
+  s = s + "81A648152E44ACF96E36DD1E80FABE46";
+  return hx(s);
+}
+
+fn p384_s() -> bytes {
+  let s = "99EF4AEB15F178CEA1FE40DB2603138F";
+  s = s + "130E740A19624526203B6351D0A3A94F";
+  s = s + "A329C145786E679E7B82C71A38628AC8";
+  return hx(s);
+}
+
+fn main() {
+  let der = cert_der();
+  let cert = x509_empty();
+  if !x509_parse(ref der, len(der), ref cert) {
+    die("cert");
+  }
+  let tbs = der[cert.tbs_start..cert.tbs_start + cert.tbs_len];
+  let sig = der[cert.sig_start..cert.sig_start + cert.sig_len];
+  let key = der[cert.key_start..cert.key_start + cert.key_len];
+  let digest = sha256(tbs);
+  let point = ecdsa_new_point();
+  if !ecdsa_decode(key, ref point) {
+    die("key");
+  }
+  if !ecdsa_verify_der(ref point, digest, sig) {
+    die("verify");
+  }
+  let rounds = 100;
+  let i = 0;
+  let hits = 0;
+  let t0 = clock_monotonic_ms();
+  while i < rounds {
+    if ecdsa_verify_der(ref point, digest, sig) {
+      hits = hits + 1;
+    }
+    i = i + 1;
+  }
+  let t1 = clock_monotonic_ms();
+  print("verify_der per call us");
+  print((t1 - t0) * 1000 / rounds);
+  print("verifies");
+  print(hits);
+  let wide = ecdsa_new_point();
+  if !ecdsa_decode(p384_key(), ref wide) {
+    die("p384 key");
+  }
+  let r384 = p384_r();
+  let s384 = p384_s();
+  let d384 = sha384(bytes("sample"));
+  if !ecdsa_verify(ref wide, d384, r384, s384) {
+    die("p384 verify");
+  }
+  let w = 0;
+  let whits = 0;
+  let u0 = clock_monotonic_ms();
+  while w < rounds {
+    if ecdsa_verify(ref wide, d384, r384, s384) {
+      whits = whits + 1;
+    }
+    w = w + 1;
+  }
+  let u1 = clock_monotonic_ms();
+  print("p384 verify per call us");
+  print((u1 - u0) * 1000 / rounds);
+  print("p384 verifies");
+  print(whits);
+  i = 0;
+  let ok = 0;
+  let t2 = clock_monotonic_ms();
+  while i < rounds {
+    let p = ecdsa_new_point();
+    if ecdsa_decode(key, ref p) {
+      ok = ok + 1;
+    }
+    i = i + 1;
+  }
+  let t3 = clock_monotonic_ms();
+  print("decode per call us");
+  print((t3 - t2) * 1000 / rounds);
+  print("decodes");
+  print(ok);
+  i = 0;
+  let acc = 0;
+  let t4 = clock_monotonic_ms();
+  while i < rounds {
+    let g = ecdsa_new_point();
+    ecdsa_generator(ref g);
+    let out = ecdsa_new_point();
+    let k = buffer(32);
+    k[31] = 3;
+    if ecdsa_mul(ref g, k, ref out) {
+      acc = acc + 1;
+    }
+    i = i + 1;
+  }
+  let t5 = clock_monotonic_ms();
+  print("three-times-generator per call us");
+  print((t5 - t4) * 1000 / rounds);
+  print("multiplies");
+  print(acc);
+  print("live");
+  print(mem_live());
+}

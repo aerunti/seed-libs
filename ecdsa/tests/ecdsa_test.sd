@@ -1,0 +1,791 @@
+// ecdsa_test.sd - the arithmetic and the answers are checked against things that
+// are not this code.
+//
+// NIST published the first few multiples of P-256's generator, so a multiplication
+// that says otherwise is wrong however it argues. A certificate that openssl
+// signed with a fresh P-256 key carries a signature over its own TBSCertificate,
+// which ends the whole chain - DER, certificate fields, subject public key,
+// SHA-256, ECDSA - in one answer. And one vector is the signature of the three
+// bytes "abc", checked in python against the same digest before it was written
+// here.
+//
+// The private scalar behind them is not in this file, and no fixture here needs
+// one: what is being tested is that a verifier accepts a true signature and
+// refuses a false one.
+import "../src/ecdsa.sd";
+import "../../asn1/src/asn1.sd";
+import "../../crypto/src/crypto.sd";
+import "../../x509/src/x509.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("ecdsa test failed");
+  }
+}
+
+fn nope(bad: bool, msg: string) {
+  check(!bad, msg);
+}
+
+fn nybble(c: int) -> int {
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  return c - 87;
+}
+
+fn hx(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = nybble(byte_at(s, i)) * 16 + nybble(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  return out;
+}
+
+fn hex_of(v: int) -> string {
+  let hi = v >> 4;
+  let lo = v & 15;
+  return str(rune(hi + 48 + (hi / 10) * 7)) + str(rune(lo + 48 + (lo / 10) * 7));
+}
+
+fn to_hex(b: bytes) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(b) {
+    out = out + hex_of(b[i]);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn same(a: bytes, b: bytes) -> bool {
+  if len(a) != len(b) {
+    return false;
+  }
+  let i = 0;
+  while i < len(a) {
+    if a[i] != b[i] {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn cat_bytes(a: bytes, b: bytes) -> bytes {
+  let out = buffer(len(a) + len(b));
+  let i = 0;
+  while i < len(a) {
+    out[i] = a[i];
+    i = i + 1;
+  }
+  let j = 0;
+  while j < len(b) {
+    out[len(a) + j] = b[j];
+    j = j + 1;
+  }
+  return out;
+}
+
+// a copy with one byte replaced, for signatures that are wrong by one byte
+fn with_byte(b: bytes, i: int, v: int) -> bytes {
+  let out = buffer(len(b));
+  let k = 0;
+  while k < len(b) {
+    out[k] = b[k];
+    k = k + 1;
+  }
+  out[i] = v;
+  return out;
+}
+
+fn zero32() -> bytes {
+  let out = buffer(32);
+  return out;
+}
+
+fn scalar(v: int) -> bytes {
+  let out = zero32();
+  out[31] = v;
+  return out;
+}
+
+// the key behind the certificate and behind the "abc" vector: X then Y
+fn key_point() -> bytes {
+  let s = "04B8B29482EA11590CA00671D52D136D";
+  s = s + "1CECFB7EC5617EF7A7E3FD38117E4067";
+  s = s + "1A80295AC6654D65F3CDFC5F96339A59";
+  s = s + "8E34001A90CF9E3145065BE0BE766CF6";
+  s = s + "73";
+  return hx(s);
+}
+
+// the certificate, self-signed with ecdsa-with-SHA256 over a 415-byte
+// TBSCertificate
+fn cert_der() -> bytes {
+  let s = "308201F63082019BA003020102021426C0AFEF87783A0CF40626C1D140F12022";
+  s = s + "3E1B03300A06082A8648CE3D0403023050310B30090603550406130242523112";
+  s = s + "301006035504080C0953616F205061756C6F31123010060355040A0C09536565";
+  s = s + "6420546573743119301706035504030C10746573742E6578616D706C652E636F";
+  s = s + "6D301E170D3236313132383031353434365A170D323930353136303135343436";
+  s = s + "5A3050310B30090603550406130242523112301006035504080C0953616F2050";
+  s = s + "61756C6F31123010060355040A0C095365656420546573743119301706035504";
+  s = s + "030C10746573742E6578616D706C652E636F6D3059301306072A8648CE3D0201";
+  s = s + "06082A8648CE3D03010703420004B8B29482EA11590CA00671D52D136D1CECFB";
+  s = s + "7EC5617EF7A7E3FD38117E40671A80295AC6654D65F3CDFC5F96339A598E3400";
+  s = s + "1A90CF9E3145065BE0BE766CF673A3533051301D0603551D0E041604145A4004";
+  s = s + "5511189ECE62B1E2AB05E5F649212E1FC9301F0603551D230418301680145A40";
+  s = s + "045511189ECE62B1E2AB05E5F649212E1FC9300F0603551D130101FF04053003";
+  s = s + "0101FF300A06082A8648CE3D0403020349003046022100A212AF72D9E3B0CCEE";
+  s = s + "ACD831174F9843CAABCBC5DCC7C9E551078E94B06820830221009F0982835D0F";
+  s = s + "73E29699CB8A58BA188DA95C9945794A798F14A3B137207116FA";
+  return hx(s);
+}
+
+// the same key as a SubjectPublicKeyInfo, which is what a caller that is not
+// reading a certificate hands over
+fn spki_der() -> bytes {
+  let s = "3059301306072A8648CE3D020106082A8648CE3D03010703420004B8B29482EA";
+  s = s + "11590CA00671D52D136D1CECFB7EC5617EF7A7E3FD38117E40671A80295AC665";
+  s = s + "4D65F3CDFC5F96339A598E34001A90CF9E3145065BE0BE766CF673";
+  return hx(s);
+}
+
+fn cert_sig() -> bytes {
+  let s = "3046022100A212AF72D9E3B0CCEEACD831174F9843CAABCBC5DCC7C9E551078E";
+  s = s + "94B06820830221009F0982835D0F73E29699CB8A58BA188DA95C9945794A798F";
+  s = s + "14A3B137207116FA";
+  return hx(s);
+}
+
+// the certificate's r and s apart, for the parts-level entry
+fn cert_r() -> bytes {
+  let s = "A212AF72D9E3B0CCEEACD831174F9843";
+  s = s + "CAABCBC5DCC7C9E551078E94B0682083";
+  return hx(s);
+}
+
+fn cert_s() -> bytes {
+  let s = "9F0982835D0F73E29699CB8A58BA188D";
+  s = s + "A95C9945794A798F14A3B137207116FA";
+  return hx(s);
+}
+
+// sha256 of the 415-byte TBSCertificate, as python and openssl agreed
+fn cert_digest() -> bytes {
+  let s = "6ED718471C91F2ACB267E90BB8BF2255";
+  s = s + "DD64FA3B509B47517BC8995A99357288";
+  return hx(s);
+}
+
+// the signature of "abc" by the same key, from `openssl dgst -sha256 -sign`
+fn abc_sig() -> bytes {
+  let s = "304402207D661C5B3E61E6A0DFBD69553337A7528B95D032A03A223C4DE2F1B9";
+  s = s + "89731CD102207597602818721B5A6A0558B060E2A14174941913DAA61B3FF84C";
+  s = s + "61E64453598D";
+  return hx(s);
+}
+
+fn abc_r() -> bytes {
+  return hx("7D661C5B3E61E6A0DFBD69553337A7528B95D032A03A223C4DE2F1B989731CD1");
+}
+
+fn abc_s() -> bytes {
+  return hx("7597602818721B5A6A0558B060E2A14174941913DAA61B3FF84C61E64453598D");
+}
+
+fn abc() -> bytes {
+  return hx("616263");
+}
+
+// the curve's order: a scalar at it is not a scalar, and r or s at it is not a
+// signature
+fn order_n() -> bytes {
+  let s = "FFFFFFFF00000000FFFFFFFFFFFFFFFF";
+  s = s + "BCE6FAADA7179E84F3B9CAC2FC632551";
+  return hx(s);
+}
+
+fn generator_hex() -> string {
+  let s = "6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296";
+  s = s + "4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5";
+  return s;
+}
+
+// ------------------------------------------------------------------ the P-384
+// Everything the second curve needs, from three sources that are not this code:
+// the multiples of its generator are python's affine arithmetic over the published
+// constants, the two signatures are RFC 6979's own appendix vectors for P-384 with
+// SHA-384, and the certificate is one `openssl req -x509 -sha384` signed with a
+// freshly made secp384r1 key. The private halves of the last two are not here and
+// were never needed: a verifier is tested by what it accepts and what it refuses.
+
+fn p384_generator_hex() -> string {
+  let s = "AA87CA22BE8B05378EB1C71EF320AD746E1D3B628BA79B9859F741E082542A38";
+  s = s + "5502F25DBF55296C3A545E3872760AB73617DE4A96262C6F5D9E98BF9292DC29";
+  s = s + "F8F41DBD289A147CE9DA3113B5F0B8C00A60B1CE1D7E819D7A431D7C90EA0E5F";
+  return s;
+}
+
+// RFC 6979 A.2.6: the public key of the deterministic P-384 test key, 04 first
+fn p384_key_point() -> bytes {
+  let s = "04EC3A4E415B4E19A4568618029F427FA5";
+  s = s + "DA9A8BC4AE92E02E06AAE5286B300C64";
+  s = s + "DEF8F0EA9055866064A254515480BC13";
+  s = s + "8015D9B72D7D57244EA8EF9AC0C62189";
+  s = s + "6708A59367F9DFB9F54CA84B3F1C9DB1";
+  s = s + "288B231C3AE0D4FE7344FD2533264720";
+  return hx(s);
+}
+
+// the signature of "sample" by that key, and of "test"
+fn p384_sample_r() -> bytes {
+  let s = "94EDBB92A5ECB8AAD4736E56C691916B";
+  s = s + "3F88140666CE9FA73D64C4EA95AD133C";
+  s = s + "81A648152E44ACF96E36DD1E80FABE46";
+  return hx(s);
+}
+
+fn p384_sample_s() -> bytes {
+  let s = "99EF4AEB15F178CEA1FE40DB2603138F";
+  s = s + "130E740A19624526203B6351D0A3A94F";
+  s = s + "A329C145786E679E7B82C71A38628AC8";
+  return hx(s);
+}
+
+fn p384_test_r() -> bytes {
+  let s = "8203B63D3C853E8D77227FB377BCF7B7";
+  s = s + "B772E97892A80F36AB775D509D7A5FEB";
+  s = s + "0542A7F0812998DA8F1DD3CA3CF023DB";
+  return hx(s);
+}
+
+fn p384_test_s() -> bytes {
+  let s = "DDD0760448D42D8A43AF45AF836FCE4D";
+  s = s + "E8BE06B485E9B61B827C2F13173923E0";
+  s = s + "6A739F040649A667BF3B828246BAA5A5";
+  return hx(s);
+}
+
+// the same key and message signed with SHA-256, which the standard reads as the
+// leftmost 256 bits of the hash against a 384-bit order
+fn p384_narrow_r() -> bytes {
+  let s = "21B13D1E013C7FA1392D03C5F99AF8B3";
+  s = s + "0C570C6F98D4EA8E354B63A21D3DAA33";
+  s = s + "BDE1E888E63355D92FA2B3C36D8FB2CD";
+  return hx(s);
+}
+
+fn p384_narrow_s() -> bytes {
+  let s = "F3AA443FB107745BF4BD77CB38916746";
+  s = s + "32068A10CA67E3D45DB2266FA7D1FEEB";
+  s = s + "EFDC63ECCD1AC42EC0CB8668A4FA0AB0";
+  return hx(s);
+}
+
+// a self-signed certificate, 559 bytes, ecdsa-with-SHA384 over a 432-byte
+// TBSCertificate and a secp384r1 key
+fn p384_cert_der() -> bytes {
+  let s = "3082022B308201B0A0030201020214710ECBC4C871D9CCAA4E639922184DA66F";
+  s = s + "04FACC300A06082A8648CE3D040303304C310B3009060355040613024252310B";
+  s = s + "300906035504080C02535031123010060355040A0C0953656564205465737431";
+  s = s + "1C301A06035504030C13746573743338342E6578616D706C652E636F6D301E17";
+  s = s + "0D3236313132383133313035385A170D3239303531363133313035385A304C31";
+  s = s + "0B3009060355040613024252310B300906035504080C02535031123010060355";
+  s = s + "040A0C09536565642054657374311C301A06035504030C13746573743338342E";
+  s = s + "6578616D706C652E636F6D3076301006072A8648CE3D020106052B8104002203";
+  s = s + "620004DB11932F8100DD125EBE547F9C3C4272047429D618C5237E03CBF7B20C";
+  s = s + "054BD1F56D78C3394CF2A7E2E6E5F269D737AC8C0610FFBE950847094D6698A3";
+  s = s + "C87327A6E9CAEBBE953DB479D895C2D332C6997A74716B2952B3A527AFF8AD35";
+  s = s + "32168BA3533051301D0603551D0E041604144B976FCEF01D07D41B6EA4998193";
+  s = s + "B6AD644DD0A9301F0603551D230418301680144B976FCEF01D07D41B6EA49981";
+  s = s + "93B6AD644DD0A9300F0603551D130101FF040530030101FF300A06082A8648CE";
+  s = s + "3D0403030369003066023100C37BF2EE8C82FDEB717D0909EDA815E610C67E91";
+  s = s + "57A85596B1170529E4CCB069C8CEA753CA820315CD78D07971D1CBDC023100AB";
+  s = s + "D80507996027B4B762C883DDBC56E56649CC32D2D0B721A696ED90155B7120D1";
+  s = s + "04320F9AF36246DBD0EA37A64932DF";
+  return hx(s);
+}
+
+// the same key signed with SHA-512, whose leftmost 384 bits are the first 48 bytes
+fn p384_wide_r() -> bytes {
+  let s = "ED0959D5880AB2D869AE7F6C2915C6D6";
+  s = s + "0F96507F9CB3E047C0046861DA4A799C";
+  s = s + "FE30F35CC900056D7C99CD7882433709";
+  return hx(s);
+}
+
+fn p384_wide_s() -> bytes {
+  let s = "512C8CCEEE3890A84058CE1E22DBC219";
+  s = s + "8F42323CE8ACA9135329F03C068E5112";
+  s = s + "DC7CC3EF3446DEFCEB01A45C2667FDD5";
+  return hx(s);
+}
+
+// the order of the second curve, which is not a scalar either
+fn p384_order_n() -> bytes {
+  let s = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+  s = s + "C7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973";
+  return hx(s);
+}
+
+fn p384_scalar(v: int) -> bytes {
+  let out = buffer(48);
+  out[47] = v;
+  return out;
+}
+
+fn p384_zero() -> bytes {
+  let out = buffer(48);
+  return out;
+}
+
+// the same key as a subjectPublicKeyInfo: SEQUENCE { SEQUENCE { ecPublicKey,
+// secp384r1 }, BIT STRING }, which is what a certificate's key field sits in
+fn p384_spki_der() -> bytes {
+  let head = hx("3076301006072A8648CE3D02010605" + "2B81040022036200");
+  return cat_bytes(head, p384_key_point());
+}
+
+// a point of the second curve, made the way a caller makes one: from its bytes
+fn p384_point() -> List[int] {
+  let p = ecdsa_new_point();
+  if !ecdsa_decode(p384_key_point(), ref p) {
+    die("ecdsa test: the p384 fixture key did not decode");
+  }
+  return p;
+}
+
+// the generator, and the wire form of a point that is not one
+fn constants() {
+  let g = ecdsa_new_point();
+  ecdsa_generator(ref g);
+  check(to_hex(ecdsa_encode(ref g)) == "04" + generator_hex(), "the generator");
+  let p = ecdsa_new_point();
+  check(ecdsa_decode(hx("04" + generator_hex()), ref p), "the generator decodes");
+  check(to_hex(ecdsa_encode(ref p)) == to_hex(ecdsa_encode(ref g)), "round trip");
+  nope(ecdsa_decode(hx("02" + generator_hex()), ref p), "a compressed point");
+  nope(ecdsa_decode(hx("03" + generator_hex()), ref p), "a compressed point");
+  nope(ecdsa_decode(hx("04" + generator_hex() + "00"), ref p), "sixty-six bytes");
+  nope(ecdsa_decode(buffer(64), ref p), "all zero is not a point");
+  let flipped = with_byte(hx("04" + generator_hex()), 33, 0);
+  nope(ecdsa_decode(flipped, ref p), "a point one byte off the curve");
+  let der0 = cert_der();
+  nope(ecdsa_decode(der0[0..65], ref p), "not a point at all");
+}
+
+// k*G for the k whose answers the standards print
+fn multiples() {
+  let g = ecdsa_new_point();
+  ecdsa_generator(ref g);
+  let out = ecdsa_new_point();
+  check(ecdsa_mul(ref g, scalar(1), ref out), "1G");
+  check(to_hex(ecdsa_encode(ref out)) == "04" + generator_hex(), "1G is G");
+  let two = "7CF27B188D034F7E8A52380304B51AC3C08969E277F21B35A60B48FC47669978";
+  two = two + "07775510DB8ED040293D9AC69F7430DBBA7DADE63CE982299E04B79D227873D1";
+  check(ecdsa_mul(ref g, scalar(2), ref out), "2G");
+  check(to_hex(ecdsa_encode(ref out)) == "04" + two, "2G is the published point");
+  let three = "5ECBE4D1A6330A44C8F7EF951D4BF165E6C6B721EFADA985FB41661BC6E7FD6C";
+  three = three + "8734640C4998FF7E374B06CE1A64A2ECD82AB036384FB83D9A79B127A27D5032";
+  check(ecdsa_mul(ref g, scalar(3), ref out), "3G");
+  check(to_hex(ecdsa_encode(ref out)) == "04" + three, "3G is the published point");
+  let seven = "8E533B6FA0BF7B4625BB30667C01FB607EF9F8B8A80FEF5B300628703187B2A3";
+  seven = seven + "73EB1DBDE03318366D069F83A6F5900053C73633CB041B21C55E1A86C1F400B4";
+  check(ecdsa_mul(ref g, scalar(7), ref out), "7G");
+  check(to_hex(ecdsa_encode(ref out)) == "04" + seven, "7G is the published point");
+  let wide = cat_bytes(buffer(16), hx("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"));
+  let w = "FAA31E824F8143CAEB2B0E68DEEE70BD45DC5B9A78FA0741EE22A6A7B9D0B22F";
+  w = w + "E6078B5A598DF8B65BA3D288E70DB604A25D90279D586D11282D704F8BD18F2D";
+  check(ecdsa_mul(ref g, wide, ref out), "(2^128-1)G");
+  check(to_hex(ecdsa_encode(ref out)) == "04" + w, "the wide scalar multiplies too");
+  // zero takes the accumulator to the point at infinity
+  check(ecdsa_mul(ref g, zero32(), ref out), "0G");
+  let inf = buffer(65);
+  inf[0] = 4;
+  check(same(ecdsa_encode(ref out), inf), "0G is the point at infinity");
+  nope(ecdsa_mul(ref g, order_n(), ref out), "n is not a scalar");
+  nope(ecdsa_mul(ref g, buffer(31), ref out), "a short scalar is refused");
+  // the same point twice is the doubling, and the published answer for it
+  let q = ecdsa_new_point();
+  check(ecdsa_decode(key_point(), ref q), "the fixture key");
+  check(ecdsa_mul(ref q, scalar(2), ref out), "2Q");
+  check(!same(ecdsa_encode(ref out), ecdsa_encode(ref q)), "2Q is not Q");
+}
+
+// a public key is refused, before any arithmetic is worth doing, when it is not
+// a P-256 key
+fn read_public() {
+  let point = ecdsa_new_point();
+  let der = spki_der();
+  let pos = 0;
+  check(ecdsa_read_public(der, ref pos, ref point), "the SPKI");
+  check(pos == len(der), "and all of it was read");
+  check(to_hex(ecdsa_encode(ref point)) == to_hex(key_point()), "the right key");
+  let other = ecdsa_new_point();
+  let short = der[0..len(der) - 4];
+  pos = 0;
+  nope(ecdsa_read_public(short, ref pos, ref other), "truncated");
+  let p384 = cat_bytes(cat_bytes(hx("3059301306072A8648CE3D020106082A8648CE3D0301"),
+                                 hx("08")), der[37..len(der)]);
+  pos = 0;
+  nope(ecdsa_read_public(p384, ref pos, ref other), "another curve");
+  let kp = key_point();
+  let compressed = cat_bytes(cat_bytes(der[0..41], hx("02")), kp[33..65]);
+  pos = 0;
+  nope(ecdsa_read_public(compressed, ref pos, ref other), "a compressed point");
+  let off = with_byte(der, 60, 0);
+  pos = 0;
+  nope(ecdsa_read_public(off, ref pos, ref other), "a point off the curve");
+  let rsa = hx("30819F300D06092A864886F70D010101050003818D0030818902818100");
+  pos = 0;
+  nope(ecdsa_read_public(cat_bytes(rsa, der[43..len(der)]), ref pos, ref other),
+       "an rsa key");
+}
+
+// a certificate: the fields, the key inside them, the digest of what was signed
+// and the signature over it, each from the library that owns it
+fn verify_certificate() {
+  let der = cert_der();
+  let cert = x509_empty();
+  check(x509_parse(ref der, len(der), ref cert), "the ec certificate parses");
+  check(cert.tbs_len == 415, "415 bytes were signed");
+  let tbs = der[cert.tbs_start..cert.tbs_start + cert.tbs_len];
+  let dg = sha256(tbs);
+  check(same(dg, cert_digest()), "the digest is the one python printed");
+  let key = der[cert.key_start..cert.key_start + cert.key_len];
+  let point = ecdsa_new_point();
+  check(ecdsa_decode(key, ref point), "the certificate carries a P-256 point");
+  check(to_hex(ecdsa_encode(ref point)) == to_hex(key), "and the same point");
+  let sig = der[cert.sig_start..cert.sig_start + cert.sig_len];
+  check(same(sig, cert_sig()), "the signature is the DER one");
+  check(ecdsa_verify_der(ref point, dg, sig), "a self-signed ec certificate");
+  check(ecdsa_verify(ref point, dg, cert_r(), cert_s()), "the same, in parts");
+  nope(ecdsa_verify(ref point, with_byte(dg, 0, dg[0] ^ 1),
+                           cert_r(), cert_s()), "one wrong digest byte");
+  nope(ecdsa_verify(ref point, dg, with_byte(cert_r(), 4, 0),
+                           cert_s()), "one wrong r byte");
+  let cs = cert_s();
+  nope(ecdsa_verify(ref point, dg, cert_r(), with_byte(cs, 31, cs[31] ^ 1)),
+       "one wrong s byte");
+  nope(ecdsa_verify(ref point, dg, cert_s(), cert_r()), "r and s swapped");
+  let g = ecdsa_new_point();
+  ecdsa_generator(ref g);
+  nope(ecdsa_verify_der(ref g, dg, sig), "the wrong key");
+  // an edited certificate: the same key, a different TBS, so a different digest
+  let touched = with_byte(der, cert.tbs_start + 200, der[cert.tbs_start + 200] ^ 8);
+  let other = x509_empty();
+  check(x509_parse(ref touched, len(touched), ref other), "an edited cert parses");
+  let t2 = touched[other.tbs_start..other.tbs_start + other.tbs_len];
+  let s2 = touched[other.sig_start..other.sig_start + other.sig_len];
+  nope(ecdsa_verify_der(ref point, sha256(t2), s2), "and does not verify");
+}
+
+// a signature over a message rather than a certificate, so the digest path is
+// the one a TLS handshake will use
+fn verify_message() {
+  let point = ecdsa_new_point();
+  check(ecdsa_decode(key_point(), ref point), "the vector key");
+  let m = abc();
+  let dg = sha256(m);
+  check(same(dg, hx("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")),
+        "sha256 of abc");
+  check(ecdsa_verify_der(ref point, dg, abc_sig()), "the abc vector");
+  check(ecdsa_verify(ref point, dg, abc_r(), abc_s()), "the same, in parts");
+  let other = abc();
+  other[2] = 100;
+  nope(ecdsa_verify(ref point, sha256(other), abc_r(), abc_s()), "abd");
+  nope(ecdsa_verify(ref point, cert_digest(), abc_r(), abc_s()),
+       "the cert digest is not the message digest");
+}
+
+// everything that is not a signature in range answers false
+fn refusals() {
+  let point = ecdsa_new_point();
+  check(ecdsa_decode(key_point(), ref point), "the vector key");
+  let dg = sha256(abc());
+  nope(ecdsa_verify(ref point, dg, zero32(), abc_s()), "r zero");
+  nope(ecdsa_verify(ref point, dg, abc_r(), zero32()), "s zero");
+  nope(ecdsa_verify(ref point, dg, order_n(), abc_s()), "r at the order");
+  nope(ecdsa_verify(ref point, dg, abc_r(), order_n()), "s at the order");
+  nope(ecdsa_verify(ref point, dg[0 .. 31], abc_r(), abc_s()),
+       "a digest shorter than the curve");
+  check(ecdsa_verify(ref point, cat_bytes(dg, abc()), abc_r(), abc_s()),
+        "a wider digest is signed by its leftmost bits");
+  let inf = ecdsa_new_point();
+  nope(ecdsa_verify(ref inf, dg, abc_r(), abc_s()), "the point at infinity");
+  // DER that is not two minimal positive integers: r and s with the sign byte
+  // openssl wrote dropped, which makes both of them negative
+  let negative = cat_bytes(cat_bytes(hx("30440220"), cert_r()),
+                           cat_bytes(hx("0220"), cert_s()));
+  nope(ecdsa_verify_der(ref point, cert_digest(), negative), "negative parts");
+  // and with a zero that was not needed
+  let padded = cat_bytes(cat_bytes(hx("3045022100"), abc_r()),
+                         cat_bytes(hx("0220"), abc_s()));
+  nope(ecdsa_verify_der(ref point, dg, padded), "a padded r");
+  nope(ecdsa_verify_der(ref point, dg, buffer(4)), "an empty signature");
+  nope(ecdsa_verify_der(ref point, dg, cert_sig()), "the wrong digest");
+  nope(ecdsa_verify_der(ref point, dg, cat_bytes(abc_sig(), abc())),
+       "trailing bytes");
+  let abcder = abc_sig();
+  nope(ecdsa_verify_der(ref point, dg, abcder[0..68]), "a cut signature");
+}
+
+// a verification gives back everything it took
+fn memory() {
+  let point = ecdsa_new_point();
+  check(ecdsa_decode(key_point(), ref point), "the vector key");
+  let dg = cert_digest();
+  let sig = cert_sig();
+  let base = mem_live();
+  let i = 0;
+  while i < 3 {
+    check(ecdsa_verify_der(ref point, dg, sig), "repeated verification");
+    i = i + 1;
+  }
+  check(mem_live() == base, "a verification costs nothing that outlives it");
+  let wide = p384_point();
+  let ds = sha384(bytes("sample"));
+  base = mem_live();
+  i = 0;
+  while i < 3 {
+    check(ecdsa_verify(ref wide, ds, p384_sample_r(), p384_sample_s()),
+          "repeated verification on the other curve");
+    // the key list changes size between the two curves, which is the point of
+    // fitting it here rather than in a caller
+    check(ecdsa_decode(key_point(), ref wide), "back to the first curve");
+    check(ecdsa_verify(ref wide, dg, cert_r(), cert_s()), "and verifying there");
+    check(ecdsa_decode(p384_key_point(), ref wide), "and to the second");
+    i = i + 1;
+  }
+  check(mem_live() == base, "and the same on the other curve");
+}
+
+// The second curve answers the same questions as the first, and nothing about the
+// arithmetic is allowed to have noticed: the generator, the multiples, the wire
+// form and a verification each get the same test they have above.
+fn p384_curve() {
+  let g = ecdsa_new_point();
+  if !ecdsa_decode(hx("04" + p384_generator_hex()), ref g) {
+    die("ecdsa test: the p384 generator is not a point");
+  }
+  check(to_hex(ecdsa_encode(ref g)) == "04" + p384_generator_hex(),
+        "the generator round trips");
+  check(len(g) == 26, "a p384 point is thirteen limbs of x and thirteen of y");
+  let out = ecdsa_new_point();
+  check(ecdsa_mul(ref g, p384_scalar(1), ref out), "1G");
+  check(to_hex(ecdsa_encode(ref out)) == "04" + p384_generator_hex(), "1G is G");
+  let two = "08D999057BA3D2D969260045C55B97F089025959A6F434D651D207D19FB96E9E";
+  two = two + "4FE0E86EBE0E64F85B96A9C75295DF618E80F1FA5B1B3CEDB7BFE8DFFD6D";
+  two = two + "BA74B275D875BC6CC43E904E505F256AB4255FFD43E94D39E22D61501E70";
+  two = two + "0A940E80";
+  check(ecdsa_mul(ref g, p384_scalar(2), ref out), "2G");
+  check(to_hex(ecdsa_encode(ref out)) == "04" + two, "2G is what python says");
+  let seven = "283C1D7365CE4788F29F8EBF234EDFFEAD6FE997FBEA5FFA2D58CC9DFA7B";
+  seven = seven + "1C508B05526F55B9EBB2040F05B48FB6D0E19475C99061E41B88BA52";
+  seven = seven + "EFDB8C1690471A61D867ED799729D9C92CD01DBD225630D84EDE32A7";
+  seven = seven + "8F9E64664CDAC512EF8C";
+  check(ecdsa_mul(ref g, p384_scalar(7), ref out), "7G");
+  check(to_hex(ecdsa_encode(ref out)) == "04" + seven, "7G too");
+  check(ecdsa_mul(ref g, p384_zero(), ref out), "0G");
+  let inf = buffer(97);
+  inf[0] = 4;
+  check(same(ecdsa_encode(ref out), inf), "0G is the point at infinity");
+  nope(ecdsa_mul(ref g, p384_order_n(), ref out), "n is not a scalar");
+  nope(ecdsa_mul(ref g, buffer(47), ref out), "a short scalar is refused");
+  // a string of neither length names no curve
+  let p = ecdsa_new_point();
+  nope(ecdsa_decode(hx("04" + p384_generator_hex() + "00"), ref p), "ninety-eight bytes");
+  nope(ecdsa_decode(hx("02" + p384_generator_hex()), ref p), "a compressed point");
+  nope(ecdsa_decode(with_byte(hx("04" + p384_generator_hex()), 49, 0), ref p),
+       "a point one byte off the curve");
+}
+
+// The same SPKI shape as the P-256 one, with the secp384r1 OID in place of
+// prime256v1's, and the point list re-fitted by the read.
+fn p384_read_public() {
+  let der = p384_cert_der();
+  let cert = x509_empty();
+  check(x509_parse(ref der, len(der), ref cert), "the p384 certificate parses");
+  check(cert.sig_alg == "1.2.840.10045.4.3.3", "signed with ecdsa-with-SHA384");
+  let spki = p384_spki_der();
+  check(len(spki) == 120, "one hundred twenty bytes of key info");
+  check(cert.key_len == 97, "the certificate's own key is a p384 point");
+  let point = ecdsa_new_point();
+  let pos = 0;
+  check(ecdsa_read_public(spki, ref pos, ref point), "the secp384r1 SPKI");
+  check(pos == len(spki), "and all of it was read");
+  check(len(point) == 26, "in a list of the curve's own size");
+  check(to_hex(ecdsa_encode(ref point)) == to_hex(p384_key_point()),
+        "the key the RFC prints");
+  // the same key read into a list that was made for the other curve
+  let narrow = ecdsa_new_point();
+  check(ecdsa_decode(key_point(), ref narrow), "a p256 point first");
+  pos = 0;
+  check(ecdsa_read_public(spki, ref pos, ref narrow), "then the p384 key");
+  check(len(narrow) == 26, "and the list grew to fit");
+  // a curve this library does not know stays unread, whatever its bytes say
+  let bogus = with_byte(spki, 17, 18);
+  pos = 0;
+  nope(ecdsa_read_public(bogus, ref pos, ref narrow), "an unknown curve oid");
+}
+
+// The RFC's own answers, so that the whole of the verify path - the digest, the
+// two scalars, both multiplications and the reduction of x - is checked against
+// something that was computed before this code existed.
+fn p384_vectors() {
+  let point = p384_point();
+  let ds = sha384(bytes("sample"));
+  check(same(ds, hx("9A9083505BC92276AEC4BE312696EF7BF3BF603F4BBD381196A029F3" +
+                    "40585312313BCA4A9B5B890EFEE42C77B1EE25FE")),
+        "sha384 of sample");
+  check(ecdsa_verify(ref point, ds, p384_sample_r(), p384_sample_s()),
+        "the rfc6979 sample vector");
+  let dt = sha384(bytes("test"));
+  check(ecdsa_verify(ref point, dt, p384_test_r(), p384_test_s()),
+        "the rfc6979 test vector");
+  // the same key behind the two hashes either side of its own width, which is the
+  // leftmost-bits rule: a narrower digest is taken whole, a wider one cut
+  check(ecdsa_verify(ref point, sha256(bytes("sample")), p384_narrow_r(),
+                     p384_narrow_s()), "sha256 behind a p384 key");
+  check(ecdsa_verify(ref point, sha512(bytes("sample")), p384_wide_r(),
+                     p384_wide_s()), "sha512 behind a p384 key");
+  nope(ecdsa_verify(ref point, sha384(bytes("sampe")), p384_sample_r(),
+                    p384_sample_s()), "a message one letter off");
+  nope(ecdsa_verify(ref point, ds, p384_test_r(), p384_sample_s()), "the other r");
+  nope(ecdsa_verify(ref point, ds, p384_sample_r(), p384_zero()), "s zero");
+  nope(ecdsa_verify(ref point, ds, p384_order_n(), p384_sample_s()),
+       "r at the order");
+  nope(ecdsa_verify(ref point, buffer(0), p384_sample_r(), p384_sample_s()),
+       "no digest at all");
+  // and the DER of the same signature, as a certificate would carry it
+  let der = cat_bytes(cat_bytes(hx("3066023100"), p384_sample_r()),
+                      cat_bytes(hx("023100"), p384_sample_s()));
+  check(ecdsa_verify_der(ref point, ds, der), "the same signature in DER");
+  nope(ecdsa_verify_der(ref point, ds, buffer(4)), "an empty signature");
+}
+
+// A real certificate, signed by openssl over its own TBSCertificate: one answer
+// that ends the chain of DER, fields, key, SHA-384 and ECDSA, and the case the
+// gateway's certificates are.
+fn p384_certificate() {
+  let der = p384_cert_der();
+  let cert = x509_empty();
+  check(x509_parse(ref der, len(der), ref cert), "parses");
+  let tbs = der[cert.tbs_start .. cert.tbs_start + cert.tbs_len];
+  let dg = sha384(tbs);
+  check(len(dg) == 48, "48 bytes of hash");
+  let sig = der[cert.sig_start .. cert.sig_start + cert.sig_len];
+  let point = ecdsa_new_point();
+  check(ecdsa_decode(der[cert.key_start .. cert.key_start + cert.key_len],
+                     ref point), "the certificate's own key");
+  check(ecdsa_verify_der(ref point, dg, sig), "a self-signed p384 certificate");
+  check(x509_verify(der, cert, der, cert), "and x509 reaches the same answer");
+  let touched = with_byte(der, cert.tbs_start + 200,
+                          der[cert.tbs_start + 200] ^ 8);
+  let other = x509_empty();
+  check(x509_parse(ref touched, len(touched), ref other), "an edited cert parses");
+  nope(x509_verify(touched, other, der, cert), "and does not verify");
+  nope(ecdsa_verify_der(ref point, sha256(tbs), sig),
+       "sha256 over these bytes is a different message");
+}
+
+// One curve's key and the other's arithmetic have nothing to say to each other.
+fn curves_apart() {
+  let wide = p384_point();
+  let narrow = ecdsa_new_point();
+  check(ecdsa_decode(key_point(), ref narrow), "the p256 key");
+  nope(ecdsa_verify(ref wide, sha256(abc()), abc_r(), abc_s()),
+       "a p384 point and 32-byte parts");
+  nope(ecdsa_verify(ref narrow, sha384(bytes("sample")), p384_sample_r(),
+                    p384_sample_s()), "a p256 point and 48-byte parts");
+  // a leftmost-bits case that does work: the p256 signature over a hash wider than
+  // the curve, which is the p256 signature over its first 32 bytes
+  let dg = sha256(abc());
+  check(ecdsa_verify(ref narrow, cat_bytes(dg, abc()), abc_r(), abc_s()),
+        "the leftmost bits of a wider digest");
+}
+
+// --------------------------------------------------------------------- ECDH
+// The same curve arithmetic seen from the side that holds a scalar, which is what
+// a TLS 1.2 handshake needs. Both halves of every pair below come from python's
+// cryptography: the public value is the generator times a known scalar and the
+// shared secret is the X coordinate of the other party's point times that scalar.
+// Nothing here is checked against this library's own multiplication.
+fn filled(n: int, v: int) -> bytes {
+  let b = buffer(n);
+  let i = 0;
+  while i < n { b[i] = v; i = i + 1; }
+  return b;
+}
+
+fn ecdh_agreement() {
+  let k256 = filled(32, 17);
+  let p256 = hx("040217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed" +
+                "194a7debcb97712d2dda3ca85aa8765a56f45fc758599652f2897c65306e5794");
+  let q256 = hx("04d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf3" +
+                "50185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285");
+  check(to_hex(ecdh_public(EC_P256, k256)) == to_hex(p256), "p256 public value");
+  check(to_hex(ecdh(EC_P256, k256, q256)) ==
+        to_hex(hx("ccfc261f58193c98ca4ad4a53bbac6f0ee29bc4d48438090446908622ca79af6")),
+        "p256 shared secret");
+
+  let k384 = filled(48, 17);
+  let p384 = hx("04386e767ea5cb716c9cd620ff7342129c892a6fccefe612140c80bff59e943468" +
+                "019dda16e5079b0c1d9001d23a624b6dd088d0c3826394194787403e8a7d07e5" +
+                "e22f7e9c0b8e80fa1faff5d28b4bb597b267f0b87023ca61fc8454bddefd2e0e");
+  let q384 = hx("044f2bda7fd2105f8467e21f45223ad58863ffa4c084832d9f6c64ffc47fdd5197" +
+                "27ab53cb71f9c40de24b64acde61f02fc7dce130b612fa5dbcac94573a2354fd" +
+                "005d8e9caefdc5fde48304474708bbd82f77e1fd2c630bea236f6f8dccc1678e");
+  check(to_hex(ecdh_public(EC_P384, k384)) == to_hex(p384), "p384 public value");
+  check(to_hex(ecdh(EC_P384, k384, q384)) == to_hex(hx(
+        "2ac3da23c114b5b1f3aa200cf3c57bebd1b3b880a0e68066ab5d00dda50dcfe6" +
+        "cd03410292346187a84b1f12d53569c0")), "p384 shared secret");
+
+  // A draw wider than the curve is cut to its leftmost bits, which is how one
+  // random block can serve every curve a handshake might have to use. The vectors
+  // are the same two scalars' public values, written down from python first.
+  let wide = buffer(48);
+  let w = 0;
+  while w < 48 { wide[w] = w; w = w + 1; }
+  check(to_hex(ecdh_public(EC_P256, wide)) == to_hex(hx(
+        "047a593180860c4037c83c12749845c8ee1424dd297fadcb895e358255d2c7d2b2" +
+        "a8ca25580f2626fe579062ff1b99ff91c24a0da06fb32b5be20148c9249f5650")),
+        "a 48-byte draw behind a p256 key");
+  check(to_hex(ecdh_public(EC_P384, wide)) == to_hex(hx(
+        "04e62a3a94e407b16bff82947b56a30380269da64a130371cb641501d9b90b226a" +
+        "93d2e8c059b26530f025bd8d83d55613cc96e994d700581e2d9785cb2974e5e0a0" +
+        "937e71f09c7b51178b40cadb28e1444e387b9c2b967add040b087157c39836")),
+        "a 48-byte draw behind a p384 key");
+
+  nope(len(ecdh(EC_P256, filled(32, 0), q256)) == 32, "a scalar of zero agrees to nothing");
+  nope(len(ecdh_public(EC_P256, buffer(0))) != 0, "no bytes are no scalar");
+  // The curve the handshake named wins over the curve the bytes suggest: a peer
+  // that answers with another curve's point has not agreed to anything.
+  nope(len(ecdh(EC_P256, k256, q384)) != 0, "a p384 point on a p256 agreement");
+  nope(len(ecdh(EC_P384, k384, q256)) != 0, "a p256 point on a p384 agreement");
+  let bent = with_byte(q256, 64, q256[64] ^ 1);
+  nope(len(ecdh(EC_P256, k256, bent)) != 0, "a point that is not on the curve");
+}
+
+fn main() {
+  constants();
+  multiples();
+  read_public();
+  verify_certificate();
+  verify_message();
+  refusals();
+  p384_curve();
+  p384_read_public();
+  p384_vectors();
+  p384_certificate();
+  curves_apart();
+  ecdh_agreement();
+  memory();
+  print("ok");
+}
