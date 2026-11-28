@@ -1,0 +1,313 @@
+// task.sd - a table of worker slots and one queue for what they finish.
+//
+// Why a table at all. Seed joins tasks at scope boundaries: "destroying the task
+// is waiting for it", so a `spawn` written inside a loop is waited for at the end
+// of every iteration and a `spawn` written inside a function is waited for at its
+// `return`. The only shape that runs in parallel is a `spawn` in straight-line
+// code inside a frame that lives as long as the work does. That is a pool, and the
+// language gives no function values, so the library cannot own the `spawn` loop:
+// it owns the bookkeeping, the caller owns the tasks, and seed-lib/channel is what
+// passes the messages between them.
+//
+// This is not an M:N scheduler and it does not pretend to be one. A task is an OS
+// thread with its own stack and arena, and nothing here moves a coroutine between
+// threads - that would need stack switching the language does not have. What the
+// table buys instead is the two things a socket-per-worker pool cannot do:
+//
+// - descriptors. The pool this replaces wired four of them per slot (a loopback
+//   pair each way), so a sixteen-slot pool already filled a Winsock `select` set of
+//   sixty-four and the hub could not grow past it. A task table of sixty-four slots
+//   costs one eventfd, for the whole of it: workers park on the futex word of their
+//   own queue, which is memory, and only the queue the answers come back on is
+//   armed for `poll`.
+// - traps. Handing a stream to a worker is one copy into a shared page, and when
+//   the worker is awake - which, in a pool sized to the work, is most of the time -
+//   it is no syscall at all. The same handoff over the loopback pair was two traps
+//   in each direction; `tests/channel_bench.sd` has the round trips.
+//
+// The shape a caller uses:
+//
+//   let t = buffer(task_bytes(SLOTS));
+//   task_open(ref t, SLOTS, 4, 64);
+//   let i = 0;
+//   while i < SLOTS {                       // straight-line code, in a frame
+//     let e = spawn worker(task_in(ref t, i), task_out(ref t));   // that does not
+//     List.push(end, e);                    // exit while the session lives
+//     i = i + 1;
+//   }
+//
+// and then, in the hub loop, `task_grab` for a slot, `task_send` to put work on it,
+// `task_wait` to take the answer off the shared queue, `task_give` to return the
+// slot. Between the last `task_wait` and the `poll` that goes to sleep comes
+// `task_arm`, and after `poll` wakes comes `task_disarm` - the channel's rule, for
+// the one queue the hub reads.
+//
+// What a worker does with its two addresses is the channel library's own API:
+// `chan_recv_at` on the queue it was handed and `chan_send_at` on the answer queue.
+// A worker never sees this table, which is why the table can be ordinary arena
+// memory in the hub's frame instead of another mapping.
+//
+// One hazard is worth naming because it cost a whole investigation: a message can
+// sit in a slot's queue unread. The thread exists, its queue is fine and the send
+// answers success, but the worker never reached its park - so the answer never
+// comes either. `task_pending` is how a hub notices, and a slot that keeps a
+// message past a deadline the caller has decided on is a slot to `task_drop`.
+//
+// Measured by `tests/task_bench.sd`, outside the suite, on the validation host:
+// sixteen workers alive, four thousand rounds, the hub handing one job to each of
+// `active` slots and then taking every answer back, against the same shape wired
+// with a socketpair per slot (four thousand rounds x active messages went through
+// both, and every one came back exactly once). Per message, eight-byte jobs:
+//
+//     active slots    this table    a pair per slot
+//             1           7.2 µs          12.1 µs
+//             4           3.2 µs           7.8 µs
+//            16           2.3 µs           7.3 µs
+//
+// and sixteen-hundred-byte jobs, a chunk of proxied body: 5.3 µs against 7.0 at
+// four slots, 4.2 against 7.1 at sixteen. Two things move those numbers. One is
+// the fan out: with a single job in flight the cost is two context switches and
+// both shapes pay them, and with sixteen slots the hub's sends and takes pipeline
+// against sixteen workers, which is where the table is three times cheaper. The
+// other is that the table is message based while a socket is a stream, so the pair
+// side pays two traps and a length word for a message that the table hands over in
+// one copy.
+//
+// That is the opposite of what `channel/tests/channel_bench.sd` concludes for a
+// single pair of tasks, where a bulk body is a little dearer through a queue than
+// down a socket, and the difference is the pipelining: a hub that keeps several
+// streams in flight copies once into a page the workers are already warm on, and
+// saves the framing. Descriptors do not move with the size: sixteen slots cost one
+// eventfd here and thirty-two down the pairs this bench wires, and the client's
+// wiring of a pair in each direction costs sixty-four.
+//
+// Linux only, for the same reason seed-lib/sync and seed-lib/channel are: the
+// waits are `futex` traps and the queues are `mmap` pages.
+
+import "../../channel/src/channel.sd";
+
+/// A slot with no stream on it, one serving a stream, and one nobody will be given
+/// again because its worker did not answer.
+const TASK_FREE = 0;
+const TASK_BUSY = 1;
+const TASK_DEAD = 2;
+
+/// Answers.
+const TASK_OK = 0;
+const TASK_BAD = 0 - 1;
+const TASK_FULL = 0 - 2;
+
+// The table is one word per field and then a row per slot: the queue address and
+// the state. Nothing in it is shared with the workers, so nothing in it needs to
+// be a mapping - it lives in the hub's own arena.
+const TASK_SLOTS = 0;          // rows
+const TASK_CAP = 8;            // messages a queue holds
+const TASK_SIZE = 16;          // bytes a message may be
+const TASK_OUT = 24;           // the answer queue every worker writes to
+const TASK_ROWS = 32;          // the rows begin
+const TASK_ROW = 16;           // address, state
+const TASK_STATE = 8;          // inside a row
+
+/// Bytes of `bytes` the table needs for that many slots.
+pub fn task_bytes(slots: int) -> int {
+  if slots < 1 { return TASK_ROWS; }
+  return TASK_ROWS + slots * TASK_ROW;
+}
+
+/// Opens `slots` work queues and one answer queue. The work queues are `cap`
+/// messages deep and the answer queue `cap * slots` deep, all `slot` bytes a
+/// message: the most a worker can have finished and not yet been read is one
+/// message per slot, and a pool whose answer queue fills before that is a pool
+/// where the hub can park on a full work queue while every worker parks on a full
+/// answer queue. The handles `chan_new` answers with go out of scope here and the
+/// mappings do not: `task_free` returns them, by address.
+pub fn task_open(ref t: bytes, slots: int, cap: int, slot: int) -> int {
+  if slots < 1 || cap < 1 || slot < 1 { return TASK_BAD; }
+  if len(t) < task_bytes(slots) { return TASK_BAD; }
+  let out = chan_new(cap * slots, slot);
+  store64be(ref t, TASK_OUT, chan_addr(ref out));
+  store64be(ref t, TASK_SLOTS, slots);
+  store64be(ref t, TASK_CAP, cap);
+  store64be(ref t, TASK_SIZE, slot);
+  let i = 0;
+  while i < slots {
+    let q = chan_new(cap, slot);
+    store64be(ref t, TASK_ROWS + i * TASK_ROW, chan_addr(ref q));
+    store64be(ref t, TASK_ROWS + i * TASK_ROW + TASK_STATE, TASK_FREE);
+    i = i + 1;
+  }
+  return TASK_OK;
+}
+
+/// Rows in the table, or 0 before `task_open`.
+pub fn task_slots(ref t: bytes) -> int {
+  if len(t) < TASK_ROWS { return 0; }
+  return load64be(t, TASK_SLOTS);
+}
+
+/// Bytes of a message, either way.
+pub fn task_size(ref t: bytes) -> int {
+  if len(t) < TASK_ROWS { return 0; }
+  return load64be(t, TASK_SIZE);
+}
+
+/// The queue slot `index` takes its work from, which is what a worker is spawned
+/// with. 0 for an index off the end of the table.
+pub fn task_in(ref t: bytes, index: int) -> int {
+  if index < 0 || index >= task_slots(ref t) { return 0; }
+  return load64be(t, TASK_ROWS + index * TASK_ROW);
+}
+
+/// The queue every worker answers into.
+pub fn task_out(ref t: bytes) -> int {
+  if len(t) < TASK_ROWS { return 0; }
+  return load64be(t, TASK_OUT);
+}
+
+/// State of a row.
+pub fn task_state(ref t: bytes, index: int) -> int {
+  if index < 0 || index >= task_slots(ref t) { return TASK_DEAD; }
+  return load64be(t, TASK_ROWS + index * TASK_ROW + TASK_STATE);
+}
+
+/// The descriptor a `poll` waits on for every answer from every worker, or -1
+/// until `task_arm`. One for the whole table, which is the point of the table.
+pub fn task_fd(ref t: bytes) -> int {
+  return chan_fd_at(task_out(ref t));
+}
+
+/// Make answers signal that descriptor. Arm after the last `task_wait` and before
+/// the wait that sleeps; disarm after it wakes.
+pub fn task_arm(ref t: bytes) {
+  chan_arm_at(task_out(ref t));
+}
+
+/// Stop signalling and empty the counter, so nothing can leave a stale wake-up for
+/// the next round.
+pub fn task_disarm(ref t: bytes) {
+  chan_disarm_at(task_out(ref t));
+}
+
+// ------------------------------------------------------------------ the rows
+/// A free slot, marked busy, or TASK_FULL when every row is taken or dead. Rows
+/// are handed out in order, so an idle pool gives the same slot back to back and
+/// its queue stays warm in cache.
+pub fn task_grab(ref t: bytes) -> int {
+  let slots = task_slots(ref t);
+  let i = 0;
+  while i < slots {
+    let at = TASK_ROWS + i * TASK_ROW + TASK_STATE;
+    if load64be(t, at) == TASK_FREE {
+      store64be(ref t, at, TASK_BUSY);
+      return i;
+    }
+    i = i + 1;
+  }
+  return TASK_FULL;
+}
+
+/// Return a slot to the pool. A slot that was dropped stays dropped: the return of
+/// a quarantined row's worker is not a reason to hand it out again.
+pub fn task_give(ref t: bytes, index: int) {
+  if index < 0 || index >= task_slots(ref t) { return; }
+  let at = TASK_ROWS + index * TASK_ROW + TASK_STATE;
+  if load64be(t, at) == TASK_BUSY {
+    store64be(ref t, at, TASK_FREE);
+  }
+}
+
+/// Take a slot out of the pool and wake its worker so the worker can end. The
+/// stream that was on it is the caller's to fail; nothing here touches it.
+pub fn task_drop(ref t: bytes, index: int) {
+  if index < 0 || index >= task_slots(ref t) { return; }
+  store64be(ref t, TASK_ROWS + index * TASK_ROW + TASK_STATE, TASK_DEAD);
+  chan_shut(task_in(ref t, index));
+}
+
+/// Slots serving something right now.
+pub fn task_busy(ref t: bytes) -> int {
+  let count = 0;
+  let slots = task_slots(ref t);
+  let i = 0;
+  while i < slots {
+    if task_state(ref t, i) == TASK_BUSY { count = count + 1; }
+    i = i + 1;
+  }
+  return count;
+}
+
+/// Slots a `task_grab` would hand out.
+pub fn task_idle(ref t: bytes) -> int {
+  let count = 0;
+  let slots = task_slots(ref t);
+  let i = 0;
+  while i < slots {
+    if task_state(ref t, i) == TASK_FREE { count = count + 1; }
+    i = i + 1;
+  }
+  return count;
+}
+
+/// Workers still worth talking to, quarantined slots left out.
+pub fn task_live(ref t: bytes) -> int {
+  let count = 0;
+  let slots = task_slots(ref t);
+  let i = 0;
+  while i < slots {
+    if task_state(ref t, i) != TASK_DEAD { count = count + 1; }
+    i = i + 1;
+  }
+  return count;
+}
+
+/// Messages waiting in a slot's queue. Non-zero some time after a `task_send` is
+/// the sign of a worker that never parked, and the only sign this library gives.
+pub fn task_pending(ref t: bytes, index: int) -> int {
+  return chan_pending_at(task_in(ref t, index));
+}
+
+// --------------------------------------------------------------- the messages
+/// Put work on a slot. The answers are the channel's: TASK_OK, or CHAN_EMPTY when
+/// the slot is already `cap` messages deep and the caller's time is up, or
+/// CHAN_CLOSED when the slot was dropped.
+pub fn task_send(ref t: bytes, index: int, ref src: bytes, off: int, n: int,
+                 ms: int) -> int {
+  return chan_send_at(task_in(ref t, index), ref src, off, n, ms);
+}
+
+/// Take one answer off the shared queue. `ms` < 0 waits, 0 does not. The message
+/// says which stream it belongs to; the table does not remember that.
+pub fn task_wait(ref t: bytes, ref dst: bytes, off: int, want: int, ms: int) -> int {
+  return chan_recv_at(task_out(ref t), ref dst, off, want, ms);
+}
+
+// ------------------------------------------------------------------ shutdown
+/// Tell every worker there is no more work. Parked workers wake and return; the
+/// answer queue stays open, so what a worker finished on the way out is still
+/// readable. Join the tasks, then `task_free`.
+pub fn task_shut(ref t: bytes) {
+  let slots = task_slots(ref t);
+  let i = 0;
+  while i < slots {
+    chan_shut(task_in(ref t, i));
+    i = i + 1;
+  }
+}
+
+/// Unmap everything the table opened and forget the rows. Returns how many pages
+/// went back, which for a table that was never freed before is `slots` + 1.
+pub fn task_free(ref t: bytes) -> int {
+  let slots = task_slots(ref t);
+  let freed = 0;
+  let i = 0;
+  while i < slots {
+    if chan_close_at(load64be(t, TASK_ROWS + i * TASK_ROW)) == CHAN_OK {
+      freed = freed + 1;
+    }
+    i = i + 1;
+  }
+  if chan_close_at(load64be(t, TASK_OUT)) == CHAN_OK { freed = freed + 1; }
+  store64be(ref t, TASK_SLOTS, 0);
+  store64be(ref t, TASK_OUT, 0);
+  return freed;
+}

@@ -1,0 +1,196 @@
+// task_test.sd - a table of slots, and the messages that cross it twice.
+//
+// Single-threaded, this library is an array of numbers. Everything worth testing
+// is a handoff: work that goes out to a worker and an answer that comes back on a
+// queue shared by every worker, where the reader is the same task that wrote the
+// requests. So the file spawns three workers, in straight-line code inside `main`,
+// and drives them the way a hub would - grab a slot, send, collect, give it back -
+// with an id on every message so a message delivered twice, or not at all, cannot
+// be mistaken for a pass.
+import "../src/task.sd";
+import "../../sync/src/sync.sd";
+
+const PAGE = 4096;
+const W_IDS = 0;           // the id reservation counter
+const SEEN = 256;          // a byte per id, for the walk that must see each once
+const MSG = 16;            // bytes of a message, either way
+const WAVES = 40;          // three streams at a time, forty times
+const SLOTS = 3;
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("task test failed");
+  }
+}
+
+// A worker. It takes from the queue it was handed and answers into the shared one,
+// and it ends when its own queue is shut. The buffers are hoisted: a worker is a
+// thread that does not exit while the pool lives, and what it allocates per
+// iteration it keeps per iteration.
+fn worker(in_q: int, out_q: int) -> int {
+  let buf = buffer(MSG);
+  let done = 0;
+  while true {
+    let n = chan_recv_at(in_q, ref buf, 0, MSG, 0 - 1);
+    if n < 0 { return done; }
+    if chan_send_at(out_q, ref buf, 0, n, 5000) != CHAN_OK { return done; }
+    done = done + 1;
+  }
+  return done;
+}
+
+fn fd_readable(fd: int) -> bool {
+  let buf = buffer(8);
+  let rc = 0;
+  unsafe {
+    rc = syscall(0, fd, bytes_ptr(buf), 8, 0, 0, 0);
+  }
+  return rc > 0;
+}
+
+// The id of the message that goes out, written the way a stream id is written.
+fn mark(ref b: bytes, id: int) {
+  store64be(ref b, 0, id);
+  b[8] = 78;
+}
+
+fn main() {
+  let page = sync_page_open(PAGE);
+  check(page > 0, "a page for the ids: " + sync_error_name(page));
+  sync_set(page + W_IDS, 0);
+
+  // Guards: a table is sized by the caller, and the sizes have to agree.
+  check(task_bytes(0) == TASK_ROWS, "an empty table is a header");
+  check(task_bytes(4) == TASK_ROWS + 64, "and a row per slot");
+  let small = buffer(40);
+  check(task_open(ref small, 4, 2, MSG) == TASK_BAD, "a table too short is refused");
+  let none = buffer(task_bytes(2));
+  check(task_open(ref none, 0, 2, MSG) == TASK_BAD, "so is a pool with no slots");
+  check(task_slots(ref none) == 0, "and nothing was written");
+
+  // The rows: handed out in order, back again, and never out of the pool once a
+  // worker has been quarantined.
+  let t = buffer(task_bytes(4));
+  check(task_open(ref t, 4, 2, MSG) == TASK_OK, "a four row table opens");
+  check(task_slots(ref t) == 4, "and says how many rows it has");
+  check(task_size(ref t) == MSG, "and the message size");
+  check(task_in(ref t, 4) == 0, "an index off the end has no queue");
+  check(task_state(ref t, 0 - 1) == TASK_DEAD, "and no state either");
+  check(task_fd(ref t) < 0, "an unarmed pool holds no descriptor");
+  let a0 = task_grab(ref t);
+  let a1 = task_grab(ref t);
+  let a2 = task_grab(ref t);
+  let a3 = task_grab(ref t);
+  check(a0 == 0 && a1 == 1 && a2 == 2 && a3 == 3, "the rows come out in order");
+  check(task_grab(ref t) == TASK_FULL, "and then there is nothing to give");
+  check(task_busy(ref t) == 4 && task_idle(ref t) == 0, "all four are taken");
+  task_give(ref t, 2);
+  check(task_idle(ref t) == 1, "one came back");
+  task_drop(ref t, 1);
+  check(task_state(ref t, 1) == TASK_DEAD, "and one is quarantined");
+  check(task_live(ref t) == 3, "the pool is three workers deep now");
+  check(task_grab(ref t) == 2, "the free row is the one handed out");
+  task_give(ref t, 0);
+  task_give(ref t, 3);
+  check(task_grab(ref t) == 0, "then the first, not the dead one");
+  check(task_grab(ref t) == 3, "then the last");
+  check(task_grab(ref t) == TASK_FULL, "and row one is never given");
+  task_give(ref t, 2);
+  task_give(ref t, 0);
+  task_give(ref t, 3);
+  task_give(ref t, 1);
+  check(task_idle(ref t) == 3, "a dropped row does not come back");
+  check(task_free(ref t) == 5, "and every page of the table goes home");
+  check(task_free(ref t) == 0, "freeing it twice frees nothing");
+
+  // The handoff, with three workers running.
+  let p = buffer(task_bytes(SLOTS));
+  check(task_open(ref p, SLOTS, 2, MSG) == TASK_OK, "the pool opens");
+  let w0 = spawn worker(task_in(ref p, 0), task_out(ref p));
+  let w1 = spawn worker(task_in(ref p, 1), task_out(ref p));
+  let w2 = spawn worker(task_in(ref p, 2), task_out(ref p));
+  let buf = buffer(MSG);
+  let back = buffer(MSG);
+  let i = 0;
+  while i < SLOTS {
+    let id = sync_add(page + W_IDS, 1) + 1;
+    mark(ref buf, id);
+    check(task_send(ref p, i, ref buf, 0, MSG, 5000) == CHAN_OK, "work goes out");
+    i = i + 1;
+  }
+  i = 0;
+  while i < SLOTS {
+    let n = task_wait(ref p, ref back, 0, MSG, 5000);
+    check(n == MSG, "an answer comes back");
+    check(back[8] == 78, "and it is the same bytes");
+    i = i + 1;
+  }
+
+  // The descriptor bridge: armed, an answer signals it; disarmed, it is silent and
+  // drained, so a poll that went to sleep cannot miss a stream.
+  task_arm(ref p);
+  check(task_fd(ref p) >= 0, "arming gives the pool its one descriptor");
+  check(!fd_readable(task_fd(ref p)), "and it starts empty");
+  mark(ref buf, sync_add(page + W_IDS, 1) + 1);
+  check(task_send(ref p, 0, ref buf, 0, MSG, 5000) == CHAN_OK, "one more stream");
+  check(task_wait(ref p, ref back, 0, MSG, 5000) == MSG, "answered");
+  check(fd_readable(task_fd(ref p)), "and the descriptor was signalled");
+  task_disarm(ref p);
+  check(!fd_readable(task_fd(ref p)), "disarming drains it");
+  task_arm(ref p);
+  check(task_pending(ref p, 0) == 0, "and nothing is queued behind the arm");
+
+  // The waves: three streams at a time, each with an id nobody may see twice,
+  // which is the shape of a hub that routes and reads in the same loop.
+  let got = 0;
+  let wave = 0;
+  while wave < WAVES {
+    i = 0;
+    while i < SLOTS {
+      let s = task_grab(ref p);
+      check(s >= 0, "a row for every stream in the wave");
+      let id = sync_add(page + W_IDS, 1) + 1;
+      mark(ref buf, id);
+      buf[9] = s;
+      check(task_send(ref p, s, ref buf, 0, MSG, 5000) == CHAN_OK, "and it goes out");
+      i = i + 1;
+    }
+    while got < (wave + 1) * SLOTS {
+      let n = task_wait(ref p, ref back, 0, MSG, 5000);
+      check(n == MSG, "the wave comes back");
+      let id = load64be(back, 0);
+      check(id > 0 && id < 200, "with an id in range");
+      let was = 0;
+      unsafe {
+        was = peek8(page + SEEN + id);
+      }
+      check(was == 0, "and that id has not been seen before");
+      unsafe {
+        poke8(page + SEEN + id, 1);
+      }
+      let row = back[9];
+      check(row >= 0 && row < SLOTS, "on a row of this pool");
+      check(task_state(ref p, row) == TASK_BUSY, "which is still marked taken");
+      task_give(ref p, row);
+      got = got + 1;
+    }
+    wave = wave + 1;
+  }
+  check(got == WAVES * SLOTS, "every stream answered once");
+  i = 0;
+  while i < SLOTS {
+    check(task_pending(ref p, i) == 0, "and no slot kept one");
+    i = i + 1;
+  }
+
+  // Shutdown: the workers wake, count what they did, and the pages go back.
+  task_shut(ref p);
+  let c0 = join(w0);
+  let c1 = join(w1);
+  let c2 = join(w2);
+  check(c0 + c1 + c2 == WAVES * SLOTS + SLOTS + 1, "the workers saw every message");
+  check(task_free(ref p) == SLOTS + 1, "and the pool unmaps");
+
+  print("ok");
+}

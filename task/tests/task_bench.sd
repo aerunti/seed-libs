@@ -1,0 +1,331 @@
+// task_bench.sd - what a pool costs at the fan-out a proxy actually runs. Not
+// part of the suite: `seedc task/tests/task_bench.sd out && ./out`.
+//
+// The question is not the round trip between two tasks. `channel/tests/channel_bench.sd`
+// has that, and it says a control message is roughly three times cheaper across a
+// channel than across a socketpair while a body chunk is a little dearer. The
+// question a pool asks is what happens when the hub has sixteen of them live at
+// once: whether one shared answer queue becomes a lock everybody queues behind, and
+// whether the pair-per-slot wiring the client runs on today costs more as the fan
+// out widens. Same two shapes, widening the number of workers that are awake.
+//
+// The socketpair side is the pool's wiring: one pair per slot, the hub writing a job
+// down it and reading the result back up the same end, the worker doing the same on
+// the other. Two descriptors per slot on the hub's side of it, which is what fills
+// a select set at sixteen. The task side is seed-lib/task: a queue of work per slot,
+// one answer queue for the pool, one eventfd for all of it.
+//
+// The pair side frames every message with a length word first, because that is what
+// libs/mailbox does over a byte stream; the channel side does not, because a channel
+// is message based and that is most of the argument.
+import "../src/task.sd";
+import "../../sync/src/sync.sd";
+
+const SLOTS = 16;              // rows in the pool
+const CAP = 8;                 // messages a queue holds
+const SIZE = 2048;             // bytes a message may be
+const ROUNDS = 4000;           // jobs per leg
+const SYS_SOCKETPAIR = 53;
+const SYS_WRITE = 1;
+const SYS_READ = 0;
+const SYS_CLOSE = 3;
+const AF_UNIX = 1;
+const SOCK_STREAM = 1;
+
+fn pair_new() -> bytes {
+  let sv = buffer(16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_SOCKETPAIR, AF_UNIX, SOCK_STREAM, 0, bytes_ptr(sv), 0, 0);
+  }
+  if rc != 0 { die("bench: no socketpair"); }
+  return sv;
+}
+
+// A pair is two ints, and the runtime hands them back four bytes at a time, which
+// is how libs/sock reads them.
+fn pair_fd(ref sv: bytes, at: int) -> int {
+  let v = 0;
+  unsafe {
+    v = peek8(bytes_ptr(sv) + at);
+    v = v + 256 * peek8(bytes_ptr(sv) + at + 1);
+    v = v + 65536 * peek8(bytes_ptr(sv) + at + 2);
+    v = v + 16777216 * peek8(bytes_ptr(sv) + at + 3);
+  }
+  return v;
+}
+
+fn pair_put(fd: int, ref b: bytes, n: int) {
+  let put = 0;
+  while put < n {
+    let rc = 0;
+    unsafe {
+      rc = syscall(SYS_WRITE, fd, bytes_ptr(b) + put, n - put, 0, 0, 0);
+    }
+    if rc < 1 { die("bench: pair write"); }
+    put = put + rc;
+  }
+}
+
+// The count, or 0 when the peer went away.
+fn pair_get(fd: int, ref b: bytes, n: int) -> int {
+  let got = 0;
+  while got < n {
+    let rc = 0;
+    unsafe {
+      rc = syscall(SYS_READ, fd, bytes_ptr(b) + got, n - got, 0, 0, 0);
+    }
+    if rc == 0 { return 0; }
+    if rc < 0 { die("bench: pair read"); }
+    got = got + rc;
+  }
+  return got;
+}
+
+fn pair_send(fd: int, ref src: bytes, n: int) {
+  let head = buffer(8);
+  store64be(ref head, 0, n);
+  pair_put(fd, ref head, 8);
+  pair_put(fd, ref src, n);
+}
+
+fn pair_take(fd: int, ref dst: bytes) -> int {
+  let head = buffer(8);
+  if pair_get(fd, ref head, 8) == 0 { return 0 - 1; }
+  let n = load64be(head, 0);
+  if pair_get(fd, ref dst, n) == 0 { return 0 - 1; }
+  return n;
+}
+
+// The worker at the end of a pair: take a job, write the same bytes back.
+fn pair_worker(fd: int) -> int {
+  let buf = buffer(SIZE);
+  let done = 0;
+  while true {
+    let n = pair_take(fd, ref buf);
+    if n < 0 { return done; }
+    pair_send(fd, ref buf, n);
+    done = done + 1;
+  }
+  return done;
+}
+
+// The worker at the end of a queue: take a job off its own queue and put it on the
+// pool's answer queue. The buffers are hoisted, because a pool worker does not exit
+// while the process lives.
+fn task_worker(in_q: int, out_q: int) -> int {
+  let buf = buffer(SIZE);
+  let done = 0;
+  while true {
+    let n = chan_recv_at(in_q, ref buf, 0, SIZE, 0 - 1);
+    if n < 0 { return done; }
+    if chan_send_at(out_q, ref buf, 0, n, 10000) != CHAN_OK { return done; }
+    done = done + 1;
+  }
+  return done;
+}
+
+// One leg of the task side: every round, hand a job to each of the `active` slots
+// and take every answer back off the shared queue. The clock covers the whole
+// round, so the number is the pool's cost per message at that fan out.
+fn task_leg(ref t: bytes, active: int, size: int, ref src: bytes) -> int {
+  let back = buffer(SIZE);
+  let i = 0;
+  while i < active {
+    if task_send(ref t, i, ref src, 0, size, 10000) != CHAN_OK {
+      die("bench: task warm send");
+    }
+    if task_wait(ref t, ref back, 0, SIZE, 10000) != size {
+      die("bench: task warm wait");
+    }
+    i = i + 1;
+  }
+  let t0 = sync_now_us();
+  let r = 0;
+  while r < ROUNDS {
+    i = 0;
+    while i < active {
+      if task_send(ref t, i, ref src, 0, size, 10000) != CHAN_OK {
+        die("bench: task send");
+      }
+      i = i + 1;
+    }
+    i = 0;
+    while i < active {
+      if task_wait(ref t, ref back, 0, SIZE, 10000) != size {
+        die("bench: task wait");
+      }
+      i = i + 1;
+    }
+    r = r + 1;
+  }
+  let t1 = sync_now_us();
+  return (t1 - t0) * 1000 / (ROUNDS * active);
+}
+
+// The same leg over pairs, one pair per slot.
+fn pair_leg(ref fds: bytes, active: int, size: int, ref src: bytes) -> int {
+  let back = buffer(SIZE);
+  let i = 0;
+  while i < active {
+    pair_send(pair_fd(ref fds, i * 8), ref src, size);
+    if pair_take(pair_fd(ref fds, i * 8), ref back) != size {
+      die("bench: pair warm");
+    }
+    i = i + 1;
+  }
+  let t0 = sync_now_us();
+  let r = 0;
+  while r < ROUNDS {
+    i = 0;
+    while i < active {
+      pair_send(pair_fd(ref fds, i * 8), ref src, size);
+      i = i + 1;
+    }
+    i = 0;
+    while i < active {
+      if pair_take(pair_fd(ref fds, i * 8), ref back) != size {
+        die("bench: pair take");
+      }
+      i = i + 1;
+    }
+    r = r + 1;
+  }
+  let t1 = sync_now_us();
+  return (t1 - t0) * 1000 / (ROUNDS * active);
+}
+
+fn main() {
+  let src = buffer(SIZE);
+  let i = 0;
+  while i < SIZE {
+    src[i] = 65 + (i % 26);
+    i = i + 1;
+  }
+
+  // The pool: sixteen rows, sixteen workers, one answer queue between them all.
+  let t = buffer(task_bytes(SLOTS));
+  if task_open(ref t, SLOTS, CAP, SIZE) != TASK_OK { die("bench: no pool"); }
+  let w0 = spawn task_worker(task_in(ref t, 0), task_out(ref t));
+  let w1 = spawn task_worker(task_in(ref t, 1), task_out(ref t));
+  let w2 = spawn task_worker(task_in(ref t, 2), task_out(ref t));
+  let w3 = spawn task_worker(task_in(ref t, 3), task_out(ref t));
+  let w4 = spawn task_worker(task_in(ref t, 4), task_out(ref t));
+  let w5 = spawn task_worker(task_in(ref t, 5), task_out(ref t));
+  let w6 = spawn task_worker(task_in(ref t, 6), task_out(ref t));
+  let w7 = spawn task_worker(task_in(ref t, 7), task_out(ref t));
+  let w8 = spawn task_worker(task_in(ref t, 8), task_out(ref t));
+  let w9 = spawn task_worker(task_in(ref t, 9), task_out(ref t));
+  let w10 = spawn task_worker(task_in(ref t, 10), task_out(ref t));
+  let w11 = spawn task_worker(task_in(ref t, 11), task_out(ref t));
+  let w12 = spawn task_worker(task_in(ref t, 12), task_out(ref t));
+  let w13 = spawn task_worker(task_in(ref t, 13), task_out(ref t));
+  let w14 = spawn task_worker(task_in(ref t, 14), task_out(ref t));
+  let w15 = spawn task_worker(task_in(ref t, 15), task_out(ref t));
+
+  // The same sixteen over pairs, built after the pool so the two descriptor counts
+  // are the two the legs actually hold. Both ends go in the table, eight bytes a
+  // slot: the hub uses the first, the worker the second.
+  let fds = buffer(SLOTS * 8);
+  i = 0;
+  while i < SLOTS {
+    let one = pair_new();
+    let b = i * 8;
+    fds[b] = one[0];
+    fds[b + 1] = one[1];
+    fds[b + 2] = one[2];
+    fds[b + 3] = one[3];
+    fds[b + 4] = one[4];
+    fds[b + 5] = one[5];
+    fds[b + 6] = one[6];
+    fds[b + 7] = one[7];
+    i = i + 1;
+  }
+  let p0 = spawn pair_worker(pair_fd(ref fds, 4));
+  let p1 = spawn pair_worker(pair_fd(ref fds, 12));
+  let p2 = spawn pair_worker(pair_fd(ref fds, 20));
+  let p3 = spawn pair_worker(pair_fd(ref fds, 28));
+  let p4 = spawn pair_worker(pair_fd(ref fds, 36));
+  let p5 = spawn pair_worker(pair_fd(ref fds, 44));
+  let p6 = spawn pair_worker(pair_fd(ref fds, 52));
+  let p7 = spawn pair_worker(pair_fd(ref fds, 60));
+  let p8 = spawn pair_worker(pair_fd(ref fds, 68));
+  let p9 = spawn pair_worker(pair_fd(ref fds, 76));
+  let p10 = spawn pair_worker(pair_fd(ref fds, 84));
+  let p11 = spawn pair_worker(pair_fd(ref fds, 92));
+  let p12 = spawn pair_worker(pair_fd(ref fds, 100));
+  let p13 = spawn pair_worker(pair_fd(ref fds, 108));
+  let p14 = spawn pair_worker(pair_fd(ref fds, 116));
+  let p15 = spawn pair_worker(pair_fd(ref fds, 124));
+
+  print("workers");
+  print(SLOTS);
+  print("rounds");
+  print(ROUNDS);
+  print("task pool descriptors");
+  print(1);
+  print("pair pool descriptors");
+  print(SLOTS * 2);
+
+  // Eight-byte jobs: the handoff of opening and closing a stream.
+  print("task eight byte per message ns");
+  print(task_leg(ref t, 1, 8, ref src));
+  print("task eight byte per message ns");
+  print(task_leg(ref t, 4, 8, ref src));
+  print("task eight byte per message ns");
+  print(task_leg(ref t, 16, 8, ref src));
+  print("pair eight byte per message ns");
+  print(pair_leg(ref fds, 1, 8, ref src));
+  print("pair eight byte per message ns");
+  print(pair_leg(ref fds, 4, 8, ref src));
+  print("pair eight byte per message ns");
+  print(pair_leg(ref fds, 16, 8, ref src));
+
+  // Sixteen-hundred-byte jobs: a chunk of proxied body.
+  print("task sixteen hundred per message ns");
+  print(task_leg(ref t, 4, 1600, ref src));
+  print("task sixteen hundred per message ns");
+  print(task_leg(ref t, 16, 1600, ref src));
+  print("pair sixteen hundred per message ns");
+  print(pair_leg(ref fds, 4, 1600, ref src));
+  print("pair sixteen hundred per message ns");
+  print(pair_leg(ref fds, 16, 1600, ref src));
+
+  // Shut both shapes down before the frame ends, because a task that is still
+  // parked is a task the scope join waits for for ever.
+  task_shut(ref t);
+  i = 0;
+  while i < SLOTS {
+    unsafe {
+      syscall(SYS_CLOSE, pair_fd(ref fds, i * 8), 0, 0, 0, 0, 0);
+    }
+    i = i + 1;
+  }
+  let c0 = join(w0);
+  let c1 = join(w1);
+  let c2 = join(w2);
+  let c3 = join(w3);
+  let c4 = join(w4);
+  let c5 = join(w5);
+  let c6 = join(w6);
+  let c7 = join(w7);
+  let c8 = join(w8);
+  let c9 = join(w9);
+  let c10 = join(w10);
+  let c11 = join(w11);
+  let c12 = join(w12);
+  let c13 = join(w13);
+  let c14 = join(w14);
+  let c15 = join(w15);
+  let d0 = join(p0) + join(p1) + join(p2) + join(p3) + join(p4) + join(p5) +
+           join(p6) + join(p7) + join(p8) + join(p9) + join(p10) + join(p11) +
+           join(p12) + join(p13) + join(p14) + join(p15);
+  print("task messages echoed");
+  print(c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12 + c13 +
+        c14 + c15);
+  print("pair messages echoed");
+  print(d0);
+  print("pages returned");
+  print(task_free(ref t));
+  print("bench done");
+}
