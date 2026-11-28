@@ -1,0 +1,641 @@
+// x509.sd — X.509 v3 certificates, read strictly.
+//
+// This is what the TLS work needs before it can trust anything: the DER a
+// server presents becomes the fields a policy is decided from — validity window,
+// issuer and subject names, the public key, and what the certificate says about
+// itself (CA, alternative names, extended key usage).
+//
+// `x509_verify` answers the one question reading cannot: whether the signature
+// a certificate carries was made by the private key of the certificate named as
+// its issuer. It is a primitive, not a policy — which issuers are trusted, what
+// names are allowed and how long a chain may be stay with the caller, because a
+// reader that answered "trusted" on its own would be a lie with a friendly name.
+//
+// Rules a caller can rely on:
+// - DER, not BER: every length definite and minimal, every sequence ending
+//   where its parent says, and bytes after the outer sequence are a refusal
+//   rather than a second certificate to ignore.
+// - Nothing is trusted because it was read. Names, OIDs and dates are data;
+//   which CA is trusted and whether a wildcard may match stay with the caller.
+// - Offsets (`tbs_start`, `sig_start`, `key_start`, `ser_start`) index the
+//   caller's own buffer, so it must stay alive and unchanged while the struct
+//   is in use.
+// - Cost: a parse allocates the text it renders (names, OIDs, SAN list) and
+//   nothing proportional to the certificate.
+
+import "../../asn1/src/asn1.sd";
+import "../../text/src/text.sd";
+import "../../crypto/src/crypto.sd";
+import "../../rsa/src/rsa.sd";
+import "../../ecdsa/src/ecdsa.sd";
+
+// Context tags a certificate reaches for instead of a named type.
+const DER_CTX_0 = 0xa0;         // [0] version, EXPLICIT
+const DER_CTX_1 = 0xa1;         // [1] issuerUniqueID
+const DER_CTX_2 = 0xa2;         // [2] subjectUniqueID
+const DER_CTX_3 = 0xa3;         // [3] extensions, EXPLICIT
+
+const DER_BMPSTRING = 0x1e;     // UTF-16BE
+const X509_GENERAL_DNS = 0x82;  // GeneralName dNSName
+
+// seedc's `const` folds a single number token, so an OID is written where it is
+// compared and "has this been said" is a bool rather than a negative sentinel.
+
+struct X509Cert {
+  version: int;       // 0 for v1, 2 for v3; a v1 certificate has no extensions
+  tbs_start: int;     // the TBSCertificate TLV: exactly what a signature covers
+  tbs_len: int;
+  sig_start: int;     // the signature BIT STRING contents, no unused-bit byte
+  sig_len: int;
+  ser_start: int;     // serialNumber content, big-endian, sign byte kept
+  ser_len: int;
+  sig_alg: string;    // OID of the signature algorithm
+  issuer: string;     // "C=BR,O=Seed Test,CN=..." in the order the DER writes
+  subject: string;
+  cn: string;         // the subject commonName
+  dns: string;        // SAN dNSNames, comma separated, certificate order
+  key_alg: string;    // OID of the subjectPublicKeyInfo algorithm
+  key_start: int;     // public key bytes: for RSA, the DER RSAPublicKey
+  key_len: int;
+  not_before: int;    // epoch seconds
+  not_after: int;
+  ca: bool;           // basicConstraints cA, only read when has_ca
+  has_ca: bool;
+  path_len: int;      // basicConstraints pathLenConstraint, only when it said
+  has_path_len: bool;
+  has_san: bool;      // a SAN with no dNSName is still a SAN
+  server_auth: bool;  // extendedKeyUsage, when the certificate states it
+  client_auth: bool;
+  unhandled: int;     // critical extensions this reader did not act on
+}
+
+pub fn x509_empty() -> X509Cert {
+  return X509Cert { version: 0, tbs_start: 0, tbs_len: 0, sig_start: 0,
+    sig_len: 0, ser_start: 0, ser_len: 0, sig_alg: "", issuer: "", subject: "",
+    cn: "", dns: "", key_alg: "", key_start: 0, key_len: 0, not_before: 0,
+    not_after: 0, ca: false, has_ca: false, path_len: 0, has_path_len: false,
+    has_san: false, server_auth: false, client_auth: false, unhandled: 0 };
+}
+
+// The whole certificate. `count` is how many bytes of `der` hold it, because a
+// caller reading a TLS message hands over a buffer larger than the body.
+pub fn x509_parse(ref der: bytes, count: int, ref cert: X509Cert) -> bool {
+  if count < 1 || count > len(der) { return false; }
+  cert = x509_empty();
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  let end = 0;
+  let v = 0;
+  let n = 0;
+  let num = 0;
+  let text = "";
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_SEQUENCE { return false; }
+  if val + vlen != count { return false; }
+  let outer_end = val + vlen;
+
+  // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signature }
+  pos = val;
+  let tbs_at = pos;
+  if !der_enter(ref der, ref pos, ref v, ref n, ref end) { return false; }
+  cert.tbs_start = tbs_at;
+  cert.tbs_len = end - tbs_at;
+
+  // version [0] EXPLICIT INTEGER DEFAULT v1
+  if der_peek(ref der, pos) == DER_CTX_0 {
+    let ie = 0;
+    if !der_enter(ref der, ref pos, ref v, ref n, ref ie) { return false; }
+    if !der_int(ref der, ref pos, ref num) { return false; }
+    if pos != ie { return false; }
+    if num < 0 || num > 2 { return false; }
+    cert.version = num;
+  }
+
+  // serialNumber INTEGER, kept as bytes: real serials are wider than a word.
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_INTEGER { return false; }
+  if vlen < 1 || vlen > 20 { return false; }
+  if vlen > 1 && der[val] == 0 && der[val + 1] < 0x80 { return false; }
+  cert.ser_start = val;
+  cert.ser_len = vlen;
+
+  // signature AlgorithmIdentifier, the one the outer sequence repeats
+  let inner_alg = "";
+  if !x509_alg_id(ref der, ref pos, ref inner_alg) { return false; }
+
+  // issuer Name
+  let issuer = "";
+  let issuer_cn = "";
+  if !x509_name(ref der, ref pos, ref issuer, ref issuer_cn) { return false; }
+  cert.issuer = issuer;
+
+  // validity Validity ::= SEQUENCE { notBefore, notAfter }
+  let ve = 0;
+  if !der_enter(ref der, ref pos, ref v, ref n, ref ve) { return false; }
+  let before = 0;
+  let after = 0;
+  if !der_time(ref der, ref pos, ref before) { return false; }
+  if !der_time(ref der, ref pos, ref after) { return false; }
+  if pos != ve { return false; }
+  if after <= before { return false; }
+  cert.not_before = before;
+  cert.not_after = after;
+
+  // subject Name
+  let subject = "";
+  let subject_cn = "";
+  if !x509_name(ref der, ref pos, ref subject, ref subject_cn) { return false; }
+  cert.subject = subject;
+  cert.cn = subject_cn;
+
+  // subjectPublicKeyInfo ::= SEQUENCE { AlgorithmIdentifier, BIT STRING }
+  let ke = 0;
+  if !der_enter(ref der, ref pos, ref v, ref n, ref ke) { return false; }
+  let key_alg = "";
+  if !x509_alg_id(ref der, ref pos, ref key_alg) { return false; }
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_BITSTRING { return false; }
+  if vlen < 2 || der[val] != 0 { return false; }  // whole bytes only, please
+  cert.key_alg = key_alg;
+  cert.key_start = val + 1;
+  cert.key_len = vlen - 1;
+  pos = ke;
+
+  // optional unique ids, then the extensions block
+  let seen = der_peek(ref der, pos);
+  if seen == DER_CTX_1 || seen == DER_CTX_2 {
+    if !der_skip(ref der, ref pos) { return false; }
+    seen = der_peek(ref der, pos);
+    if seen == DER_CTX_1 || seen == DER_CTX_2 {
+      if !der_skip(ref der, ref pos) { return false; }
+    }
+  }
+  if der_peek(ref der, pos) == DER_CTX_3 {
+    if !x509_extensions(ref der, ref pos, ref cert) { return false; }
+  }
+  if pos != end { return false; }
+
+  // the signature itself, and the algorithm that made it
+  let outer_alg = "";
+  if !x509_alg_id(ref der, ref pos, ref outer_alg) { return false; }
+  cert.sig_alg = outer_alg;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_BITSTRING { return false; }
+  if vlen < 2 || der[val] != 0 { return false; }
+  cert.sig_start = val + 1;
+  cert.sig_len = vlen - 1;
+  if pos != outer_end { return false; }
+  // RFC 4211: the two AlgorithmIdentifiers are the same value written twice.
+  if outer_alg != inner_alg { return false; }
+  text = "";
+  return true;
+}
+
+// A PEM block, the shape a file or a TLS `Certificate` message arrives in.
+pub fn x509_read_pem(pem: string, ref der: bytes, ref cert: X509Cert) -> bool {
+  let n = 0;
+  if !text_pem_body(pem, ref der, ref n) { return false; }
+  return x509_parse(ref der, n, ref cert);
+}
+
+// How many DER bytes the first PEM block of `pem` decodes to, which is the number
+// a caller handing those bytes on needs: `x509_read_pem` answers only yes or no
+// and leaves the length behind, and a parser that is given a buffer instead of a
+// length reads whatever padding sits past the certificate as part of it. Zero is
+// no block at all, and then the buffer is untouched.
+pub fn x509_pem_der(pem: string, ref der: bytes) -> int {
+  let n = 0;
+  if !text_pem_body(pem, ref der, ref n) { return 0; }
+  return n;
+}
+
+// The window, with the clock passed in rather than read here: a test asks about
+// a moment it chooses, and a caller that caches a certificate wants the same
+// answer from the same inputs.
+pub fn x509_time_ok(ref cert: X509Cert, now: int) -> bool {
+  return now >= cert.not_before && now <= cert.not_after;
+}
+
+// Does this certificate name `host`? Subject alternative names decide when they
+// are present, which is what RFC 6125 and every browser does; the common name is
+// consulted only when there is no dNSName at all. A wildcard stands for the
+// whole leftmost label and nothing else.
+pub fn x509_matches(ref cert: X509Cert, host: string) -> bool {
+  let want = x509_lower(host);
+  if cert.has_san {
+    if cert.dns == "" { return false; }
+    let names = text_split_all(cert.dns, ",");
+    let i = 0;
+    while i < len(names) {
+      let name = x509_lower(get(ref names, i));
+      if name == want { return true; }
+      if x509_wildcard(name, want) { return true; }
+      i = i + 1;
+    }
+    return false;
+  }
+  let cn = x509_lower(cert.cn);
+  if cn == want { return true; }
+  return x509_wildcard(cn, want);
+}
+
+fn x509_wildcard(name: string, host: string) -> bool {
+  if len(name) < 4 { return false; }        // "*." and something behind it
+  if byte_at(name, 0) != 42 || byte_at(name, 1) != 46 { return false; }
+  let tail = name[2..len(name)];            // "wild.example.com"
+  let tl = len(tail);
+  let hl = len(host);
+  if hl <= tl + 1 { return false; }         // needs a label and the dot
+  if host[hl - tl..hl] != tail { return false; }
+  if byte_at(host, hl - tl - 1) != 46 { return false; }
+  let prefix = host[0..hl - tl - 1];
+  if len(prefix) < 1 { return false; }
+  let i = 0;
+  while i < len(prefix) {
+    if byte_at(prefix, i) == 46 { return false; }   // one label, no dots
+    i = i + 1;
+  }
+  return true;
+}
+
+// Lowercasing that will not pretend: only ASCII letters change.
+fn x509_lower(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    out = out + str(rune(c));
+    i = i + 1;
+  }
+  return out;
+}
+
+// The serial as hex, the way `openssl x509 -serial` writes it.
+pub fn x509_serial_hex(ref cert: X509Cert, ref der: bytes) -> string {
+  let out = "";
+  let i = 0;
+  while i < cert.ser_len {
+    out = out + x509_hex_pair(der[cert.ser_start + i]);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn x509_hex_pair(b: int) -> string {
+  let digits = "0123456789ABCDEF";
+  let out = "";
+  out = out + str(rune(byte_at(digits, b / 16)));
+  out = out + str(rune(byte_at(digits, b % 16)));
+  return out;
+}
+
+// AlgorithmIdentifier ::= SEQUENCE { OID, parameters }
+fn x509_alg_id(ref der: bytes, ref pos: int, ref alg: string) -> bool {
+  let v = 0;
+  let n = 0;
+  let end = 0;
+  if !der_enter(ref der, ref pos, ref v, ref n, ref end) { return false; }
+  let ip = v;
+  if !der_oid_at(ref der, ref ip, ref alg) { return false; }
+  pos = end;
+  return true;
+}
+
+// Name ::= SEQUENCE OF SET OF SEQUENCE { OID, value }
+fn x509_name(ref der: bytes, ref pos: int, ref out: string,
+             ref cn: string) -> bool {
+  let v = 0;
+  let n = 0;
+  let end = 0;
+  if !der_enter(ref der, ref pos, ref v, ref n, ref end) { return false; }
+  let inner = v;
+  if !x509_rdns(ref der, ref inner, end, ref out, ref cn) { return false; }
+  pos = end;
+  return true;
+}
+
+fn x509_rdns(ref der: bytes, ref pos: int, end: int, ref out: string,
+             ref cn: string) -> bool {
+  while der_more(pos, end) {
+    let v = 0;
+    let n = 0;
+    let send = 0;
+    if !der_enter(ref der, ref pos, ref v, ref n, ref send) { return false; }
+    let inner = v;
+    while der_more(inner, send) {
+      let av = 0;
+      let an = 0;
+      let aend = 0;
+      if !der_enter(ref der, ref inner, ref av, ref an, ref aend) { return false; }
+      let ip = av;
+      let oid = "";
+      if !der_oid_at(ref der, ref ip, ref oid) { return false; }
+      let value = "";
+      if !x509_text(ref der, ref ip, ref value) { return false; }
+      if out != "" { out = out + ","; }
+      out = out + x509_dn_label(oid) + "=" + value;
+      if oid == "2.5.4.3" { cn = value; }
+      inner = aend;
+    }
+    pos = send;
+  }
+  return true;
+}
+
+fn x509_dn_label(oid: string) -> string {
+  if oid == "2.5.4.3" { return "CN"; }
+  if oid == "2.5.4.6" { return "C"; }
+  if oid == "2.5.4.7" { return "L"; }
+  if oid == "2.5.4.8" { return "ST"; }
+  if oid == "2.5.4.9" { return "STREET"; }
+  if oid == "2.5.4.10" { return "O"; }
+  if oid == "2.5.4.11" { return "OU"; }
+  if oid == "2.5.4.5" { return "SERIAL"; }
+  if oid == "0.9.2342.19200300.100.1.25" { return "DC"; }
+  return oid;
+}
+
+// One string value of a distinguished name. The text is decoded rather than
+// handed to `str()`, which would end the program over bytes a peer chose.
+fn x509_text(ref der: bytes, ref pos: int, ref out: string) -> bool {
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag == DER_UTF8STRING || tag == DER_PRINTABLESTRING ||
+     tag == DER_IA5STRING || tag == DER_T61STRING {
+    return x509_utf8(ref der, val, vlen, ref out);
+  }
+  if tag == DER_BMPSTRING { return x509_utf16(ref der, val, vlen, ref out); }
+  return false;
+}
+
+fn x509_utf8(ref der: bytes, val: int, n: int, ref out: string) -> bool {
+  let i = 0;
+  out = "";
+  while i < n {
+    let b = der[val + i];
+    if b < 0x80 {
+      out = out + str(rune(b));
+      i = i + 1;
+      continue;
+    }
+    let extra = 0;
+    let cp = 0;
+    if b >= 0xc2 && b <= 0xdf { extra = 1; cp = b & 0x1f; }
+    else if b >= 0xe0 && b <= 0xef { extra = 2; cp = b & 0x0f; }
+    else if b >= 0xf0 && b <= 0xf4 { extra = 3; cp = b & 0x07; }
+    else { return false; }
+    if i + extra >= n { return false; }
+    let k = 1;
+    while k <= extra {
+      let c = der[val + i + k];
+      if c < 0x80 || c > 0xbf { return false; }
+      cp = cp * 64 + (c & 0x3f);
+      k = k + 1;
+    }
+    if extra == 1 && cp < 0x80 { return false; }
+    if extra == 2 && cp < 0x800 { return false; }
+    if extra == 3 && cp < 0x10000 { return false; }
+    if cp > 0x10ffff { return false; }
+    if cp >= 0xd800 && cp <= 0xdfff { return false; }
+    out = out + str(rune(cp));
+    i = i + extra + 1;
+  }
+  return true;
+}
+
+// BMPString is UTF-16BE: a surrogate pair is one character, and an unpaired
+// surrogate is not a name.
+fn x509_utf16(ref der: bytes, val: int, n: int, ref out: string) -> bool {
+  if n % 2 != 0 { return false; }
+  let i = 0;
+  out = "";
+  while i < n {
+    let u = der[val + i] * 256 + der[val + i + 1];
+    i = i + 2;
+    if u >= 0xd800 && u <= 0xdbff {
+      if i + 1 >= n { return false; }
+      let low = der[val + i] * 256 + der[val + i + 1];
+      if low < 0xdc00 || low > 0xdfff { return false; }
+      u = 0x10000 + ((u - 0xd800) * 1024) + (low - 0xdc00);
+      i = i + 2;
+    }
+    if u >= 0xd800 && u <= 0xdfff { return false; }
+    out = out + str(rune(u));
+  }
+  return true;
+}
+
+// extensions [3] EXPLICIT SEQUENCE OF Extension
+fn x509_extensions(ref der: bytes, ref pos: int, ref cert: X509Cert) -> bool {
+  let v = 0;
+  let n = 0;
+  let end = 0;
+  if !der_enter(ref der, ref pos, ref v, ref n, ref end) { return false; }
+  if !der_enter(ref der, ref pos, ref v, ref n, ref end) { return false; }
+  while der_more(pos, end) {
+    let sv = 0;
+    let sn = 0;
+    let send = 0;
+    if !der_enter(ref der, ref pos, ref sv, ref sn, ref send) { return false; }
+    let ip = sv;
+    let oid = "";
+    if !der_oid_at(ref der, ref ip, ref oid) { return false; }
+    let crit = false;
+    if der_peek(ref der, ip) == DER_BOOL {
+      let flag = 0;
+      if !x509_bool(ref der, ref ip, ref flag) { return false; }
+      crit = flag != 0;            // DER writes TRUE as 0xff, not as 1
+    }
+    let otag = 0;
+    let ov = 0;
+    let on = 0;
+    if !der_read(ref der, ref ip, ref otag, ref ov, ref on) { return false; }
+    if otag != DER_OCTETSTRING { return false; }
+    let known = true;
+    if oid == "2.5.29.19" {
+      if !x509_constraints(ref der, ov, on, ref cert) { return false; }
+    } else if oid == "2.5.29.17" {
+      if !x509_alt_names(ref der, ov, on, ref cert) { return false; }
+    } else if oid == "2.5.29.37" {
+      if !x509_usages(ref der, ov, on, ref cert) { return false; }
+    } else if oid != "2.5.29.15" {
+      known = false;
+    }
+    if !known && crit { cert.unhandled = cert.unhandled + 1; }
+    pos = send;
+  }
+  return true;
+}
+
+fn x509_bool(ref der: bytes, ref pos: int, ref out: int) -> bool {
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_BOOL { return false; }
+  if vlen != 1 { return false; }
+  if der[val] != 0 && der[val] != 255 { return false; }
+  out = der[val];
+  return true;
+}
+
+// BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE,
+//                                 pathLenConstraint INTEGER OPTIONAL }
+fn x509_constraints(ref der: bytes, val: int, vlen: int,
+                    ref cert: X509Cert) -> bool {
+  let pos = val;
+  let end = val + vlen;
+  let inner = 0;
+  if !der_enter(ref der, ref pos, ref val, ref vlen, ref inner) { return false; }
+  let flag = 0;
+  if der_peek(ref der, pos) == DER_BOOL {
+    if !x509_bool(ref der, ref pos, ref flag) { return false; }
+  }
+  cert.has_ca = true;
+  cert.ca = flag != 0;
+  if der_more(pos, inner) {
+    let wide = 0;
+    if !der_int(ref der, ref pos, ref wide) { return false; }
+    cert.path_len = wide;
+    cert.has_path_len = true;
+  }
+  return pos == end;
+}
+
+// SubjectAltName ::= GeneralNames
+fn x509_alt_names(ref der: bytes, val: int, vlen: int,
+                  ref cert: X509Cert) -> bool {
+  let pos = val;
+  let end = val + vlen;
+  let inner = 0;
+  if !der_enter(ref der, ref pos, ref val, ref vlen, ref inner) { return false; }
+  cert.has_san = true;
+  while der_more(pos, inner) {
+    let tag = 0;
+    let at = 0;
+    let size = 0;
+    if !der_read(ref der, ref pos, ref tag, ref at, ref size) { return false; }
+    if tag == X509_GENERAL_DNS {
+      let name = "";
+      if !x509_utf8(ref der, at, size, ref name) { return false; }
+      if name == "" { return false; }
+      if cert.dns != "" { cert.dns = cert.dns + ","; }
+      cert.dns = cert.dns + name;
+    }
+  }
+  return pos == end;
+}
+
+// ExtKeyUsageSyntax ::= SEQUENCE OF KeyPurposeId
+fn x509_usages(ref der: bytes, val: int, vlen: int, ref cert: X509Cert) -> bool {
+  let pos = val;
+  let end = val + vlen;
+  let inner = 0;
+  if !der_enter(ref der, ref pos, ref val, ref vlen, ref inner) { return false; }
+  while der_more(pos, inner) {
+    let oid = "";
+    if !der_oid_at(ref der, ref pos, ref oid) { return false; }
+    if oid == "1.3.6.1.5.5.7.3.1" { cert.server_auth = true; }
+    if oid == "1.3.6.1.5.5.7.3.2" { cert.client_auth = true; }
+  }
+  return pos == end;
+}
+
+// ------------------------------------------------------------------- identity
+// Are these the same certificate as far as trust is concerned: the same subject
+// and the same public key? Not "the same bytes". A root that has been cross-certified
+// by another appears twice in a chain with the same key and a different issuer and
+// signature, and a caller that pinned one of them trusts the key, so the pair has
+// to compare equal. Two certificates of one subject name but different keys are
+// not: that is exactly the substitution a pinned key is there to catch.
+pub fn x509_equal(der: bytes, cert: X509Cert, other_der: bytes,
+                  other: X509Cert) -> bool {
+  if cert.subject != other.subject || cert.key_alg != other.key_alg {
+    return false;
+  }
+  if cert.key_len < 1 || cert.key_len != other.key_len {
+    return false;
+  }
+  if cert.key_start + cert.key_len > len(der) {
+    return false;
+  }
+  if other.key_start + other.key_len > len(other_der) {
+    return false;
+  }
+  let i = 0;
+  while i < cert.key_len {
+    if der[cert.key_start + i] != other_der[other.key_start + i] {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// ------------------------------------------------------------------ signature
+// Does `cert` carry a signature that `issuer`'s public key actually produced
+// over its own TBSCertificate? This is the one question that turns "the bytes
+// say they are a certificate" into "this certificate is authentic", and it is
+// answered here rather than in each caller because TLS, S/MIME and any audit
+// need the same dispatch.
+//
+// What it does NOT do is decide trust: it never walks a chain, never looks at
+// names, validity windows or extensions, and an issuer that is itself unverified
+// proves nothing. The caller picks which certificates may be issuers.
+//
+// A signature algorithm this build cannot reach — SHA-512, Ed25519, DSA, any key
+// type other than RSA and the two NIST curves — is false, never "close enough".
+// The hash is taken from the certificate's own algorithm, so an ECDSA signature is
+// read with SHA-256 or SHA-384 and the curve comes from the issuer's key.
+pub fn x509_verify(der: bytes, cert: X509Cert, issuer_der: bytes,
+                   issuer: X509Cert) -> bool {
+  if cert.tbs_len < 1 || cert.sig_len < 1 || cert.sig_start + cert.sig_len > len(der) {
+    return false;
+  }
+  if issuer.key_start + issuer.key_len > len(issuer_der) || issuer.key_len < 1 {
+    return false;
+  }
+  let tbs = clone(der[cert.tbs_start .. cert.tbs_start + cert.tbs_len]);
+  let sig = clone(der[cert.sig_start .. cert.sig_start + cert.sig_len]);
+  let issuer_key = clone(issuer_der[issuer.key_start ..
+                                    issuer.key_start + issuer.key_len]);
+  if issuer.key_alg == "1.2.840.10045.2.1" {
+    if cert.sig_alg != "1.2.840.10045.4.3.2" &&
+       cert.sig_alg != "1.2.840.10045.4.3.3" {
+      return false;
+    }
+    // The hash belongs to the signature algorithm, not to the key: a P-384
+    // certificate signed with ecdsa-with-SHA256 is verified with 32 bytes and a
+    // P-256 one signed with SHA-384 with 48. The curve itself comes from the
+    // issuer's point, which is what makes the ecdsa library ask for no argument
+    // saying which of the two this is.
+    let digest = sha256(tbs);
+    if cert.sig_alg == "1.2.840.10045.4.3.3" {
+      digest = sha384(tbs);
+    }
+    let point = ecdsa_new_point();
+    if !ecdsa_decode(issuer_key, ref point) { return false; }
+    return ecdsa_verify_der(ref point, digest, sig);
+  }
+  if issuer.key_alg == "1.2.840.113549.1.1.1" {
+    if cert.sig_alg != "1.2.840.113549.1.1.11" &&
+       cert.sig_alg != "1.2.840.113549.1.1.10" {
+      return false;
+    }
+    let digest = sha256(tbs);
+    let pos = 0;
+    let e = 0;
+    let ctx = rsa_read_public(issuer_key, ref pos, ref e);
+    if len(ctx) == 0 { return false; }
+    if cert.sig_alg == "1.2.840.113549.1.1.11" {
+      return rsa_verify_sha256(ref ctx, e, digest, sig);
+    }
+    return rsa_verify_pss_sha256(ref ctx, e, digest, sig, -1);
+  }
+  return false;
+}

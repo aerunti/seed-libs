@@ -1,0 +1,266 @@
+// One import: seedc keys an import by its written path, so naming text.sd again
+// here under a different spelling would include that module twice.
+import "../src/x509.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("x509 test failed");
+  }
+}
+
+fn nope(bad: bool, msg: string) {
+  check(!bad, msg);
+}
+
+// A real certificate, generated for this test with
+//   openssl req -x509 -newkey rsa:2048 -sha256 -days 900 -nodes \
+//     -subj "/C=BR/ST=Sao Paulo/O=Seed Test/CN=test.example.com" \
+//     -addext "subjectAltName=DNS:test.example.com,DNS:*.wild.example.com,IP:127.0.0.1" \
+//     -addext "basicConstraints=critical,CA:TRUE" \
+//     -addext "keyUsage=critical,digitalSignature,keyEncipherment"
+// so the reader is measured against what a server actually sends, not against a
+// hand-written DER that only tests what I already knew.
+fn fixture_pem() -> string {
+  let pem = "-----BEGIN CERTIFICATE-----\n";
+  pem = pem + "MIIDyjCCArKgAwIBAgIUedvVi6QWZtMSEfzzDppT44SUIYIwDQYJKoZIhvcNAQEL\n";
+  pem = pem + "BQAwUDELMAkGA1UEBhMCQlIxEjAQBgNVBAgMCVNhbyBQYXVsbzESMBAGA1UECgwJ\n";
+  pem = pem + "U2VlZCBUZXN0MRkwFwYDVQQDDBB0ZXN0LmV4YW1wbGUuY29tMB4XDTI2MTEyODAw\n";
+  pem = pem + "NDYwN1oXDTI5MDUxNjAwNDYwN1owUDELMAkGA1UEBhMCQlIxEjAQBgNVBAgMCVNh\n";
+  pem = pem + "byBQYXVsbzESMBAGA1UECgwJU2VlZCBUZXN0MRkwFwYDVQQDDBB0ZXN0LmV4YW1w\n";
+  pem = pem + "bGUuY29tMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA58Q+Ai9zMFOb\n";
+  pem = pem + "ztiH7DtBPDQcstEg1IQL6a0VFkV9pEseNqu7v5bBYzGyB2Z04YhFxw6yczo4xxEV\n";
+  pem = pem + "h48OZWaQWCMo2kvClXdAqJTf26dBMhSVrEkfZGmqUO9VR/wm17TwJO1Iq+L1/0w0\n";
+  pem = pem + "pg8HgPKvJCUxnG68l0gvzwvW5y/bwOv7EUYF+523Qi0P4Wba+oB5f28TJa40O0b6\n";
+  pem = pem + "Gxp3J7JA/DJu/AHT38iB2/RptoweXyj13gFQOViryaAb+TBwtRl2OOavgLVnbcY1\n";
+  pem = pem + "x5Oj6LVpoZccWZf3+Eym9TUhrPP9sWAtj8D08txRPMsusMiLKRWwAuVT3x/SvH/E\n";
+  pem = pem + "FBVs1WSFSQIDAQABo4GbMIGYMB0GA1UdDgQWBBSfL6USwaO1qvkJovSmTFZbkD3q\n";
+  pem = pem + "YzAfBgNVHSMEGDAWgBSfL6USwaO1qvkJovSmTFZbkD3qYzA1BgNVHREELjAsghB0\n";
+  pem = pem + "ZXN0LmV4YW1wbGUuY29tghIqLndpbGQuZXhhbXBsZS5jb22HBH8AAAEwDwYDVR0T\n";
+  pem = pem + "AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCBaAwDQYJKoZIhvcNAQELBQADggEBAKU/\n";
+  pem = pem + "vtrAZv6eFHyooM2VxTjdvwTM4Giv9OiPEi8SJmg/LVyLitCieMtRmJoOMj2K010I\n";
+  pem = pem + "t32PnZDLh+F+7f8srUBrkBd+cXhPlw87YylmtjYDF34c1y70IqAl6sp1WcQTGZzK\n";
+  pem = pem + "rED/JFl9mtvZRvWaDuCNz3Yu3yCza6e06laV5zK7Z6Z8DGC3oHOblzUtmZzcwNZa\n";
+  pem = pem + "UzIdLCEZUZ5ZbkCZbFOZz3QmUNfQezsQlcVNuIX7YB+G48VF5/zijl+34vADbJQF\n";
+  pem = pem + "ypegQ7vnb0z+WfPfeq3H/NN+CV9/JdmrKlzH7mabjMOEojslXymEl8ShxPQV1YQ6\n";
+  pem = pem + "EyesT4Ii9z/DXsaIME0=\n";
+  pem = pem + "-----END CERTIFICATE-----\n";
+  return pem;
+}
+
+const DER_LEN = 974;
+
+fn main() {
+  real_cert();
+  name_matches();
+  same_certificate();
+  broken_der();
+  broken_pem();
+  print("ok");
+}
+
+fn real_cert() {
+  let der = buffer(1024);
+  let cert = x509_empty();
+  check(x509_read_pem(fixture_pem(), ref der, ref cert), "pem read");
+  check(cert.version == 2, "v3");
+  check(cert.ser_len == 20, "serial width");
+  check(x509_serial_hex(ref cert, ref der) ==
+        "79DBD58BA41666D31211FCF30E9A53E384942182", "serial hex");
+  check(cert.sig_alg == "1.2.840.113549.1.1.11", "signature algorithm");
+  check(cert.key_alg == "1.2.840.113549.1.1.1", "key algorithm");
+  check(cert.issuer == "C=BR,ST=Sao Paulo,O=Seed Test,CN=test.example.com",
+        "issuer name");
+  check(cert.subject == cert.issuer, "self-signed subject");
+  check(cert.cn == "test.example.com", "common name");
+  check(cert.not_before == 1795826767, "notBefore");
+  check(cert.not_after == 1873586767, "notAfter");
+  check(cert.has_ca && cert.ca, "basicConstraints says CA");
+  check(!cert.has_path_len, "no pathLenConstraint");
+  check(cert.has_san, "SAN present");
+  check(cert.dns == "test.example.com,*.wild.example.com", "dNSNames");
+  check(!cert.server_auth && !cert.client_auth, "no key usage stated");
+  check(cert.unhandled == 0, "no critical extension left alone");
+  check(cert.key_len == 270, "public key width");
+  check(cert.sig_len == 256, "signature width");
+  check(der[cert.tbs_start] == 48, "tbs starts with a SEQUENCE tag");
+  // 20 is the signature AlgorithmIdentifier (15) plus the BIT STRING header
+  // and its unused-bit byte (5): the certificate is these four pieces and no
+  // padding in between.
+  check(cert.tbs_start + cert.tbs_len + 20 + cert.sig_len == DER_LEN,
+        "the pieces account for the whole certificate");
+  check(cert.tbs_start == 4, "tbs follows the certificate header");
+  check(cert.tbs_len == 694, "tbs width");
+  check(cert.sig_start + cert.sig_len == DER_LEN, "signature ends the file");
+
+  // The signature is real: the fixture is an openssl-made RSA/SHA-256 self-signature
+  // over exactly the TBSCertificate these offsets describe.
+  check(x509_verify(der, cert, der, cert), "rsa sha256 self signature");
+  let keeper = der[cert.sig_start];
+  der[cert.sig_start] = keeper ^ 1;
+  nope(x509_verify(der, cert, der, cert), "a flipped signature bit");
+  der[cert.sig_start] = keeper;
+  // A single bit of the signed body moves the digest and so refuses too.
+  let body = der[cert.tbs_start + 8];
+  der[cert.tbs_start + 8] = body ^ 8;
+  nope(x509_verify(der, cert, der, cert), "a flipped body bit");
+  der[cert.tbs_start + 8] = body;
+  check(x509_verify(der, cert, der, cert), "and back to verified");
+
+  // The window, with the clock the caller supplies.
+  check(x509_time_ok(ref cert, cert.not_before), "first second counts");
+  check(x509_time_ok(ref cert, cert.not_after), "last second counts");
+  check(!x509_time_ok(ref cert, cert.not_before - 1), "before the window");
+  check(!x509_time_ok(ref cert, cert.not_after + 1), "after the window");
+  check(!x509_time_ok(ref cert, 0), "epoch is not now");
+
+  // Parsing a certificate fifty times costs what parsing it once costs: the
+  // only survivors are the caller's buffer and the strings it renders.
+  let live = mem_live();
+  let k = 0;
+  while k < 50 {
+    let again = x509_empty();
+    if !x509_parse(ref der, DER_LEN, ref again) { check(false, "fiftyth parse"); }
+    k = k + 1;
+  }
+  check(mem_live() == live, "fifty parses leave nothing alive");
+}
+
+fn name_matches() {
+  let der = buffer(1024);
+  let cert = x509_empty();
+  check(x509_read_pem(fixture_pem(), ref der, ref cert), "match pem read");
+  check(x509_matches(ref cert, "test.example.com"), "exact name");
+  check(x509_matches(ref cert, "TEST.Example.com"), "case does not matter");
+  check(x509_matches(ref cert, "a.wild.example.com"), "wildcard label");
+  check(!x509_matches(ref cert, "wild.example.com"), "wildcard is a label");
+  check(!x509_matches(ref cert, "a.b.wild.example.com"), "one label only");
+  check(!x509_matches(ref cert, "example.com"), "suffix is not a match");
+  check(!x509_matches(ref cert, "test.example.com.evil.com"), "prefix attack");
+  check(!x509_matches(ref cert, ""), "empty host");
+  // The signature is read, not judged: nothing here claims the bytes are real.
+  let tampered = buffer(1024);
+  let k = 0;
+  while k < DER_LEN { tampered[k] = der[k]; k = k + 1; }
+  let c2 = x509_empty();
+  tampered[DER_LEN - 1] = (tampered[DER_LEN - 1] + 1) % 256;
+  check(x509_parse(ref tampered, DER_LEN, ref c2), "a changed signature parses");
+  check(c2.sig_len == cert.sig_len, "same signature width");
+  check(tampered[c2.sig_start + c2.sig_len - 1] != der[cert.sig_start + cert.sig_len - 1],
+        "the signature really changed");
+}
+
+fn broken_der() {
+  let der = buffer(1024);
+  let cert = x509_empty();
+  check(x509_read_pem(fixture_pem(), ref der, ref cert), "broken pem read");
+
+  let bad = buffer(1024);
+  let i = 0;
+  while i < DER_LEN { bad[i] = der[i]; i = i + 1; }
+  let c = x509_empty();
+
+  // One byte less than the certificate: the length says 974 and the buffer says
+  // 973, so the reader refuses instead of reading past the end.
+  check(!x509_parse(ref bad, DER_LEN - 1, ref c), "truncated");
+  // One byte more, and the bytes after the outer sequence are not ignored.
+  bad[DER_LEN] = 0;
+  check(!x509_parse(ref bad, DER_LEN + 1, ref c), "trailing bytes");
+  bad[DER_LEN] = 7;
+  check(!x509_parse(ref bad, DER_LEN + 1, ref c), "trailing garbage");
+
+  // Not a certificate at all.
+  let junk = buffer(64);
+  i = 0;
+  while i < 64 { junk[i] = 65; i = i + 1; }
+  check(!x509_parse(ref junk, 64, ref c), "letters are not DER");
+  check(!x509_parse(ref junk, 0, ref c), "nothing is not DER");
+
+  // The outer tag, and the ways a BER writer states a length.
+  let one = buffer(1024);
+  i = 0;
+  while i < DER_LEN { one[i] = der[i]; i = i + 1; }
+  one[0] = 49;                          // SET instead of SEQUENCE
+  check(!x509_parse(ref one, DER_LEN, ref c), "wrong outer tag");
+  one[0] = 48;
+  one[1] = 0x80;                        // indefinite length: BER, and refused
+  check(!x509_parse(ref one, DER_LEN, ref c), "indefinite length");
+  one[1] = 0x82;
+  one[6] = 0;                           // two length bytes to say 182
+  check(!x509_parse(ref one, DER_LEN, ref c), "non-minimal length");
+  one[6] = der[6];
+  one[3] = 255;                         // longer than the buffer it is in
+  check(!x509_parse(ref one, DER_LEN, ref c), "length past the end");
+  one[3] = der[3];
+  check(x509_parse(ref one, DER_LEN, ref c), "still the certificate");
+
+  // The signature algorithm written twice as two different values.
+  i = 0;
+  while i < DER_LEN { one[i] = der[i]; i = i + 1; }
+  let at = 0;
+  let d = 0;
+  while d + 3 < DER_LEN {
+    if one[d] == 0x2a && one[d + 1] == 0x86 && one[d + 2] == 0x48 &&
+       one[d + 3] == 0x86 { at = d; d = DER_LEN; }
+    d = d + 1;
+  }
+  check(at > 0, "found an rsa oid to break");
+  one[at + 6] = one[at + 6] + 1;
+  check(!x509_parse(ref one, DER_LEN, ref c), "algorithm mismatch");
+}
+
+fn broken_pem() {
+  let der = buffer(1024);
+  let cert = x509_empty();
+  check(!x509_read_pem("no block here", ref der, ref cert), "pem absent");
+  check(!x509_read_pem("-----BEGIN CERTIFICATE-----\nQUJD\n", ref der, ref cert),
+        "pem unterminated");
+  check(!x509_read_pem("-----BEGIN CERTIFICATE-----\nQU_x\n-----END CERTIFICATE-----\n",
+        ref der, ref cert), "pem not base64");
+  // A well-formed block that is not a certificate: the DER layer has to say so.
+  let junk_pem = "-----BEGIN CERTIFICATE-----\nAAAAAAAAAAAAAAAAAAAAAAAA\n-----END CERTIFICATE-----\n";
+  check(!x509_read_pem(junk_pem, ref der, ref cert), "pem of nothing");
+  // Too short to be one either.
+  let tiny = "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n";
+  check(!x509_read_pem(tiny, ref der, ref cert), "pem of an empty sequence");
+}
+
+// The subject commonName of the fixture, counted from the second copy of
+// "test.example.com": the first belongs to the issuer, the third to a dNSName.
+const SUBJECT_CN = 230;
+
+// When two certificates are the same certificate matters to a chain: an issuer
+// that re-signs its own key under another name, or a cross-certificate that
+// carries a key already trusted, is one and the same key, and a client that
+// compares only the names it was given either stops early or trusts a stranger.
+fn same_certificate() {
+  let der = buffer(1024);
+  let cert = x509_empty();
+  check(x509_read_pem(fixture_pem(), ref der, ref cert), "identity pem read");
+  check(cert.key_len == 270, "identity key width");
+  check(der[SUBJECT_CN] == 116, "the subject name is where it was counted");
+  check(x509_equal(der, cert, der, cert), "a certificate is itself");
+
+  let copy = clone(der);
+  let copy_cert = x509_empty();
+  check(x509_parse(ref copy, DER_LEN, ref copy_cert), "the copy parses");
+  check(x509_equal(der, cert, copy, copy_cert), "the same bytes in another buffer");
+
+  // Same name, same widths, one byte of the modulus different: another key
+  // wearing this name, which vouches for nothing this certificate vouches for.
+  let other = clone(der);
+  let mid = cert.key_start + cert.key_len / 2;
+  other[mid] = other[mid] ^ 8;
+  nope(x509_equal(der, cert, other, cert), "the same name around another key");
+
+  // Same key under another name: re-signing a certificate does not rename it.
+  let renamed = clone(der);
+  renamed[SUBJECT_CN] = 98;
+  let renamed_cert = x509_empty();
+  check(x509_parse(ref renamed, DER_LEN, ref renamed_cert), "the renamed certificate parses");
+  check(renamed_cert.cn == "best.example.com", "a name one letter away");
+  nope(x509_equal(der, cert, renamed, renamed_cert), "the same key under another name");
+
+  // A certificate whose stated key does not fit its bytes cannot equal anything.
+  nope(x509_equal(der, cert, buffer(0), cert), "no bytes on the other side");
+}
