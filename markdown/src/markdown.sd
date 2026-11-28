@@ -1,0 +1,276 @@
+// markdown.sd — a Markdown-to-HTML renderer in the seed-core subset.
+//
+// Scope: the constructs the site's docs need and nothing more — ATX headings
+// (#..######), fenced code blocks (```) with no language inference, unordered
+// (-, *) and ordered (1.) lists, blockquotes (>), and paragraphs with inline
+// code (`x`), bold (**x**), italic (*x*) and links ([text](url)). Raw text is
+// HTML-escaped, and every slice is taken at an ASCII marker or rune boundary so
+// multibyte UTF-8 is preserved byte-for-byte.
+//
+// No imports: this module is self-contained, so a program may import it
+// alongside the http framework without any flattened-name collision.
+
+// ---- scanning helpers ------------------------------------------------------
+fn md_indexof_byte(s: string, b: int, from: int) -> int {
+  let i = from;
+  while i >= 0 && i < len(s) {
+    if byte_at(s, i) == b { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn md_indexof_str(s: string, t: string, from: int) -> int {
+  let n = len(t);
+  if n == 0 { return from; }
+  let i = from;
+  while i >= 0 && i + n <= len(s) {
+    let j = 0;
+    while j < n && byte_at(s, i + j) == byte_at(t, j) { j = j + 1; }
+    if j == n { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn md_starts(line: string, prefix: string) -> bool {
+  if len(line) < len(prefix) { return false; }
+  let i = 0;
+  while i < len(prefix) {
+    if byte_at(line, i) != byte_at(prefix, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn md_is_blank(line: string) -> bool {
+  let i = 0;
+  while i < len(line) {
+    let c = byte_at(line, i);
+    if c != 32 && c != 9 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+// Copy raw bytes but turn the five HTML-significant ASCII characters into
+// entities. Runs between markers are copied whole, so multibyte sequences that
+// never contain an ASCII byte are emitted untouched.
+fn md_escape(s: string) -> string {
+  let out = "";
+  let seg = 0;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 38 || c == 60 || c == 62 || c == 34 || c == 39 {
+      out = out + s[seg .. i];
+      if c == 38 { out = out + "&amp;"; }
+      else if c == 60 { out = out + "&lt;"; }
+      else if c == 62 { out = out + "&gt;"; }
+      else if c == 34 { out = out + "&quot;"; }
+      else { out = out + "&#39;"; }
+      seg = i + 1;
+    }
+    i = i + 1;
+  }
+  out = out + s[seg .. len(s)];
+  return out;
+}
+
+// ---- inline ----------------------------------------------------------------
+// Operate on text that is already escaped: only the ASCII markers `, *, [, ], (,
+// ) drive the scan, and entities contain none of them, so cutting the string at
+// a marker always lands on a rune boundary.
+fn md_inline(s: string) -> string {
+  let out = "";
+  let seg = 0;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 96 {
+      let close = md_indexof_byte(s, 96, i + 1);
+      if close > i {
+        out = out + s[seg .. i] + "<code>" + s[i + 1 .. close] + "</code>";
+        i = close + 1; seg = i; continue;
+      }
+    } else if c == 42 && i + 1 < len(s) && byte_at(s, i + 1) == 42 {
+      let close = md_indexof_str(s, "**", i + 2);
+      if close > i {
+        out = out + s[seg .. i] + "<strong>" + s[i + 2 .. close] + "</strong>";
+        i = close + 2; seg = i; continue;
+      }
+    } else if c == 42 {
+      let close = md_indexof_byte(s, 42, i + 1);
+      if close > i {
+        out = out + s[seg .. i] + "<em>" + s[i + 1 .. close] + "</em>";
+        i = close + 1; seg = i; continue;
+      }
+    } else if c == 91 {
+      let rb = md_indexof_byte(s, 93, i + 1);
+      if rb > i && rb + 1 < len(s) && byte_at(s, rb + 1) == 40 {
+        let rp = md_indexof_byte(s, 41, rb + 2);
+        if rp > rb {
+          out = out + s[seg .. i] + "<a href=\"" + s[rb + 2 .. rp] + "\">"
+              + s[i + 1 .. rb] + "</a>";
+          i = rp + 1; seg = i; continue;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  out = out + s[seg .. len(s)];
+  return out;
+}
+
+// ---- lines -----------------------------------------------------------------
+fn md_lines(src: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(src) {
+    if byte_at(src, i) == 10 {
+      let end = i;
+      if end > start && byte_at(src, end - 1) == 13 { end = end - 1; }
+      push(ref out, src[start .. end]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(src) { push(ref out, src[start .. len(src)]); }
+  return out;
+}
+
+fn md_heading(line: string) -> string {
+  let level = 0;
+  while level < len(line) && byte_at(line, level) == 35 { level = level + 1; }
+  if level == 0 || level > 6 {
+    return "<p>" + md_inline(md_escape(line)) + "</p>";
+  }
+  let text = line[level .. len(line)];
+  if len(text) > 0 && byte_at(text, 0) == 32 { text = text[1 .. len(text)]; }
+  let t = "h6";
+  if level == 1 { t = "h1"; }
+  else if level == 2 { t = "h2"; }
+  else if level == 3 { t = "h3"; }
+  else if level == 4 { t = "h4"; }
+  else if level == 5 { t = "h5"; }
+  return "<" + t + ">" + md_inline(md_escape(text)) + "</" + t + ">";
+}
+
+fn md_is_ordered(line: string) -> bool {
+  if len(line) < 3 { return false; }
+  let c = byte_at(line, 0);
+  if c < 48 || c > 57 { return false; }
+  let i = 1;
+  while i < len(line) && byte_at(line, i) >= 48 && byte_at(line, i) <= 57 {
+    i = i + 1;
+  }
+  if i + 1 < len(line) && byte_at(line, i) == 46 && byte_at(line, i + 1) == 32 {
+    return true;
+  }
+  return false;
+}
+
+fn md_is_block_start(line: string) -> bool {
+  return md_starts(line, "#") || md_starts(line, "```") ||
+         md_starts(line, "- ") || md_starts(line, "* ") ||
+         md_starts(line, "> ") || md_is_ordered(line);
+}
+
+// ---- block pass ------------------------------------------------------------
+pub fn md_render(src: string) -> string {
+  let lines = md_lines(src);
+  let out = "";
+  let n = len(lines);
+  let i = 0;
+  while i < n {
+    let line = get(ref lines, i);
+    if md_is_blank(line) { i = i + 1; continue; }
+
+    if md_starts(line, "```") {
+      i = i + 1;
+      let code = "";
+      while i < n && !md_starts(get(ref lines, i), "```") {
+        code = code + md_escape(get(ref lines, i)) + "\n";
+        i = i + 1;
+      }
+      if i < n { i = i + 1; }
+      out = out + "<pre><code>" + code + "</code></pre>";
+      continue;
+    }
+
+    if md_starts(line, "#") {
+      out = out + md_heading(line);
+      i = i + 1;
+      continue;
+    }
+
+    if md_starts(line, "- ") || md_starts(line, "* ") {
+      out = out + "<ul>";
+      while i < n && (md_starts(get(ref lines, i), "- ") ||
+                      md_starts(get(ref lines, i), "* ")) {
+        let item = get(ref lines, i);
+        let content = item[2 .. len(item)];
+        i = i + 1;
+        // absorb indented continuation lines into this item
+        while i < n {
+          let cl = get(ref lines, i);
+          if md_is_blank(cl) { break; }
+          if md_is_block_start(cl) { break; }
+          if !(len(cl) > 0 && (byte_at(cl, 0) == 32 || byte_at(cl, 0) == 9)) { break; }
+          let k = 0;
+          while k < len(cl) && (byte_at(cl, k) == 32 || byte_at(cl, k) == 9) { k = k + 1; }
+          content = content + " " + cl[k .. len(cl)];
+          i = i + 1;
+        }
+        out = out + "<li>" + md_inline(md_escape(content)) + "</li>";
+      }
+      out = out + "</ul>";
+      continue;
+    }
+
+    if md_is_ordered(line) {
+      out = out + "<ol>";
+      while i < n && md_is_ordered(get(ref lines, i)) {
+        let item = get(ref lines, i);
+        let dot = md_indexof_str(item, ". ", 0);
+        let content = item[dot + 2 .. len(item)];
+        i = i + 1;
+        while i < n {
+          let cl = get(ref lines, i);
+          if md_is_blank(cl) { break; }
+          if md_is_block_start(cl) { break; }
+          if !(len(cl) > 0 && (byte_at(cl, 0) == 32 || byte_at(cl, 0) == 9)) { break; }
+          let k = 0;
+          while k < len(cl) && (byte_at(cl, k) == 32 || byte_at(cl, k) == 9) { k = k + 1; }
+          content = content + " " + cl[k .. len(cl)];
+          i = i + 1;
+        }
+        out = out + "<li>" + md_inline(md_escape(content)) + "</li>";
+      }
+      out = out + "</ol>";
+      continue;
+    }
+
+    if md_starts(line, "> ") {
+      let bq = line[2 .. len(line)];
+      i = i + 1;
+      while i < n && md_starts(get(ref lines, i), "> ") {
+        bq = bq + " " + get(ref lines, i)[2 .. len(get(ref lines, i))];
+        i = i + 1;
+      }
+      out = out + "<blockquote><p>" + md_inline(md_escape(bq)) + "</p></blockquote>";
+      continue;
+    }
+
+    let para = "";
+    while i < n && !md_is_blank(get(ref lines, i)) &&
+          !md_is_block_start(get(ref lines, i)) {
+      if len(para) > 0 { para = para + " "; }
+      para = para + get(ref lines, i);
+      i = i + 1;
+    }
+    out = out + "<p>" + md_inline(md_escape(para)) + "</p>";
+  }
+  return out;
+}

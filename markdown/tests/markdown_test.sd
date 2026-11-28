@@ -1,0 +1,38 @@
+import "../src/markdown.sd";
+
+fn expect(has: bool, label: string) {
+  if !has { die("markdown test failed: " + label); }
+}
+
+fn main() {
+  let doc = "# Title\n\nIntro **bold** and *italic* and `code`.\n\n"
+          + "- one\n- two\n\n1. a\n2. b\n\n"
+          + "```seed\nfn main() {\n  print(\"hi\");\n}\n```\n\n"
+          + "A link [home](/) now.\n\n> quoted\n\n";
+  let html = md_render(doc);
+
+  expect(http_contains(html, "<h1>Title</h1>"), "h1");
+  expect(http_contains(html, "<strong>bold</strong>"), "bold");
+  expect(http_contains(html, "<em>italic</em>"), "italic");
+  expect(http_contains(html, "<code>code</code>"), "inline code");
+  expect(http_contains(html, "<ul><li>one</li><li>two</li></ul>"), "ul");
+  expect(http_contains(html, "<ol><li>a</li><li>b</li></ol>"), "ol");
+  expect(http_contains(html, "<pre><code>"), "fence");
+  expect(http_contains(html, "&quot;hi&quot;"), "fence escape");
+  expect(http_contains(html, "<a href=\"/\">home</a>"), "link");
+  expect(http_contains(html, "<blockquote>"), "blockquote");
+
+  print("ok");
+}
+
+fn http_contains(hay: string, needle: string) -> bool {
+  let n = len(needle);
+  let i = 0;
+  while i + n <= len(hay) {
+    let j = 0;
+    while j < n && byte_at(hay, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == n { return true; }
+    i = i + 1;
+  }
+  return false;
+}
