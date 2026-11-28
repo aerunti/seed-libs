@@ -186,3 +186,93 @@ pub fn text_cmp(a: string, b: string) -> int {
   }
   return 0;
 }
+
+// Base64, which is how PEM writes the DER a certificate is made of. Strict: a
+// character outside the alphabet refuses, a group that is not a whole four
+// refuses, and only the last group may carry padding. Line breaks, spaces and
+// tabs are skipped because PEM wraps at 64 columns, so this takes a whole PEM
+// body, headers stripped by the caller.
+//
+// The caller passes the buffer to fill; three bytes arrive for every four
+// characters, so `len(out)` of `len(s) / 4 * 3 + 3` is always enough.
+fn text_b64_val(c: int) -> int {
+  if c >= 65 && c <= 90 { return c - 65; }        // A-Z
+  if c >= 97 && c <= 122 { return c - 71; }       // a-z
+  if c >= 48 && c <= 57 { return c + 4; }         // 0-9
+  if c == 43 { return 62; }                       // +
+  if c == 47 { return 63; }                       // /
+  return 0 - 1;
+}
+
+pub fn text_b64_decode(s: string, ref out: bytes, ref n: int) -> bool {
+  // Count first, then write. A caller that hands over one reusable buffer gets
+  // either a complete decode or the buffer untouched, never a prefix of a
+  // refused body to mistake for a valid one. `3 * groups - pads` is exactly
+  // what the pass below would store.
+  let seen = 0;
+  let pads = 0;
+  let c0 = 0;
+  while c0 < len(s) {
+    let b = byte_at(s, c0);
+    c0 = c0 + 1;
+    if b != 10 && b != 13 && b != 32 && b != 9 {
+      seen = seen + 1;
+      if b == 61 { pads = pads + 1; }
+    }
+  }
+  if n + 3 * (seen / 4) - pads > len(out) { return false; }
+
+  let vals: [4]int = [0, 0, 0, 0];
+  let k = 0;
+  let pad = 0;
+  let tail = false;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    i = i + 1;
+    if tail {
+      if c == 10 || c == 13 || c == 32 || c == 9 { continue; }
+      return false;                               // data after the padding
+    }
+    if c == 10 || c == 13 || c == 32 || c == 9 { continue; }
+    if c == 61 {
+      pad = pad + 1;
+      vals[k] = 0;
+      k = k + 1;
+    } else {
+      if pad > 0 { return false; }                // data after padding in a group
+      let v = text_b64_val(c);
+      if v < 0 { return false; }
+      vals[k] = v;
+      k = k + 1;
+    }
+    if k == 4 {
+      let made = 3 - pad;
+      if pad > 2 || n + made > len(out) { return false; }
+      out[n] = (vals[0] << 2) | (vals[1] >> 4);
+      if made > 1 { out[n + 1] = ((vals[1] & 15) << 4) | (vals[2] >> 2); }
+      if made > 2 { out[n + 2] = ((vals[2] & 3) << 6) | vals[3]; }
+      n = n + made;
+      // A padded group is the last one, however the wrap fell out.
+      if pad > 0 { tail = true; }
+      k = 0;
+      pad = 0;
+    }
+  }
+  return k == 0;
+}
+
+// The same, for the one use that matters: a PEM block. The `-----BEGIN ...-----`
+// and `-----END ...-----` lines are found by text and everything between them is
+// decoded. A buffer with no PEM body in it is refused, not guessed at.
+pub fn text_pem_body(s: string, ref out: bytes, ref n: int) -> bool {
+  let begin = text_find(s, "-----BEGIN");
+  if begin < 0 { return false; }
+  let nl = begin;
+  while nl < len(s) && byte_at(s, nl) != 10 { nl = nl + 1; }
+  if nl == begin { return false; }
+  let end = text_find(s[nl..len(s)], "-----END");
+  if end < 0 { return false; }
+  return text_b64_decode(s[nl..nl + end], ref out, ref n);
+}
+

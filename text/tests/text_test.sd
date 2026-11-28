@@ -70,5 +70,77 @@ fn main() {
   check(len(parts) == 4, "split_all count");
   check(get(ref parts, 1) == "", "split_all empty piece");
   check(get(ref parts, 3) == "c", "split_all last");
+
+  b64_case();
   print("ok");
+}
+
+// Base64 is how PEM writes the DER a certificate is made of, so the decoding
+// rules decide whether a broken certificate is refused or half read. Every
+// refusal below is a rule, not a limitation.
+fn b64_case() {
+  let one = buffer(8);
+  let mid = buffer(64);
+  let n = 0;
+  check(text_b64_decode("QQ==", ref one, ref n), "b64 one byte read");
+  check(n == 1 && one[0] == 65, "b64 one byte value");
+  n = 0;
+  check(text_b64_decode("QUI=", ref mid, ref n), "b64 two bytes read");
+  check(n == 2 && mid[0] == 65 && mid[1] == 66, "b64 two bytes value");
+  n = 0;
+  check(text_b64_decode("QUJDRA==", ref mid, ref n), "b64 six bytes read");
+  check(n == 4 && mid[3] == 68, "b64 six bytes value");
+  // PEM wraps at 64 columns, so the line breaks are content-free. The CR is
+  // built from a rune: seedc decodes only \n and \t inside a string literal, so
+  // a "\r" written as an escape arrives as the letter 'r' (same workaround
+  // seed-lib/http uses at http.sd:90).
+  let crlf = str(rune(13)) + "\n";
+  n = 0;
+  check(text_b64_decode("QUJD" + crlf + "RQ==" + crlf, ref mid, ref n), "b64 wrapped read");
+  check(n == 4 && mid[0] == 65 && mid[3] == 69, "b64 wrapped value");
+
+  n = 0;
+  check(!text_b64_decode("QUJ", ref mid, ref n), "b64 partial group");
+  n = 0;
+  check(!text_b64_decode("QQ=Q", ref mid, ref n), "b64 data inside a padded group");
+  n = 0;
+  check(!text_b64_decode("QQ==QQ==", ref mid, ref n), "b64 data after padding");
+  n = 0;
+  check(!text_b64_decode("QQ===", ref mid, ref n), "b64 four pad chars");
+  n = 0;
+  check(!text_b64_decode("====", ref mid, ref n), "b64 all padding");
+  n = 0;
+  check(!text_b64_decode("QU_x", ref mid, ref n), "b64 character outside the alphabet");
+  // Writing past the caller's buffer is refused before anything is stored.
+  let tight = buffer(3);
+  n = 0;
+  check(!text_b64_decode("QUJDRA==", ref tight, ref n), "b64 overflow refused");
+  check(n == 0, "b64 overflow wrote nothing");
+
+  // A PEM block, which is the only shape the TLS stack hands over.
+  let cert_pem = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n";
+  n = 0;
+  check(text_pem_body(cert_pem, ref mid, ref n), "pem body read");
+  check(n == 3 && mid[0] == 65 && mid[2] == 67, "pem body value");
+  n = 0;
+  check(!text_pem_body("no block here", ref mid, ref n), "pem absent");
+  n = 0;
+  check(!text_pem_body("-----BEGIN CERTIFICATE-----\nQUJD", ref mid, ref n), "pem unterminated");
+
+  // The decoder costs the caller's buffer and nothing else.
+  let sink = buffer(32);
+  let before = mem_live();
+  let made = 0;
+  check(text_b64_decode("QUJD", ref sink, ref made), "b64 cost run");
+  check(made == 3, "b64 cost length");
+  b64_no_alloc(ref sink);
+  check(mem_live() == before, "b64 leaves nothing live");
+}
+
+fn b64_no_alloc(ref buf: bytes) {
+  let live = mem_live();
+  let n = 0;
+  check(text_b64_decode("QUJDQUJERg==\n", ref buf, ref n), "b64 scoped run");
+  check(n == 7, "b64 scoped length");
+  check(mem_live() == live, "b64 decode allocates nothing");
 }

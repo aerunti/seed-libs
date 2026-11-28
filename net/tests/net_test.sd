@@ -4,6 +4,10 @@ fn check(ok: bool, msg: string) {
   if !ok { die("net test failed: " + msg); }
 }
 
+fn ipv6_format_is(ref groups: List[int], expected: string) -> bool {
+  return net_ipv6_format(ref groups) == expected;
+}
+
 fn main() {
   match net_ipv4_parse("192.168.1.24") {
     Result.Ok(address) => {
@@ -26,5 +30,129 @@ fn main() {
     Result.Ok(address) => { die("accepted a non-decimal character"); }
     Result.Err(message) => { check(message != "", "character error detail"); }
   }
+  match net_ipv6_parse("::1") {
+    Result.Ok(groups) => {
+      let octets = net_ipv6_octets(ref groups);
+      check(len(octets) == 16 && octets[15] == 1, "IPv6 loopback octets");
+      check(ipv6_format_is(ref groups, "::1"), "IPv6 loopback formatting");
+    }
+    Result.Err(message) => { die(message); }
+  }
+  match net_ipv6_parse("2001:db8::1") {
+    Result.Ok(groups) => {
+      let octets = net_ipv6_octets(ref groups);
+      check(get(ref groups, 0) == 8193 && get(ref groups, 1) == 3512 &&
+            octets[15] == 1,
+            "IPv6 compressed parsing");
+      check(ipv6_format_is(ref groups, "2001:db8::1"),
+            "IPv6 canonical formatting");
+    }
+    Result.Err(message) => { die(message); }
+  }
+  match net_ipv6_parse("1:2:3:4:5:6:7:8") {
+    Result.Ok(groups) => {
+      check(ipv6_format_is(ref groups, "1:2:3:4:5:6:7:8"),
+            "IPv6 full formatting");
+    }
+    Result.Err(message) => { die(message); }
+  }
+  match net_ipv6_parse("1::2::3") {
+    Result.Ok(address) => { die("accepted multiple IPv6 compression runs"); }
+    Result.Err(message) => { check(message != "", "multiple :: rejected"); }
+  }
+  match net_ipv6_parse("1:2:3:4:5:6:7:8:9") {
+    Result.Ok(address) => { die("accepted nine IPv6 groups"); }
+    Result.Err(message) => { check(message != "", "group count rejected"); }
+  }
+  let resolvers = net_resolvers_ipv4("# local DNS\nnameserver 127.0.0.53\n  nameserver 1.1.1.1 # backup\nnameserver 2001:db8::1\nnameserver invalid\nnameserver 1.1.1.1\n");
+  check(len(resolvers) == 2 && get(ref resolvers, 0) == 2130706485 &&
+        get(ref resolvers, 1) == 16843009, "resolv.conf IPv4 nameservers");
+  let resolvers6 = net_resolvers_ipv6("nameserver 2001:db8::1\nnameserver ::1 # loopback\nnameserver 2001:db8::1\nnameserver 1.1.1.1\n");
+  check(len(resolvers6) == 16 && get(ref resolvers6, 0) == 8193 &&
+        get(ref resolvers6, 1) == 3512 && get(ref resolvers6, 7) == 1 &&
+        get(ref resolvers6, 15) == 1, "resolv.conf IPv6 nameservers");
+  let all_resolvers = net_resolver_addresses("nameserver 1.1.1.1\nnameserver 2001:0db8:0:0::1\nnameserver 1.1.1.1\nnameserver invalid\nnameserver ::1\n");
+  check(len(all_resolvers) == 3 && get(ref all_resolvers, 0) == "1.1.1.1" &&
+        get(ref all_resolvers, 1) == "2001:db8::1" &&
+        get(ref all_resolvers, 2) == "::1",
+        "mixed resolver order and canonical deduplication");
+  let nss_sources = net_hosts_sources("passwd: files\nhosts: files mdns dns\n");
+  check(len(nss_sources) == 2 && get(ref nss_sources, 0) == "files" &&
+        get(ref nss_sources, 1) == "dns", "NSS hosts source ordering");
+  let nss_dns_first = net_hosts_sources("hosts: dns files\n");
+  check(len(nss_dns_first) == 2 && get(ref nss_dns_first, 0) == "dns" &&
+        get(ref nss_dns_first, 1) == "files", "NSS DNS-first ordering");
+  let nss_default = net_hosts_sources("passwd: files\n");
+  check(len(nss_default) == 2 && get(ref nss_default, 0) == "files" &&
+        get(ref nss_default, 1) == "dns", "NSS default source order");
+  let hosts_config = "# local names\n192.0.2.10 node.local node\n2001:db8::10 node6.local NODE6 # v6\n";
+  match net_hosts_lookup_ipv4("NODE.LOCAL", hosts_config) {
+    Result.Ok(ip) => { check(ip == 3221225994, "/etc/hosts IPv4 alias and case"); }
+    Result.Err(error) => { die(error); }
+  }
+  match net_hosts_lookup_ipv6("node6", hosts_config) {
+    Result.Ok(groups) => {
+      check(net_ipv6_format(ref groups) == "2001:db8::10",
+            "/etc/hosts IPv6 alias");
+    }
+    Result.Err(error) => { die(error); }
+  }
+  match net_hosts_lookup_ipv4("missing.local", hosts_config) {
+    Result.Ok(ip) => { die("/etc/hosts returned an unrelated address"); }
+    Result.Err(error) => { check(error == "host not found in hosts file",
+                                 "/etc/hosts not found result"); }
+  }
+  match net_dns_ipv4_with_config("node", "hosts: files dns\n", hosts_config, "") {
+    Result.Ok(ip) => { check(ip == 3221225994, "NSS files before DNS"); }
+    Result.Err(error) => { die("files-first NSS lookup failed: " + error); }
+  }
+  match net_dns_ipv6_with_config("node6", "hosts: files dns\n", hosts_config, "") {
+    Result.Ok(groups) => {
+      check(net_ipv6_format(ref groups) == "2001:db8::10",
+            "NSS files-first IPv6 lookup");
+    }
+    Result.Err(error) => { die("files-first IPv6 NSS lookup failed: " + error); }
+  }
+  match net_dns_ipv4_with_config("node", "hosts: dns files\n", hosts_config, "") {
+    Result.Ok(ip) => { check(ip == 3221225994, "NSS DNS-to-files fallback"); }
+    Result.Err(error) => { die("DNS-to-files NSS fallback failed: " + error); }
+  }
+  let resolver_config = "search old.test legacy.test\nsearch corp.test example.test # suffixes\noptions ndots:2 timeout:1 attempts:3\n";
+  let domains = net_resolver_search_domains(resolver_config);
+  check(len(domains) == 2 && get(ref domains, 0) == "corp.test" &&
+        get(ref domains, 1) == "example.test", "resolv.conf search list");
+  check(net_resolver_ndots(resolver_config) == 2, "resolv.conf ndots option");
+  check(net_resolver_timeout_seconds(resolver_config) == 1 &&
+        net_resolver_attempts(resolver_config) == 3,
+        "resolv.conf timeout and attempts options");
+  let clamped_options = "options ndots:99 timeout:0 attempts:99\n";
+  check(net_resolver_ndots(clamped_options) == 15 &&
+        net_resolver_timeout_seconds(clamped_options) == 1 &&
+        net_resolver_attempts(clamped_options) == 5,
+        "resolv.conf option bounds");
+  let default_options = "nameserver 127.0.0.1\n";
+  check(net_resolver_ndots(default_options) == 1 &&
+        net_resolver_timeout_seconds(default_options) == 5 &&
+        net_resolver_attempts(default_options) == 2,
+        "resolv.conf option defaults");
+  let short_candidates = net_dns_search_candidates("api", resolver_config);
+  check(len(short_candidates) == 3 &&
+        get(ref short_candidates, 0) == "api.corp.test" &&
+        get(ref short_candidates, 1) == "api.example.test" &&
+        get(ref short_candidates, 2) == "api", "search suffix order");
+  let dotted_candidates = net_dns_search_candidates("api.v1.prod", resolver_config);
+  check(len(dotted_candidates) == 3 &&
+        get(ref dotted_candidates, 0) == "api.v1.prod" &&
+        get(ref dotted_candidates, 1) == "api.v1.prod.corp.test",
+        "ndots absolute-first order");
+  let absolute_candidates = net_dns_search_candidates("api.corp.test.", resolver_config);
+  check(len(absolute_candidates) == 1 &&
+        get(ref absolute_candidates, 0) == "api.corp.test.",
+        "absolute DNS name bypasses search");
+  let domain_config = "search ignored.test\ndomain legacy.test\n";
+  let domain_candidates = net_dns_search_candidates("host", domain_config);
+  check(len(domain_candidates) == 2 &&
+        get(ref domain_candidates, 0) == "host.legacy.test",
+        "domain directive replaces search list");
   print("ok");
 }

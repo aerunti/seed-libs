@@ -36,6 +36,618 @@ pub fn net_ipv4_octet(address: int, index: int) -> int {
   return (address / divisor) % 256;
 }
 
+fn net_ipv6_groups(text: string) -> List[int] {
+  let groups = List[int]();
+  if text == "" { return groups; }
+  let start = 0;
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 58 {
+      let width = i - start;
+      if width == 0 || width > 4 {
+        push(ref groups, -1);
+        return groups;
+      }
+      let value = 0;
+      let j = start;
+      while j < i {
+        let c = byte_at(text, j);
+        let digit = -1;
+        if c >= 48 && c <= 57 { digit = c - 48; }
+        else if c >= 65 && c <= 70 { digit = c - 55; }
+        else if c >= 97 && c <= 102 { digit = c - 87; }
+        if digit < 0 {
+          push(ref groups, -1);
+          return groups;
+        }
+        value = value * 16 + digit;
+        j = j + 1;
+      }
+      push(ref groups, value);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return groups;
+}
+
+// Parse RFC 4291 hexadecimal IPv6 forms, including one compressed zero run.
+// Zone identifiers and embedded dotted IPv4 forms are intentionally rejected.
+pub fn net_ipv6_parse(text: string) -> Result[List[int], string] {
+  if len(text) == 0 || len(text) > 39 {
+    return Result.Err("IPv6 address must contain 1..39 characters");
+  }
+  let compressed = -1;
+  let i = 0;
+  while i + 1 < len(text) {
+    if byte_at(text, i) == 58 && byte_at(text, i + 1) == 58 {
+      if compressed >= 0 { return Result.Err("IPv6 address has multiple :: runs"); }
+      compressed = i;
+      i = i + 1;
+    }
+    i = i + 1;
+  }
+  let left = List[int]();
+  let right = List[int]();
+  if compressed < 0 {
+    left = net_ipv6_groups(text);
+    if len(left) != 8 { return Result.Err("IPv6 address must contain eight groups or use ::"); }
+  } else {
+    left = net_ipv6_groups(text[0..compressed]);
+    right = net_ipv6_groups(text[compressed + 2..len(text)]);
+    if (len(left) > 0 && get(ref left, len(left) - 1) < 0) ||
+       (len(right) > 0 && get(ref right, len(right) - 1) < 0) {
+      return Result.Err("invalid IPv6 hexadecimal group");
+    }
+    if len(left) + len(right) >= 8 {
+      return Result.Err("IPv6 :: must compress at least one group");
+    }
+  }
+  if len(left) > 0 && get(ref left, len(left) - 1) < 0 {
+    return Result.Err("invalid IPv6 hexadecimal group");
+  }
+  let groups = List[int]();
+  let group = 0;
+  while group < len(left) {
+    push(ref groups, get(ref left, group));
+    group = group + 1;
+  }
+  if compressed >= 0 {
+    while len(groups) < 8 - len(right) { push(ref groups, 0); }
+    let ri = 0;
+    while ri < len(right) {
+      push(ref groups, get(ref right, ri));
+      ri = ri + 1;
+    }
+  }
+  return Result.Ok(groups);
+}
+
+// Convert parser output to the 16-byte network form expected by net_*6.
+pub fn net_ipv6_octets(ref groups: List[int]) -> bytes {
+  if len(groups) != 8 { die("IPv6 address needs eight groups"); }
+  let address = buffer(16);
+  let i = 0;
+  while i < 8 {
+    let value = get(ref groups, i);
+    if value < 0 || value > 65535 { die("IPv6 group out of range"); }
+    address[i * 2] = value / 256;
+    address[i * 2 + 1] = value % 256;
+    i = i + 1;
+  }
+  return address;
+}
+
+fn net_ipv6_group_text(value: int) -> string {
+  let digits = "0123456789abcdef";
+  if value == 0 { return "0"; }
+  let reversed = "";
+  while value > 0 {
+    reversed = reversed + digits[value % 16..value % 16 + 1];
+    value = value / 16;
+  }
+  let text = "";
+  let i = len(reversed) - 1;
+  while i >= 0 {
+    text = text + reversed[i..i + 1];
+    i = i - 1;
+  }
+  return text;
+}
+
+pub fn net_ipv6_format(ref groups: List[int]) -> string {
+  if len(groups) != 8 { die("IPv6 address needs eight groups"); }
+  let i = 0;
+  while i < 8 {
+    if get(ref groups, i) < 0 || get(ref groups, i) > 65535 {
+      die("IPv6 group out of range");
+    }
+    i = i + 1;
+  }
+  let best_start = -1;
+  let best_len = 1;
+  i = 0;
+  while i < 8 {
+    if get(ref groups, i) == 0 {
+      let end = i;
+      while end < 8 && get(ref groups, end) == 0 { end = end + 1; }
+      if end - i > best_len {
+        best_start = i;
+        best_len = end - i;
+      }
+      i = end;
+    } else { i = i + 1; }
+  }
+  let text = "";
+  if best_start < 0 {
+    i = 0;
+    while i < 8 {
+      if i > 0 { text = text + ":"; }
+      text = text + net_ipv6_group_text(get(ref groups, i));
+      i = i + 1;
+    }
+    return text;
+  }
+  i = 0;
+  while i < best_start {
+    if i > 0 { text = text + ":"; }
+    text = text + net_ipv6_group_text(get(ref groups, i));
+    i = i + 1;
+  }
+  text = text + "::";
+  i = best_start + best_len;
+  while i < 8 {
+    if i > best_start + best_len { text = text + ":"; }
+    text = text + net_ipv6_group_text(get(ref groups, i));
+    i = i + 1;
+  }
+  return text;
+}
+
+// Read IPv4 nameserver entries from resolv.conf text. IPv6 and search-domain
+// directives are ignored by this IPv4-only helper.
+pub fn net_resolvers_ipv4(config: string) -> List[int] {
+  let resolvers = List[int]();
+  let line_start = 0;
+  while line_start < len(config) {
+    let line_end = line_start;
+    while line_end < len(config) && byte_at(config, line_end) != 10 {
+      line_end = line_end + 1;
+    }
+    let cursor = line_start;
+    while cursor < line_end && (byte_at(config, cursor) == 32 ||
+           byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+    if cursor + 10 < line_end && config[cursor..cursor + 10] == "nameserver" &&
+       (byte_at(config, cursor + 10) == 32 || byte_at(config, cursor + 10) == 9) {
+      cursor = cursor + 10;
+      while cursor < line_end && (byte_at(config, cursor) == 32 ||
+             byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+      let ip_start = cursor;
+      while cursor < line_end && byte_at(config, cursor) != 32 &&
+             byte_at(config, cursor) != 9 && byte_at(config, cursor) != 13 &&
+             byte_at(config, cursor) != 35 { cursor = cursor + 1; }
+      if cursor > ip_start {
+        match net_ipv4_parse(config[ip_start..cursor]) {
+          Result.Ok(ip) => {
+            let duplicate = false;
+            let i = 0;
+            while i < len(resolvers) {
+              if get(ref resolvers, i) == ip { duplicate = true; }
+              i = i + 1;
+            }
+            if !duplicate { push(ref resolvers, ip); }
+          }
+          Result.Err(error) => { }
+        }
+      }
+    }
+    line_start = line_end + 1;
+  }
+  return resolvers;
+}
+
+// Flatten IPv6 nameserver addresses into groups of eight 16-bit integers.
+// Each resolver occupies one consecutive block of eight values.
+pub fn net_resolvers_ipv6(config: string) -> List[int] {
+  let resolvers = List[int]();
+  let line_start = 0;
+  while line_start < len(config) {
+    let line_end = line_start;
+    while line_end < len(config) && byte_at(config, line_end) != 10 {
+      line_end = line_end + 1;
+    }
+    let cursor = line_start;
+    while cursor < line_end && (byte_at(config, cursor) == 32 ||
+           byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+    if cursor + 10 < line_end && config[cursor..cursor + 10] == "nameserver" &&
+       (byte_at(config, cursor + 10) == 32 || byte_at(config, cursor + 10) == 9) {
+      cursor = cursor + 10;
+      while cursor < line_end && (byte_at(config, cursor) == 32 ||
+             byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+      let ip_start = cursor;
+      while cursor < line_end && byte_at(config, cursor) != 32 &&
+             byte_at(config, cursor) != 9 && byte_at(config, cursor) != 13 &&
+             byte_at(config, cursor) != 35 { cursor = cursor + 1; }
+      if cursor > ip_start {
+        match net_ipv6_parse(config[ip_start..cursor]) {
+          Result.Ok(groups) => {
+            let duplicate = false;
+            let base = 0;
+            while base + 8 <= len(resolvers) {
+              let same = true;
+              let j = 0;
+              while j < 8 {
+                if get(ref resolvers, base + j) != get(ref groups, j) {
+                  same = false;
+                }
+                j = j + 1;
+              }
+              if same { duplicate = true; }
+              base = base + 8;
+            }
+            if !duplicate {
+              let j = 0;
+              while j < 8 {
+                push(ref resolvers, get(ref groups, j));
+                j = j + 1;
+              }
+            }
+          }
+          Result.Err(error) => { }
+        }
+      }
+    }
+    line_start = line_end + 1;
+  }
+  return resolvers;
+}
+
+// Return valid IPv4 and IPv6 nameservers in their configured order. IPv6
+// entries are normalized so equivalent textual forms are deduplicated.
+pub fn net_resolver_addresses(config: string) -> List[string] {
+  let addresses = List[string]();
+  let line_start = 0;
+  while line_start < len(config) {
+    let line_end = line_start;
+    while line_end < len(config) && byte_at(config, line_end) != 10 {
+      line_end = line_end + 1;
+    }
+    let cursor = line_start;
+    while cursor < line_end && (byte_at(config, cursor) == 32 ||
+           byte_at(config, cursor) == 9 || byte_at(config, cursor) == 13) {
+      cursor = cursor + 1;
+    }
+    if cursor + 10 < line_end && config[cursor..cursor + 10] == "nameserver" &&
+       (byte_at(config, cursor + 10) == 32 || byte_at(config, cursor + 10) == 9) {
+      cursor = cursor + 10;
+      while cursor < line_end && (byte_at(config, cursor) == 32 ||
+             byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+      let start = cursor;
+      while cursor < line_end && byte_at(config, cursor) != 32 &&
+            byte_at(config, cursor) != 9 && byte_at(config, cursor) != 13 &&
+            byte_at(config, cursor) != 35 { cursor = cursor + 1; }
+      if cursor > start {
+        let candidate = config[start..cursor];
+        let normalized = "";
+        match net_ipv4_parse(candidate) {
+          Result.Ok(ip) => { normalized = candidate; }
+          Result.Err(error) => {
+            match net_ipv6_parse(candidate) {
+              Result.Ok(groups) => { normalized = net_ipv6_format(ref groups); }
+              Result.Err(error6) => { }
+            }
+          }
+        }
+        if normalized != "" {
+          let duplicate = false;
+          let i = 0;
+          while i < len(addresses) {
+            if get(ref addresses, i) == normalized { duplicate = true; }
+            i = i + 1;
+          }
+          if !duplicate { push(ref addresses, normalized); }
+        }
+      }
+    }
+    line_start = line_end + 1;
+  }
+  return addresses;
+}
+
+fn net_resolver_bytes(text: string) -> bytes {
+  match net_ipv4_parse(text) {
+    Result.Ok(ip) => {
+      let address = buffer(4);
+      address[0] = net_ipv4_octet(ip, 0);
+      address[1] = net_ipv4_octet(ip, 1);
+      address[2] = net_ipv4_octet(ip, 2);
+      address[3] = net_ipv4_octet(ip, 3);
+      return address;
+    }
+    Result.Err(error) => {
+      match net_ipv6_parse(text) {
+        Result.Ok(groups) => { return net_ipv6_octets(ref groups); }
+        Result.Err(error6) => { die("invalid resolver address: " + error6); }
+      }
+    }
+  }
+  die("invalid resolver address");
+}
+
+// Preserve the nsswitch source order for the two sources supported here.
+// Unsupported modules (for example mdns, nis, resolve) are skipped.
+pub fn net_hosts_sources(config: string) -> List[string] {
+  let sources = List[string]();
+  let found = false;
+  let line_start = 0;
+  while line_start < len(config) {
+    let line_end = line_start;
+    while line_end < len(config) && byte_at(config, line_end) != 10 {
+      line_end = line_end + 1;
+    }
+    let cursor = line_start;
+    while cursor < line_end && (byte_at(config, cursor) == 32 ||
+           byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+    if cursor + 5 <= line_end && config[cursor..cursor + 5] == "hosts" {
+      cursor = cursor + 5;
+      while cursor < line_end && (byte_at(config, cursor) == 32 ||
+             byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+      if cursor < line_end && byte_at(config, cursor) == 58 {
+        found = true;
+        sources = List[string]();
+        cursor = cursor + 1;
+        while cursor < line_end && byte_at(config, cursor) != 35 {
+          while cursor < line_end && (byte_at(config, cursor) == 32 ||
+                 byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+          let start = cursor;
+          while cursor < line_end && byte_at(config, cursor) != 32 &&
+                byte_at(config, cursor) != 9 && byte_at(config, cursor) != 35 {
+            cursor = cursor + 1;
+          }
+          let source = config[start..cursor];
+          if source == "files" || source == "dns" {
+            let duplicate = false;
+            let i = 0;
+            while i < len(sources) {
+              if get(ref sources, i) == source { duplicate = true; }
+              i = i + 1;
+            }
+            if !duplicate { push(ref sources, source); }
+          }
+        }
+      }
+    }
+    line_start = line_end + 1;
+  }
+  if !found {
+    push(ref sources, "files");
+    push(ref sources, "dns");
+  }
+  return sources;
+}
+
+fn net_hosts_address(name: string, config: string, family: int) -> string {
+  let line_start = 0;
+  while line_start < len(config) {
+    let line_end = line_start;
+    while line_end < len(config) && byte_at(config, line_end) != 10 {
+      line_end = line_end + 1;
+    }
+    let cursor = line_start;
+    while cursor < line_end && (byte_at(config, cursor) == 32 ||
+           byte_at(config, cursor) == 9 || byte_at(config, cursor) == 13) {
+      cursor = cursor + 1;
+    }
+    if cursor < line_end && byte_at(config, cursor) != 35 {
+      let address_start = cursor;
+      while cursor < line_end && byte_at(config, cursor) != 32 &&
+            byte_at(config, cursor) != 9 && byte_at(config, cursor) != 13 &&
+            byte_at(config, cursor) != 35 { cursor = cursor + 1; }
+      let literal = config[address_start..cursor];
+      let normalized = "";
+      if family == 4 {
+        match net_ipv4_parse(literal) {
+          Result.Ok(ip) => { normalized = literal; }
+          Result.Err(error) => { }
+        }
+      } else if family == 6 {
+        match net_ipv6_parse(literal) {
+          Result.Ok(groups) => { normalized = net_ipv6_format(ref groups); }
+          Result.Err(error) => { }
+        }
+      }
+      while cursor < line_end {
+        while cursor < line_end && (byte_at(config, cursor) == 32 ||
+               byte_at(config, cursor) == 9 || byte_at(config, cursor) == 13) {
+          cursor = cursor + 1;
+        }
+        if cursor >= line_end || byte_at(config, cursor) == 35 { break; }
+        let alias_start = cursor;
+        while cursor < line_end && byte_at(config, cursor) != 32 &&
+              byte_at(config, cursor) != 9 && byte_at(config, cursor) != 13 &&
+              byte_at(config, cursor) != 35 { cursor = cursor + 1; }
+        if normalized != "" &&
+           net_dns_name_equal(config[alias_start..cursor], name) {
+          return normalized;
+        }
+      }
+    }
+    line_start = line_end + 1;
+  }
+  return "";
+}
+
+pub fn net_hosts_lookup_ipv4(name: string, config: string) -> Result[int, string] {
+  let literal = net_hosts_address(name, config, 4);
+  if literal == "" { return Result.Err("host not found in hosts file"); }
+  return net_ipv4_parse(literal);
+}
+
+pub fn net_hosts_lookup_ipv6(name: string, config: string) -> Result[List[int], string] {
+  let literal = net_hosts_address(name, config, 6);
+  if literal == "" { return Result.Err("host not found in hosts file"); }
+  return net_ipv6_parse(literal);
+}
+
+// The last `search` or `domain` directive wins, matching resolv.conf's
+// mutually exclusive search-list behavior. At most six suffixes are used.
+pub fn net_resolver_search_domains(config: string) -> List[string] {
+  let domains = List[string]();
+  let line_start = 0;
+  while line_start < len(config) {
+    let line_end = line_start;
+    while line_end < len(config) && byte_at(config, line_end) != 10 {
+      line_end = line_end + 1;
+    }
+    let cursor = line_start;
+    while cursor < line_end && (byte_at(config, cursor) == 32 ||
+           byte_at(config, cursor) == 9 || byte_at(config, cursor) == 13) {
+      cursor = cursor + 1;
+    }
+    let directive = "";
+    if cursor + 6 <= line_end && config[cursor..cursor + 6] == "search" &&
+       cursor + 6 < line_end && (byte_at(config, cursor + 6) == 32 ||
+       byte_at(config, cursor + 6) == 9) {
+      directive = "search";
+      cursor = cursor + 6;
+    } else if cursor + 6 <= line_end && config[cursor..cursor + 6] == "domain" &&
+       cursor + 6 < line_end && (byte_at(config, cursor + 6) == 32 ||
+       byte_at(config, cursor + 6) == 9) {
+      directive = "domain";
+      cursor = cursor + 6;
+    }
+    if directive != "" {
+      domains = List[string]();
+      while cursor < line_end && (byte_at(config, cursor) == 32 ||
+             byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+      while cursor < line_end && byte_at(config, cursor) != 35 &&
+            len(domains) < 6 {
+        let start = cursor;
+        while cursor < line_end && byte_at(config, cursor) != 32 &&
+              byte_at(config, cursor) != 9 && byte_at(config, cursor) != 13 &&
+              byte_at(config, cursor) != 35 { cursor = cursor + 1; }
+        if cursor > start {
+          let suffix = config[start..cursor];
+          if len(suffix) <= 253 { push(ref domains, suffix); }
+        }
+        if directive == "domain" { cursor = line_end; }
+        while cursor < line_end && (byte_at(config, cursor) == 32 ||
+               byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+      }
+    }
+    line_start = line_end + 1;
+  }
+  return domains;
+}
+
+fn net_resolver_option_int(config: string, key: string,
+                           default_value: int, min_value: int,
+                           max_value: int) -> int {
+  let value = default_value;
+  let prefix = key + ":";
+  let line_start = 0;
+  while line_start < len(config) {
+    let line_end = line_start;
+    while line_end < len(config) && byte_at(config, line_end) != 10 {
+      line_end = line_end + 1;
+    }
+    let cursor = line_start;
+    while cursor < line_end && (byte_at(config, cursor) == 32 ||
+           byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+    if cursor + 7 <= line_end && config[cursor..cursor + 7] == "options" &&
+       cursor + 7 < line_end && (byte_at(config, cursor + 7) == 32 ||
+       byte_at(config, cursor + 7) == 9) {
+      cursor = cursor + 7;
+      while cursor < line_end && byte_at(config, cursor) != 35 {
+        while cursor < line_end && (byte_at(config, cursor) == 32 ||
+               byte_at(config, cursor) == 9) { cursor = cursor + 1; }
+        let start = cursor;
+        while cursor < line_end && byte_at(config, cursor) != 32 &&
+              byte_at(config, cursor) != 9 && byte_at(config, cursor) != 35 {
+          cursor = cursor + 1;
+        }
+        let token = config[start..cursor];
+        if len(token) > len(prefix) && token[0..len(prefix)] == prefix {
+          let parsed = 0;
+          let valid = true;
+          let i = len(prefix);
+          while i < len(token) {
+            let c = byte_at(token, i);
+            if c < 48 || c > 57 { valid = false; }
+            else if parsed <= max_value {
+              parsed = parsed * 10 + c - 48;
+              if parsed > max_value + 1 { parsed = max_value + 1; }
+            }
+            i = i + 1;
+          }
+          if valid {
+            if parsed < min_value { parsed = min_value; }
+            if parsed > max_value { parsed = max_value; }
+            value = parsed;
+          }
+        }
+      }
+    }
+    line_start = line_end + 1;
+  }
+  return value;
+}
+
+pub fn net_resolver_ndots(config: string) -> int {
+  return net_resolver_option_int(config, "ndots", 1, 0, 15);
+}
+
+pub fn net_resolver_timeout_seconds(config: string) -> int {
+  return net_resolver_option_int(config, "timeout", 5, 1, 30);
+}
+
+pub fn net_resolver_attempts(config: string) -> int {
+  return net_resolver_option_int(config, "attempts", 2, 1, 5);
+}
+
+// Build resolver candidates in ndots/search-list order. A trailing dot marks
+// an absolute name and suppresses suffix expansion.
+pub fn net_dns_search_candidates(name: string, config: string) -> List[string] {
+  let candidates = List[string]();
+  if len(name) == 0 { return candidates; }
+  let last = byte_at(name, len(name) - 1);
+  if last == 46 {
+    push(ref candidates, name);
+    return candidates;
+  }
+  let dots = 0;
+  let i = 0;
+  while i < len(name) {
+    if byte_at(name, i) == 46 { dots = dots + 1; }
+    i = i + 1;
+  }
+  let domains = net_resolver_search_domains(config);
+  let absolute_first = dots >= net_resolver_ndots(config);
+  if absolute_first { push(ref candidates, name); }
+  i = 0;
+  while i < len(domains) {
+    let candidate = name + "." + get(ref domains, i);
+    if len(candidate) <= 253 {
+      let duplicate = false;
+      let j = 0;
+      while j < len(candidates) {
+        if get(ref candidates, j) == candidate { duplicate = true; }
+        j = j + 1;
+      }
+      if !duplicate { push(ref candidates, candidate); }
+    }
+    i = i + 1;
+  }
+  let duplicate = false;
+  i = 0;
+  while i < len(candidates) {
+    if get(ref candidates, i) == name { duplicate = true; }
+    i = i + 1;
+  }
+  if !duplicate { push(ref candidates, name); }
+  return candidates;
+}
+
 fn net_dns_skip_name(raw: string, start: int) -> int {
   let at = start;
   while at < len(raw) {
@@ -53,16 +665,77 @@ fn net_dns_skip_name(raw: string, start: int) -> int {
   return -1;
 }
 
+fn net_dns_decode_name(raw: string, start: int) -> string {
+  let text = "";
+  let at = start;
+  let steps = 0;
+  while at >= 0 && at < len(raw) && steps < 128 {
+    let size = byte_at(raw, at);
+    if (size & 192) == 192 {
+      if at + 1 >= len(raw) { return ""; }
+      let target = (size & 63) * 256 + byte_at(raw, at + 1);
+      if target >= len(raw) { return ""; }
+      at = target;
+    } else {
+      if (size & 192) != 0 || size > 63 { return ""; }
+      if size == 0 { return text; }
+      if at + 1 + size > len(raw) { return ""; }
+      if text != "" { text = text + "."; }
+      text = text + raw[at + 1..at + 1 + size];
+      at = at + 1 + size;
+    }
+    steps = steps + 1;
+  }
+  return "";
+}
+
+fn net_dns_name_equal(left: string, right: string) -> bool {
+  let left_len = len(left);
+  let right_len = len(right);
+  if left_len > 0 && byte_at(left, left_len - 1) == 46 { left_len = left_len - 1; }
+  if right_len > 0 && byte_at(right, right_len - 1) == 46 { right_len = right_len - 1; }
+  if left_len != right_len { return false; }
+  let i = 0;
+  while i < left_len {
+    let a = byte_at(left, i);
+    let b = byte_at(right, i);
+    if a >= 65 && a <= 90 { a = a + 32; }
+    if b >= 65 && b <= 90 { b = b + 32; }
+    if a != b { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+// DNS record type and transport family are independent: an IPv4 nameserver
+// can answer AAAA, and an IPv6 nameserver can answer A.
+fn net_dns_exchange_timeout(resolver: bytes, port: int, packet: bytes,
+                           timeout_ms: int) -> Result[string, string] {
+  if len(resolver) == 4 {
+    return net_udp_exchange_timeout(resolver, port, packet, 4096, timeout_ms);
+  }
+  if len(resolver) == 16 {
+    return net_udp_exchange6_timeout(resolver, port, packet, 4096, timeout_ms);
+  }
+  return Result.Err("DNS resolver address must contain 4 or 16 octets");
+}
+
 // Query one configured IPv4 DNS resolver for an A record. DNS packets are
 // binary strings internally; callers should treat the result as an integer IP.
-pub fn net_dns_ipv4(name: string, resolver: bytes,
-                    port: int) -> Result[int, string] {
+fn net_dns_ipv4_depth_timeout(name: string, resolver: bytes, port: int,
+                              depth: int, timeout_ms: int) -> Result[int, string] {
+  if depth > 8 { return Result.Err("DNS CNAME chain exceeds eight aliases"); }
   if len(name) == 0 || len(name) > 253 {
     return Result.Err("DNS name must contain 1..253 bytes");
   }
+  let query_id = 0;
+  match net_random_u16() {
+    Result.Ok(value) => { query_id = value; }
+    Result.Err(error) => { return Result.Err("cannot get DNS transaction ID: " + error); }
+  }
   let query = Buf();
-  append_u8(ref query, 83);
-  append_u8(ref query, 68);
+  append_u8(ref query, query_id / 256);
+  append_u8(ref query, query_id % 256);
   append_u8(ref query, 1);
   append_u8(ref query, 0);
   append_u8(ref query, 0);
@@ -105,14 +778,17 @@ pub fn net_dns_ipv4(name: string, resolver: bytes,
   append_u8(ref query, 0);
   append_u8(ref query, 1);
   let packet = bytes(query);
-  match net_udp_exchange(resolver, port, packet, 4096) {
+  match net_dns_exchange_timeout(resolver, port, packet, timeout_ms) {
     Result.Ok(raw) => {
-      if len(raw) < 12 || byte_at(raw, 0) != 83 || byte_at(raw, 1) != 68 {
+      if len(raw) < 12 || byte_at(raw, 0) != query_id / 256 ||
+         byte_at(raw, 1) != query_id % 256 {
         return Result.Err("invalid DNS response header");
       }
       let flags_hi = byte_at(raw, 2);
       let flags_lo = byte_at(raw, 3);
       if (flags_hi & 128) == 0 { return Result.Err("DNS response lacks QR flag"); }
+      if (flags_hi & 120) != 0 { return Result.Err("DNS response opcode is not QUERY"); }
+      if (flags_hi & 2) != 0 { return Result.Err("DNS response is truncated"); }
       if (flags_lo & 15) != 0 { return Result.Err("DNS resolver returned an error"); }
       let questions = byte_at(raw, 4) * 256 + byte_at(raw, 5);
       let answers = byte_at(raw, 6) * 256 + byte_at(raw, 7);
@@ -121,14 +797,21 @@ pub fn net_dns_ipv4(name: string, resolver: bytes,
       if cursor < 0 || cursor + 4 > len(raw) {
         return Result.Err("truncated DNS question");
       }
+      let question_name = net_dns_decode_name(raw, 12);
+      if !net_dns_name_equal(question_name, name) {
+        return Result.Err("DNS response question name mismatch");
+      }
       let question_type = byte_at(raw, cursor) * 256 + byte_at(raw, cursor + 1);
       let question_class = byte_at(raw, cursor + 2) * 256 + byte_at(raw, cursor + 3);
       if question_type != 1 || question_class != 1 {
         return Result.Err("DNS response question is not A/IN");
       }
       cursor = cursor + 4;
+      let cname = "";
+      let canonical = name;
       let answer = 0;
       while answer < answers {
+        let owner = net_dns_decode_name(raw, cursor);
         cursor = net_dns_skip_name(raw, cursor);
         if cursor < 0 || cursor + 10 > len(raw) {
           return Result.Err("truncated DNS answer");
@@ -138,18 +821,306 @@ pub fn net_dns_ipv4(name: string, resolver: bytes,
         let size = byte_at(raw, cursor + 8) * 256 + byte_at(raw, cursor + 9);
         cursor = cursor + 10;
         if cursor + size > len(raw) { return Result.Err("truncated DNS data"); }
-        if kind == 1 && class == 1 && size == 4 {
+        if kind == 1 && class == 1 && size == 4 &&
+           net_dns_name_equal(owner, canonical) {
           let address = byte_at(raw, cursor) * 16777216 +
                         byte_at(raw, cursor + 1) * 65536 +
                         byte_at(raw, cursor + 2) * 256 +
                         byte_at(raw, cursor + 3);
           return Result.Ok(address);
         }
+        if kind == 5 && class == 1 && net_dns_name_equal(owner, canonical) {
+          cname = net_dns_decode_name(raw, cursor);
+          if cname == "" { return Result.Err("invalid DNS CNAME target"); }
+          canonical = cname;
+        }
         cursor = cursor + size;
         answer = answer + 1;
+      }
+      if cname != "" {
+        return net_dns_ipv4_depth_timeout(cname, resolver, port, depth + 1,
+                                          timeout_ms);
       }
       return Result.Err("DNS response has no IPv4 A answer");
     }
     Result.Err(error) => { return Result.Err("DNS exchange failed: " + error); }
   }
+}
+
+pub fn net_dns_ipv4(name: string, resolver: bytes,
+                    port: int) -> Result[int, string] {
+  return net_dns_ipv4_depth_timeout(name, resolver, port, 0, 2000);
+}
+
+
+// Query one explicit IPv6 resolver for an AAAA record. Results are eight
+// 16-bit groups, suitable for net_ipv6_octets or net_ipv6_format.
+fn net_dns_ipv6_depth_timeout(name: string, resolver: bytes, port: int,
+                              depth: int, timeout_ms: int) -> Result[List[int], string] {
+  if depth > 8 { return Result.Err("DNS CNAME chain exceeds eight aliases"); }
+  if len(name) == 0 || len(name) > 253 {
+    return Result.Err("DNS name must contain 1..253 bytes");
+  }
+  let query_id = 0;
+  match net_random_u16() {
+    Result.Ok(value) => { query_id = value; }
+    Result.Err(error) => { return Result.Err("cannot get DNS transaction ID: " + error); }
+  }
+  let query = Buf();
+  append_u8(ref query, query_id / 256);
+  append_u8(ref query, query_id % 256);
+  append_u8(ref query, 1);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 1);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  let start = 0;
+  let i = 0;
+  while i <= len(name) {
+    if i == len(name) || byte_at(name, i) == 46 {
+      let width = i - start;
+      if i == len(name) && width == 0 && i > 0 && byte_at(name, i - 1) == 46 {
+        // A single final dot is the DNS root terminator, not an empty label.
+      } else {
+        if width == 0 || width > 63 {
+          return Result.Err("DNS name has an empty or oversized label");
+        }
+        append_u8(ref query, width);
+        let j = start;
+        while j < i {
+          let c = byte_at(name, j);
+          if c < 33 || c > 126 {
+            return Result.Err("DNS name must use visible ASCII labels");
+          }
+          append_u8(ref query, c);
+          j = j + 1;
+        }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  append_u8(ref query, 0);
+  append_u8(ref query, 0);
+  append_u8(ref query, 28);
+  append_u8(ref query, 0);
+  append_u8(ref query, 1);
+  let packet = bytes(query);
+  match net_dns_exchange_timeout(resolver, port, packet, timeout_ms) {
+    Result.Ok(raw) => {
+      if len(raw) < 12 || byte_at(raw, 0) != query_id / 256 ||
+         byte_at(raw, 1) != query_id % 256 {
+        return Result.Err("invalid DNS response header");
+      }
+      let flags_hi = byte_at(raw, 2);
+      let flags_lo = byte_at(raw, 3);
+      if (flags_hi & 128) == 0 { return Result.Err("DNS response lacks QR flag"); }
+      if (flags_hi & 120) != 0 { return Result.Err("DNS response opcode is not QUERY"); }
+      if (flags_hi & 2) != 0 { return Result.Err("DNS response is truncated"); }
+      if (flags_lo & 15) != 0 { return Result.Err("DNS resolver returned an error"); }
+      let questions = byte_at(raw, 4) * 256 + byte_at(raw, 5);
+      let answers = byte_at(raw, 6) * 256 + byte_at(raw, 7);
+      if questions != 1 { return Result.Err("DNS response question count mismatch"); }
+      let cursor = net_dns_skip_name(raw, 12);
+      if cursor < 0 || cursor + 4 > len(raw) {
+        return Result.Err("truncated DNS question");
+      }
+      let question_name = net_dns_decode_name(raw, 12);
+      if !net_dns_name_equal(question_name, name) {
+        return Result.Err("DNS response question name mismatch");
+      }
+      let question_type = byte_at(raw, cursor) * 256 + byte_at(raw, cursor + 1);
+      let question_class = byte_at(raw, cursor + 2) * 256 + byte_at(raw, cursor + 3);
+      if question_type != 28 || question_class != 1 {
+        return Result.Err("DNS response question is not AAAA/IN");
+      }
+      cursor = cursor + 4;
+      let cname = "";
+      let canonical = name;
+      let answer = 0;
+      while answer < answers {
+        let owner = net_dns_decode_name(raw, cursor);
+        cursor = net_dns_skip_name(raw, cursor);
+        if cursor < 0 || cursor + 10 > len(raw) {
+          return Result.Err("truncated DNS answer");
+        }
+        let kind = byte_at(raw, cursor) * 256 + byte_at(raw, cursor + 1);
+        let class = byte_at(raw, cursor + 2) * 256 + byte_at(raw, cursor + 3);
+        let size = byte_at(raw, cursor + 8) * 256 + byte_at(raw, cursor + 9);
+        cursor = cursor + 10;
+        if cursor + size > len(raw) { return Result.Err("truncated DNS data"); }
+        if kind == 28 && class == 1 && size == 16 &&
+           net_dns_name_equal(owner, canonical) {
+          let groups = List[int]();
+          let octet = 0;
+          while octet < 16 {
+            push(ref groups, byte_at(raw, cursor + octet) * 256 +
+                            byte_at(raw, cursor + octet + 1));
+            octet = octet + 2;
+          }
+          return Result.Ok(groups);
+        }
+        if kind == 5 && class == 1 && net_dns_name_equal(owner, canonical) {
+          cname = net_dns_decode_name(raw, cursor);
+          if cname == "" { return Result.Err("invalid DNS CNAME target"); }
+          canonical = cname;
+        }
+        cursor = cursor + size;
+        answer = answer + 1;
+      }
+      if cname != "" {
+        return net_dns_ipv6_depth_timeout(cname, resolver, port, depth + 1,
+                                          timeout_ms);
+      }
+      return Result.Err("DNS response has no IPv6 AAAA answer");
+    }
+    Result.Err(error) => { return Result.Err("DNS exchange failed: " + error); }
+  }
+}
+
+pub fn net_dns_ipv6(name: string, resolver: bytes,
+                    port: int) -> Result[List[int], string] {
+  return net_dns_ipv6_depth_timeout(name, resolver, port, 0, 2000);
+}
+
+// Resolve AAAA records using every configured nameserver family and search
+// rules from a supplied resolv.conf snapshot.
+fn net_dns_ipv6_resolv_config(name: string, config: string) -> Result[List[int], string] {
+  let resolvers = net_resolver_addresses(config);
+  let candidates = net_dns_search_candidates(name, config);
+  if len(resolvers) == 0 {
+    return Result.Err("resolv.conf has no valid nameserver");
+  }
+  let timeout_ms = net_resolver_timeout_seconds(config) * 1000;
+  let attempts = net_resolver_attempts(config);
+  let last_error = "no IPv6 DNS resolver answered";
+  let candidate_index = 0;
+  while candidate_index < len(candidates) {
+    let candidate = get(ref candidates, candidate_index);
+    let attempt = 0;
+    while attempt < attempts {
+      let i = 0;
+      while i < len(resolvers) {
+        let address = net_resolver_bytes(get(ref resolvers, i));
+        match net_dns_ipv6_depth_timeout(candidate, address, 53, 0,
+                                         timeout_ms) {
+          Result.Ok(answer) => { return Result.Ok(answer); }
+          Result.Err(error) => { last_error = error; }
+        }
+        i = i + 1;
+      }
+      attempt = attempt + 1;
+    }
+    candidate_index = candidate_index + 1;
+  }
+  return Result.Err(last_error);
+}
+// Resolve A records using every configured nameserver family and the system
+// search rules.
+fn net_dns_ipv4_resolv_config(name: string, config: string) -> Result[int, string] {
+  let resolvers = net_resolver_addresses(config);
+  let candidates = net_dns_search_candidates(name, config);
+  if len(resolvers) == 0 {
+    return Result.Err("resolv.conf has no valid nameserver");
+  }
+  let timeout_ms = net_resolver_timeout_seconds(config) * 1000;
+  let attempts = net_resolver_attempts(config);
+  let last_error = "no DNS resolver answered";
+  let candidate_index = 0;
+  while candidate_index < len(candidates) {
+    let candidate = get(ref candidates, candidate_index);
+    let attempt = 0;
+    while attempt < attempts {
+      let i = 0;
+      while i < len(resolvers) {
+        let address = net_resolver_bytes(get(ref resolvers, i));
+        match net_dns_ipv4_depth_timeout(candidate, address, 53, 0,
+                                         timeout_ms) {
+          Result.Ok(answer) => { return Result.Ok(answer); }
+          Result.Err(error) => { last_error = error; }
+        }
+        i = i + 1;
+      }
+      attempt = attempt + 1;
+    }
+    candidate_index = candidate_index + 1;
+  }
+  return Result.Err(last_error);
+}
+
+// Apply the supported NSS order to caller-supplied configuration snapshots.
+// This entry point is deterministic and also lets tests exercise files/dns
+// precedence without changing the process-wide resolver configuration.
+pub fn net_dns_ipv4_with_config(name: string, nss_config: string,
+                                hosts_config: string,
+                                resolv_config: string) -> Result[int, string] {
+  let sources = net_hosts_sources(nss_config);
+  let last_error = "no supported hosts NSS source";
+  let i = 0;
+  while i < len(sources) {
+    let source = get(ref sources, i);
+    if source == "files" {
+      match net_hosts_lookup_ipv4(name, hosts_config) {
+        Result.Ok(address) => { return Result.Ok(address); }
+        Result.Err(error) => { last_error = error; }
+      }
+    } else if source == "dns" {
+      match net_dns_ipv4_resolv_config(name, resolv_config) {
+        Result.Ok(address) => { return Result.Ok(address); }
+        Result.Err(error) => { last_error = error; }
+      }
+    }
+    i = i + 1;
+  }
+  return Result.Err(last_error);
+}
+
+pub fn net_dns_ipv6_with_config(name: string, nss_config: string,
+                                hosts_config: string,
+                                resolv_config: string) -> Result[List[int], string] {
+  let sources = net_hosts_sources(nss_config);
+  let last_error = "no supported hosts NSS source";
+  let i = 0;
+  while i < len(sources) {
+    let source = get(ref sources, i);
+    if source == "files" {
+      match net_hosts_lookup_ipv6(name, hosts_config) {
+        Result.Ok(address) => { return Result.Ok(address); }
+        Result.Err(error) => { last_error = error; }
+      }
+    } else if source == "dns" {
+      match net_dns_ipv6_resolv_config(name, resolv_config) {
+        Result.Ok(address) => { return Result.Ok(address); }
+        Result.Err(error) => { last_error = error; }
+      }
+    }
+    i = i + 1;
+  }
+  return Result.Err(last_error);
+}
+
+fn net_system_config(path: string) -> string {
+  match try_read_file(path) {
+    Result.Ok(config) => { return config; }
+    Result.Err(error) => { return ""; }
+  }
+}
+
+pub fn net_dns_ipv4_system(name: string) -> Result[int, string] {
+  let nss_config = net_system_config("/etc/nsswitch.conf");
+  let hosts_config = net_system_config("/etc/hosts");
+  let resolv_config = net_system_config("/etc/resolv.conf");
+  return net_dns_ipv4_with_config(name, nss_config, hosts_config, resolv_config);
+}
+
+pub fn net_dns_ipv6_system(name: string) -> Result[List[int], string] {
+  let nss_config = net_system_config("/etc/nsswitch.conf");
+  let hosts_config = net_system_config("/etc/hosts");
+  let resolv_config = net_system_config("/etc/resolv.conf");
+  return net_dns_ipv6_with_config(name, nss_config, hosts_config, resolv_config);
 }

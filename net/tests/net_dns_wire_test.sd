@@ -1,0 +1,84 @@
+import "../../http/src/http.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("DNS wire test failed: " + message); }
+}
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 2 { die("expected local DNS and IPv6 HTTP ports"); }
+  let port = int(get(ref arguments, 0));
+  let http_port = int(get(ref arguments, 1));
+  let resolver = buffer(4);
+  resolver[0] = 127;
+  resolver[3] = 1;
+  match net_dns_ipv4("alpha.example", resolver, port) {
+    Result.Ok(address) => {
+      check(net_ipv4_octet(address, 0) == 203 &&
+            net_ipv4_octet(address, 1) == 0 &&
+            net_ipv4_octet(address, 2) == 113 &&
+            net_ipv4_octet(address, 3) == 7, "A answer decoding");
+    }
+    Result.Err(error) => { die("A query failed: " + error); }
+  }
+  match net_dns_ipv4("alias.example", resolver, port) {
+    Result.Ok(address) => {
+      check(net_ipv4_octet(address, 0) == 203 &&
+            net_ipv4_octet(address, 3) == 7, "A answer after CNAME");
+    }
+    Result.Err(error) => { die("A CNAME query failed: " + error); }
+  }
+  match net_dns_ipv6("alpha.example", resolver, port) {
+    Result.Ok(groups) => {
+      check(net_ipv6_format(ref groups) == "2001:db8::7", "AAAA answer decoding");
+    }
+    Result.Err(error) => { die("AAAA query failed: " + error); }
+  }
+  match net_dns_ipv6("alias.example", resolver, port) {
+    Result.Ok(groups) => {
+      check(net_ipv6_format(ref groups) == "2001:db8::7", "AAAA answer after CNAME");
+    }
+    Result.Err(error) => { die("AAAA CNAME query failed: " + error); }
+  }
+  match net_dns_ipv4("loop.example", resolver, port) {
+    Result.Ok(address) => { die("accepted an unbounded CNAME loop"); }
+    Result.Err(error) => {
+      check(error == "DNS CNAME chain exceeds eight aliases",
+            "CNAME recursion bound");
+    }
+  }
+  match net_dns_ipv4("mismatch.example", resolver, port) {
+    Result.Ok(address) => { die("accepted DNS question mismatch"); }
+    Result.Err(error) => {
+      check(error == "DNS response question name mismatch",
+            "question name validation");
+    }
+  }
+  match net_dns_ipv4("badptr.example", resolver, port) {
+    Result.Ok(address) => { die("accepted a looping DNS compression pointer"); }
+    Result.Err(error) => {
+      check(error == "DNS response question name mismatch",
+            "compression pointer loop is bounded and rejected");
+    }
+  }
+  match net_dns_ipv4("badlabel.example", resolver, port) {
+    Result.Ok(address) => { die("accepted an oversized DNS label"); }
+    Result.Err(error) => {
+      check(error == "truncated DNS question", "oversized label is rejected");
+    }
+  }
+  match net_dns_ipv6("badqr.example", resolver, port) {
+    Result.Ok(groups) => { die("accepted a DNS packet without QR"); }
+    Result.Err(error) => {
+      check(error == "DNS response lacks QR flag", "QR flag validation");
+    }
+  }
+  if http_port > 0 {
+    let response = http_get_host6("web.example", http_port, "/eof",
+                                  resolver, port);
+    check(http_response_ok(response) && response.status == 200 &&
+          response.body == "ipv6-eof",
+          "IPv6-only DNS-to-HTTP close-delimited request: " + response.error);
+  }
+  print("ok");
+}
