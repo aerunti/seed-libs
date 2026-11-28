@@ -1,0 +1,102 @@
+// bench.sd - the measured cost of the rsa library, not part of the suite.
+//
+// One round is what a certificate chain verification pays: the key set-up that
+// turns a modulus into a Montgomery context, and the modular power that answers
+// for one signature. `seedc rsa/tests/bench.sd out && ./out` prints microseconds.
+import "../src/rsa.sd";
+import "../../crypto/src/crypto.sd";
+import "../../x509/src/x509.sd";
+
+fn pem() -> string {
+  let s = "-----BEGIN CERTIFICATE-----\n";
+  s = s + "MIIDyjCCArKgAwIBAgIUedvVi6QWZtMSEfzzDppT44SUIYIwDQYJKoZIhvcNAQEL\n";
+  s = s + "BQAwUDELMAkGA1UEBhMCQlIxEjAQBgNVBAgMCVNhbyBQYXVsbzESMBAGA1UECgwJ\n";
+  s = s + "U2VlZCBUZXN0MRkwFwYDVQQDDBB0ZXN0LmV4YW1wbGUuY29tMB4XDTI2MTEyODAw\n";
+  s = s + "NDYwN1oXDTI5MDUxNjAwNDYwN1owUDELMAkGA1UEBhMCQlIxEjAQBgNVBAgMCVNh\n";
+  s = s + "byBQYXVsbzESMBAGA1UECgwJU2VlZCBUZXN0MRkwFwYDVQQDDBB0ZXN0LmV4YW1w\n";
+  s = s + "bGUuY29tMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA58Q+Ai9zMFOb\n";
+  s = s + "ztiH7DtBPDQcstEg1IQL6a0VFkV9pEseNqu7v5bBYzGyB2Z04YhFxw6yczo4xxEV\n";
+  s = s + "h48OZWaQWCMo2kvClXdAqJTf26dBMhSVrEkfZGmqUO9VR/wm17TwJO1Iq+L1/0w0\n";
+  s = s + "pg8HgPKvJCUxnG68l0gvzwvW5y/bwOv7EUYF+523Qi0P4Wba+oB5f28TJa40O0b6\n";
+  s = s + "Gxp3J7JA/DJu/AHT38iB2/RptoweXyj13gFQOViryaAb+TBwtRl2OOavgLVnbcY1\n";
+  s = s + "x5Oj6LVpoZccWZf3+Eym9TUhrPP9sWAtj8D08txRPMsusMiLKRWwAuVT3x/SvH/E\n";
+  s = s + "FBVs1WSFSQIDAQABo4GbMIGYMB0GA1UdDgQWBBSfL6USwaO1qvkJovSmTFZbkD3q\n";
+  s = s + "YzAfBgNVHSMEGDAWgBSfL6USwaO1qvkJovSmTFZbkD3qYzA1BgNVHREELjAsghB0\n";
+  s = s + "ZXN0LmV4YW1wbGUuY29tghIqLndpbGQuZXhhbXBsZS5jb22HBH8AAAEwDwYDVR0T\n";
+  s = s + "AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCBaAwDQYJKoZIhvcNAQELBQADggEBAKU/\n";
+  s = s + "vtrAZv6eFHyooM2VxTjdvwTM4Giv9OiPEi8SJmg/LVyLitCieMtRmJoOMj2K010I\n";
+  s = s + "t32PnZDLh+F+7f8srUBrkBd+cXhPlw87YylmtjYDF34c1y70IqAl6sp1WcQTGZzK\n";
+  s = s + "rED/JFl9mtvZRvWaDuCNz3Yu3yCza6e06laV5zK7Z6Z8DGC3oHOblzUtmZzcwNZa\n";
+  s = s + "UzIdLCEZUZ5ZbkCZbFOZz3QmUNfQezsQlcVNuIX7YB+G48VF5/zijl+34vADbJQF\n";
+  s = s + "ypegQ7vnb0z+WfPfeq3H/NN+CV9/JdmrKlzH7mabjMOEojslXymEl8ShxPQV1YQ6\n";
+  s = s + "EyesT4Ii9z/DXsaIME0=\n";
+  s = s + "-----END CERTIFICATE-----\n";
+  return s;
+}
+
+fn main() {
+  let der = buffer(1024);
+  let cert = x509_empty();
+  if !x509_read_pem(pem(), ref der, ref cert) {
+    die("cert");
+  }
+  let key = der[cert.key_start..cert.key_start + cert.key_len];
+  let tbs = der[cert.tbs_start..cert.tbs_start + cert.tbs_len];
+  let sig = der[cert.sig_start..cert.sig_start + cert.sig_len];
+  let digest = sha256(tbs);
+  let pos = 0;
+  let e = 0;
+  let once = rsa_read_public(key, ref pos, ref e);
+  if !bn_valid(ref once) {
+    die("key");
+  }
+  if !rsa_verify_sha256(ref once, e, digest, sig) {
+    die("verify");
+  }
+  let i = 0;
+  let live = 0;
+  let t0 = clock_monotonic_ms();
+  while i < 200 {
+    pos = 0;
+    let k = rsa_read_public(key, ref pos, ref e);
+    if bn_valid(ref k) {
+      live = live + 1;
+    }
+    i = i + 1;
+  }
+  let t1 = clock_monotonic_ms();
+  print("bn_new per key us");
+  print((t1 - t0) * 1000 / 200);
+  print("keys valid");
+  print(live);
+  i = 0;
+  let hits = 0;
+  let t2 = clock_monotonic_ms();
+  while i < 200 {
+    if rsa_verify_sha256(ref once, e, digest, sig) {
+      hits = hits + 1;
+    }
+    i = i + 1;
+  }
+  let t3 = clock_monotonic_ms();
+  print("verify per call us");
+  print((t3 - t2) * 1000 / 200);
+  print("verifies");
+  print(hits);
+  let t4 = clock_monotonic_ms();
+  let i2 = 0;
+  let acc = 0;
+  let d2 = sha256(tbs);
+  while i2 < 200 {
+    d2 = sha256(tbs);
+    acc = acc + d2[0];
+    i2 = i2 + 1;
+  }
+  let t5 = clock_monotonic_ms();
+  print("sha256 of the tbs per call us");
+  print((t5 - t4) * 1000 / 200);
+  print("acc");
+  print(acc);
+  print("live");
+  print(mem_live());
+}

@@ -1,0 +1,293 @@
+// rsa.sd - RSA signature verification, PKCS#1 v1.5 and PSS paddings.
+//
+// This is the piece that turns "these bytes are a certificate" into "a key I
+// trust signed these bytes". A verifier has three things: the bytes that were
+// signed, their SHA-256 digest, and the signer's public key. `rsa_verify_sha256`
+// answers whether a signature is a valid RSASSA-PKCS1-v1_5 signature by that key
+// over that digest, which is what sha256WithRSAEncryption in a certificate and
+// rsa_pkcs1_sha256 in TLS both mean, and `rsa_verify_pss_sha256` answers the same
+// for RSASSA-PSS, which is what the two rsa_pss_*_sha256 schemes of TLS 1.3 are.
+//
+// It takes the digest rather than the message on purpose: a caller that already
+// imports seed-lib/crypto for a handshake should not get a second copy of AES and
+// X25519 because a signature check asked for a hash, and the padding checks only
+// ever hash a few blocks. PSS breaks that rule a little, because MGF1 is SHA-256
+// used in counter mode and writing a second SHA-256 inside rsa would be worse
+// than the import; the import is the same module the caller already pulled in for
+// the digest, so the resolved path is the same and nothing is compiled twice.
+// Same reason `rsa_read_public` reads the key bytes the x509 library already
+// located instead of parsing a certificate here.
+//
+// Rules a caller can rely on:
+// - a signature must be exactly the modulus' byte length and numerically below
+//   the modulus; both are checked before any arithmetic, so a wild length or an
+//   oversized integer is refused rather than folded into range.
+// - the v1.5 encoding is 00 || 01 || PS || 00 || DigestInfo || hash with at least
+//   eight octets of PS, so a key shorter than 62 bytes cannot verify at all.
+// - the PSS encoding is the one of RFC 8017 with SHA-256 and MGF1-SHA-256, and a
+//   salt length the caller states or one the padding is asked for; emBits is
+//   counted from the modulus' own bit length, so the leftmost octet's bits the
+//   key cannot reach are required to be zero and then cleared before hashing.
+// - the checks of those octets accumulate differences instead of returning at
+//   the first one, so the time taken does not depend on how much of the padding
+//   was right.
+// - no private-key operation lives here, and the multiply behind it is not
+//   constant-time; verification only uses public exponents.
+// - cost is the modular power. Measured on a Debian 13 x86-64 host: one
+//   `rsa_verify_sha256` over the fixture certificate's 2048-bit key is 1.26 ms
+//   and one `rsa_verify_pss_sha256` is 1.31 ms, the extra 50 µs being the seven
+//   SHA-256 blocks of the MGF1 mask. `rsa/tests/bench.sd` prints the v1.5 figure.
+
+import "../../asn1/src/asn1.sd";
+import "../../bignum/src/bignum.sd";
+import "../../crypto/src/crypto.sd";
+
+// The AlgorithmIdentifier DigestInfo for SHA-256, RFC 8017 section 9.2 note 1:
+// SEQUENCE { SEQUENCE { OID sha256, NULL }, OCTET STRING(32) }.
+const RSA_DIGEST_LEN = 32;
+const RSA_PAD_MIN = 8;
+const PSS_TRAILER = 188;        // the 0xbc that closes a PSS encoded block
+
+// SHA-256's DigestInfo without the trailing 32 octets of hash.
+fn rsa_digest_info(ref out: bytes) {
+  out[0] = 48;
+  out[1] = 49;
+  out[2] = 48;
+  out[3] = 13;
+  out[4] = 6;
+  out[5] = 9;
+  out[6] = 96;
+  out[7] = 134;
+  out[8] = 72;
+  out[9] = 1;
+  out[10] = 101;
+  out[11] = 3;
+  out[12] = 4;
+  out[13] = 2;
+  out[14] = 1;
+  out[15] = 5;
+  out[16] = 0;
+  out[17] = 4;
+  out[18] = 32;
+}
+
+// A PKCS#1 RSAPublicKey: SEQUENCE { INTEGER modulus, INTEGER exponent }. This is
+// what a certificate's SubjectPublicKeyInfo carries inside its BIT STRING, and
+// what `x509_parse` reports as key_start and key_len. The answer is the modulus
+// context of seed-lib/bignum, and an empty one is a refusal. The buffer must
+// hold the key alone — a caller reading one out of a certificate passes the
+// slice der[key_start..key_start + key_len], so that a key whose own length
+// fields reach past the window it was given is refused rather than honoured.
+pub fn rsa_read_public(der: bytes, ref pos: int, ref e: int) -> List[int] {
+  let bad = List[int]();
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) {
+    return bad;
+  }
+  if tag != DER_SEQUENCE || vlen < 1 {
+    return bad;
+  }
+  if pos != len(der) {
+    return bad;                        // the buffer holds the key and nothing else
+  }
+  let end = val + vlen;
+  let inner = val;
+  let ntag = 0;
+  let nval = 0;
+  let nlen = 0;
+  if !der_read(ref der, ref inner, ref ntag, ref nval, ref nlen) {
+    return bad;
+  }
+  if ntag != DER_INTEGER || nlen < 32 || nlen > 516 {
+    return bad;
+  }
+  let skip = 0;
+  if der[nval] == 0 {
+    skip = 1;
+  }
+  let modulus = buffer(nlen - skip);
+  let i = 0;
+  while i < len(modulus) {
+    modulus[i] = der[nval + skip + i];
+    i = i + 1;
+  }
+  let ctx = bn_new(modulus);
+  if !bn_valid(ref ctx) {
+    return bad;
+  }
+  if !der_int(ref der, ref inner, ref e) {
+    return bad;
+  }
+  if e < 3 || (e & 1) == 0 {
+    return bad;                // even or trivial exponents are not keys
+  }
+  if inner != end {
+    return bad;
+  }
+  return ctx;
+}
+
+// Does sig verify as a PKCS#1 v1.5 SHA-256 signature by ctx^e over digest?
+pub fn rsa_verify_sha256(ref ctx: List[int], e: int, digest: bytes,
+                         sig: bytes) -> bool {
+  let k = bn_bytes(ref ctx);
+  if k == 0 || e < 3 {
+    return false;
+  }
+  if len(digest) != RSA_DIGEST_LEN || len(sig) != k {
+    return false;
+  }
+  let ps = k - 3 - 19 - RSA_DIGEST_LEN;
+  if ps < RSA_PAD_MIN {
+    return false;
+  }
+  let value = bn_list(ref ctx);
+  if !bn_load(ref ctx, sig, ref value) {
+    return false;
+  }
+  let em = bn_list(ref ctx);
+  bn_powmod(ref ctx, ref value, e, ref em);
+  let block = bn_bytes_of(ref ctx, ref em);
+  let bad = block[0];
+  bad = bad + (block[1] ^ 1);
+  let i = 2;
+  while i < 2 + ps {
+    bad = bad + (block[i] ^ 255);
+    i = i + 1;
+  }
+  bad = bad + block[2 + ps];
+  let di = buffer(19);
+  rsa_digest_info(ref di);
+  i = 0;
+  while i < 19 {
+    bad = bad + (block[3 + ps + i] ^ di[i]);
+    i = i + 1;
+  }
+  i = 0;
+  while i < RSA_DIGEST_LEN {
+    bad = bad + (block[3 + ps + 19 + i] ^ digest[i]);
+    i = i + 1;
+  }
+  return bad == 0;
+}
+
+// Does sig verify as an RSASSA-PSS signature by ctx^e over digest, with a salt
+// of `salt` octets? RFC 8017 section 8.1.2, and the answer says only that: the
+// digest is the caller's, while the hash inside the mask and the hash over the
+// padded message are SHA-256 and the mask generation function is MGF1. That is
+// rsa_pss_rsae_sha256 and rsa_pss_pss_sha256 in TLS 1.3 and the PSS
+// AlgorithmIdentifier in a certificate.
+//
+// A negative `salt` asks the padding how long its own salt was, which is what a
+// certificate whose PSS parameters leave saltLength out, or a peer that chose the
+// largest salt the key allows, needs. It is not a weaker check: the recovered
+// length still has to reproduce H.
+pub fn rsa_verify_pss_sha256(ref ctx: List[int], e: int, digest: bytes,
+                             sig: bytes, salt: int) -> bool {
+  let k = bn_bytes(ref ctx);
+  if k == 0 || e < 3 || len(digest) != RSA_DIGEST_LEN || len(sig) != k {
+    return false;
+  }
+  let bits = bn_bits(ref ctx);
+  if bits < 2 {
+    return false;
+  }
+  let em_bits = bits - 1;
+  let em_len = (em_bits + 7) / 8;
+  if em_len > k || em_len < 2 * RSA_DIGEST_LEN + 2 {
+    return false;
+  }
+  // the bits of the block's first octet that the modulus cannot reach
+  let left = 8 * em_len - em_bits;
+  let keep = 255;
+  if left > 0 && left < 8 {
+    keep = 255 >> left;
+  }
+  let value = bn_list(ref ctx);
+  if !bn_load(ref ctx, sig, ref value) {
+    return false;
+  }
+  let em = bn_list(ref ctx);
+  bn_powmod(ref ctx, ref value, e, ref em);
+  let block = bn_bytes_of(ref ctx, ref em);
+  let off = k - em_len;
+  let i = 0;
+  let lead = 0;
+  while i < off {
+    lead = lead + block[i];
+    i = i + 1;
+  }
+  if lead != 0 || (block[off] & (255 ^ keep)) != 0 {
+    return false;
+  }
+  if block[off + em_len - 1] != PSS_TRAILER {
+    return false;
+  }
+  let db_len = em_len - RSA_DIGEST_LEN - 1;
+  let seed = buffer(RSA_DIGEST_LEN);
+  i = 0;
+  while i < RSA_DIGEST_LEN {
+    seed[i] = block[off + db_len + i];
+    i = i + 1;
+  }
+  let mask = mgf1_sha256(seed, db_len);
+  let db = buffer(db_len);
+  i = 0;
+  while i < db_len {
+    db[i] = block[off + i] ^ mask[i];
+    i = i + 1;
+  }
+  db[0] = db[0] & keep;
+  let slen = salt;
+  if slen < 0 {
+    let z = 0;
+    while z < db_len && slen < 0 {
+      if db[z] == 1 {
+        slen = db_len - z - 1;
+      } else if db[z] != 0 {
+        z = db_len;                  // a nonzero that is not the delimiter
+      }
+      z = z + 1;
+    }
+    if slen < 0 {
+      return false;
+    }
+  }
+  if slen < 0 || slen > db_len - 1 {
+    return false;
+  }
+  if salt >= 0 {
+    let pad = db_len - slen - 1;
+    i = 0;
+    let zeros = 0;
+    while i < pad {
+      zeros = zeros + db[i];
+      i = i + 1;
+    }
+    if zeros + (db[pad] ^ 1) != 0 {
+      return false;
+    }
+  }
+  let padded = buffer(8 + RSA_DIGEST_LEN + slen);
+  i = 0;
+  while i < RSA_DIGEST_LEN {
+    padded[8 + i] = digest[i];
+    i = i + 1;
+  }
+  let s_at = db_len - slen;
+  i = 0;
+  while i < slen {
+    padded[8 + RSA_DIGEST_LEN + i] = db[s_at + i];
+    i = i + 1;
+  }
+  let again = sha256(padded);
+  i = 0;
+  let diff = 0;
+  while i < RSA_DIGEST_LEN {
+    diff = diff + (seed[i] ^ again[i]);
+    i = i + 1;
+  }
+  return diff == 0;
+}

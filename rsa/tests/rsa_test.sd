@@ -1,0 +1,402 @@
+// rsa_test.sd - two independent proofs that a signature verifies.
+//
+// One is a message signed by openssl (`openssl dgst -sha256 -sign k.pem -out
+// sig.bin msg` over the 15 bytes "seed rsa vector" with a fresh rsa:2048 key),
+// so the padding check is measured against a signer that is not this code.
+//
+// The other is the certificate the x509 tests already carry: it is self-signed,
+// so its own public key verifies its own TBSCertificate, which is the whole
+// chain - PEM, DER, certificate fields, public key, digest, signature - ending
+// in one answer.
+import "../src/rsa.sd";
+import "../../crypto/src/crypto.sd";
+import "../../x509/src/x509.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("rsa test failed");
+  }
+}
+
+fn nope(bad: bool, msg: string) {
+  check(!bad, msg);
+}
+
+fn nybble(c: int) -> int {
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  return c - 87;
+}
+
+fn hx(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = nybble(byte_at(s, i)) * 16 + nybble(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  return out;
+}
+
+fn modulus() -> bytes {
+  let s = "BA7220DBCF247B35779B1C6598F8EFF4";
+  s = s + "938540EC965BB835C1A5C71BA12FCB79";
+  s = s + "654B4CCE53E802E21D09E16168975FD3";
+  s = s + "258E3D5382D92DCD86A8184E7E50671C";
+  s = s + "78A172B9F1DF2D62FAEEEDE859B193B7";
+  s = s + "16058527178E8CFEAB3B0617BABE3E68";
+  s = s + "CC8F907ED4CDE95126BF134622960F88";
+  s = s + "8A05A167D4ADDDA8B8508F6BC2B82F67";
+  s = s + "B31968C2B1EF0654F14544CCD1A215C5";
+  s = s + "1CF528D5FAC0AB532EF51317976BAAF1";
+  s = s + "34511F6260507B00E6B7FFB7D1FA19C5";
+  s = s + "29C90393BFDA3EEA9DFF3CBBE87F72D4";
+  s = s + "954050E5A87D3115315FF913DCE80528";
+  s = s + "5BF16CCF2359C8C512E3D2FBE63EE012";
+  s = s + "AAB5FC1A8DFC827FC63F5727ADA66FE1";
+  s = s + "AF4475665F7129D265451B69C55B022D";
+  return hx(s);
+}
+
+fn signature() -> bytes {
+  let s = "6D3A1BDCD96C35B4D6261D99648B842A";
+  s = s + "7B03D7F631B21CF2244446E3B7F54EE5";
+  s = s + "82F11D52E66F4C940CA5C9ECC7862CDE";
+  s = s + "B81C7A3AEE26A5B2F722E08F844C5D51";
+  s = s + "5A258A08BBADFDE90C5A4181E426CC58";
+  s = s + "0BE09FB767D0696931185393BD1D07AA";
+  s = s + "34C5C2B4DB0510BCA9AD39E97D032DAF";
+  s = s + "6710597202F23573C79C22A5FFBE916C";
+  s = s + "E263BF41733014A1486790B866632DFA";
+  s = s + "01578AFF37D8FF6E539A2F12D381C938";
+  s = s + "A93A915FA4520EE0D38ADDECD91C2EE0";
+  s = s + "76F0A81D13E66E542F992F9D7004DAC4";
+  s = s + "0411A2463730A413E6F4B8E7C2BEA311";
+  s = s + "69D421CD0C1647484DBBBDF051C3E5CA";
+  s = s + "66BEB1ECC7D95FA94A958AA99217C83A";
+  s = s + "639D6A97BD3652BE3298186CD6F5CC6B";
+  return hx(s);
+}
+
+fn openssl_vector() {
+  let ctx = bn_new(modulus());
+  check(bn_valid(ref ctx), "key parses");
+  check(bn_bytes(ref ctx) == 256, "2048-bit key is 256 bytes");
+  check(rsa_verify_sha256(ref ctx, 65537, sha256(bytes("seed rsa vector")),
+                          signature()), "openssl signature verifies");
+  nope(rsa_verify_sha256(ref ctx, 65537, sha256(bytes("seed rsa vector ")),
+                         signature()), "a changed message does not verify");
+  nope(rsa_verify_sha256(ref ctx, 65537, sha256(bytes("")),
+                         signature()), "an empty message does not verify");
+  // one bit of the signature must break it, wherever it is
+  let flip = signature();
+  flip[200] = flip[200] ^ 1;
+  nope(rsa_verify_sha256(ref ctx, 65537, sha256(bytes("seed rsa vector")),
+                         flip), "a changed signature does not verify");
+  let short = buffer(255);
+  let want = signature();
+  let i = 0;
+  while i < 255 {
+    short[i] = want[i];
+    i = i + 1;
+  }
+  nope(rsa_verify_sha256(ref ctx, 65537, sha256(bytes("seed rsa vector")),
+                         short), "a short signature is refused");
+  let big = signature();
+  big[0] = 255;
+  nope(rsa_verify_sha256(ref ctx, 65537, sha256(bytes("seed rsa vector")),
+                         big), "a signature above the modulus is refused");
+  // an exponent the padding rules cannot use
+  nope(rsa_verify_sha256(ref ctx, 2, sha256(bytes("seed rsa vector")),
+                         signature()), "an even exponent is refused");
+}
+
+// SEQUENCE { INTEGER(32 bytes), INTEGER 65537 }
+fn public_der(ref der: bytes, last: int) -> int {
+  let n = 0;
+  der[n] = 48;
+  n = n + 1;
+  der[n] = 39;
+  n = n + 1;
+  der[n] = 2;
+  n = n + 1;
+  der[n] = 32;
+  n = n + 1;
+  let i = 0;
+  while i < 31 {
+    der[n] = 17;
+    n = n + 1;
+    i = i + 1;
+  }
+  der[n] = last;
+  n = n + 1;
+  der[n] = 2;
+  n = n + 1;
+  der[n] = 3;
+  n = n + 1;
+  der[n] = 1;
+  n = n + 1;
+  der[n] = 0;
+  n = n + 1;
+  der[n] = 1;
+  n = n + 1;
+  return n;
+}
+
+// the same key, in a buffer that holds it and nothing else, as the reader asks
+fn public_key(last: int) -> bytes {
+  let scratch = buffer(64);
+  let used = public_der(ref scratch, last);
+  let out = buffer(used);
+  let i = 0;
+  while i < used {
+    out[i] = scratch[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn parse_public() {
+  let der = public_key(19);
+  let used = len(der);
+  let pos = 0;
+  let e = 0;
+  let ctx = rsa_read_public(der, ref pos, ref e);
+  check(bn_valid(ref ctx), "public key parses");
+  check(e == 65537, "exponent");
+  check(bn_bytes(ref ctx) == 32, "key size from the modulus");
+  check(pos == used, "position lands after the key");
+  let even_der = public_key(20);
+  pos = 0;
+  let even_key = rsa_read_public(even_der, ref pos, ref e);
+  nope(bn_valid(ref even_key), "an even modulus is not a key");
+  let tail = buffer(used + 1);
+  let i = 0;
+  while i < used {
+    tail[i] = der[i];
+    i = i + 1;
+  }
+  pos = 0;
+  let junk = rsa_read_public(tail, ref pos, ref e);
+  nope(bn_valid(ref junk), "trailing bytes are refused");
+  let cut = der[0..used - 1];
+  pos = 0;
+  let cut_key = rsa_read_public(cut, ref pos, ref e);
+  nope(bn_valid(ref cut_key), "a truncated key is refused");
+}
+
+// the certificate the x509 library already reads, verified with its own key
+fn fixture_pem() -> string {
+  let pem = "-----BEGIN CERTIFICATE-----\n";
+  pem = pem + "MIIDyjCCArKgAwIBAgIUedvVi6QWZtMSEfzzDppT44SUIYIwDQYJKoZIhvcNAQEL\n";
+  pem = pem + "BQAwUDELMAkGA1UEBhMCQlIxEjAQBgNVBAgMCVNhbyBQYXVsbzESMBAGA1UECgwJ\n";
+  pem = pem + "U2VlZCBUZXN0MRkwFwYDVQQDDBB0ZXN0LmV4YW1wbGUuY29tMB4XDTI2MTEyODAw\n";
+  pem = pem + "NDYwN1oXDTI5MDUxNjAwNDYwN1owUDELMAkGA1UEBhMCQlIxEjAQBgNVBAgMCVNh\n";
+  pem = pem + "byBQYXVsbzESMBAGA1UECgwJU2VlZCBUZXN0MRkwFwYDVQQDDBB0ZXN0LmV4YW1w\n";
+  pem = pem + "bGUuY29tMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA58Q+Ai9zMFOb\n";
+  pem = pem + "ztiH7DtBPDQcstEg1IQL6a0VFkV9pEseNqu7v5bBYzGyB2Z04YhFxw6yczo4xxEV\n";
+  pem = pem + "h48OZWaQWCMo2kvClXdAqJTf26dBMhSVrEkfZGmqUO9VR/wm17TwJO1Iq+L1/0w0\n";
+  pem = pem + "pg8HgPKvJCUxnG68l0gvzwvW5y/bwOv7EUYF+523Qi0P4Wba+oB5f28TJa40O0b6\n";
+  pem = pem + "Gxp3J7JA/DJu/AHT38iB2/RptoweXyj13gFQOViryaAb+TBwtRl2OOavgLVnbcY1\n";
+  pem = pem + "x5Oj6LVpoZccWZf3+Eym9TUhrPP9sWAtj8D08txRPMsusMiLKRWwAuVT3x/SvH/E\n";
+  pem = pem + "FBVs1WSFSQIDAQABo4GbMIGYMB0GA1UdDgQWBBSfL6USwaO1qvkJovSmTFZbkD3q\n";
+  pem = pem + "YzAfBgNVHSMEGDAWgBSfL6USwaO1qvkJovSmTFZbkD3qYzA1BgNVHREELjAsghB0\n";
+  pem = pem + "ZXN0LmV4YW1wbGUuY29tghIqLndpbGQuZXhhbXBsZS5jb22HBH8AAAEwDwYDVR0T\n";
+  pem = pem + "AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCBaAwDQYJKoZIhvcNAQELBQADggEBAKU/\n";
+  pem = pem + "vtrAZv6eFHyooM2VxTjdvwTM4Giv9OiPEi8SJmg/LVyLitCieMtRmJoOMj2K010I\n";
+  pem = pem + "t32PnZDLh+F+7f8srUBrkBd+cXhPlw87YylmtjYDF34c1y70IqAl6sp1WcQTGZzK\n";
+  pem = pem + "rED/JFl9mtvZRvWaDuCNz3Yu3yCza6e06laV5zK7Z6Z8DGC3oHOblzUtmZzcwNZa\n";
+  pem = pem + "UzIdLCEZUZ5ZbkCZbFOZz3QmUNfQezsQlcVNuIX7YB+G48VF5/zijl+34vADbJQF\n";
+  pem = pem + "ypegQ7vnb0z+WfPfeq3H/NN+CV9/JdmrKlzH7mabjMOEojslXymEl8ShxPQV1YQ6\n";
+  pem = pem + "EyesT4Ii9z/DXsaIME0=\n";
+  pem = pem + "-----END CERTIFICATE-----\n";
+  return pem;
+}
+
+fn verify_certificate() {
+  let der = buffer(1024);
+  let cert = x509_empty();
+  check(x509_read_pem(fixture_pem(), ref der, ref cert), "certificate reads");
+  check(cert.sig_alg == "1.2.840.113549.1.1.11", "signed with sha256 and rsa");
+  let key = der[cert.key_start..cert.key_start + cert.key_len];
+  let pos = 0;
+  let e = 0;
+  let ctx = rsa_read_public(key, ref pos, ref e);
+  check(bn_valid(ref ctx), "the key is in the cert");
+  check(pos == cert.key_len, "and fills the window the cert gave it");
+  check(e == 65537, "the cert's exponent");
+  let tbs = der[cert.tbs_start..cert.tbs_start + cert.tbs_len];
+  let sig = der[cert.sig_start..cert.sig_start + cert.sig_len];
+  check(rsa_verify_sha256(ref ctx, e, sha256(tbs), sig),
+        "the certificate verifies against its own key");
+  // a byte changed in what was signed must break it
+  let touched = buffer(1024);
+  let i = 0;
+  while i < 1024 {
+    touched[i] = der[i];
+    i = i + 1;
+  }
+  let where = cert.tbs_start + 100;
+  touched[where] = touched[where] ^ 1;
+  let other = x509_empty();
+  check(x509_parse(ref touched, 974, ref other), "an edited cert still parses");
+  nope(rsa_verify_sha256(ref ctx, e, sha256(touched[other.tbs_start..
+        other.tbs_start + other.tbs_len]),
+        touched[other.sig_start..other.sig_start + other.sig_len]),
+        "an edited certificate does not verify");
+}
+
+// RSASSA-PSS, RFC 8017 section 8.1.2. openssl signed the fifteen bytes
+// "seed pss vector" with a 2048-bit key at three salt lengths; the private key
+// stayed on the host that signed it and only the modulus and the signatures are
+// here, which is all a verifier needs.
+fn pss_mod() -> bytes {
+  let s = "9E899D6EDDB08DCC6DA62D08F2077584647F9B50C957059A52E658266D31FF25";
+  s = s + "176FA59F7FDF6A03899CC1905CDCBFD416BEA67C17203E9C23C42284737F7666";
+  s = s + "D36D2373A4D69B498BB85E2A032E2936D92F40735D12CD0BDF8EE20D50D6ABD2";
+  s = s + "BA68C87D128DB186B59A29EA06037FD6EA5A2B2BD803DFC8EBACCBB3EDDA640B";
+  s = s + "C5AA10DC39CD7440BFC132B3AC93DCF9E1FC03BCAE02379141059C83E527E51B";
+  s = s + "9EB4498254EA04C96CFC323272C8B5E9DCA3CF27C3B3668E8646B20F0F9BC011";
+  s = s + "86C95F69B0DA3C78EA9BB71B78B9241549914D74D3F5BE970EF3EA8AB88F79BD";
+  s = s + "A182E14AC2C33685B15F6A5038738C36041FA98735457FAA907C08F2B01B28F1";
+  return hx(s);
+}
+
+fn pss_s32() -> bytes {
+  let s = "0f18b50815493c00ee4d1c4f66a85da136f68e44a69eb56e355014a2eee93ade";
+  s = s + "af073a526550f904d9799e68a8faeb70c099ecf19f51cb8ab8e295a801730ee2";
+  s = s + "9502671c65d2e41090202c2e72d946db2839945c0f8d9cade39ef1481b6d9e6e";
+  s = s + "f75c7872572f6c1494c39adbdc7ddd6638ed65439bdf300c1adb5c56bca9147a";
+  s = s + "55050349060b30ba217efc4a8c70f34be41730faae7a3a3c82cb99464a9e76d5";
+  s = s + "cbd075d275508bc7f6852110d9d136480f65395146caf9f9751ce0d48eec0140";
+  s = s + "8dedcd1c20de6c9888f51c046490023693360178be1cf257e3f0003340949dfd";
+  s = s + "c97c7041b84fdf1560a7343aeb7ec665b9091582a11bb551ab1021a9ea70d740";
+  return hx(s);
+}
+
+fn pss_s20() -> bytes {
+  let s = "908569fda020a867c44a94a611b4c27223afe625ca2bae9fdae5a6cd43bf9255";
+  s = s + "eab6629ebd6b77695117e0d3053d1dab429b94af3345ad273f953171e491f7d3";
+  s = s + "b6234c9375ed727529b89f5f021364f8f95d92a6e4e83b617ce47184475a16ad";
+  s = s + "ce2728410804b2e5c3f408b2be2fd6be9dd6fa1083ba6a27df4fa7de07049d9b";
+  s = s + "b29c626a60ba97124360614e00b10169753aa40b09c415a93e127dc2bf6042d5";
+  s = s + "39142c15bcd0592a6baeaf74835acfd5c380a735ddb5c8b1dd80f8fd7d79999f";
+  s = s + "7f50a2bc4e248ca094963182fb93a3e43e748500027126b350b966b9f67ea3b0";
+  s = s + "f9b9e5035ff0b4f3c318a2dd9044eb028bcffb31c40b6505d10c04686f0d605e";
+  return hx(s);
+}
+
+// the largest salt the key can carry, which is what saltLength auto means when
+// a certificate leaves it out
+fn pss_smax() -> bytes {
+  let s = "3627e0a8f632552fa59dbf6f4414f205b8511e1d4b3d0cfa8d8a249a7c8671ed";
+  s = s + "60b665ed24f4f6f20dcfa67c25c693be4ae8de12d562b0aa282578858b984735";
+  s = s + "cd6db5ba3b43c52d5b604f6906fe200279c84543e62f13294726a719cef1f5e1";
+  s = s + "eb77dff49e118efbdc4b477a9995411317d43924811599c8c309e422b5df21ff";
+  s = s + "1d4f2a0158609d5dde55583c961db4a836b01b66d392d79e5c5ac7f07482ef60";
+  s = s + "e081f6d71e3cfbb14180a839d035a7af9df078022f01c07a513f979f9390df46";
+  s = s + "515371cdae266f28695bb2ddc9cd4321501e3494c3c5e6a975e1f492ebaf45a7";
+  s = s + "73ded4e3e10f664482662968b22c16445fbfa3ad2f1d84fcdbff6de6769d15be";
+  return hx(s);
+}
+
+// s32 with one octet of the masked database changed
+fn pss_sbad() -> bytes {
+  let s = "0f18b50815493c00ee4d1c4f66a85da136f68e44a69eb56e355014a2eee93ade";
+  s = s + "af073a526550f904d9799e68a8faeb70c099ecf19f51cb8ab8e295a801730ee2";
+  s = s + "9502671c65d2e41090202c2e72d946db2839945c0f8d9cade39ef1481b6d9e6e";
+  s = s + "f75c7872012f6c1494c39adbdc7ddd6638ed65439bdf300c1adb5c56bca9147a";
+  s = s + "55050349060b30ba217efc4a8c70f34be41730faae7a3a3c82cb99464a9e76d5";
+  s = s + "cbd075d275508bc7f6852110d9d136480f65395146caf9f9751ce0d48eec0140";
+  s = s + "8dedcd1c20de6c9888f51c046490023693360178be1cf257e3f0003340949dfd";
+  s = s + "c97c7041b84fdf1560a7343aeb7ec665b9091582a11bb551ab1021a9ea70d740";
+  return hx(s);
+}
+
+fn pss_vector() {
+  let ctx = bn_new(pss_mod());
+  check(bn_valid(ref ctx), "pss key parses");
+  check(bn_bits(ref ctx) == 2048, "the modulus is 2048 bits");
+  let message = bytes("seed pss vector");
+  let digest = sha256(message);
+  check(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_s32(), 32),
+        "a digest-sized salt verifies");
+  check(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_s20(), 20),
+        "a 20-octet salt verifies");
+  check(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_smax(), -1),
+        "the padding says how long its own largest salt was");
+  check(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_s32(), -1),
+        "and the same for a digest-sized one");
+  nope(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_s32(), 20),
+       "a salt length that is not the signature's");
+  nope(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_s20(), 32),
+       "and the same the other way round");
+  nope(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_smax(), 32),
+       "the largest salt is not a digest-sized one");
+  nope(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_s32(), 222),
+       "a salt longer than the padding can hold");
+  nope(rsa_verify_pss_sha256(ref ctx, 65537, sha256(bytes("seed pss vector!")),
+                             pss_s32(), 32), "a changed message does not verify");
+  nope(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_sbad(), 32),
+       "one edited octet of the block does not verify");
+  nope(rsa_verify_pss_sha256(ref ctx, 65537, digest, signature(), 32),
+       "a v1.5 signature is not a pss one");
+  check(rsa_verify_sha256(ref ctx, 65537, digest, pss_s32()) == false,
+        "and the other way round");
+  let full = pss_s32();
+  let cut = buffer(255);
+  let i = 0;
+  while i < 255 {
+    cut[i] = full[i];
+    i = i + 1;
+  }
+  nope(rsa_verify_pss_sha256(ref ctx, 65537, digest, cut, 32),
+       "a short signature is refused");
+  nope(rsa_verify_pss_sha256(ref ctx, 65537, buffer(31), pss_s32(), 32),
+       "a short digest is refused");
+  nope(rsa_verify_pss_sha256(ref ctx, 1, digest, pss_s32(), 32),
+       "an exponent of one is not a key");
+  let base = mem_live();
+  i = 0;
+  while i < 3 {
+    check(rsa_verify_pss_sha256(ref ctx, 65537, digest, pss_s32(), 32),
+          "pss verifies again");
+    i = i + 1;
+  }
+  check(mem_live() == base, "a pss verification keeps nothing");
+}
+
+fn cost() {
+  let der = buffer(1024);
+  let cert = x509_empty();
+  check(x509_read_pem(fixture_pem(), ref der, ref cert), "read for cost");
+  let key = der[cert.key_start..cert.key_start + cert.key_len];
+  let pos = 0;
+  let e = 0;
+  let ctx = rsa_read_public(key, ref pos, ref e);
+  check(bn_valid(ref ctx), "key for cost");
+  let tbs = der[cert.tbs_start..cert.tbs_start + cert.tbs_len];
+  let digest = sha256(tbs);
+  let sig = der[cert.sig_start..cert.sig_start + cert.sig_len];
+  let base = mem_live();
+  let i = 0;
+  while i < 3 {
+    check(rsa_verify_sha256(ref ctx, e, digest, sig), "verify again");
+    i = i + 1;
+  }
+  check(mem_live() == base, "a verification keeps nothing");
+}
+
+fn main() {
+  openssl_vector();
+  parse_public();
+  verify_certificate();
+  pss_vector();
+  cost();
+  print("ok");
+}
