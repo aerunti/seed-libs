@@ -15,6 +15,24 @@ are listed in `../lang/spec/target-abi.txt`; `make surface-audit` in
 `seed/lang` reports which library consumes each one. This tree must not add a
 name to the language budget.
 
+## Platform contract
+
+The compiler and the target ABI live in `../seed-lang`. This tree is the
+portability layer: it consumes the target names the compiler exposes and hides
+OS differences behind packages. It must not add language or target names of its
+own.
+
+The canonical target matrix, CI topology and port order are in
+[`../seed-lang/docs/PLATFORMS.md`](../seed-lang/docs/PLATFORMS.md). Today the
+library suite is validated on **Linux x86-64**; Windows has partial adapters
+documented in `../seed-lang/docs/WINDOWS_PORT.md`. macOS, iOS and Android are
+not validated.
+
+A package is portable only when its tests pass on the target, not when it
+compiles. In particular, `io`, `sync`, `channel`, `task`, `http` and `tls` carry
+Linux-specific event-loop, futex, `openat2`, `signalfd` or `libssl.so.3` paths
+and need real backends before a new platform can claim library support.
+
 ## Layout
 
 ```
