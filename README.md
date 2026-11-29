@@ -326,6 +326,7 @@ distributions, kernel versions and operating systems are not yet validated.
 | Feature | Runtime requirement and limit |
 |---|---|
 | Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. |
+| Shared words (`sync`, `channel`, `task`) | The runtime maps the peek/poke window pinned at `0x1000`, so a binary that names `peek64`/`poke64` needs `vm.mmap_min_addr` at or below that address. Measured on the Debian 13 host (`65536`): `sync/tests/sync_test.sd` compiles, runs as root and dies at startup as an unprivileged user with `seedc: mmio window unavailable`. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |
 | IPv6 | Kernel and host must have IPv6 enabled. Loopback integration coverage is skipped when `::1` is unavailable. |

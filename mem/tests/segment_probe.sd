@@ -3,10 +3,10 @@
 // The runtime gives a task its arena as a chain of segments carved from the
 // parent, each `max(64 KiB, round_up(request + 16, 4096))` bytes, and the chain
 // goes back to the parent only when the task EXITS (runtime.sd, N5.2 S11). A task
-// that never exits -- a pool worker, which is what the MeshProxies client runs --
-// therefore had a life budget of 8 MiB of carved segments, and the panic
+// that never exits -- a pool worker, the shape every server runs -- therefore
+// had a life budget of 8 MiB of carved segments, and the panic
 // `seedc: out of memory or invalid size` was that budget and not the machine: the
-// agent died at a 23 MB resident set after about 41 minutes.
+// worker died at a 23 MB resident set after about 41 minutes.
 //
 // `rt_alloc` now walks the headers of the CURRENT segment before it carves, and
 // rewinds the cursor when they are all dead (the same proof the scope scan uses).
