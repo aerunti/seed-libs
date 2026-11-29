@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Interop gate for seed-libs/tls: the client has to complete TLS handshakes against
+# Interop gate for seed/libs/tls: the client has to complete TLS handshakes against
 # OpenSSL, not against itself. Four servers come up on loopback, one that
 # speaks 1.3 (and 1.2 if asked) with an RSA leaf, one frozen at 1.2 so that the
 # older protocol version has a peer that cannot be satisfied by a 1.3 fallback, one

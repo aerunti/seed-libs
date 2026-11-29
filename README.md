@@ -1,24 +1,24 @@
-# seed-libs
+# seed/libs
 
-Ordinary Seed libraries for the current `seed-lang` subset. They exist to be a
+Ordinary Seed libraries for the current `seed/lang` subset. They exist to be a
 **consumer** of the resource and error surfaces: if a library cannot be written
 without a language feature, that feature is the next compiler slice.
 
 Some API shapes were inspired by the operational Seed tree in `seed-a`; it is
 not a build or runtime dependency, and its roadmaps are only a source of ideas.
-The source here targets the smaller `seed-lang` subset: free functions,
+The source here targets the smaller `seed/lang` subset: free functions,
 structs, enums, `List`/`Map[string,int]`/`Buf`/`bytes`, `file`,
 `Result`/`Option`, `match` and `?`.
 
 Target names (AES-NI, CLMUL, `net_*`, `disk_*`) are not language surface. They
-are listed in `../seed-lang/spec/target-abi.txt`; `make surface-audit` in
-`seed-lang` reports which library consumes each one. This tree must not add a
+are listed in `../lang/spec/target-abi.txt`; `make surface-audit` in
+`seed/lang` reports which library consumes each one. This tree must not add a
 name to the language budget.
 
 ## Layout
 
 ```
-seed-libs/
+seed/libs/
   text/src/text.sd     string helpers (lines, trim, join, split, parse int, b64, hex)
   cli/src/cli.sd       argv scanning (flags, options, positionals)
   fs/src/fs.sd         recoverable text read/write/append, fatal wrappers, lines
@@ -41,7 +41,7 @@ seed-libs/
   x509/src/x509.sd     X.509 certificate reader and name matching
   tls/src/tls.sd       TLS 1.3 records and client sessions over those libs
   */tests/*.sd         self-checking programs, one `ok` line on success
-  run-tests.sh         build the compiler from ../seed-lang and run the tests
+  run-tests.sh         build the compiler from ../lang and run the tests
 ```
 
 Each library is a single self-contained file so a program can import any
@@ -342,7 +342,7 @@ or kernel in these ranges has passed the suite.
 
 ## What the libraries already found
 
-Writing `fs` and the tests surfaced two `seed-core` bugs, both fixed in the
+Writing `fs` and the tests surfaced two `seed/lang` bugs, both fixed in the
 compiler:
 
 - a `let` copy of an enum copied only `$tag`, so `Some(v)`/`Ok(v)` lost the
@@ -355,7 +355,7 @@ compiler now gives the callee's descriptor to the caller's let.
 
 `len` of a `List` field reached through a struct `ref` used to read the address
 of the ref slot instead of the pointed-to descriptor and report a stale length;
-`json` exposed it and it is fixed in `seed-core` (`list_field_len_ref`
+`json` exposed it and it is fixed in `seed/lang` (`list_field_len_ref`
 intersection test). A `ref List` parameter itself is sound. The parser still
 buffers each container's member indices, because a flat DOM needs each
 container's member region contiguous and a child writing into the shared array
@@ -378,17 +378,17 @@ generated drop closes it (`fs_out_open`/`fs_out_write`). `fs_read_text` and
 ./run-tests.sh
 ```
 
-It builds `seedc` once with `../seed-lang/tools/seedbuild.sh`, then compiles and
+It builds `seedc` once with `../lang/tools/seedbuild.sh`, then compiles and
 runs every test directly, installs the toolchain into a temporary prefix, and
 builds, checks, tests and runs `sortfield` with `text`, `cli` and `fs` declared
 as local dependencies. The artifact cache does cover the transitive import
-closure -- `tests/seedbuild.sh` step 5b/5c in seed-core pins it -- but compiling
+closure -- `tests/seedbuild.sh` step 5b/5c in seed/lang pins it -- but compiling
 the individual tests directly keeps that part independent of cached entries.
 
 ## Using a library
 
 ```seed
-import "../seed-libs/text/src/text.sd";
+import "../libs/text/src/text.sd";
 
 fn main() {
   let lines = text_lines("a\nb\n");
@@ -399,7 +399,7 @@ fn main() {
 HTTPS is an optional module and requires OpenSSL 3 at runtime:
 
 ```seed
-import "../seed-libs/http/src/http_tls.sd";
+import "../libs/http/src/http_tls.sd";
 
 fn main() {
   let response = https_get_url("https://example.com/", 5);
