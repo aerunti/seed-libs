@@ -9,7 +9,7 @@
 // for RSASSA-PSS, which is what the two rsa_pss_*_sha256 schemes of TLS 1.3 are.
 //
 // It takes the digest rather than the message on purpose: a caller that already
-// imports seed-lib/crypto for a handshake should not get a second copy of AES and
+// imports seed-libs/crypto for a handshake should not get a second copy of AES and
 // X25519 because a signature check asked for a hash, and the padding checks only
 // ever hash a few blocks. PSS breaks that rule a little, because MGF1 is SHA-256
 // used in counter mode and writing a second SHA-256 inside rsa would be worse
@@ -74,7 +74,7 @@ fn rsa_digest_info(ref out: bytes) {
 // A PKCS#1 RSAPublicKey: SEQUENCE { INTEGER modulus, INTEGER exponent }. This is
 // what a certificate's SubjectPublicKeyInfo carries inside its BIT STRING, and
 // what `x509_parse` reports as key_start and key_len. The answer is the modulus
-// context of seed-lib/bignum, and an empty one is a refusal. The buffer must
+// context of seed-libs/bignum, and an empty one is a refusal. The buffer must
 // hold the key alone — a caller reading one out of a certificate passes the
 // slice der[key_start..key_start + key_len], so that a key whose own length
 // fields reach past the window it was given is refused rather than honoured.
