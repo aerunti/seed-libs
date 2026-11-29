@@ -14,7 +14,7 @@ structs, enums, `List`/`Map[string,int]`/`Buf`/`bytes`, `file`,
 
 ```
 seed-lib/
-  text/src/text.sd     string helpers (lines, trim, join, split, parse int)
+  text/src/text.sd     string helpers (lines, trim, join, split, parse int, b64, hex)
   cli/src/cli.sd       argv scanning (flags, options, positionals)
   fs/src/fs.sd         recoverable text read/write/append, fatal wrappers, lines
   json/src/json.sd     flat JSON DOM (arena), parser and serializer
@@ -254,7 +254,7 @@ automation are not implemented yet.
 
 | Package | Use | Status |
 |---|---|---|
-| `text` | byte-based search, trimming, splitting, lines and integer parsing | starter |
+| `text` | byte-based search, trimming, splitting, lines, integer parsing, base64 in both directions and hex | starter |
 | `cli` | argv flags, option values, positionals and usage text | starter; schema-free |
 | `fs` | recoverable text I/O, lines and scope-owned output files | starter |
 | `scan` | allocation-free scans over borrowed byte views | specialized |

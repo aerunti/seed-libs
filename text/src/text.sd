@@ -276,3 +276,153 @@ pub fn text_pem_body(s: string, ref out: bytes, ref n: int) -> bool {
   return text_b64_decode(s[nl..nl + end], ref out, ref n);
 }
 
+// The other direction. `text_b64_decode` has been here since the certificate
+// work, but every caller that had to WRITE base64 — a PEM body, a WebSocket
+// accept key, an Authorization value — carried its own encoder or reached for
+// FFI, and private hex helpers grew up the same way in `crypto`, `bignum`,
+// `ecdsa`, `json` and `http`. Standard RFC 4648 alphabet with `=` padding and NO
+// line breaks: a header value must not wrap, and the 64-column wrap PEM wants is
+// two lines of `text_join` over `text_split_all` when a caller needs it.
+
+/// Characters `text_b64_encode` needs for `count` bytes, padding included.
+pub fn text_b64_encoded_len(count: int) -> int {
+  if count <= 0 { return 0; }
+  return ((count + 2) / 3) * 4;
+}
+
+/// Bytes `text_b64_decode` can produce at most from `count` characters.
+pub fn text_b64_decoded_max_len(count: int) -> int {
+  if count <= 0 { return 0; }
+  return (count / 4) * 3;
+}
+
+fn text_b64_char(index: int) -> int {
+  let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  if index < 0 || index > 63 { return 0; }
+  return byte_at(table, index);
+}
+
+/// Base64 of `src` into `out` starting at `n`, which ends at the character count
+/// written. Room is counted first, so a buffer that is too small is refused with
+/// `false` and left exactly as it was — the same all-or-nothing rule
+/// `text_b64_decode` follows for the same reason: half an encoded body that
+/// looks like a whole one is worse than none.
+pub fn text_b64_encode(src: bytes, ref out: bytes, ref n: int) -> bool {
+  let size = len(src);
+  let room = text_b64_encoded_len(size);
+  if n + room > len(out) { return false; }
+  let i = 0;
+  let o = n;
+  while i + 3 <= size {
+    let chunk = (src[i] << 16) | (src[i + 1] << 8) | src[i + 2];
+    out[o] = text_b64_char((chunk >> 18) & 63);
+    out[o + 1] = text_b64_char((chunk >> 12) & 63);
+    out[o + 2] = text_b64_char((chunk >> 6) & 63);
+    out[o + 3] = text_b64_char(chunk & 63);
+    i = i + 3;
+    o = o + 4;
+  }
+  let rest = size - i;
+  if rest == 1 {
+    let one = src[i] << 16;
+    out[o] = text_b64_char((one >> 18) & 63);
+    out[o + 1] = text_b64_char((one >> 12) & 63);
+    out[o + 2] = 61;                                   // '='
+    out[o + 3] = 61;
+    o = o + 4;
+  } else if rest == 2 {
+    let two = (src[i] << 16) | (src[i + 1] << 8);
+    out[o] = text_b64_char((two >> 18) & 63);
+    out[o + 1] = text_b64_char((two >> 12) & 63);
+    out[o + 2] = text_b64_char((two >> 6) & 63);
+    out[o + 3] = 61;
+    o = o + 4;
+  }
+  n = o;
+  return true;
+}
+
+/// Base64 of `src` as a fresh string. A string in is `bytes(s)` away.
+pub fn text_b64_encode_string(src: bytes) -> string {
+  let room = text_b64_encoded_len(len(src));
+  if room == 0 { return ""; }
+  let buf = buffer(room);
+  let n = 0;
+  if !text_b64_encode(src, ref buf, ref n) { return ""; }
+  return string_from_bytes(buf, n);
+}
+
+/// Characters `text_hex_encode` needs for `count` bytes.
+pub fn text_hex_encoded_len(count: int) -> int {
+  if count <= 0 { return 0; }
+  return 2 * count;
+}
+
+fn text_hex_char(index: int) -> int {
+  let table = "0123456789abcdef";
+  if index < 0 || index > 15 { return 48; }
+  return byte_at(table, index);
+}
+
+fn text_hex_val(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }        // 0-9
+  if c >= 97 && c <= 102 { return c - 87; }       // a-f
+  if c >= 65 && c <= 70 { return c - 55; }        // A-F
+  return 0 - 1;
+}
+
+/// Lowercase hex of every byte of `src` into `out` starting at `n`, which ends at
+/// the character count written. Refused without writing when `out` has no room.
+pub fn text_hex_encode(src: bytes, ref out: bytes, ref n: int) -> bool {
+  let size = len(src);
+  if n + 2 * size > len(out) { return false; }
+  let i = 0;
+  let o = n;
+  while i < size {
+    let v = src[i] & 255;
+    out[o] = text_hex_char(v >> 4);
+    out[o + 1] = text_hex_char(v & 15);
+    i = i + 1;
+    o = o + 2;
+  }
+  n = o;
+  return true;
+}
+
+/// Lowercase hex of `src` as a fresh string.
+pub fn text_hex_encode_string(src: bytes) -> string {
+  let room = text_hex_encoded_len(len(src));
+  if room == 0 { return ""; }
+  let buf = buffer(room);
+  let n = 0;
+  if !text_hex_encode(src, ref buf, ref n) { return ""; }
+  return string_from_bytes(buf, n);
+}
+
+/// Either case of hex, into `out` starting at `n`, which ends at the byte count
+/// written. An odd length, a character outside `[0-9a-fA-F]` or a buffer with no
+/// room is refused and writes nothing.
+pub fn text_hex_decode(s: string, ref out: bytes, ref n: int) -> bool {
+  let size = len(s);
+  if size % 2 != 0 { return false; }
+  if n + size / 2 > len(out) { return false; }
+  let hi = 0;
+  while hi < size {
+    let a = text_hex_val(byte_at(s, hi));
+    let b = text_hex_val(byte_at(s, hi + 1));
+    if a < 0 || b < 0 { return false; }
+    hi = hi + 2;
+  }
+  let i = 0;
+  let o = n;
+  while i < size {
+    let c = text_hex_val(byte_at(s, i));
+    let d = text_hex_val(byte_at(s, i + 1));
+    out[o] = c * 16 + d;
+    i = i + 2;
+    o = o + 1;
+  }
+  n = o;
+  return true;
+}
+

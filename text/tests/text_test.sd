@@ -72,6 +72,7 @@ fn main() {
   check(get(ref parts, 3) == "c", "split_all last");
 
   b64_case();
+  hex_case();
   print("ok");
 }
 
@@ -135,6 +136,113 @@ fn b64_case() {
   check(made == 3, "b64 cost length");
   b64_no_alloc(ref sink);
   check(mem_live() == before, "b64 leaves nothing live");
+
+  // The encoder is the mirror of those same vectors, and the alphabet's two ends
+  // are where an off-by-one in the table shows: 0x00 is 'A' and 0xff is "////".
+  let abc = buffer(3);
+  abc[0] = 65;
+  abc[1] = 66;
+  abc[2] = 67;
+  check(text_b64_encode_string(abc) == "QUJD", "b64 encode ABC");
+  let one_byte = buffer(1);
+  one_byte[0] = 65;
+  check(text_b64_encode_string(one_byte) == "QQ==", "b64 encode pads twice after one byte");
+  let two_bytes = buffer(2);
+  two_bytes[0] = 65;
+  two_bytes[1] = 66;
+  check(text_b64_encode_string(two_bytes) == "QUI=", "b64 encode pads once after two bytes");
+  check(text_b64_encode_string(buffer(0)) == "", "b64 encode of nothing is nothing");
+  let zeros = buffer(3);
+  check(text_b64_encode_string(zeros) == "AAAA", "b64 encode first alphabet entry");
+  let ones = buffer(3);
+  ones[0] = 255;
+  ones[1] = 255;
+  ones[2] = 255;
+  check(text_b64_encode_string(ones) == "////", "b64 encode last alphabet entry");
+
+  // Nine bytes is three whole groups: no padding, and exactly 12 characters.
+  let wide = buffer(9);
+  let w = 0;
+  while w < 9 {
+    wide[w] = 65 + w;
+    w = w + 1;
+  }
+  let encoded = text_b64_encode_string(wide);
+  check(len(encoded) == text_b64_encoded_len(9), "b64 encoded length");
+  check(len(encoded) == 12, "b64 whole groups need no padding");
+  let back = buffer(16);
+  let m = 0;
+  check(text_b64_decode(encoded, ref back, ref m), "b64 round trip decodes");
+  check(m == 9, "b64 round trip length");
+  let kept = 0;
+  let k = 0;
+  while k < 9 {
+    if back[k] == wide[k] { kept = kept + 1; }
+    k = k + 1;
+  }
+  check(kept == 9, "b64 round trip bytes");
+
+  // Writing continues at `n`, so one buffer can carry several messages.
+  let appended = buffer(16);
+  m = 0;
+  check(text_b64_encode(one_byte, ref appended, ref m) && m == 4, "b64 encode first run");
+  check(text_b64_encode(one_byte, ref appended, ref m) && m == 8, "b64 encode appends at n");
+  check(appended[0] == 81 && appended[4] == 81, "b64 append wrote the second run");
+
+  // A buffer with no room is refused before a single character lands in it.
+  let tight_out = buffer(3);
+  m = 0;
+  check(!text_b64_encode(abc, ref tight_out, ref m), "b64 encode overflow refused");
+  check(m == 0, "b64 encode overflow wrote nothing");
+}
+
+fn hex_case() {
+  let b = buffer(4);
+  b[0] = 0;
+  b[1] = 255;
+  b[2] = 16;
+  b[3] = 171;
+  check(text_hex_encode_string(b) == "00ff10ab", "hex encode is lowercase");
+  check(text_hex_encoded_len(4) == 8, "hex length is two per byte");
+  check(text_hex_encode_string(buffer(0)) == "", "hex of nothing is nothing");
+
+  let out = buffer(8);
+  let n = 0;
+  check(text_hex_decode("00FF10Ab", ref out, ref n), "hex decode takes either case");
+  check(n == 4 && out[0] == 0 && out[1] == 255 && out[2] == 16 && out[3] == 171,
+        "hex decode value");
+  n = 0;
+  check(!text_hex_decode("0", ref out, ref n), "hex odd length refused");
+  check(!text_hex_decode("0g", ref out, ref n), "hex character outside the alphabet refused");
+  check(n == 0, "hex refusal wrote nothing");
+  let tight = buffer(3);
+  n = 0;
+  check(!text_hex_decode("00ff10ab", ref tight, ref n), "hex overflow refused");
+  n = 2;
+  check(text_hex_decode("4142", ref out, ref n), "hex decode continues at n");
+  check(n == 4 && out[2] == 65 && out[3] == 66, "hex decode wrote at n");
+
+  // The two directions agree on every byte value, which is the only real proof
+  // the alphabet table has all sixteen entries in the right order.
+  let all = buffer(256);
+  let i = 0;
+  while i < 256 {
+    all[i] = i;
+    i = i + 1;
+  }
+  let as_hex = text_hex_encode_string(all);
+  check(len(as_hex) == 512, "hex of 256 bytes is 512 characters");
+  let again = buffer(256);
+  let got = 0;
+  check(text_hex_decode(as_hex, ref again, ref got), "hex round trip decodes");
+  check(got == 256, "hex round trip length");
+  let kept = 0;
+  let j = 0;
+  while j < 256 {
+    if again[j] == all[j] { kept = kept + 1; }
+    j = j + 1;
+  }
+  check(kept == 256, "hex round trip every byte value");
 }
 
 fn b64_no_alloc(ref buf: bytes) {
