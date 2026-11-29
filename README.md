@@ -24,9 +24,10 @@ own.
 
 The canonical target matrix, CI topology and port order are in
 [`../seed-lang/docs/PLATFORMS.md`](../seed-lang/docs/PLATFORMS.md). Today the
-library suite is validated on **Linux x86-64**; Windows has partial adapters
-documented in `../seed-lang/docs/WINDOWS_PORT.md`. macOS, iOS and Android are
-not validated.
+library suite is validated on **Linux x86-64**; Windows is a **supported subset
+(beta)** at the compiler/runtime level with partial adapters documented in
+`../seed-lang/docs/WINDOWS_SUPPORT.md`, not full library parity. macOS, iOS and
+Android are not validated.
 
 A package is portable only when its tests pass on the target, not when it
 compiles. In particular, `io`, `sync`, `channel`, `task`, `http` and `tls` carry
