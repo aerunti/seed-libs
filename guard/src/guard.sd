@@ -1,0 +1,298 @@
+// Guard: dial-target parsing and address policy.
+//
+// Two questions a program must answer before it dials an address somebody else
+// named:
+//   * `guard_parse_target` — is this text a `host:port`, and what are the parts?
+//   * `guard_ip_public`    — does this address name a host on the public
+//     internet, or a loopback, private, link-local or reserved one behind it?
+// The second is the SSRF check. A service that connects wherever a caller asks
+// has to refuse the ranges that reach the network the service itself lives on,
+// and it has to decide that from the resolved address, not from the name: a
+// hostname can point at 127.0.0.1, and a public name can be re-pointed between
+// the check and the connect.
+//
+// Notes on the shape, forced by the language rather than by the problem:
+//   * A refused parse returns a `GuardTarget` whose `error` is not empty,
+//     because a Seed enum cannot carry a struct payload.
+//   * There is no address type, so addresses travel as octets: 4 for v4, 16 for
+//     v6. A buffer of any other length fails closed (false).
+//   * Dotted-quad and colon-hex text are parsed by `net` (`net_ipv4_parse`,
+//     `net_ipv6_parse`), which reports why it refused. Compose them here as
+//     parse with `net` -> octets -> `guard_ip_public`; this file deliberately
+//     carries no second address parser.
+
+const GUARD_MAX_TARGET_LEN = 255;
+const GUARD_MIN_PORT = 1;
+const GUARD_MAX_PORT = 65535;
+const GUARD_V4_OCTETS = 4;
+const GUARD_V6_OCTETS = 16;
+
+/// The message a refused target carries. Seed consts hold integers only, so the
+/// text has to come from a function.
+pub fn guard_err_bad_target() -> string {
+  return "target is not host:port";
+}
+
+/// A `host:port` dial target.
+struct GuardTarget {
+  host: string;
+  port: int;
+  error: string;
+}
+
+fn guard_bad_target() -> GuardTarget {
+  let empty = GuardTarget { host: "", port: 0, error: guard_err_bad_target() };
+  return empty;
+}
+
+fn guard_good_target(host: string, port: int) -> GuardTarget {
+  let filled = GuardTarget { host: host, port: port, error: "" };
+  return filled;
+}
+
+/// `text[from..to]` as a new string; clamped, never out of bounds.
+fn guard_slice(text: string, from: int, to: int) -> string {
+  let size = len(text);
+  let start = from;
+  let stop = to;
+  if start < 0 {
+    start = 0;
+  }
+  if stop > size {
+    stop = size;
+  }
+  let count = stop - start;
+  if count <= 0 {
+    return "";
+  }
+  let buf = buffer(count);
+  let i = 0;
+  while i < count {
+    buf[i] = byte_at(text, start + i);
+    i = i + 1;
+  }
+  return string_from_bytes(buf, count);
+}
+
+/// One byte as an int, or -1 when the index is outside the string.
+fn guard_byte(text: string, at: int) -> int {
+  if at < 0 {
+    return -1;
+  }
+  if at >= len(text) {
+    return -1;
+  }
+  return byte_at(text, at);
+}
+
+fn guard_is_digit(code: int) -> bool {
+  return code >= 48 && code <= 57;
+}
+
+/// A decimal `u16`: ASCII digits with an optional leading `+`, no separators, no
+/// overflow, and -1 for anything else — so 0 stays a legal value to test for.
+/// `text_to_int` will not do: it accepts a leading `-` and surrounding spaces,
+/// neither of which belongs in a port, and it does not bound the result.
+pub fn guard_parse_port(text: string) -> int {
+  let size = len(text);
+  if size == 0 {
+    return -1;
+  }
+  let i = 0;
+  if guard_byte(text, 0) == 43 {
+    i = 1;
+  }
+  if i >= size {
+    return -1;
+  }
+  let value = 0;
+  while i < size {
+    let code = guard_byte(text, i);
+    if !guard_is_digit(code) {
+      return -1;
+    }
+    value = value * 10 + (code - 48);
+    if value > GUARD_MAX_PORT {
+      return -1;
+    }
+    i = i + 1;
+  }
+  return value;
+}
+
+/// `host:port` again, for logs and for the line that names where to dial.
+/// IPv6 hosts are not re-bracketed here: a caller that writes this into a URL
+/// has to add the brackets itself, because a bare colon ends the host.
+pub fn guard_target_text(target: GuardTarget) -> string {
+  if len(target.host) == 0 {
+    return "";
+  }
+  let head = target.host;
+  let colon = head + ":";
+  return colon + str(target.port);
+}
+
+/// Split a `host:port`. `[v6]:port` uses the bracket form; anything else splits
+/// on the LAST colon, which is what makes an unbracketed IPv6 host fail closed
+/// on its port instead of silently dialing the wrong thing.
+pub fn guard_parse_target(value: string) -> GuardTarget {
+  let size = len(value);
+  if size == 0 {
+    return guard_bad_target();
+  }
+  if size > GUARD_MAX_TARGET_LEN {
+    return guard_bad_target();
+  }
+  let host = "";
+  let port_text = "";
+  if guard_byte(value, 0) == 91 {
+    let rest = guard_slice(value, 1, size);
+    let limit = len(rest);
+    let find = guard_find(rest, "]:", 0);
+    if find < 0 {
+      return guard_bad_target();
+    }
+    host = guard_slice(rest, 0, find);
+    port_text = guard_slice(rest, find + 2, limit);
+  } else {
+    let back = guard_rfind(value, 58);
+    if back < 0 {
+      return guard_bad_target();
+    }
+    host = guard_slice(value, 0, back);
+    port_text = guard_slice(value, back + 1, size);
+  }
+  if len(host) == 0 {
+    return guard_bad_target();
+  }
+  let port = guard_parse_port(port_text);
+  if port < GUARD_MIN_PORT {
+    return guard_bad_target();
+  }
+  return guard_good_target(host, port);
+}
+
+/// First index of `needle` in `text` at or after `from`, or -1.
+fn guard_find(text: string, needle: string, from: int) -> int {
+  let span = len(needle);
+  let size = len(text);
+  if span == 0 {
+    return -1;
+  }
+  let i = from;
+  while i + span <= size {
+    let hit = guard_slice(text, i, i + span);
+    if hit == needle {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// Last index of the byte `code` in `text`, or -1.
+fn guard_rfind(text: string, code: int) -> int {
+  let i = len(text) - 1;
+  while i >= 0 {
+    if guard_byte(text, i) == code {
+      return i;
+    }
+    i = i - 1;
+  }
+  return -1;
+}
+
+/// True when the four octets name a publicly routable IPv4 address. Everything
+/// else is refused: RFC 1918, loopback, link-local, CGNAT, the benchmarking and
+/// documentation blocks, `0.0.0.0/8`, multicast and the reserved tail.
+pub fn guard_v4_public(octets: bytes) -> bool {
+  if guard_bad_octets(octets, GUARD_V4_OCTETS) {
+    return false;
+  }
+  let a = guard_octet(octets, 0);
+  let b = guard_octet(octets, 1);
+  let c = guard_octet(octets, 2);
+  let blocked = a == 0
+    || a == 10
+    || a == 127
+    || (a == 169 && b == 254)
+    || (a == 172 && b >= 16 && b <= 31)
+    || (a == 192 && b == 168)
+    || (a == 100 && b >= 64 && b <= 127)
+    || (a == 198 && (b == 18 || b == 19))
+    || (a == 192 && b == 0 && c <= 2)
+    || (a == 198 && b == 51 && c == 100)
+    || (a == 203 && b == 0 && c == 113)
+    || a >= 224;
+  return !blocked;
+}
+
+/// True when the sixteen octets name a publicly routable IPv6 address.
+/// v4-mapped addresses are handed back to the v4 rules, as every careful
+/// resolver does — otherwise `::ffff:127.0.0.1` walks past a v4-only guard.
+pub fn guard_v6_public(octets: bytes) -> bool {
+  if guard_bad_octets(octets, GUARD_V6_OCTETS) {
+    return false;
+  }
+  let s0 = guard_segment(octets, 0);
+  let s1 = guard_segment(octets, 1);
+  let s2 = guard_segment(octets, 2);
+  let s3 = guard_segment(octets, 3);
+  let s4 = guard_segment(octets, 4);
+  let s5 = guard_segment(octets, 5);
+  let s6 = guard_segment(octets, 6);
+  let s7 = guard_segment(octets, 7);
+  if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && s6 == 0 {
+    if s7 == 0 || s7 == 1 {
+      return false;
+    }
+  }
+  if (s0 & 0xff00) == 0xff00 {
+    return false;
+  }
+  if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0xffff {
+    let four = buffer(GUARD_V4_OCTETS);
+    four[0] = (s6 >> 8) & 255;
+    four[1] = s6 & 255;
+    four[2] = (s7 >> 8) & 255;
+    four[3] = s7 & 255;
+    return guard_v4_public(four);
+  }
+  let unique_local = (s0 & 0xfe00) == 0xfc00;
+  let link_local = (s0 & 0xffc0) == 0xfe80;
+  let documentation = s0 == 0x2001 && s1 == 0x0db8;
+  return !(unique_local || link_local || documentation);
+}
+
+/// Policy for an address given as octets: 4 for v4, 16 for v6. Any other
+/// length is not an address and fails closed.
+pub fn guard_ip_public(octets: bytes) -> bool {
+  let size = len(octets);
+  if size == GUARD_V4_OCTETS {
+    return guard_v4_public(octets);
+  }
+  if size == GUARD_V6_OCTETS {
+    return guard_v6_public(octets);
+  }
+  return false;
+}
+
+fn guard_octet(octets: bytes, at: int) -> int {
+  if at < 0 {
+    return -1;
+  }
+  if at >= len(octets) {
+    return -1;
+  }
+  return octets[at];
+}
+
+fn guard_segment(octets: bytes, index: int) -> int {
+  let high = guard_octet(octets, index * 2);
+  let low = guard_octet(octets, index * 2 + 1);
+  return (high << 8) | low;
+}
+
+fn guard_bad_octets(octets: bytes, want: int) -> bool {
+  return len(octets) != want;
+}

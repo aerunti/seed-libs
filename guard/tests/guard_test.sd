@@ -1,0 +1,152 @@
+import "../src/guard.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("guard test failed: " + msg); }
+}
+
+fn v4(a: int, b: int, c: int, d: int) -> bytes {
+  let buf = buffer(4);
+  buf[0] = a;
+  buf[1] = b;
+  buf[2] = c;
+  buf[3] = d;
+  return buf;
+}
+
+fn v6(p0: int, p1: int, p2: int, p3: int, p4: int, p5: int, p6: int, p7: int) -> bytes {
+  let buf = buffer(16);
+  let parts = List[int]();
+  push(ref parts, p0);
+  push(ref parts, p1);
+  push(ref parts, p2);
+  push(ref parts, p3);
+  push(ref parts, p4);
+  push(ref parts, p5);
+  push(ref parts, p6);
+  push(ref parts, p7);
+  let i = 0;
+  while i < 8 {
+    let piece = get(ref parts, i);
+    buf[i * 2] = (piece >> 8) & 255;
+    buf[i * 2 + 1] = piece & 255;
+    i = i + 1;
+  }
+  return buf;
+}
+
+// v4 as a 16-octet v4-mapped v6 address, which is the case a v6-only guard misses.
+fn mapped(a: int, b: int, c: int, d: int) -> bytes {
+  return v6(0, 0, 0, 0, 0, 0xffff, (a << 8) | b, (c << 8) | d);
+}
+
+fn text_of(n: int, ch: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < n {
+    out = out + ch;
+    i = i + 1;
+  }
+  return out;
+}
+
+fn main() {
+  let domain = guard_parse_target("api.example.test:443");
+  check(domain.error == "", "domain target accepted");
+  check(domain.host == "api.example.test", "domain host");
+  check(domain.port == 443, "domain port");
+
+  let bracketed = guard_parse_target("[2001:db8::1]:8080");
+  check(bracketed.error == "", "bracketed v6 accepted");
+  check(bracketed.host == "2001:db8::1", "bracketed v6 host loses the brackets");
+  check(bracketed.port == 8080, "bracketed v6 port");
+
+  // Splitting on the LAST colon is what makes an unbracketed IPv6 host fail on
+  // its port instead of dialing half the address.
+  let last = guard_parse_target("a:b:80");
+  check(last.error == "" && last.host == "a:b" && last.port == 80, "last colon wins");
+
+  let plus = guard_parse_target("host.test:+80");
+  check(plus.error == "" && plus.port == 80, "leading plus accepted");
+  let padded = guard_parse_target("host.test:0080");
+  check(padded.error == "" && padded.port == 80, "leading zeros accepted");
+
+  check(guard_parse_target("").error != "", "empty target refused");
+  check(guard_parse_target("example.test").error != "", "target without a port refused");
+  check(guard_parse_target("example.test:0").error != "", "port 0 refused");
+  check(guard_parse_target(":443").error != "", "empty host refused");
+  check(guard_parse_target("a:70000").error != "", "port over 65535 refused");
+  check(guard_parse_target("a:").error != "", "empty port refused");
+  check(guard_parse_target("a:http").error != "", "named port refused");
+  check(guard_parse_target("a:-1").error != "", "negative port refused");
+  check(guard_parse_target("a: 80").error != "", "space in port refused");
+  check(guard_parse_target("[2001:db8::1]").error != "", "brackets without a separator refused");
+  check(guard_parse_target("[]:80").error != "", "bracketed empty host refused");
+  let over = text_of(256, "a") + ":443";
+  check(guard_parse_target(over).error != "", "target over 255 chars refused");
+  let edge = text_of(250, "b");
+  let exact = guard_parse_target(edge + ":4433");
+  check(exact.error == "" && exact.host == edge && exact.port == 4433, "target of 255 chars accepted");
+
+  let refused = guard_parse_target("example.test");
+  check(refused.error == guard_err_bad_target(), "refused carries the bad-target message");
+  check(refused.port == 0, "a refused target leaks no port");
+  check(refused.host == "", "a refused target leaks no host");
+
+  check(guard_parse_port("65535") == 65535, "port upper bound");
+  check(guard_parse_port("0") == 0, "port 0 parses");
+  check(guard_parse_port("x") == -1, "non-digit port is -1");
+  check(guard_parse_port("65536") == -1, "port overflow is -1");
+  check(guard_parse_port("") == -1, "empty port is -1");
+  check(guard_parse_port("+") == -1, "a lone sign is -1");
+
+  let round = guard_parse_target("api.example.test:443");
+  check(guard_target_text(round) == "api.example.test:443", "target text round trips");
+  check(guard_target_text(refused) == "", "a refused target renders empty");
+
+  check(!guard_v4_public(v4(127, 0, 0, 1)), "loopback blocked");
+  check(!guard_v4_public(v4(10, 1, 2, 3)), "10/8 blocked");
+  check(!guard_v4_public(v4(172, 16, 0, 1)), "172.16/12 blocked");
+  check(!guard_v4_public(v4(172, 31, 255, 255)), "172.16/12 upper edge blocked");
+  check(guard_v4_public(v4(172, 32, 0, 1)), "172.32/12 is outside the private range");
+  check(!guard_v4_public(v4(192, 168, 1, 1)), "192.168/16 blocked");
+  check(!guard_v4_public(v4(169, 254, 1, 1)), "link-local blocked");
+  check(!guard_v4_public(v4(100, 64, 0, 1)), "CGNAT lower edge blocked");
+  check(!guard_v4_public(v4(100, 127, 255, 255)), "CGNAT upper edge blocked");
+  check(guard_v4_public(v4(100, 128, 0, 1)), "100.128/10 is outside CGNAT");
+  check(!guard_v4_public(v4(198, 18, 0, 1)), "benchmarking blocked");
+  check(!guard_v4_public(v4(0, 0, 0, 0)), "unspecified blocked");
+  check(!guard_v4_public(v4(224, 0, 0, 1)), "multicast blocked");
+  check(!guard_v4_public(v4(239, 255, 255, 255)), "multicast upper edge blocked");
+  check(!guard_v4_public(v4(240, 0, 0, 1)), "reserved tail blocked");
+  check(!guard_v4_public(v4(192, 0, 0, 3)), "192.0.0/24 blocked");
+  check(!guard_v4_public(v4(192, 0, 2, 9)), "TEST-NET-1 blocked");
+  check(guard_v4_public(v4(192, 0, 3, 0)), "192.0.3.0 is past TEST-NET-1");
+  check(!guard_v4_public(v4(198, 51, 100, 9)), "TEST-NET-2 blocked");
+  check(!guard_v4_public(v4(203, 0, 113, 9)), "TEST-NET-3 blocked");
+  check(guard_v4_public(v4(8, 8, 8, 8)), "public v4 allowed");
+  check(guard_v4_public(v4(93, 184, 216, 34)), "public v4 allowed, high octets");
+
+  check(!guard_v6_public(v6(0xfe80, 0, 0, 0, 0, 0, 0, 1)), "v6 link-local blocked");
+  check(!guard_v6_public(v6(0xfc00, 0, 0, 0, 0, 0, 0, 1)), "v6 unique-local blocked");
+  check(!guard_v6_public(v6(0xfd12, 0, 0, 0, 0, 0, 0, 1)), "v6 unique-local range blocked");
+  check(!guard_v6_public(v6(0xff02, 0, 0, 0, 0, 0, 0, 1)), "v6 multicast blocked");
+  check(!guard_v6_public(v6(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)), "v6 documentation blocked");
+  check(!guard_v6_public(v6(0, 0, 0, 0, 0, 0, 0, 1)), "v6 loopback blocked");
+  check(!guard_v6_public(v6(0, 0, 0, 0, 0, 0, 0, 0)), "v6 unspecified blocked");
+  check(guard_v6_public(v6(0x2600, 0, 0, 0, 0, 0, 0, 1)), "global v6 allowed");
+  check(!guard_v6_public(mapped(127, 0, 0, 1)), "v4-mapped loopback blocked through the v4 rules");
+  check(!guard_v6_public(mapped(192, 168, 1, 1)), "v4-mapped private blocked through the v4 rules");
+  check(guard_v6_public(mapped(8, 8, 8, 8)), "v4-mapped public allowed through the v4 rules");
+
+  check(guard_ip_public(v4(8, 8, 4, 4)), "ip_public dispatches on four octets");
+  check(guard_ip_public(v6(0x2600, 0, 0, 0, 0, 0, 0, 1)), "ip_public dispatches on sixteen octets");
+  let short = buffer(3);
+  short[0] = 8;
+  check(!guard_ip_public(short), "a three-octet address fails closed");
+  let long = buffer(20);
+  long[0] = 8;
+  check(!guard_ip_public(long), "a twenty-octet address fails closed");
+  check(!guard_ip_public(buffer(0)), "an empty buffer fails closed");
+
+  print("ok");
+}
