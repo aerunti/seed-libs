@@ -1,0 +1,234 @@
+// Log: an append-only log file, timestamped and size-capped.
+//
+// Seed tasks cannot touch mutable globals, so the log has no hidden current
+// file: the caller owns `Log { path, bytes }` and hands it over with `ref`. That
+// is the shape a server with one task per connection wants — each task keeps its
+// own handle and no shared word needs a lock.
+//
+// Append is `try_open(path, "a")` + `write`; the handle is released by the arm,
+// never by an explicit `try_close` and never by a `return` from inside the arm,
+// both of which make the runtime close it twice and abort.
+//
+// Rotation keeps the newest half. Seed has no rename, so the tail is rewritten
+// over the file instead of the file being moved aside; the cost is one rewrite
+// per megabyte written, which is why the cap is generous.
+//
+// The clock is `clock_gettime(CLOCK_REALTIME)` in one syscall, and the
+// `timespec` is read a byte at a time rather than with `peek64`. That choice is
+// deliberate: naming `peek` or `poke` makes the runtime map its window at
+// `0x1000`, which an unprivileged process is refused wherever
+// `vm.mmap_min_addr` is higher, so a program that only logs still starts as a
+// service user. `sync` and `channel` cannot make that choice — their whole
+// protocol is words at an address.
+
+const LOG_OK = 0;
+const LOG_ERR_OPEN = 1;
+const LOG_ERR_WRITE = 2;
+
+// The file is capped, because a log an operator cannot read is not a log. Both
+// numbers are `const` — Seed consts hold integers only — so a caller that wants
+// a different cap sizes its own rotation on top of `log_line`.
+const LOG_CAP = 1048576;
+const LOG_KEEP = 524288;
+
+const LOG_DAY_MS = 86400000;
+const LOG_SYS_CLOCK_GETTIME = 228;
+const LOG_CLOCK_REALTIME = 0;
+const LOG_TIMESPEC_LEN = 16;
+
+struct Log {
+  path: string;
+  bytes: int;
+}
+
+pub fn log_error_text(code: int) -> string {
+  if code == LOG_OK { return "ok"; }
+  if code == LOG_ERR_OPEN { return "cannot open the log file"; }
+  if code == LOG_ERR_WRITE { return "cannot write the log file"; }
+  return "log error " + str(code);
+}
+
+/// Binds `log` to `path` and picks up the size already on disk, so a restart
+/// continues the rotation arithmetic instead of starting from zero.
+pub fn log_open(ref log: Log, path: string) -> int {
+  log.path = path;
+  log.bytes = 0;
+  let text = "";
+  let found = false;
+  let got = try_read_file(path);
+  match got {
+    Result.Ok(body) => { text = body; found = true; }
+    Result.Err(reason) => { found = false; }
+  }
+  if found { log.bytes = len(text); }
+  return LOG_OK;
+}
+
+/// Nothing is remembered afterwards; the next `log_line` is a no-op.
+pub fn log_close(ref log: Log) {
+  log.path = "";
+  log.bytes = 0;
+}
+
+/// `message` on one line under `level`, with a UTC timestamp. A line that cannot
+/// be written is dropped silently: a logger that fails the request it was
+/// recording has the priorities backwards.
+pub fn log_line(ref log: Log, level: string, message: string) {
+  if log.path == "" { return; }
+  let line = log_stamp() + " " + level + " " + message + "\n";
+  if log_append(log.path, line) != LOG_OK { return; }
+  log.bytes = log.bytes + len(line);
+  if log.bytes > LOG_CAP { log_rotate(ref log); }
+}
+
+/// A note is just an "info" line; kept separate so call sites stay short.
+pub fn log_note(ref log: Log, message: string) {
+  log_line(ref log, "info", message);
+}
+
+/// The whole file; "" when it is missing. Handy in tests, costly when huge.
+pub fn log_text(ref log: Log) -> string {
+  let text = "";
+  if log.path == "" { return text; }
+  let got = try_read_file(log.path);
+  match got {
+    Result.Ok(body) => { text = body; }
+    Result.Err(reason) => { text = ""; }
+  }
+  return text;
+}
+
+fn log_append(path: string, line: string) -> int {
+  let result = LOG_ERR_OPEN;
+  let opened = try_open(path, "a");
+  match opened {
+    Result.Ok(handle) => {
+      let written = write(handle, line);
+      if written == len(line) { result = LOG_OK; }
+      else { result = LOG_ERR_WRITE; }
+    }
+    Result.Err(reason) => { result = LOG_ERR_OPEN; }
+  }
+  return result;
+}
+
+fn log_write(path: string, text: string) -> int {
+  let result = LOG_ERR_OPEN;
+  let opened = try_open(path, "w");
+  match opened {
+    Result.Ok(handle) => {
+      let written = write(handle, text);
+      if written == len(text) { result = LOG_OK; }
+      else { result = LOG_ERR_WRITE; }
+    }
+    Result.Err(reason) => { result = LOG_ERR_OPEN; }
+  }
+  return result;
+}
+
+/// Past the cap, the oldest half is dropped and the file is rewritten with the
+/// newest whole lines plus a marker saying how much went away. The cut moves
+/// forward to a newline, so a rotated file never starts mid-line.
+fn log_rotate(ref log: Log) {
+  let text = "";
+  let found = false;
+  let got = try_read_file(log.path);
+  match got {
+    Result.Ok(body) => { text = body; found = true; }
+    Result.Err(reason) => { found = false; }
+  }
+  if !found {
+    text = "";
+    log.bytes = 0;
+    return;
+  }
+  if len(text) <= LOG_KEEP {
+    log.bytes = len(text);
+    return;
+  }
+  let cut = len(text) - LOG_KEEP;
+  while cut < len(text) && byte_at(text, cut) != 10 {
+    cut = cut + 1;
+  }
+  if cut < len(text) { cut = cut + 1; }
+  let dropped = cut;
+  let kept = text[cut..len(text)];
+  let head = log_stamp() + " warn log truncated, dropped " + str(dropped) +
+    " bytes\n";
+  if log_write(log.path, head + kept) == LOG_OK {
+    log.bytes = len(head) + len(kept);
+  } else {
+    log.bytes = 0;
+  }
+}
+
+// ------------------------------------------------------------- wall calendar
+
+/// Eight bytes little-endian as an int, read a byte at a time.
+fn log_u64_at(ref b: bytes, off: int) -> int {
+  let v = 0;
+  let i = 7;
+  while i >= 0 {
+    v = v * 256 + b[off + i];
+    i = i - 1;
+  }
+  return v;
+}
+
+/// Milliseconds since the Unix epoch, from the real-time clock. Nothing here
+/// schedules work against it — an NTP step moves this clock, which is exactly
+/// why the lines are dated rather than compared.
+pub fn log_now_ms() -> int {
+  let ts = buffer(LOG_TIMESPEC_LEN);
+  let rc = 0;
+  unsafe {
+    rc = syscall(LOG_SYS_CLOCK_GETTIME, LOG_CLOCK_REALTIME, bytes_ptr(ts),
+                 LOG_TIMESPEC_LEN, 0, 0, 0);
+  }
+  if rc != 0 {
+    die("log: clock_gettime failed");
+  }
+  return log_u64_at(ref ts, 0) * 1000 + log_u64_at(ref ts, 8) / 1000000;
+}
+
+/// `2026-11-26T23:04:05.123Z`, UTC, fixed width — so lines from different
+/// processes and different machines sort into the order they happened.
+pub fn log_stamp() -> string {
+  let ms = log_now_ms();
+  let days = ms / LOG_DAY_MS;
+  let rest = ms % LOG_DAY_MS;
+  let hour = rest / 3600000;
+  let minute = (rest / 60000) % 60;
+  let second = (rest / 1000) % 60;
+  let milli = rest % 1000;
+  let date = log_civil(days);
+  return date + "T" + log_pad(hour, 2) + ":" + log_pad(minute, 2) + ":" +
+    log_pad(second, 2) + "." + log_pad(milli, 3) + "Z";
+}
+
+/// Days since 1970-01-01 to `YYYY-MM-DD` (Hinnant's civil algorithm).
+fn log_civil(days: int) -> string {
+  let z = days + 719468;
+  let era = z / 146097;
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let day = doy - (153 * mp + 2) / 5 + 1;
+  let month = mp + 3;
+  let year = yoe + era * 400;
+  if mp < 10 {
+    return log_pad(year, 4) + "-" + log_pad(month, 2) + "-" + log_pad(day, 2);
+  }
+  return log_pad(year + 1, 4) + "-" + log_pad(month - 12, 2) + "-" +
+    log_pad(day, 2);
+}
+
+fn log_pad(value: int, width: int) -> string {
+  let text = str(value);
+  let out = text;
+  while len(out) < width {
+    out = "0" + out;
+  }
+  return out;
+}

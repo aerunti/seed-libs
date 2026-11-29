@@ -20,6 +20,7 @@ seed-lib/
   json/src/json.sd     flat JSON DOM (arena), parser and serializer
   net/src/net.sd       IPv4/IPv6 parsing and bounded DNS A/AAAA lookup
   guard/src/guard.sd   host:port dial targets and public-address (SSRF) policy
+  log/src/log.sd       append-only UTC-stamped log with a size cap
   http/src/http.sd     bounded HTTP/1.x client, server and response builder
   web/src/web.sd       bounded same-host crawler for origin-relative links
   sync/src/sync.sd     shared words, futex waits and blocking locks between tasks
@@ -262,6 +263,7 @@ automation are not implemented yet.
 | `json` | flat JSON DOM and serializer | experimental; malformed input is fatal |
 | `net` | IPv4/IPv6 parsing, TCP/UDP sockets and bounded DNS A/AAAA lookup | experimental; callers choose address family explicitly |
 | `guard` | `host:port` dial-target splitting and a publicly-routable policy over v4 and v6 octets, v4-mapped included | starter; it decides, it never dials — resolve the name with `net` first, or a public name pointing at 127.0.0.1 walks past the check |
+| `log` | one append-only file per caller: UTC millisecond stamps, a 1 MiB cap and a tail-rewriting rotation | starter; the cap is a `const`, a failure is dropped rather than fatal, and it reads the clock with byte reads so it starts as an unprivileged user where `sync` and `channel` cannot |
 | `http` | bounded HTTP/1.0/1.1 parser, text server, static files, IPv4/IPv6 HTTP clients, optional verified HTTPS client and server | experimental; bounded HTTP and HTTPS pools, HTTP/2 absent |
 | `web` | bounded breadth-first crawl over hostname and local links | experimental; max 64 pages, no TLS/JavaScript |
 | `sync` | shared atomic words, futex park/wake and a blocking lock between spawned tasks | experimental; Linux x86-64 only (`peek64`/`poke64` and `futex` are refused on Windows) |

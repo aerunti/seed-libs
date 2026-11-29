@@ -1,0 +1,110 @@
+import "../src/log.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("log test failed: " + msg); }
+}
+
+// `const` holds integers only, so the file name is a `let`. The suite runs the
+// binary from a temporary directory, so this lands outside the tree.
+let LOG_PATH = "seed_lib_log.log";
+
+fn lines(text: string) -> int {
+  let n = 0;
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 10 { n = n + 1; }
+    i = i + 1;
+  }
+  return n;
+}
+
+fn has(hay: string, needle: string) -> bool {
+  let n = len(needle);
+  if n == 0 || n > len(hay) { return false; }
+  let i = 0;
+  while i + n <= len(hay) {
+    let j = 0;
+    let same = true;
+    while j < n {
+      if byte_at(hay, i + j) != byte_at(needle, j) { same = false; }
+      j = j + 1;
+    }
+    if same { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn main() {
+  let ms = log_now_ms();
+  check(ms > 1700000000000, "the real-time clock looks sane");
+  let stamp = log_stamp();
+  check(len(stamp) == 24, "stamp is a fixed 24 characters");
+  check(byte_at(stamp, 23) == 90, "stamp is UTC");
+  check(byte_at(stamp, 4) == 45 && byte_at(stamp, 7) == 45 &&
+        byte_at(stamp, 10) == 84, "stamp date separators");
+  check(byte_at(stamp, 13) == 58 && byte_at(stamp, 16) == 58 &&
+        byte_at(stamp, 19) == 46, "stamp time separators");
+  check(log_error_text(LOG_OK) == "ok", "ok has text");
+  check(log_error_text(LOG_ERR_OPEN) != "ok", "an open failure has text");
+  check(log_error_text(LOG_ERR_WRITE) != "ok", "a write failure has text");
+
+  // Start from an empty file so a rerun asserts the same thing.
+  write_file(LOG_PATH, "");
+  let log = Log { path: "", bytes: 0 };
+  check(log_open(ref log, LOG_PATH) == LOG_OK, "open binds");
+  check(log.path == LOG_PATH, "open kept the path");
+  check(log.bytes == 0, "a fresh log is empty");
+  log_line(ref log, "info", "listener up on 8080");
+  log_line(ref log, "warn", "peer rejected: 503");
+  log_note(ref log, "worker 23 enrolled");
+  check(log.bytes > 0, "the byte count grew");
+  let body = log_text(ref log);
+  check(len(body) == log.bytes, "the bookkeeping matches the file");
+  check(lines(body) == 3, "three lines written");
+  check(has(body, " info listener up on 8080\n"), "the level lands in the line");
+  check(has(body, " warn peer rejected: 503\n"), "a warn line");
+  check(has(body, " info worker 23 enrolled\n"), "log_note is an info line");
+  check(byte_at(body, 0) == byte_at(stamp, 0) && byte_at(body, 10) == 84,
+        "every line carries the stamp");
+
+  let again = Log { path: "", bytes: 0 };
+  check(log_open(ref again, LOG_PATH) == LOG_OK, "reopen binds");
+  check(again.bytes == log.bytes, "reopen picks up the size on disk");
+  log_line(ref again, "debug", "stream 7 opened");
+  check(lines(log_text(ref again)) == 4, "appending continues after a reopen");
+
+  log_close(ref again);
+  check(log_text(ref again) == "", "a closed log reads empty");
+  log_line(ref again, "info", "dropped on the floor");
+  check(log_text(ref again) == "", "a closed log writes nothing");
+  check(again.bytes == 0, "a closed log holds no size");
+
+  // Pre-fill past the cap in one shot, then let a single line trigger the cut;
+  // appending a megabyte line by line would only make the test slow.
+  let fat = "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij\n";
+  while len(fat) < 2048 {
+    fat = fat + fat;
+  }
+  let bulk = "";
+  while len(bulk) < LOG_CAP + 4096 {
+    bulk = bulk + fat;
+  }
+  write_file(LOG_PATH, bulk);
+  let big = Log { path: "", bytes: 0 };
+  check(log_open(ref big, LOG_PATH) == LOG_OK, "open the bulk log");
+  check(big.bytes > LOG_CAP, "the bulk log is over the cap");
+  let tail = "the newest line survives";
+  log_line(ref big, "info", tail);
+  check(big.bytes <= LOG_CAP, "the cap is enforced");
+  let kept = log_text(ref big);
+  check(len(kept) == big.bytes, "the size after rotation matches the file");
+  check(has(kept, "warn log truncated, dropped "), "rotation says what it dropped");
+  check(has(kept, tail), "rotation keeps the newest line");
+  check(byte_at(kept, len(kept) - 1) == 10, "rotation cuts at a line boundary");
+  check(byte_at(kept, 10) == 84, "every kept line is still stamped");
+  check(len(kept) < len(bulk), "rotation dropped the oldest half");
+  check(has(kept, fat[0..40]), "rotation kept whole recent lines");
+
+  print("ok");
+}
