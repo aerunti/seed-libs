@@ -1,0 +1,37 @@
+// macOS arm64 mutex/condvar smoke: one pthread waits on a condition variable
+// guarded by a mutex, main signals it, and the worker performs 1000 increments
+// while holding the mutex. Atomics carry the flag and the counter so the task
+// passes the checker's mutable-global rule.
+let counter = 0;
+let ready = 0;
+let mutex = 0;
+let cond = 0;
+
+fn worker(n: int, m: int, c: int) -> int {
+  sync_mutex_lock(m);
+  while atomic_load(ref ready) == 0 {
+    sync_cond_wait(c, m);
+  }
+  let i = 0;
+  while i < n {
+    atomic_add(ref counter, 1);
+    i = i + 1;
+  }
+  sync_mutex_unlock(m);
+  return 0;
+}
+
+fn main() {
+  mutex = sync_mutex_new();
+  cond = sync_cond_new();
+  let t = spawn worker(1000, mutex, cond);
+
+  sync_mutex_lock(mutex);
+  atomic_store(ref ready, 1);
+  sync_cond_broadcast(cond);
+  sync_mutex_unlock(mutex);
+
+  print(join(t));
+  print(atomic_load(ref counter));
+  print(atomic_load(ref ready));
+}
