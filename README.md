@@ -27,9 +27,9 @@ The canonical target matrix, CI topology and port order are in
 library suite is validated on **Linux x86-64**; Windows is a **supported subset
 (beta)** at the compiler/runtime level with partial adapters documented in
 `../seed-lang/docs/WINDOWS_SUPPORT.md`, not full library parity. **macOS arm64**
-runs the 24 portable package unit tests below natively through the Mach-O
-backend (`make macos-arm64-libs` in `../seed-lang`), including an OpenSSL 3
-HTTPS client handshake; `io` is the remaining Linux-only package. iOS and
+runs the 25 package unit tests below natively through the Mach-O backend
+(`make macos-arm64-libs` in `../seed-lang`), including an OpenSSL 3 HTTPS
+client handshake and the `io` event loop through `io_macos.sd`. iOS and
 Android are not validated.
 
 A package is portable only when its tests pass on the target, not when it
@@ -293,9 +293,9 @@ automation are not implemented yet.
 | `log` | one append-only file per caller: UTC millisecond stamps, a 1 MiB cap and a tail-rewriting rotation | starter; the cap is a `const`, a failure is dropped rather than fatal, and it reads the clock with byte reads so it starts as an unprivileged user where `sync` and `channel` cannot |
 | `http` | bounded HTTP/1.0/1.1 parser, text server, static files, IPv4/IPv6 HTTP clients, optional verified HTTPS client and server | experimental; bounded HTTP and HTTPS pools, HTTP/2 absent |
 | `web` | bounded breadth-first crawl over hostname and local links | experimental; max 64 pages, no TLS/JavaScript |
-| `sync` | shared atomic words, futex park/wake and a blocking lock between spawned tasks | experimental; Linux x86-64 only (`peek64`/`poke64` and `futex` are refused on Windows) |
-| `io` | the traps one event loop needs, named: epoll, eventfd, timerfd, sockets, clocks | experimental; Linux x86-64 only, and deliberately thin — it exports functions and predicates, never a constant, so a caller writes no `unsafe` |
-| `channel` | bounded message queues between tasks: one shared page, whole messages in order, a drain-then-report close, and a descriptor for `poll` only on the queues a caller arms | experimental; Linux x86-64 only, for the same reason as `sync` — `tests/channel_bench.sd` has the cost against a socketpair |
+| `sync` | shared atomic words, futex park/wake and a blocking lock between spawned tasks | experimental; Linux x86-64 and macOS arm64 (cooperative futex scheduler; `peek64`/`poke64` and `futex` are refused on Windows) |
+| `io` | the traps one event loop needs, named: epoll, eventfd, timerfd, sockets, clocks | experimental; Linux x86-64 runs the epoll/eventfd/timerfd module, macOS arm64 runs `io_macos.sd` (poll(2) readiness and EVFILT_SIGNAL for signalfd) with the same API. Deliberately thin — it exports functions and predicates, never a constant, so a caller writes no `unsafe` |
+| `channel` | bounded message queues between tasks: one shared page, whole messages in order, a drain-then-report close, and a descriptor for `poll` only on the queues a caller arms | experimental; Linux x86-64 and macOS arm64 for the same cooperative scheduler as `sync` — `tests/channel_bench.sd` has the cost against a socketpair |
 | `task` | a table of worker slots over those queues, one shared answer queue and one descriptor for the whole pool | experimental; Linux x86-64 only, and not an M:N scheduler — the caller owns the `spawn` loops, because the language has no function values; `tests/task_bench.sd` has the cost against a socketpair per slot at sixteen live workers |
 | `mem` | arena segment arithmetic for sizing a task's allocations, plus this desk's live and peak water marks | experimental; the budget constants describe the hosted Linux runtime, where a task's carved segments are capped at 8 MiB and go back to the parent only when the task exits |
 | `crypto` | SHA-256, SHA-384, HMAC, HKDF, MGF1, AES-256-GCM and X25519 written in Seed against the kernel alone | experimental; the table-driven AES is not constant-time, MGF1 exists for `rsa`'s PSS padding, and signatures are verified by `rsa`, not here |
@@ -353,7 +353,7 @@ distributions, kernel versions and operating systems are not yet validated.
 | Feature | Runtime requirement and limit |
 |---|---|
 | Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. macOS arm64 uses the BSD syscall bridge in `../seed-lang/compiler/macos_arm64.sd`, and ad-hoc signing is a separate `codesign` step. |
-| macOS arm64 | The 24 packages in `../seed-lang/tests/macos_arm64_libs.sh` (text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem) pass natively. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` (epoll/eventfd/timerfd/signalfd) has no macOS backend. |
+| macOS arm64 | The 25 packages in `../seed-lang/tests/macos_arm64_libs.sh` (text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io) pass natively. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. |
 | Shared words (`sync`, `channel`, `task`) | The runtime maps the peek/poke window pinned at `0x1000`, so a binary that names `peek64`/`poke64` needs `vm.mmap_min_addr` at or below that address. Measured on the Debian 13 host (`65536`): `sync/tests/sync_test.sd` compiles, runs as root and dies at startup as an unprivileged user with `seedc: mmio window unavailable`. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |

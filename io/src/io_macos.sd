@@ -1,0 +1,888 @@
+// io_macos.sd — the event-loop substrate on the macOS/BSD ABI.
+//
+// Same public API and same semantics as `io.sd`, but the traps go to
+// libSystem instead of the Linux syscall table:
+//
+//   * epoll becomes poll(2): readiness is level-triggered there, matching
+//     epoll's contract, and the caller's token is carried in a registration
+//     table. Each wait polls the registered descriptors for the timeout and
+//     packs the ready ones into the 12-byte `epoll_event` shape.
+//   * signalfd becomes EVFILT_SIGNAL on a kqueue. The signal is blocked with
+//     `sigprocmask`, the kqueue reports it, and the wait records the signal
+//     number against the synthetic descriptor so `io_signal_next` keeps its
+//     "one read is one signal" contract. (A kqueue descriptor is not pollable,
+//     which is why the two mechanisms are separate.)
+//   * sockets are Darwin `socket`/`bind`/`connect`/`accept` with
+//     `sockaddr_in` built in BSD layout (the length byte is first) and the
+//     Linux errno magnitudes translated back so the predicates in `io.sd`
+//     keep working.
+//
+// This module is selected by the macOS gate (`tests/macos_arm64_libs.sh`)
+// because the language has no conditional import: the gate copies it over
+// `io.sd` in a temporary tree and runs the same `io_test.sd`.
+
+extern fn kqueue() -> int from "libSystem.B.dylib";
+extern fn kevent(kq: int, changes: ptr u8, nchanges: int,
+                 events: ptr u8, nevents: int, timeout: ptr u8) -> int
+  from "libSystem.B.dylib";
+extern fn __error() -> ptr u8 from "libSystem.B.dylib";
+extern fn memcpy(dst: ptr u8, src: ptr u8, count: int) -> ptr u8
+  from "libSystem.B.dylib";
+extern fn socket(domain: int, kind: int, protocol: int) -> int
+  from "libSystem.B.dylib";
+extern fn bind(fd: int, address: ptr u8, length: int) -> int
+  from "libSystem.B.dylib";
+extern fn listen(fd: int, backlog: int) -> int from "libSystem.B.dylib";
+
+// Kernel numbers the portable layer speaks (Linux), kept for the predicates.
+const SYS_READ = 0;
+const SYS_WRITE = 1;
+const SYS_CLOSE = 3;
+const SYS_SOCKET = 41;
+const SYS_CONNECT = 42;
+const SYS_BIND = 49;
+const SYS_LISTEN = 50;
+const SYS_CLOCK_GETTIME = 228;
+const SYS_ACCEPT = 43;
+const SYS_SETSOCKOPT = 54;
+const SYS_FCNTL = 72;
+const SYS_SHUTDOWN = 48;
+const SYS_GETSOCKNAME = 51;
+const SYS_GETPEERNAME = 52;
+const SYS_GETPID = 39;
+const SYS_KILL = 62;
+const SYS_RT_SIGPROCMASK = 14;
+const SYS_GETRANDOM = 318;
+
+const AF_INET = 2;
+const SOCK_STREAM = 1;
+const O_NONBLOCK = 2048;
+const F_SETFL = 4;
+const F_GETFL = 3;
+const F_SETFD = 2;
+const FD_CLOEXEC = 1;
+const O_NONBLOCK_BSD = 4;
+
+const EPOLLIN = 1;
+const EPOLLOUT = 4;
+const EPOLLERR = 8;
+const EPOLLHUP = 16;
+const EPOLL_CTL_ADD = 1;
+const EPOLL_CTL_DEL = 2;
+const EPOLL_CTL_MOD = 3;
+
+// 16-bit two's-complement spellings: the parser reads const literals as
+// unsigned, so -1 is written as 65535 and masked back by the kernel.
+const EVFILT_READ = 65535;
+const EVFILT_WRITE = 65534;
+const EVFILT_SIGNAL = 65530;
+const EV_ADD = 1;
+const EV_DELETE = 2;
+const EV_ENABLE = 4;
+const EV_EOF = 32768;
+const EV_ERROR = 16384;
+
+const SIG_BLOCK = 0;
+const SIGHUP = 1;
+const SIGTERM = 15;
+const CLOCK_MONOTONIC = 1;
+const SHUT_WR = 1;
+const SOCK_CLOEXEC = 524288;
+const SOCK_NONBLOCK = 2048;
+
+const EINTR = 4;
+const EAGAIN = 11;
+const EBADF = 9;
+const EINVAL = 22;
+const ENOENT = 2;
+const EPIPE = 32;
+const ECONNRESET = 104;
+const ECONNREFUSED = 111;
+const EINPROGRESS = 115;
+const ETIMEDOUT = 110;
+const ENOSYS = 38;
+
+const EVENT_BYTES = 12;
+const KEVENT_BYTES = 32;
+const SFD_INFO_BYTES = 128;
+
+// ------------------------------------------------------------------ predicates
+pub fn io_would_block(rc: int) -> bool {
+  return rc == 0 - EAGAIN;
+}
+
+pub fn io_interrupted(rc: int) -> bool {
+  return rc == 0 - EINTR;
+}
+
+pub fn io_end_of_stream(rc: int) -> bool {
+  return rc == 0;
+}
+
+pub fn io_reset(rc: int) -> bool {
+  return rc == 0 - ECONNRESET || rc == 0 - EPIPE || rc == 0 - EBADF;
+}
+
+pub fn io_unsupported(rc: int) -> bool {
+  return rc == 0 - ENOSYS;
+}
+
+pub fn io_error_name(rc: int) -> string {
+  if rc == 0 - EAGAIN { return "EAGAIN"; }
+  if rc == 0 - EINTR { return "EINTR"; }
+  if rc == 0 - EBADF { return "EBADF"; }
+  if rc == 0 - EINVAL { return "EINVAL"; }
+  if rc == 0 - ENOENT { return "ENOENT"; }
+  if rc == 0 - EPIPE { return "EPIPE"; }
+  if rc == 0 - ECONNRESET { return "ECONNRESET"; }
+  if rc == 0 - ECONNREFUSED { return "ECONNREFUSED"; }
+  if rc == 0 - EINPROGRESS { return "EINPROGRESS"; }
+  if rc == 0 - ETIMEDOUT { return "ETIMEDOUT"; }
+  if rc == 0 - ENOSYS { return "ENOSYS"; }
+  if rc == 0 { return "OK"; }
+  return "errno";
+}
+
+// --------------------------------------------------------------- small numeric
+fn u64_at(ref b: bytes, off: int) -> int {
+  let v = 0;
+  let i = 7;
+  while i >= 0 {
+    v = v * 256 + b[off + i];
+    i = i - 1;
+  }
+  return v;
+}
+
+fn put_u64(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  let rest = v;
+  while i < 8 {
+    b[off + i] = rest % 256;
+    rest = rest / 256;
+    i = i + 1;
+  }
+}
+
+fn put_u32(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  let rest = v;
+  while i < 4 {
+    b[off + i] = rest % 256;
+    rest = rest / 256;
+    i = i + 1;
+  }
+}
+
+fn u32_at(ref b: bytes, off: int) -> int {
+  let v = 0;
+  let i = 3;
+  while i >= 0 {
+    v = v * 256 + b[off + i];
+    i = i - 1;
+  }
+  return v;
+}
+
+fn put_u16(ref b: bytes, off: int, v: int) {
+  b[off] = v % 256;
+  b[off + 1] = (v / 256) % 256;
+}
+
+fn u16_at(ref b: bytes, off: int) -> int {
+  return b[off] + b[off + 1] * 256;
+}
+
+fn put_port(ref b: bytes, off: int, port: int) {
+  if port < 0 || port > 65535 {
+    die("io: port out of range");
+  }
+  b[off] = port / 256;
+  b[off + 1] = port % 256;
+}
+
+// ---------------------------------------------------------------- errno bridge
+// libSystem returns -1 and stores the Darwin errno; the API's predicates use
+// the Linux magnitudes, so the few differences are translated back.
+fn errno_now() -> int {
+  let b = buffer(4);
+  unsafe {
+    memcpy(bytes_ptr(b), __error(), 4);
+  }
+  return u32_at(ref b, 0);
+}
+
+fn errno_linux(e: int) -> int {
+  if e == 35 { return EAGAIN; }          // EAGAIN
+  if e == 36 { return EINPROGRESS; }     // EINPROGRESS
+  if e == 54 { return ECONNRESET; }      // ECONNRESET
+  if e == 60 { return ETIMEDOUT; }       // ETIMEDOUT
+  if e == 61 { return ECONNREFUSED; }    // ECONNREFUSED
+  if e == 78 { return ENOSYS; }          // ENOSYS
+  return e;
+}
+
+fn rc_of(r: int) -> int {
+  if r < 0 { return 0 - errno_linux(errno_now()); }
+  return r;
+}
+
+fn set_cloexec(fd: int) {
+  unsafe {
+    syscall(SYS_FCNTL, fd, F_SETFD, FD_CLOEXEC, 0, 0, 0);
+  }
+}
+
+// ---------------------------------------------------------------- descriptors
+pub fn io_close(fd: int) -> int {
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+  }
+  return rc;
+}
+
+pub fn io_shutdown_write(fd: int) -> int {
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_SHUTDOWN, fd, SHUT_WR, 0, 0, 0, 0);
+  }
+  return rc;
+}
+
+pub fn io_set_nonblock(fd: int) -> int {
+  let cur = 0;
+  unsafe {
+    cur = syscall(SYS_FCNTL, fd, F_GETFL, 0, 0, 0, 0);
+  }
+  if cur < 0 { return cur; }
+  unsafe {
+    cur = syscall(SYS_FCNTL, fd, F_SETFL, cur | O_NONBLOCK_BSD, 0, 0, 0);
+  }
+  return cur;
+}
+
+// ---------------------------------------------------------------------- clock
+pub fn io_now_ms() -> int {
+  let ts = buffer(16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, bytes_ptr(ts), 16, 0, 0, 0);
+  }
+  if rc != 0 {
+    die("io: clock_gettime failed");
+  }
+  return u64_at(ref ts, 0) * 1000 + u64_at(ref ts, 8) / 1000000;
+}
+
+pub fn io_now_seconds() -> int {
+  let ts = buffer(16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CLOCK_GETTIME, 0, bytes_ptr(ts), 16, 0, 0, 0);
+  }
+  if rc != 0 {
+    die("io: clock_gettime failed");
+  }
+  return u64_at(ref ts, 0);
+}
+
+pub fn io_deadline_after(ms: int) -> int {
+  return io_now_ms() + ms;
+}
+
+pub fn io_wait_timeout(next_deadline: int, now: int) -> int {
+  if next_deadline < 0 { return -1; }
+  let left = next_deadline - now;
+  if left < 0 { return 0; }
+  if left > 86400000 { return 86400000; }
+  return left;
+}
+
+// --------------------------------------------------------------------- random
+pub fn io_random(ref into: bytes) {
+  let done = 0;
+  while done < len(into) {
+    let want = len(into) - done;
+    if want > 256 { want = 256; }
+    let rc = 0;
+    unsafe {
+      rc = syscall(SYS_GETRANDOM, bytes_ptr(into[done .. done + want]), want,
+                   0, 0, 0, 0);
+    }
+    if rc < 0 {
+      die("io: getentropy failed: " + io_error_name(rc));
+    }
+    done = done + want;
+  }
+}
+
+pub fn io_random_below(n: int) -> int {
+  if n <= 0 {
+    die("io: random_below needs a positive bound");
+  }
+  let limit = 4294967296 - 4294967296 % n;
+  let word = buffer(4);
+  let v = 0;
+  while true {
+    io_random(ref word);
+    v = u32_at(ref word, 0);
+    if v < limit {
+      return v % n;
+    }
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------- epoll
+// Readiness comes from poll(2): it is level-triggered like epoll, so an event
+// the caller ignored is reported again on the next wait. The kqueue is kept
+// only for EVFILT_SIGNAL, which poll(2) cannot express on macOS (a kqueue
+// descriptor is not pollable). A wait polls the registered descriptors for the
+// caller's timeout and checks the signal queue before returning.
+extern fn poll(fds: ptr u8, count: int, timeout_ms: int) -> int
+  from "libSystem.B.dylib";
+
+const POLLIN = 1;
+const POLLOUT = 4;
+const POLLERR = 8;
+const POLLHUP = 16;
+const POLLNVAL = 32;
+
+let reg_fds = List[int]();
+let reg_tokens = List[int]();
+let reg_bits = List[int]();
+
+fn reg_index(fd: int) -> int {
+  let i = 0;
+  while i < len(reg_fds) {
+    if get(ref reg_fds, i) == fd { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn reg_del(fd: int) {
+  let i = reg_index(fd);
+  if i < 0 { return; }
+  let last = len(reg_fds) - 1;
+  if i != last {
+    set(ref reg_fds, i, get(ref reg_fds, last));
+    set(ref reg_tokens, i, get(ref reg_tokens, last));
+    set(ref reg_bits, i, get(ref reg_bits, last));
+  }
+  pop(ref reg_fds);
+  pop(ref reg_tokens);
+  pop(ref reg_bits);
+}
+
+fn kq_change(ep: int, ident: int, filter: int, flags: int,
+             token: int) -> int {
+  let kev = buffer(KEVENT_BYTES);
+  put_u64(ref kev, 0, ident);
+  put_u16(ref kev, 8, filter);
+  put_u16(ref kev, 10, flags);
+  put_u32(ref kev, 12, 0);
+  put_u64(ref kev, 16, 0);
+  put_u64(ref kev, 24, token);
+  let out = buffer(KEVENT_BYTES);
+  let timeout = buffer(16);
+  let rc = 0;
+  unsafe {
+    rc = kevent(ep, bytes_ptr(kev), 1, bytes_ptr(out), 0,
+                bytes_ptr(timeout));
+  }
+  return rc_of(rc);
+}
+
+fn epoll_ctl_impl(op: int, ep: int, fd: int, bits: int,
+                  token: int) -> int {
+  if op == EPOLL_CTL_DEL {
+    reg_del(fd);
+    return 0;
+  }
+  let want = bits & (EPOLLIN | EPOLLOUT);
+  if want == 0 {
+    return 0 - EINVAL;
+  }
+  let i = reg_index(fd);
+  if i < 0 {
+    push(ref reg_fds, fd);
+    push(ref reg_tokens, token);
+    push(ref reg_bits, want);
+  } else {
+    set(ref reg_tokens, i, token);
+    set(ref reg_bits, i, want);
+  }
+  return 0;
+}
+
+pub fn io_epoll_new() -> int {
+  let ep = 0;
+  unsafe {
+    ep = kqueue();
+  }
+  if ep < 0 {
+    die("io: kqueue failed: " + io_error_name(rc_of(ep)));
+  }
+  set_cloexec(ep);
+  return ep;
+}
+
+pub fn io_epoll_add(ep: int, fd: int, want_read: bool, want_write: bool,
+                    token: int) -> int {
+  let bits = 0;
+  if want_read { bits = bits | EPOLLIN; }
+  if want_write { bits = bits | EPOLLOUT; }
+  return epoll_ctl_impl(EPOLL_CTL_ADD, ep, fd, bits | EPOLLERR | EPOLLHUP,
+                        token);
+}
+
+pub fn io_epoll_mod(ep: int, fd: int, want_read: bool, want_write: bool,
+                    token: int) -> int {
+  let bits = 0;
+  if want_read { bits = bits | EPOLLIN; }
+  if want_write { bits = bits | EPOLLOUT; }
+  return epoll_ctl_impl(EPOLL_CTL_MOD, ep, fd, bits | EPOLLERR | EPOLLHUP,
+                        token);
+}
+
+pub fn io_epoll_del(ep: int, fd: int) -> int {
+  return epoll_ctl_impl(EPOLL_CTL_DEL, ep, fd, 0, 0);
+}
+
+// Hidden signalfd table. The descriptor handed back is a synthetic number (no
+// kernel object behind it): EVFILT_SIGNAL reports the signal, the wait records
+// the number against the token, and io_signal_next drains it one at a time.
+// This keeps Linux's "one read is one signal" contract without a pipe that can
+// fill up and block the loop.
+let sig_fds = List[int]();
+let sig_tokens = List[int]();
+let sig_pending = List[int]();
+let sig_next_fd = 1048576;
+
+fn sig_post(token: int, signo: int) {
+  let i = 0;
+  while i < len(sig_tokens) {
+    if get(ref sig_tokens, i) == token {
+      if get(ref sig_pending, i) == 0 {
+        set(ref sig_pending, i, signo);
+      }
+      return;
+    }
+    i = i + 1;
+  }
+}
+
+// Collect every signal the kqueue has ready, without sleeping.
+fn drain_signals(ep: int, max_events: int) {
+  if len(sig_fds) == 0 { return; }
+  let evbuf = buffer(max_events * KEVENT_BYTES);
+  let zero = buffer(16);
+  let empty = buffer(1);
+  let again = 1;
+  while again == 1 {
+    let rc = 0;
+    unsafe {
+      rc = kevent(ep, bytes_ptr(empty), 0, bytes_ptr(evbuf), max_events,
+                  bytes_ptr(zero));
+    }
+    again = 0;
+    if rc <= 0 { return; }
+    let i = 0;
+    while i < rc {
+      let base = i * KEVENT_BYTES;
+      if u16_at(ref evbuf, base + 8) == EVFILT_SIGNAL {
+        sig_post(u64_at(ref evbuf, base + 24), u64_at(ref evbuf, base));
+        again = 1;
+      }
+      i = i + 1;
+    }
+  }
+}
+
+pub fn io_epoll_wait(ep: int, ref events: bytes, max_events: int,
+                     timeout_ms: int) -> int {
+  let need = max_events * EVENT_BYTES;
+  if len(events) < need {
+    die("io: epoll_wait buffer is smaller than max_events records");
+  }
+  let start = io_now_ms();
+  let deadline = 0 - 1;
+  if timeout_ms >= 0 { deadline = start + timeout_ms; }
+  while true {
+    let slice = 0 - 1;
+    if deadline >= 0 {
+      slice = deadline - io_now_ms();
+      if slice < 0 { slice = 0; }
+    }
+    // Keep the signal queue fresh: with signalfds armed, poll in short slices
+    // so a signal is noticed while the loop is otherwise idle.
+    if len(sig_fds) > 0 && (slice < 0 || slice > 20) { slice = 20; }
+
+    let nfds = len(reg_fds);
+    let fds = buffer(nfds * 8 + 1);
+    let i = 0;
+    while i < nfds {
+      put_u32(ref fds, i * 8, get(ref reg_fds, i));
+      put_u16(ref fds, i * 8 + 4, get(ref reg_bits, i));
+      put_u16(ref fds, i * 8 + 6, 0);
+      i = i + 1;
+    }
+    let prc = 0;
+    unsafe {
+      prc = poll(bytes_ptr(fds), nfds, slice);
+    }
+    if prc < 0 {
+      return 0 - 1;
+    }
+    drain_signals(ep, max_events);
+
+    let out = 0;
+    i = 0;
+    while i < nfds && out < max_events {
+      let revents = u16_at(ref fds, i * 8 + 6);
+      if revents != 0 {
+        let bits = 0;
+        if (revents & POLLIN) != 0 { bits = bits | EPOLLIN; }
+        if (revents & POLLOUT) != 0 { bits = bits | EPOLLOUT; }
+        if (revents & POLLERR) != 0 { bits = bits | EPOLLERR; }
+        if (revents & POLLHUP) != 0 { bits = bits | EPOLLHUP; }
+        if (revents & POLLNVAL) != 0 { bits = bits | EPOLLERR; }
+        if bits != 0 {
+          put_u32(ref events, out * EVENT_BYTES, bits);
+          put_u64(ref events, out * EVENT_BYTES + 4, get(ref reg_tokens, i));
+          out = out + 1;
+        }
+      }
+      i = i + 1;
+    }
+    i = 0;
+    while i < len(sig_fds) && out < max_events {
+      if get(ref sig_pending, i) != 0 {
+        put_u32(ref events, out * EVENT_BYTES, EPOLLIN);
+        put_u64(ref events, out * EVENT_BYTES + 4, get(ref sig_tokens, i));
+        out = out + 1;
+      }
+      i = i + 1;
+    }
+    if out > 0 { return out; }
+    if deadline >= 0 && io_now_ms() >= deadline { return 0; }
+    if slice == 0 && deadline < 0 { return 0; }
+  }
+  return 0;
+}
+
+pub fn io_event_ready(ref events: bytes, index: int) -> int {
+  return u32_at(ref events, index * EVENT_BYTES);
+}
+
+pub fn io_event_token(ref events: bytes, index: int) -> int {
+  return u64_at(ref events, index * EVENT_BYTES + 4);
+}
+
+pub fn io_can_read(bits: int) -> bool {
+  return (bits & EPOLLIN) != 0;
+}
+
+pub fn io_can_write(bits: int) -> bool {
+  return (bits & EPOLLOUT) != 0;
+}
+
+pub fn io_is_hup(bits: int) -> bool {
+  return (bits & (EPOLLHUP | EPOLLERR)) != 0;
+}
+
+// ------------------------------------------------------------------- sockets
+fn sock_set_int(fd: int, opt: int, value: int) -> int {
+  let word = buffer(4);
+  put_u32(ref word, 0, value);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_SETSOCKOPT, fd, 1, opt, bytes_ptr(word), 4, 0);
+  }
+  return rc;
+}
+
+pub fn io_listen_tcp(port: int, backlog: int, share_port: bool) -> int {
+  return io_listen_tcp_at(0, port, backlog, share_port);
+}
+
+pub fn io_listen_tcp_at(address: int, port: int, backlog: int,
+                        share_port: bool) -> int {
+  let fd = 0;
+  unsafe {
+    fd = syscall(SYS_SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0, 0);
+  }
+  if fd < 0 {
+    die("io: socket failed: " + io_error_name(fd));
+  }
+  io_set_nonblock(fd);
+  set_cloexec(fd);
+  if sock_set_int(fd, 2, 1) != 0 {           // SO_REUSEADDR
+    die("io: SO_REUSEADDR failed");
+  }
+  if share_port && sock_set_int(fd, 15, 1) != 0 {  // SO_REUSEPORT
+    die("io: SO_REUSEPORT failed");
+  }
+  let sa = buffer(16);
+  sa[0] = AF_INET % 256;
+  sa[1] = AF_INET / 256;
+  put_port(ref sa, 2, port);
+  sa[4] = address / 16777216 % 256;
+  sa[5] = address / 65536 % 256;
+  sa[6] = address / 256 % 256;
+  sa[7] = address % 256;
+  let bound = 0;
+  unsafe {
+    bound = syscall(SYS_BIND, fd, bytes_ptr(sa), 16, 0, 0, 0);
+  }
+  if bound != 0 {
+    die("io: bind failed: " + io_error_name(bound));
+  }
+  let lst = 0;
+  unsafe {
+    lst = syscall(SYS_LISTEN, fd, backlog, 0, 0, 0, 0);
+  }
+  if lst != 0 {
+    die("io: listen failed: " + io_error_name(lst));
+  }
+  return fd;
+}
+
+pub fn io_listen_tcp6(port: int, backlog: int, share_port: bool) -> int {
+  let fd = 0;
+  unsafe {
+    fd = socket(30, SOCK_STREAM, 0);         // AF_INET6 on Darwin
+  }
+  if fd < 0 {
+    die("io: socket6 failed: " + io_error_name(rc_of(fd)));
+  }
+  io_set_nonblock(fd);
+  set_cloexec(fd);
+  if sock_set_int(fd, 2, 1) != 0 {
+    die("io: SO_REUSEADDR failed");
+  }
+  if share_port && sock_set_int(fd, 15, 1) != 0 {
+    die("io: SO_REUSEPORT failed");
+  }
+  let sa = buffer(28);
+  sa[0] = 28;
+  sa[1] = 30;
+  put_port(ref sa, 2, port);
+  let bound = 0;
+  unsafe {
+    bound = bind(fd, bytes_ptr(sa), 28);
+  }
+  if bound != 0 {
+    die("io: bind6 failed: " + io_error_name(rc_of(bound)));
+  }
+  let lst = 0;
+  unsafe {
+    lst = listen(fd, backlog);
+  }
+  if lst != 0 {
+    die("io: listen6 failed: " + io_error_name(rc_of(lst)));
+  }
+  return fd;
+}
+
+pub fn io_accept(ep: int, listen_fd: int, token: int) -> int {
+  let sa = buffer(16);
+  let len = buffer(4);
+  put_u32(ref len, 0, 16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_ACCEPT, listen_fd, bytes_ptr(sa), bytes_ptr(len), 0, 0, 0);
+  }
+  if rc == 0 - EAGAIN || rc == 0 - EINTR { return -1; }
+  if rc < 0 {
+    die("io: accept failed: " + io_error_name(rc));
+  }
+  let fd = rc;
+  io_set_nonblock(fd);
+  set_cloexec(fd);
+  let armed = epoll_ctl_impl(EPOLL_CTL_ADD, ep, fd,
+                             EPOLLIN | EPOLLERR | EPOLLHUP, token);
+  if armed != 0 {
+    io_close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+pub fn io_connect_tcp(address: int, port: int) -> int {
+  let fd = 0;
+  unsafe {
+    fd = syscall(SYS_SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0, 0);
+  }
+  if fd < 0 {
+    die("io: socket failed: " + io_error_name(fd));
+  }
+  io_set_nonblock(fd);
+  set_cloexec(fd);
+  let sa = buffer(16);
+  sa[0] = AF_INET % 256;
+  sa[1] = AF_INET / 256;
+  put_port(ref sa, 2, port);
+  sa[4] = address / 16777216 % 256;
+  sa[5] = address / 65536 % 256;
+  sa[6] = address / 256 % 256;
+  sa[7] = address % 256;
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CONNECT, fd, bytes_ptr(sa), 16, 0, 0, 0);
+  }
+  // EINPROGRESS is Darwin 36 (the bridge reports the raw Darwin magnitude).
+  if rc == 0 || rc == 0 - 36 { return fd; }
+  io_close(fd);
+  return 0 - errno_linux(0 - rc);
+}
+
+pub fn io_peer_port(fd: int) -> int {
+  let sa = buffer(16);
+  let len = buffer(4);
+  put_u32(ref len, 0, 16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_GETPEERNAME, fd, bytes_ptr(sa), bytes_ptr(len), 0, 0, 0);
+  }
+  if rc != 0 { return -1; }
+  return sa[2] * 256 + sa[3];
+}
+
+pub fn io_read_into(fd: int, ref arena: bytes, off: int, want: int) -> int {
+  if want == 0 { return 0; }
+  if off < 0 || off + want > len(arena) {
+    die("io: read window outside the arena");
+  }
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_READ, fd, bytes_ptr(arena[off .. off + want]), want, 0, 0, 0);
+  }
+  if rc == 0 - EINTR { return 0; }
+  if rc < 0 { return 0 - errno_linux(0 - rc); }
+  return rc;
+}
+
+pub fn io_write_from(fd: int, ref arena: bytes, off: int, have: int) -> int {
+  if have == 0 { return 0; }
+  if off < 0 || off + have > len(arena) {
+    die("io: write window outside the arena");
+  }
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_WRITE, fd, bytes_ptr(arena[off .. off + have]), have, 0, 0, 0);
+  }
+  if rc == 0 - EINTR { return 0; }
+  if rc < 0 { return 0 - errno_linux(0 - rc); }
+  return rc;
+}
+
+// -------------------------------------------------------------------- signals
+pub fn io_block_signals() -> int {
+  let mask = buffer(4);
+  put_u32(ref mask, 0, 1 + 16384);           // SIGHUP | SIGTERM
+  let old = buffer(4);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_RT_SIGPROCMASK, SIG_BLOCK, bytes_ptr(mask),
+                 bytes_ptr(old), 8, 0, 0);
+  }
+  if rc != 0 {
+    die("io: sigprocmask failed: " + io_error_name(rc));
+  }
+  return 0;
+}
+
+pub fn io_signalfd(ep: int, token: int) -> int {
+  let fd = sig_next_fd;
+  sig_next_fd = sig_next_fd + 1;
+  push(ref sig_fds, fd);
+  push(ref sig_tokens, token);
+  push(ref sig_pending, 0);
+  kq_change(ep, SIGHUP, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, token);
+  kq_change(ep, SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, token);
+  return fd;
+}
+
+pub fn io_signal_next(fd: int) -> int {
+  let i = 0;
+  while i < len(sig_fds) {
+    if get(ref sig_fds, i) == fd {
+      let signo = get(ref sig_pending, i);
+      set(ref sig_pending, i, 0);
+      return signo;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------- slots and arena
+pub fn io_arena(slots: int, capacity: int) -> bytes {
+  if slots <= 0 || capacity <= 0 {
+    die("io: arena needs positive slots and capacity");
+  }
+  let arena = buffer(slots * capacity);
+  return arena;
+}
+
+pub fn io_window_off(slot: int, capacity: int) -> int {
+  return slot * capacity;
+}
+
+pub fn io_free_list(slots: int) -> List[int] {
+  let free = List[int]();
+  let i = 0;
+  while i < slots {
+    push(ref free, i);
+    i = i + 1;
+  }
+  return free;
+}
+
+pub fn io_slot_take(ref free: List[int]) -> int {
+  if len(free) == 0 { return -1; }
+  let slot = get(ref free, len(free) - 1);
+  pop(ref free);
+  return slot;
+}
+
+pub fn io_slot_release(ref free: List[int], slot: int) {
+  push(ref free, slot);
+}
+
+pub fn io_listen_port(fd: int) -> int {
+  let sa = buffer(16);
+  let len = buffer(4);
+  put_u32(ref len, 0, 16);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_GETSOCKNAME, fd, bytes_ptr(sa), bytes_ptr(len), 0, 0, 0);
+  }
+  if rc != 0 { return -1; }
+  return sa[2] * 256 + sa[3];
+}
+
+pub fn io_raise(sig: int) -> int {
+  let pid = 0;
+  unsafe {
+    pid = syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0);
+  }
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_KILL, pid, sig, 0, 0, 0, 0);
+  }
+  return rc;
+}
+
+pub fn io_table(slots: int) -> List[int] {
+  let t = List[int]();
+  let i = 0;
+  while i < slots {
+    push(ref t, -1);
+    i = i + 1;
+  }
+  return t;
+}
