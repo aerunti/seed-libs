@@ -265,7 +265,12 @@ fn chan_drain_fd(fd: int) {
   let sink = buffer(8);
   let rc = 0;
   unsafe {
-    rc = syscall(CHAN_SYS_READ, fd, bytes_ptr(sink), 8, 0, 0, 0);
+    // On Linux one eventfd2 read clears the counter. The macOS port backs the
+    // counter with a non-blocking pipe, so drain every queued 8-byte record.
+    while true {
+      rc = syscall(CHAN_SYS_READ, fd, bytes_ptr(sink), 8, 0, 0, 0);
+      if rc <= 0 { break; }
+    }
   }
 }
 
