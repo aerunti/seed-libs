@@ -1,0 +1,40 @@
+// macOS arm64 IPv6 loopback smoke: net_listen6/net_connect6 take a string
+// address, lowered through libSystem inet_pton into sockaddr_in6. The client
+// pthread writes "ping6", the main-thread server reads it, replies "pong6",
+// and the client returns the five-byte reply length.
+const PORT = 34631;
+
+fn client(n: int) -> int {
+  match net_connect6("::1", PORT) {
+    Result.Ok(f) => {
+      match net_try_write(f, "ping6") {
+        Result.Ok(w) => {
+          let reply = net_read(f, 16);
+          return len(reply);
+        }
+        Result.Err(e) => { return 0 - 1; }
+      }
+    }
+    Result.Err(e) => { return 0 - 2; }
+  }
+}
+
+fn main() {
+  match net_listen6("::1", PORT) {
+    Result.Ok(l) => {
+      let t = spawn client(0);
+      match net_accept(l) {
+        Result.Ok(c) => {
+          print(net_read(c, 16));
+          match net_try_write(c, "pong6") {
+            Result.Ok(w) => { print(w); }
+            Result.Err(e) => { print(0 - 3); }
+          }
+        }
+        Result.Err(e) => { print(0 - 4); }
+      }
+      print(join(t));
+    }
+    Result.Err(e) => { print(0 - 5); }
+  }
+}
