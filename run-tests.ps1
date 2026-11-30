@@ -5,6 +5,7 @@
 #       [-Package NAME,...] [-IncludeLinuxOnly] [-SkipSortfield]
 #       [-TimeoutSeconds N] [-KeepTemp]
 #
+# The package list is tests/units.txt, shared with the Linux/macOS runners.
 # The default set is the portable package tests. `io`, `sync`, `channel`,
 # `task` and `mem` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in
 # on Windows because of the current compiler/runtime gaps. They are skipped
@@ -36,12 +37,27 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 }
 
 $Root = $PSScriptRoot
-$portable = @('text', 'cli', 'fs', 'scan', 'json', 'net', 'guard', 'http', 'web', 'markdown', 'template', 'i18n', 'crypto', 'asn1', 'x509', 'bignum')
 $linuxOnly = @('io', 'sync', 'channel', 'task', 'mem')
 # log needs clock_gettime on the current Windows runtime; rsa/ecdsa tests
 # import a module and its dependencies, which the current Windows compiler
 # does not deduplicate. They are opt-in until those gaps close.
 $experimental = @('tls', 'rsa', 'ecdsa', 'log')
+
+# The package list is shared with the Linux and macOS runners. Fall back to the
+# historical list only when tests/units.txt is absent.
+$unitListPath = Join-Path $Root 'tests/units.txt'
+$allPackages = @()
+if (Test-Path -LiteralPath $unitListPath -PathType Leaf) {
+    $allPackages = @(Get-Content -LiteralPath $unitListPath |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -and -not $_.StartsWith('#') })
+}
+if ($allPackages.Count -eq 0) {
+    $allPackages = @('text', 'cli', 'fs', 'scan', 'json', 'net', 'guard', 'log',
+        'http', 'web', 'markdown', 'template', 'i18n', 'crypto', 'sync',
+        'channel', 'task', 'mem', 'asn1', 'x509', 'bignum', 'rsa', 'ecdsa',
+        'tls')
+}
 
 if (-not $LangDir) {
     $candidate = if ($env:SEED_LANG) { $env:SEED_LANG } else { Join-Path $Root '../seed-lang' }
@@ -127,8 +143,13 @@ try {
             $selected += @($item -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         }
     } else {
-        $selected = @($portable)
-        if ($IncludeLinuxOnly) { $selected += $linuxOnly + $experimental }
+        if ($IncludeLinuxOnly) {
+            $selected = @($allPackages)
+        } else {
+            $selected = @($allPackages | Where-Object {
+                ($linuxOnly -notcontains $_) -and ($experimental -notcontains $_)
+            })
+        }
     }
 
     $pass = 0
