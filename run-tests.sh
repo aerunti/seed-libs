@@ -91,30 +91,10 @@ unset SEED_STORE XDG_CACHE_HOME
 
 pass=1
 fail=0
-for name in text cli fs scan json net guard log http web markdown template i18n crypto sync channel task mem asn1 x509 bignum rsa ecdsa tls; do
-  src="$ROOT/$name/tests/${name}_test.sd"
-  elf="$TMP/${name}_test"
-  if ! "$TMP/seedc" "$src" "$elf" 2>"$TMP/$name.err"; then
-    echo "FAIL $name (compile)"
-    sed 's/^/  /' "$TMP/$name.err"
-    fail=$((fail + 1))
-    continue
-  fi
-  chmod +x "$elf"
-  if ! out="$(cd "$TMP" && "./${name}_test" 2>"$TMP/$name.run.err")"; then
-    echo "FAIL $name (run)"
-    sed 's/^/  /' "$TMP/$name.run.err"
-    fail=$((fail + 1))
-    continue
-  fi
-  if [ "$out" != "ok" ]; then
-    echo "FAIL $name (output): $out"
-    fail=$((fail + 1))
-    continue
-  fi
-  echo "ok $name"
-  pass=$((pass + 1))
-done
+# The package loop is shared with the macOS arm64 gate: the list lives in
+# tests/units.txt and the driver in tests/lib/units.sh.
+. "$ROOT/tests/lib/units.sh"
+run_units "$ROOT" "$TMP/seedc" "" 0
 
 echo "seed/libs: DNS wire protocol integration"
 if bash "$ROOT/net/tests/net_dns_wire.sh" "$TMP/seedc"; then
