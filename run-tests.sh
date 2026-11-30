@@ -1,28 +1,32 @@
 #!/usr/bin/env bash
-# Build the seed/lang compiler and run every seed/libs test.
+# Build the seed-lang compiler and run every seed-libs test.
 # Tests are compiled directly (not through the artifact cache) to keep the test
 # run independent of any cached entry; the cache key itself does cover the
-# transitive import closure (pinned by seed/lang tests/seedbuild.sh step 5b).
+# transitive import closure (pinned by seed-lang tests/seedbuild.sh step 5b).
+# Windows uses the PowerShell twin, run-tests.ps1; this script is Linux/macOS.
 set -u
 set -o pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-CORE="$ROOT/../lang"
+CORE="${SEED_LANG:-$ROOT/../seed-lang}"
+if [ ! -d "$CORE" ] && [ -d "$ROOT/../lang" ]; then
+  CORE="$ROOT/../lang"
+fi
 
 if [ ! -d "$CORE" ]; then
-  echo "seed/libs: missing sibling $CORE" >&2
+  echo "seed-libs: missing sibling $CORE" >&2
   exit 1
 fi
 if ! TMP="$(mktemp -d)"; then
-  echo "seed/libs: failed to create a temporary directory" >&2
+  echo "seed-libs: failed to create a temporary directory" >&2
   exit 1
 fi
-trap 'if [ "${KEEP_SEEDLIB_TMP:-0}" = 1 ]; then echo "seed/libs: preserved $TMP"; else rm -rf "$TMP"; fi' EXIT
+trap 'if [ "${KEEP_SEEDLIB_TMP:-0}" = 1 ]; then echo "seed-libs: preserved $TMP"; else rm -rf "$TMP"; fi' EXIT
 
-echo "seed/libs: building seedc from $CORE"
+echo "seed-libs: building seedc from $CORE"
 if ! bash "$CORE/tools/seedbuild.sh" build "$CORE/compiler/seedc.sd" \
      --out "$TMP/seedc" --cache "$TMP/cache" >"$TMP/build.out" 2>"$TMP/build.err"; then
-  echo "seed/libs: compiler build failed" >&2
+  echo "seed-libs: compiler build failed" >&2
   cat "$TMP/build.err" >&2
   exit 1
 fi
@@ -31,7 +35,7 @@ chmod +x "$TMP/seedc"
 # Exercise the same libraries through the installed project workflow. Vendor
 # the three declared local dependencies under src/ so source imports and
 # seed.toml dependency paths resolve inside the project boundary.
-echo "seed/libs: installed project consumer — sortfield (text + cli + fs)"
+echo "seed-libs: installed project consumer — sortfield (text + cli + fs)"
 if ! bash "$CORE/tools/seed_install.sh" "$TMP/prefix" --cache "$TMP/cache" \
      >"$TMP/install.out" 2>"$TMP/install.err"; then
   echo "FAIL installed toolchain (install)"
@@ -96,7 +100,7 @@ fail=0
 . "$ROOT/tests/lib/units.sh"
 run_units "$ROOT" "$TMP/seedc" "" 0
 
-echo "seed/libs: DNS wire protocol integration"
+echo "seed-libs: DNS wire protocol integration"
 if bash "$ROOT/net/tests/net_dns_wire.sh" "$TMP/seedc"; then
   pass=$((pass + 1))
 else
@@ -105,7 +109,7 @@ else
 fi
 
 if command -v python3 >/dev/null; then
-  echo "seed/libs: bounded HTTP route server"
+  echo "seed-libs: bounded HTTP route server"
   if bash "$ROOT/http/tests/http_route_server.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
@@ -115,7 +119,7 @@ if command -v python3 >/dev/null; then
   if command -v unshare >/dev/null && \
      unshare --user --map-root-user --net --mount --fork /bin/true \
        >/dev/null 2>&1; then
-    echo "seed/libs: IPv6-only installed HTTP consumer"
+    echo "seed-libs: IPv6-only installed HTTP consumer"
     if bash "$ROOT/http/tests/http_ipv6_only_consumer.sh" "$TMP/seedc"; then
       pass=$((pass + 1))
     else
@@ -125,49 +129,49 @@ if command -v python3 >/dev/null; then
   else
     echo "skip IPv6-only HTTP consumer (rootless network namespace unavailable)"
   fi
-  echo "seed/libs: controlled HTTP shutdown"
+  echo "seed-libs: controlled HTTP shutdown"
   if bash "$ROOT/http/tests/http_shutdown.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     echo "FAIL controlled HTTP shutdown"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: HTTP SIGTERM shutdown"
+  echo "seed-libs: HTTP SIGTERM shutdown"
   if bash "$ROOT/http/tests/http_signal_shutdown.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     echo "FAIL HTTP SIGTERM shutdown"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: HTTP SIGINT shutdown"
+  echo "seed-libs: HTTP SIGINT shutdown"
   if bash "$ROOT/http/tests/http_signal_shutdown.sh" "$TMP/seedc" SIGINT; then
     pass=$((pass + 1))
   else
     echo "FAIL HTTP SIGINT shutdown"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: HTTP accept failure cleanup"
+  echo "seed-libs: HTTP accept failure cleanup"
   if bash "$ROOT/http/tests/http_accept_failure.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     echo "FAIL HTTP accept failure cleanup"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: HTTP listener duplication failure"
+  echo "seed-libs: HTTP listener duplication failure"
   if bash "$ROOT/http/tests/http_dup_failure.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     echo "FAIL HTTP listener duplication failure"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: HTTP total write deadline"
+  echo "seed-libs: HTTP total write deadline"
   if bash "$ROOT/http/tests/http_write_deadline.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     echo "FAIL HTTP total write deadline"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: static HTTP root confinement"
+  echo "seed-libs: static HTTP root confinement"
   if bash "$ROOT/http/tests/http_static_security.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
@@ -182,41 +186,41 @@ fi
 # the host provides the matching runtime and certificate tooling.
 if command -v openssl >/dev/null && command -v python3 >/dev/null &&
    openssl version 2>/dev/null | grep -q '^OpenSSL 3\.'; then
-  echo "seed/libs: HTTPS client — OpenSSL 3"
+  echo "seed-libs: HTTPS client — OpenSSL 3"
   if bash "$ROOT/http/tests/http_tls.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     fail=$((fail + 1))
   fi
-  echo "seed/libs: controlled HTTPS shutdown"
+  echo "seed-libs: controlled HTTPS shutdown"
   if bash "$ROOT/http/tests/https_shutdown.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     echo "FAIL controlled HTTPS shutdown"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: HTTPS accept and listener duplication failures"
+  echo "seed-libs: HTTPS accept and listener duplication failures"
   if bash "$ROOT/http/tests/https_supervisor_failure.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     echo "FAIL HTTPS accept and listener duplication failures"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: HTTPS SIGTERM shutdown"
+  echo "seed-libs: HTTPS SIGTERM shutdown"
   if bash "$ROOT/http/tests/https_signal_shutdown.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     echo "FAIL HTTPS SIGTERM shutdown"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: HTTPS total write deadline"
+  echo "seed-libs: HTTPS total write deadline"
   if bash "$ROOT/http/tests/https_write_deadline.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
     echo "FAIL HTTPS total write deadline"
     fail=$((fail + 1))
   fi
-  echo "seed/libs: installed HTTPS consumer — client + server"
+  echo "seed-libs: installed HTTPS consumer — client + server"
   if bash "$ROOT/http/tests/https_installed_consumer.sh" "$TMP/prefix/bin/seed"; then
     pass=$((pass + 1))
   else
@@ -226,7 +230,7 @@ if command -v openssl >/dev/null && command -v python3 >/dev/null &&
   # The native TLS client is only proven against somebody else's server, so it gets
   # its own interop gate rather than being covered by the http tests, which reach for
   # OpenSSL's library instead of this one.
-  echo "seed/libs: native TLS 1.3 and 1.2 interop — OpenSSL server"
+  echo "seed-libs: native TLS 1.3 and 1.2 interop — OpenSSL server"
   if bash "$ROOT/tls/tests/tls_interop.sh" "$TMP/seedc"; then
     pass=$((pass + 1))
   else
@@ -240,7 +244,7 @@ fi
 # The N7a CLI consumer, built twice through seedbuild: the first build must be a
 # miss and the second a hit. It is also exercised through installed `seed`
 # above, with local path dependencies and forwarded argv.
-echo "seed/libs: packaging path — sortfield through seedbuild"
+echo "seed-libs: packaging path — sortfield through seedbuild"
 sf_first="$(bash "$CORE/tools/seedbuild.sh" build "$ROOT/sortfield.sd" \
              --out "$TMP/sf_pkg" --cache "$TMP/cache" 2>&1)"
 case "$sf_first" in
@@ -258,7 +262,7 @@ esac
 
 # The N7a CLI consumer: build it once and check its behaviour at the shell
 # level, because exit codes and argv handling are what a tool promises.
-echo "seed/libs: building sortfield (the file/text tool)"
+echo "seed-libs: building sortfield (the file/text tool)"
 if ! "$TMP/seedc" "$ROOT/sortfield.sd" "$TMP/sortfield" 2>"$TMP/sf.err"; then
   echo "FAIL sortfield (compile)"
   sed 's/^/  /' "$TMP/sf.err"
@@ -291,5 +295,5 @@ else
   echo "ok sortfield"
 fi
 
-echo "seed/libs: pass=$pass fail=$fail"
+echo "seed-libs: pass=$pass fail=$fail"
 [ "$fail" -eq 0 ] || exit 1

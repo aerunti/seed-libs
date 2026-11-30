@@ -1,18 +1,19 @@
-# seed/libs
+# seed-libs
 
-Ordinary Seed libraries for the current `seed/lang` subset. They exist to be a
+Ordinary Seed libraries for the current `seed-lang` subset. They exist to be a
 **consumer** of the resource and error surfaces: if a library cannot be written
 without a language feature, that feature is the next compiler slice.
 
 Some API shapes were inspired by the operational Seed tree in `seed-a`; it is
 not a build or runtime dependency, and its roadmaps are only a source of ideas.
-The source here targets the smaller `seed/lang` subset: free functions,
+The source here targets the smaller `seed-lang` subset: free functions,
 structs, enums, `List`/`Map[string,int]`/`Buf`/`bytes`, `file`,
 `Result`/`Option`, `match` and `?`.
 
 Target names (AES-NI, CLMUL, `net_*`, `disk_*`) are not language surface. They
-are listed in `../lang/spec/target-abi.txt`; `make surface-audit` in
-`seed/lang` reports which library consumes each one. This tree must not add a
+are listed in `../seed-lang/spec/target-abi.txt` (or `../lang/spec` during the
+rename); `make surface-audit` in
+`seed-lang` reports which library consumes each one. This tree must not add a
 name to the language budget.
 
 ## Platform contract
@@ -40,7 +41,7 @@ and need real backends before a new platform can claim library support.
 ## Layout
 
 ```
-seed/libs/
+seed-libs/
   text/src/text.sd     string helpers (lines, trim, join, split, parse int, b64, hex)
   cli/src/cli.sd       argv scanning (flags, options, positionals)
   fs/src/fs.sd         recoverable text read/write/append, fatal wrappers, lines
@@ -63,7 +64,8 @@ seed/libs/
   x509/src/x509.sd     X.509 certificate reader and name matching
   tls/src/tls.sd       TLS 1.3 records and client sessions over those libs
   */tests/*.sd         self-checking programs, one `ok` line on success
-  run-tests.sh         build the compiler from ../lang and run the tests
+  run-tests.sh         Linux/macOS runner; builds the compiler from ../seed-lang
+  run-tests.ps1        Windows PowerShell 7 runner; no Bash required
 ```
 
 Each library is a single self-contained file so a program can import any
@@ -333,11 +335,9 @@ one, which is verification work per public key and not a per-request tax.
 ## Platform support
 
 The supported target is Linux x86-64. The full library suite, including installed consumers and HTTP/HTTPS
-integrations, passed **45/45** on the Debian host below, most recently in the run
-that added the RSA-PSS padding, and **44/44** on the Void host before it. The Ubuntu QEMU/KVM run
-predates the `bignum` and `rsa` suites and passed **37/37**. The Ubuntu
-rootless userspace run predates the IPv6-only test and passed
-33/33. The configurations were:
+integrations, passed **51/51** in the last recorded Linux run, and earlier
+runs passed 45/45, 44/44 and 37/37 as the suite grew. The most recent records
+remain in git. The configurations were:
 
 | Userspace | Kernel | Runtime |
 |---|---|---|
@@ -354,6 +354,7 @@ distributions, kernel versions and operating systems are not yet validated.
 |---|---|
 | Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. macOS arm64 uses the BSD syscall bridge in `../seed-lang/compiler/macos_arm64.sd`, and ad-hoc signing is a separate `codesign` step. |
 | macOS arm64 | The 25 packages in `../seed-lang/tests/macos_arm64_libs.sh` (text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io) pass natively. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. |
+| Windows library runner | PowerShell 7 and `../seed-lang/tools/seedbuild.ps1`; portable package tests only, with `io`, `sync`, `channel`, `task` and `mem` skipped. `tls`, `rsa`, `ecdsa` and `log` are opt-in. Shell integration suites are not run. |
 | Shared words (`sync`, `channel`, `task`) | The runtime maps the peek/poke window pinned at `0x1000`, so a binary that names `peek64`/`poke64` needs `vm.mmap_min_addr` at or below that address. Measured on the Debian 13 host (`65536`): `sync/tests/sync_test.sd` compiles, runs as root and dies at startup as an unprivileged user with `seedc: mmio window unavailable`. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |
@@ -365,7 +366,7 @@ or kernel in these ranges has passed the suite.
 
 ## What the libraries already found
 
-Writing `fs` and the tests surfaced two `seed/lang` bugs, both fixed in the
+Writing `fs` and the tests surfaced two `seed-lang` bugs, both fixed in the
 compiler:
 
 - a `let` copy of an enum copied only `$tag`, so `Some(v)`/`Ok(v)` lost the
@@ -378,7 +379,7 @@ compiler now gives the callee's descriptor to the caller's let.
 
 `len` of a `List` field reached through a struct `ref` used to read the address
 of the ref slot instead of the pointed-to descriptor and report a stale length;
-`json` exposed it and it is fixed in `seed/lang` (`list_field_len_ref`
+`json` exposed it and it is fixed in `seed-lang` (`list_field_len_ref`
 intersection test). A `ref List` parameter itself is sound. The parser still
 buffers each container's member indices, because a flat DOM needs each
 container's member region contiguous and a child writing into the shared array
@@ -397,16 +398,32 @@ generated drop closes it (`fs_out_open`/`fs_out_write`). `fs_read_text` and
 
 ## Running
 
+Linux and macOS use the shell runner:
+
 ```sh
 ./run-tests.sh
 ```
 
-It builds `seedc` once with `../lang/tools/seedbuild.sh`, then compiles and
-runs every test directly, installs the toolchain into a temporary prefix, and
-builds, checks, tests and runs `sortfield` with `text`, `cli` and `fs` declared
-as local dependencies. The artifact cache does cover the transitive import
-closure -- `tests/seedbuild.sh` step 5b/5c in seed/lang pins it -- but compiling
-the individual tests directly keeps that part independent of cached entries.
+It builds `seedc` once with `../seed-lang/tools/seedbuild.sh` (falling back to
+`../lang` during the rename), then compiles and runs every test directly,
+installs the toolchain into a temporary prefix, and builds, checks, tests and
+runs `sortfield` with `text`, `cli` and `fs` declared as local dependencies.
+The artifact cache does cover the transitive import closure --
+`tests/seedbuild.sh` step 5b/5c in seed-lang pins it -- but compiling the
+individual tests directly keeps that part independent of cached entries.
+
+Windows uses PowerShell 7 only:
+
+```powershell
+pwsh -NoProfile -File .\run-tests.ps1
+```
+
+It builds `seedc.exe` with `../seed-lang/tools/seedbuild.ps1`, compiles the
+portable package tests and runs `sortfield`. The Linux-only `io`, `sync`,
+`channel` and `task` packages and the shell integration suites are reported as
+skipped; pass `-IncludeLinuxOnly` to try them explicitly. `-Package NAME,...`
+selects a subset and `-Seedc PATH` reuses an existing compiler. Set `SEED_LANG`
+to point at a non-sibling language checkout.
 
 ## Using a library
 
