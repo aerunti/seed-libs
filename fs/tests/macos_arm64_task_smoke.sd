@@ -1,0 +1,23 @@
+import "../src/fs.sd";
+
+// M3 task smoke: two fork-backed tasks run independently, join returns their
+// int results, and fs still works after the task runtime is used.
+fn work(n: int) -> int {
+  let i = 0;
+  let total = 0;
+  while i < n {
+    total = total + i;
+    i = i + 1;
+  }
+  return total;
+}
+
+fn main() {
+  let a = spawn work(10);
+  let b = spawn work(100);
+  print("main");
+  print(join(a));
+  print(join(b));
+  let text = fs_read_text("m3_task_input.txt");
+  print(len(text));
+}
