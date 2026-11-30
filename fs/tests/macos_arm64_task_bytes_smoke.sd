@@ -1,0 +1,22 @@
+import "../src/fs.sd";
+
+// M3 non-int task result: the child returns a bytes value, the pipe carries
+// length + payload, and join materializes an owned bytes descriptor in the
+// parent. fs still works afterwards.
+fn fill() -> bytes {
+  let b = buffer(4);
+  b[0] = 65;
+  b[1] = 66;
+  b[2] = 67;
+  b[3] = 68;
+  return b;
+}
+
+fn main() {
+  let t = spawn fill();
+  let b = join(t);
+  print(b);
+  print(len(b));
+  let text = fs_read_text("m3_task_bytes_input.txt");
+  print(len(text));
+}
