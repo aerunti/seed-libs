@@ -5,11 +5,13 @@
 #       [-Package NAME,...] [-IncludeLinuxOnly] [-SkipSortfield]
 #       [-TimeoutSeconds N] [-KeepTemp]
 #
-# The default set is the portable package tests. `io`, `sync`, `channel` and
-# `task` are Linux-only and are skipped unless -IncludeLinuxOnly is passed;
-# `tls` is experimental on Windows and is opt-in. Integration suites written
-# as shell scripts are reported as skipped: the Windows equivalents live in
-# seed-lang/tests/windows_corpus.ps1 and seed-lang/tests/gates.ps1.
+# The default set is the portable package tests. `io`, `sync`, `channel`,
+# `task` and `mem` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in
+# on Windows because of the current compiler/runtime gaps. They are skipped
+# unless -IncludeLinuxOnly is passed (-Package selects an explicit subset).
+# Integration suites written as shell scripts are reported as skipped: the
+# Windows equivalents live in seed-lang/tests/windows_corpus.ps1 and
+# seed-lang/tests/gates.ps1.
 #
 # This runner uses PowerShell 7 and native tools only. It does not invoke Bash,
 # Git Bash or MSYS2.
@@ -34,9 +36,12 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 }
 
 $Root = $PSScriptRoot
-$portable = @('text', 'cli', 'fs', 'scan', 'json', 'net', 'guard', 'log', 'http', 'web', 'markdown', 'template', 'i18n', 'crypto', 'asn1', 'x509', 'bignum', 'rsa', 'ecdsa')
+$portable = @('text', 'cli', 'fs', 'scan', 'json', 'net', 'guard', 'http', 'web', 'markdown', 'template', 'i18n', 'crypto', 'asn1', 'x509', 'bignum')
 $linuxOnly = @('io', 'sync', 'channel', 'task', 'mem')
-$experimental = @('tls')
+# log needs clock_gettime on the current Windows runtime; rsa/ecdsa tests
+# import a module and its dependencies, which the current Windows compiler
+# does not deduplicate. They are opt-in until those gaps close.
+$experimental = @('tls', 'rsa', 'ecdsa', 'log')
 
 if (-not $LangDir) {
     $candidate = if ($env:SEED_LANG) { $env:SEED_LANG } else { Join-Path $Root '../seed-lang' }
@@ -117,7 +122,10 @@ try {
     }
 
     if ($Package.Count -gt 0) {
-        $selected = @($Package)
+        $selected = @()
+        foreach ($item in $Package) {
+            $selected += @($item -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        }
     } else {
         $selected = @($portable)
         if ($IncludeLinuxOnly) { $selected += $linuxOnly + $experimental }
@@ -142,7 +150,7 @@ try {
         if ($IsWindows) { $exe += '.exe' }
         $compileArguments = @($src, $exe)
         if ($IsWindows) { $compileArguments += 'windows' }
-        $compile = Invoke-Process -File $Seedc -Arguments $compileArguments -WorkingDirectory $temp -TimeoutSeconds $TimeoutSeconds
+        $compile = Invoke-Process -File $Seedc -Arguments $compileArguments -WorkingDirectory (Split-Path -Parent $src) -TimeoutSeconds $TimeoutSeconds
         if ($compile.ExitCode -ne 0) {
             Write-Failure "$name (compile)"
             if ($compile.Stderr.Trim()) { Write-Host "  $($compile.Stderr.Trim())" }

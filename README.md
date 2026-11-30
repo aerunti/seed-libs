@@ -354,7 +354,7 @@ distributions, kernel versions and operating systems are not yet validated.
 |---|---|
 | Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. macOS arm64 uses the BSD syscall bridge in `../seed-lang/compiler/macos_arm64.sd`, and ad-hoc signing is a separate `codesign` step. |
 | macOS arm64 | The 25 packages in `../seed-lang/tests/macos_arm64_libs.sh` (text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io) pass natively. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. |
-| Windows library runner | PowerShell 7 and `../seed-lang/tools/seedbuild.ps1`; portable package tests only, with `io`, `sync`, `channel`, `task` and `mem` skipped. `tls`, `rsa`, `ecdsa` and `log` are opt-in. Shell integration suites are not run. |
+| Windows library runner | PowerShell 7 and `../seed-lang/tools/seedbuild.ps1`; 17 package tests plus `sortfield` pass in the recorded run. `io`, `sync`, `channel`, `task` and `mem` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in because of current Windows compiler/runtime gaps. Shell integration suites are not run. |
 | Shared words (`sync`, `channel`, `task`) | The runtime maps the peek/poke window pinned at `0x1000`, so a binary that names `peek64`/`poke64` needs `vm.mmap_min_addr` at or below that address. Measured on the Debian 13 host (`65536`): `sync/tests/sync_test.sd` compiles, runs as root and dies at startup as an unprivileged user with `seedc: mmio window unavailable`. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |
@@ -419,11 +419,15 @@ pwsh -NoProfile -File .\run-tests.ps1
 ```
 
 It builds `seedc.exe` with `../seed-lang/tools/seedbuild.ps1`, compiles the
-portable package tests and runs `sortfield`. The Linux-only `io`, `sync`,
-`channel` and `task` packages and the shell integration suites are reported as
-skipped; pass `-IncludeLinuxOnly` to try them explicitly. `-Package NAME,...`
-selects a subset and `-Seedc PATH` reuses an existing compiler. Set `SEED_LANG`
-to point at a non-sibling language checkout.
+portable package tests and runs `sortfield`. The recorded Windows run is
+**pass=17 fail=0 skip=18** (`text`, `cli`, `fs`, `scan`, `json`, `net`, `guard`,
+`http`, `web`, `markdown`, `template`, `i18n`, `crypto`, `asn1`, `x509`,
+`bignum` and `sortfield`). The Linux-only `io`, `sync`, `channel`, `task` and
+`mem` packages are skipped; `tls`, `rsa`, `ecdsa` and `log` are opt-in because
+of current Windows compiler/runtime gaps. The shell integration suites are
+reported as skipped. `-Package NAME,...` selects a subset and `-Seedc PATH`
+reuses an existing compiler. Set `SEED_LANG` to point at a non-sibling language
+checkout.
 
 ## Using a library
 
