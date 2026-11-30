@@ -16,6 +16,10 @@ rename); `make surface-audit` in
 `seed-lang` reports which library consumes each one. This tree must not add a
 name to the language budget.
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for scope, package layout, platform
+tests and pull-request rules, plus the
+[code of conduct](CODE_OF_CONDUCT.md) and [security policy](SECURITY.md).
+
 ## Platform contract
 
 The compiler and the target ABI live in `../seed-lang`. This tree is the
@@ -24,7 +28,7 @@ OS differences behind packages. It must not add language or target names of its
 own.
 
 The canonical target matrix, CI topology and port order are in
-[`../seed-lang/docs/PLATFORMS.md`](../seed-lang/docs/PLATFORMS.md). Today the
+[`seed-lang/docs/PLATFORMS.md`](https://github.com/aerunti/seed-lang/blob/main/docs/PLATFORMS.md). Today the
 library suite is validated on **Linux x86-64**; Windows is a **supported subset
 (beta)** at the compiler/runtime level with partial adapters documented in
 `../seed-lang/docs/WINDOWS_SUPPORT.md`, not full library parity. **macOS arm64**
