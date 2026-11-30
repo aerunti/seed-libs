@@ -31,6 +31,11 @@ State the host and runtime. A compile-only run is not a support claim. -->
 <!-- Public functions, error mapping, timeouts, bounds, constant-time or
 security limitations. Update the README support row. -->
 
+## Contribution license
+
+- [ ] I offer this contribution under the MIT License and have the right to submit it.
+- [ ] Commits are signed off with `git commit -s`.
+
 ## AI disclosure
 
 <!-- Delete if not applicable. Say whether the change was substantially

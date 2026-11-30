@@ -10,6 +10,12 @@ The tree exists to be a **consumer** of the language. If a library cannot be
 written without a language feature, that feature is the next compiler slice -
 not a reason to add a name to the language surface here.
 
+**Contribution license.** Every contribution is offered under the
+[MIT License](LICENSE). By submitting code, tests, documentation, a patch or any
+other material, you confirm that you have the right to license it under MIT.
+You keep your copyright; no separate CLA is used. See [Licensing](#licensing)
+for the sign-off and third-party rules.
+
 ## Scope
 
 - A package belongs here when it is a general-purpose Seed library with a real
@@ -137,11 +143,12 @@ negative case, a platform run or a security note before merging.
 
 ## Licensing
 
-`seed-libs` is released under the [MIT License](LICENSE). By contributing you
-confirm that you have the right to submit the change under that license. Sign
-off commits with `git commit -s` to record the Developer Certificate of Origin.
-Do not paste code from another project unless its license is compatible and the
-source is credited. Do not add vendored binaries.
+As stated above, all contributions are offered under the [MIT
+License](LICENSE). Sign off commits with `git commit -s` to record the
+Developer Certificate of Origin. Do not paste code from another project unless
+its license is compatible with MIT and the source is credited. Do not add
+vendored binaries. If you cannot license the material under MIT, do not submit
+it.
 
 ## Code of conduct
 
