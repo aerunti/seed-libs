@@ -26,7 +26,10 @@ The canonical target matrix, CI topology and port order are in
 [`../seed-lang/docs/PLATFORMS.md`](../seed-lang/docs/PLATFORMS.md). Today the
 library suite is validated on **Linux x86-64**; Windows is a **supported subset
 (beta)** at the compiler/runtime level with partial adapters documented in
-`../seed-lang/docs/WINDOWS_SUPPORT.md`, not full library parity. macOS, iOS and
+`../seed-lang/docs/WINDOWS_SUPPORT.md`, not full library parity. **macOS arm64**
+runs the 24 portable package unit tests below natively through the Mach-O
+backend (`make macos-arm64-libs` in `../seed-lang`), including an OpenSSL 3
+HTTPS client handshake; `io` is the remaining Linux-only package. iOS and
 Android are not validated.
 
 A package is portable only when its tests pass on the target, not when it
@@ -349,7 +352,8 @@ distributions, kernel versions and operating systems are not yet validated.
 
 | Feature | Runtime requirement and limit |
 |---|---|
-| Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. |
+| Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. macOS arm64 uses the BSD syscall bridge in `../seed-lang/compiler/macos_arm64.sd`, and ad-hoc signing is a separate `codesign` step. |
+| macOS arm64 | The 24 packages in `../seed-lang/tests/macos_arm64_libs.sh` (text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem) pass natively. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` (epoll/eventfd/timerfd/signalfd) has no macOS backend. |
 | Shared words (`sync`, `channel`, `task`) | The runtime maps the peek/poke window pinned at `0x1000`, so a binary that names `peek64`/`poke64` needs `vm.mmap_min_addr` at or below that address. Measured on the Debian 13 host (`65536`): `sync/tests/sync_test.sd` compiles, runs as root and dies at startup as an unprivileged user with `seedc: mmio window unavailable`. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |
