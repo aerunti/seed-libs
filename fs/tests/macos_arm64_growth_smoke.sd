@@ -1,0 +1,18 @@
+import "../src/fs.sd";
+
+// M3 growth smoke: the initial bump region is about 53 KiB. A 60,000-byte Buf
+// must force mmap growth, and mem_peak must retain the high-water mark after
+// the Buf is released.
+fn main() {
+  let text = fs_read_text("m3_growth_input.bin");
+  print(len(text));
+  {
+    let b = Buf();
+    append_bytes(ref b, text);
+    print(len(b));
+    print(mem_live());
+    print(mem_peak());
+  }
+  print(mem_live());
+  print(mem_peak());
+}
