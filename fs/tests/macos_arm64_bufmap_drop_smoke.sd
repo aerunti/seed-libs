@@ -1,0 +1,35 @@
+import "../src/fs.sd";
+
+// M3 Buf/Map payload ownership smoke: both enums carry a heap container, the
+// match arms own it, and mem_live returns to zero after each arm.
+fn make_buf() -> Result[Buf, string] {
+  let b = Buf();
+  append_bytes(ref b, "AB");
+  return Result.Ok(b);
+}
+
+fn make_map() -> Result[Map[string, int], string] {
+  let m = Map[string, int]();
+  set(ref m, "a", 1);
+  set(ref m, "b", 2);
+  return Result.Ok(m);
+}
+
+fn main() {
+  let text = fs_read_text("m3_bufmap_input.txt");
+  print(len(text));
+
+  match make_buf() {
+    Result.Ok(b) => { print(len(b)); }
+    Result.Err(e) => { print(e); }
+  }
+  print(mem_live());
+
+  match make_map() {
+    Result.Ok(m) => { print(len(m)); print(get(ref m, "b")); }
+    Result.Err(e) => { print(e); }
+  }
+  print(mem_live());
+
+  print(text);
+}

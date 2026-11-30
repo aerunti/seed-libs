@@ -1,0 +1,31 @@
+import "../src/fs.sd";
+
+// M3 enum-payload ownership smoke: 500 stored Result[file,string] values must
+// close their file payload at block exit. Without that drop the descriptor
+// limit is exhausted and fs_out_open/fs_out_write fail below.
+fn main() {
+  let i = 0;
+  while i < 500 {
+    {
+      let r: Result[file, string] = try_open("m3_enum_drop.txt", "w");
+    }
+    i = i + 1;
+  }
+
+  // A match moves the payload into the arm; try_close consumes it, and the
+  // source Result must be invalidated so the scope drop is inert.
+  let r: Result[file, string] = try_open("m3_enum_match_close.txt", "w");
+  match r {
+    Result.Ok(f) => {
+      print(write(f, "x"));
+      match try_close(f) {
+        Result.Ok(c) => { print(c); }
+        Result.Err(e) => { print(e); }
+      }
+    }
+    Result.Err(e) => { print(e); }
+  }
+
+  let probe = fs_out_open("m3_enum_probe.txt");
+  print(fs_out_write(ref probe, "ok"));
+}

@@ -1,0 +1,37 @@
+import "../src/fs.sd";
+
+// M3 List-payload ownership smoke: wrap() returns Result[List[int], string],
+// match moves the list into the arm, and return/arm exit releases it.
+fn wrap(n: int) -> Result[List[int], string] {
+  let l = List[int]();
+  push(ref l, n);
+  return Result.Ok(l);
+}
+
+fn consume(n: int) -> int {
+  match wrap(n) {
+    Result.Ok(l) => { return get(ref l, 0); }
+    Result.Err(e) => { return 0; }
+  }
+}
+
+fn main() {
+  let text = fs_read_text("m3_list_input.txt");
+  print(len(text));
+
+  match wrap(7) {
+    Result.Ok(l) => { print(len(l)); print(get(ref l, 0)); }
+    Result.Err(e) => { print(e); }
+  }
+  print(mem_live());
+
+  let i = 0;
+  let total = 0;
+  while i < 500 {
+    total = total + consume(i);
+    i = i + 1;
+  }
+  print(total);
+  print(mem_live());
+  print(fs_read_text("m3_list_input.txt"));
+}

@@ -1,0 +1,44 @@
+// macOS arm64 DNS loopback smoke: both the listener and the spawned client call
+// net_resolve("localhost"), which goes through libSystem getaddrinfo with
+// AF_INET/SOCK_STREAM hints and returns the four address bytes. The client
+// connects with the resolved bytes and exchanges a short message.
+const PORT = 34651;
+
+fn client(n: int) -> int {
+  let addr = net_resolve("localhost");
+  if len(addr) != 4 { return 0 - 1; }
+  match net_connect(addr, PORT) {
+    Result.Ok(f) => {
+      match net_try_write(f, "dns") {
+        Result.Ok(w) => {
+          let reply = net_read(f, 16);
+          return len(reply);
+        }
+        Result.Err(e) => { return 0 - 2; }
+      }
+    }
+    Result.Err(e) => { return 0 - 3; }
+  }
+}
+
+fn main() {
+  let addr = net_resolve("localhost");
+  print(len(addr));
+  match net_listen(addr, PORT) {
+    Result.Ok(l) => {
+      let t = spawn client(0);
+      match net_accept(l) {
+        Result.Ok(c) => {
+          print(net_read(c, 16));
+          match net_try_write(c, "pong") {
+            Result.Ok(w) => { print(w); }
+            Result.Err(e) => { print(0 - 4); }
+          }
+        }
+        Result.Err(e) => { print(0 - 5); }
+      }
+      print(join(t));
+    }
+    Result.Err(e) => { print(0 - 6); }
+  }
+}

@@ -1,0 +1,34 @@
+import "../src/fs.sd";
+
+// M3 shared-memory pthread task smoke: two workers run concurrently on the
+// same process address space. Each returns a bytes payload that lives in the
+// shared heap/data arena; the parent observes it after pthread_join without a
+// pipe copy. fs still works after the task runtime is used.
+fn fill_a() -> bytes {
+  let b = buffer(4);
+  b[0] = 65;
+  b[1] = 66;
+  b[2] = 67;
+  b[3] = 68;
+  return b;
+}
+
+fn fill_b() -> bytes {
+  let b = buffer(2);
+  b[0] = 120;
+  b[1] = 121;
+  return b;
+}
+
+fn main() {
+  let t1 = spawn fill_a();
+  let t2 = spawn fill_b();
+  let a = join(t1);
+  let b = join(t2);
+  print(a);
+  print(len(a));
+  print(b);
+  print(len(b));
+  let text = fs_read_text("m3_task_bytes_input.txt");
+  print(len(text));
+}

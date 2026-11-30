@@ -1,0 +1,20 @@
+import "../src/fs.sd";
+
+// M3 string smoke: runtime concatenation of three string variables,
+// bytes()/str() round-trip with UTF-8 validation, then an invalid byte that
+// must abort with "seedc: invalid UTF-8".
+fn main() {
+  let word = fs_read_text("m3_string_input.txt");
+  let sep = " | ";
+  let left = "prefix";
+  let merged = left + sep + word;
+  print(merged);
+
+  let b = bytes(merged);
+  print(str(b));
+
+  let bad = buffer(2);
+  bad[0] = 255;
+  bad[1] = 65;
+  print(str(bad));
+}

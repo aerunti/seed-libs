@@ -1,0 +1,43 @@
+// macOS arm64 loopback smoke: the listener and the accepting side run on the
+// main pthread, the client runs in a spawned pthread. The client writes "ping",
+// the server reads it, writes "pong" back, and the client returns the reply
+// length. This exercises net_listen, net_accept, net_connect, net_read,
+// net_try_read and net_try_write through libSystem.
+const PORT = 34611;
+
+fn client(n: int) -> int {
+  match net_connect(PORT) {
+    Result.Ok(f) => {
+      match net_try_write(f, "ping") {
+        Result.Ok(w) => {
+          match net_try_read(f, 16) {
+            Result.Ok(reply) => { return len(reply); }
+            Result.Err(e) => { return 0 - 1; }
+          }
+        }
+        Result.Err(e) => { return 0 - 2; }
+      }
+    }
+    Result.Err(e) => { return 0 - 3; }
+  }
+}
+
+fn main() {
+  match net_listen(PORT) {
+    Result.Ok(l) => {
+      let t = spawn client(0);
+      match net_accept(l) {
+        Result.Ok(c) => {
+          print(net_read(c, 16));
+          match net_try_write(c, "pong") {
+            Result.Ok(w) => { print(w); }
+            Result.Err(e) => { print(e); }
+          }
+        }
+        Result.Err(e) => { print(e); }
+      }
+      print(join(t));
+    }
+    Result.Err(e) => { print(e); }
+  }
+}

@@ -1,0 +1,29 @@
+import "../src/fs.sd";
+
+// Non-int globals: a string, List[int], Buf and Map[string,int] initialised
+// at program start, mutated by a helper, and observed from main. fs still
+// works alongside the global data.
+let label = "globals";
+let nums = List[int]();
+let buf = Buf();
+let counts = Map[string, int]();
+
+fn mutate(n: int) -> int {
+  push(ref nums, n);
+  append_u8(ref buf, 65 + n);
+  set(ref counts, "k", n + 1);
+  label = "mutated";
+  return len(nums);
+}
+
+fn main() {
+  let text = fs_read_text("m3_globals_input.txt");
+  print(label);
+  print(len(text));
+  print(mutate(7));
+  print(label);
+  print(get(ref nums, 0));
+  print(len(buf));
+  print(get(ref counts, "k"));
+  print(len(counts));
+}

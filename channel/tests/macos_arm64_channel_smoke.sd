@@ -1,0 +1,37 @@
+// macOS arm64 int-channel smoke: this is the arm64 target-ABI subset of the
+// channel idea, built on the pthread mutex/condvar handles rather than the
+// Linux futex backend in channel.sd. A capacity-4 ring blocks the producer once
+// it is full and wakes the consumer on every push; the consumer sums 1000
+// non-negative ints. Closing the channel makes a drained receive answer -1.
+fn produce(ch: int, n: int) -> int {
+  let i = 0;
+  while i < n {
+    chan_send(ch, i);
+    i = i + 1;
+  }
+  chan_close(ch);
+  return n;
+}
+
+fn consume(ch: int, n: int) -> int {
+  let got = 0;
+  let sum = 0;
+  while got < n {
+    let v = chan_recv(ch);
+    if v < 0 { return 0 - 1; }
+    sum = sum + v;
+    got = got + 1;
+  }
+  return sum;
+}
+
+fn main() {
+  let ch = chan_new(4);
+  let p = spawn produce(ch, 1000);
+  let s = spawn consume(ch, 1000);
+  print(join(p));
+  print(join(s));
+  print(chan_pending(ch));
+  chan_close(ch);
+  print(chan_recv(ch));
+}
