@@ -1,0 +1,37 @@
+import "../src/fs.sd";
+
+// M3 ownership smoke: generic Option/match plus automatic resource drop.
+fn positive(n: int) -> Option[int] {
+  if n > 0 {
+    return Option.Some(n);
+  }
+  return Option.None;
+}
+
+fn main() {
+  match positive(7) {
+    Option.Some(v) => { print(v); }
+    Option.None => { print(0); }
+  }
+
+  // 500 scope-owned handles: without the generated close this exhausts the
+  // process descriptor limit and the sum stops matching the iteration count.
+  let i = 0;
+  let total = 0;
+  while i < 500 {
+    {
+      let o = fs_out_open("m3_fs_drop_loop.txt");
+      let n = fs_out_write(ref o, "x");
+      total = total + n;
+    }
+    i = i + 1;
+  }
+  print(total);
+  print(fs_read_text("m3_fs_drop_loop.txt"));
+
+  {
+    let o = fs_out_open("m3_fs_drop.txt");
+    fs_out_write(ref o, "drop ok\n");
+  }
+  print(fs_read_text("m3_fs_drop.txt"));
+}
