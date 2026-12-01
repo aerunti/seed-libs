@@ -1,0 +1,762 @@
+// mysql.sd - a small MySQL/MariaDB client for Seed.
+//
+// This is a pure Seed implementation of the MySQL text protocol. It needs no
+// client library, so one source runs on Linux, macOS and Windows: the only
+// platform primitive is the TCP socket from the core runtime.
+//
+// Supported:
+//   - protocol 4.1 handshake;
+//   - mysql_native_password (SHA-1) and caching_sha2_password fast auth
+//     (SHA-256);
+//   - COM_QUERY text protocol, result sets, OK and ERR packets;
+//   - positional `?` parameters encoded as hex literals, so a value cannot
+//     break out of its SQL literal.
+//
+// Not supported:
+//   - TLS (and therefore caching_sha2_password full authentication, which
+//     needs the server's RSA key);
+//   - DNS: pass an IPv4 literal such as "127.0.0.1";
+//   - LOCAL INFILE, prepared-statement binary protocol and multi-statements.
+import "../../db/src/db.sd";
+import "../../net/src/net.sd";
+import "../../crypto/src/crypto.sd";
+
+const MYSQL_CLIENT_LONG_PASSWORD = 1;
+const MYSQL_CLIENT_CONNECT_WITH_DB = 8;
+const MYSQL_CLIENT_PROTOCOL_41 = 512;
+const MYSQL_CLIENT_TRANSACTIONS = 8192;
+const MYSQL_CLIENT_SECURE_CONNECTION = 32768;
+const MYSQL_CLIENT_MULTI_RESULTS = 131072;
+const MYSQL_CLIENT_PLUGIN_AUTH = 524288;
+const MYSQL_MAX_PACKET = 16777216;
+const MYSQL_CHARSET_UTF8MB4 = 45;
+
+// MySQL field types used by the text protocol.
+const MYSQL_TYPE_DECIMAL = 0;
+const MYSQL_TYPE_TINY = 1;
+const MYSQL_TYPE_SHORT = 2;
+const MYSQL_TYPE_LONG = 3;
+const MYSQL_TYPE_FLOAT = 4;
+const MYSQL_TYPE_DOUBLE = 5;
+const MYSQL_TYPE_NULL = 6;
+const MYSQL_TYPE_TIMESTAMP = 7;
+const MYSQL_TYPE_LONGLONG = 8;
+const MYSQL_TYPE_INT24 = 9;
+const MYSQL_TYPE_DATE = 10;
+const MYSQL_TYPE_TIME = 11;
+const MYSQL_TYPE_DATETIME = 12;
+const MYSQL_TYPE_YEAR = 13;
+const MYSQL_TYPE_VARCHAR = 15;
+const MYSQL_TYPE_BIT = 16;
+const MYSQL_TYPE_NEWDECIMAL = 246;
+const MYSQL_TYPE_ENUM = 247;
+const MYSQL_TYPE_SET = 248;
+const MYSQL_TYPE_TINY_BLOB = 249;
+const MYSQL_TYPE_MEDIUM_BLOB = 250;
+const MYSQL_TYPE_LONG_BLOB = 251;
+const MYSQL_TYPE_BLOB = 252;
+const MYSQL_TYPE_VAR_STRING = 253;
+const MYSQL_TYPE_STRING = 254;
+const MYSQL_TYPE_GEOMETRY = 255;
+
+const MYSQL_BINARY_CHARSET = 63;
+
+struct MysqlPacket {
+  seq: int;
+  data: string;
+  error: string;
+}
+
+struct MysqlColumn {
+  name: string;
+  kind: int;
+  charset: int;
+}
+
+// ------------------------------------------------------------ byte helpers
+fn mysql_copy_bytes(data: string, start: int, count: int) -> bytes {
+  let out = buffer(count);
+  let i = 0;
+  while i < count {
+    out[i] = byte_at(data, start + i);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn mysql_copy_text(data: string, start: int, count: int) -> string {
+  if count <= 0 { return ""; }
+  let raw = mysql_copy_bytes(data, start, count);
+  return string_from_bytes(raw, count);
+}
+
+fn mysql_text_bytes(value: string) -> bytes {
+  let out = bytes(value);
+  return out;
+}
+
+fn mysql_bytes_nul(value: string) -> bytes {
+  let raw = bytes(value);
+  let out = buffer(len(raw) + 1);
+  let i = 0;
+  while i < len(raw) {
+    out[i] = raw[i];
+    i = i + 1;
+  }
+  out[len(raw)] = 0;
+  return out;
+}
+
+fn mysql_buf_bytes(ref out: Buf, data: bytes) {
+  let i = 0;
+  while i < len(data) {
+    append_u8(ref out, data[i]);
+    i = i + 1;
+  }
+}
+
+fn mysql_put_u32(ref out: Buf, value: int) {
+  append_u8(ref out, value % 256);
+  append_u8(ref out, (value / 256) % 256);
+  append_u8(ref out, (value / 65536) % 256);
+  append_u8(ref out, (value / 16777216) % 256);
+}
+
+fn mysql_read_u16(data: string, at: int) -> int {
+  if at + 1 >= len(data) { return 0; }
+  return byte_at(data, at) + byte_at(data, at + 1) * 256;
+}
+
+fn mysql_read_u32(data: string, at: int) -> int {
+  if at + 3 >= len(data) { return 0; }
+  return byte_at(data, at) + byte_at(data, at + 1) * 256 +
+         byte_at(data, at + 2) * 65536 + byte_at(data, at + 3) * 16777216;
+}
+
+// ------------------------------------------------------------ packet layer
+fn mysql_read_exact(ref socket: file, count: int, ref error: string) -> string {
+  let out = "";
+  let left = count;
+  while left > 0 {
+    let want = left;
+    if want > 65536 { want = 65536; }
+    match net_try_read(socket, want) {
+      Result.Ok(chunk) => {
+        if len(chunk) == 0 {
+          error = "mysql: unexpected end of stream";
+          return out;
+        }
+        out = out + chunk;
+        left = left - len(chunk);
+      }
+      Result.Err(message) => {
+        error = "mysql: " + message;
+        return out;
+      }
+    }
+  }
+  return out;
+}
+
+fn mysql_read_packet(ref socket: file) -> MysqlPacket {
+  let error = "";
+  let data = "";
+  let seq = 0;
+  let more = 1;
+  while more == 1 {
+    let header = mysql_read_exact(ref socket, 4, ref error);
+    if error != "" {
+      return MysqlPacket { seq: 0, data: "", error: error };
+    }
+    let length = byte_at(header, 0) + byte_at(header, 1) * 256 +
+                 byte_at(header, 2) * 65536;
+    seq = byte_at(header, 3);
+    let chunk = mysql_read_exact(ref socket, length, ref error);
+    if error != "" {
+      return MysqlPacket { seq: seq, data: "", error: error };
+    }
+    data = data + chunk;
+    if len(data) > 67108864 {
+      return MysqlPacket { seq: seq, data: "",
+                           error: "mysql: packet exceeds 64 MiB" };
+    }
+    if length == 16777215 { more = 1; } else { more = 0; }
+  }
+  return MysqlPacket { seq: seq, data: data, error: "" };
+}
+
+fn mysql_write_all(ref socket: file, data: bytes, ref error: string) {
+  let written = 0;
+  while written < len(data) {
+    match net_try_write(socket, data[written..len(data)]) {
+      Result.Ok(count) => {
+        if count <= 0 {
+          error = "mysql: write made no progress";
+          return;
+        }
+        written = written + count;
+      }
+      Result.Err(message) => {
+        error = "mysql: " + message;
+        return;
+      }
+    }
+  }
+}
+
+fn mysql_write_packet(ref socket: file, seq: int, payload: bytes) -> string {
+  if len(payload) >= 16777215 {
+    return "mysql: outgoing packet exceeds 16 MiB";
+  }
+  let wire = Buf();
+  append_u8(ref wire, len(payload) % 256);
+  append_u8(ref wire, (len(payload) / 256) % 256);
+  append_u8(ref wire, (len(payload) / 65536) % 256);
+  append_u8(ref wire, seq % 256);
+  mysql_buf_bytes(ref wire, payload);
+  let error = "";
+  mysql_write_all(ref socket, bytes(wire), ref error);
+  return error;
+}
+
+// --------------------------------------------------------- length encoding
+fn mysql_lenenc_int(data: string, ref pos: int) -> int {
+  if pos >= len(data) { return -1; }
+  let first = byte_at(data, pos);
+  pos = pos + 1;
+  if first < 251 { return first; }
+  if first == 251 { return -1; }
+  if first == 252 {
+    if pos + 1 >= len(data) { return -1; }
+    let value = byte_at(data, pos) + byte_at(data, pos + 1) * 256;
+    pos = pos + 2;
+    return value;
+  }
+  if first == 253 {
+    if pos + 2 >= len(data) { return -1; }
+    let value = byte_at(data, pos) + byte_at(data, pos + 1) * 256 +
+                byte_at(data, pos + 2) * 65536;
+    pos = pos + 3;
+    return value;
+  }
+  if first == 254 {
+    if pos + 7 >= len(data) { return -1; }
+    let value = 0;
+    let mult = 1;
+    let i = 0;
+    while i < 8 {
+      value = value + byte_at(data, pos + i) * mult;
+      mult = mult * 256;
+      i = i + 1;
+    }
+    pos = pos + 8;
+    return value;
+  }
+  return -1;
+}
+
+fn mysql_lenenc_bytes(data: string, ref pos: int) -> bytes {
+  let count = mysql_lenenc_int(data, ref pos);
+  if count <= 0 {
+    let empty = buffer(0);
+    return empty;
+  }
+  let out = mysql_copy_bytes(data, pos, count);
+  pos = pos + count;
+  return out;
+}
+
+fn mysql_skip_lenenc(data: string, ref pos: int) {
+  let count = mysql_lenenc_int(data, ref pos);
+  if count > 0 { pos = pos + count; }
+}
+
+fn mysql_lenenc_text(data: string, ref pos: int) -> string {
+  let raw = mysql_lenenc_bytes(data, ref pos);
+  return string_from_bytes(raw, len(raw));
+}
+
+fn mysql_read_nul(data: string, ref pos: int) -> string {
+  let start = pos;
+  while pos < len(data) && byte_at(data, pos) != 0 {
+    pos = pos + 1;
+  }
+  let out = mysql_copy_text(data, start, pos - start);
+  if pos < len(data) { pos = pos + 1; }
+  return out;
+}
+
+// ------------------------------------------------------------- auth
+fn mysql_xor_bytes(left: bytes, right: bytes, count: int) -> bytes {
+  let out = buffer(count);
+  let i = 0;
+  while i < count {
+    out[i] = left[i] ^ right[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn mysql_auth_response(plugin: string, password: string,
+                       scramble: bytes) -> bytes {
+  if len(password) == 0 {
+    let empty = buffer(0);
+    return empty;
+  }
+  if plugin == "" || plugin == "mysql_native_password" {
+    let stage1 = sha1(mysql_text_bytes(password));
+    let stage2 = sha1(stage1);
+    let combined = Buf();
+    mysql_buf_bytes(ref combined, scramble);
+    mysql_buf_bytes(ref combined, stage2);
+    let stage3 = sha1(bytes(combined));
+    let out = mysql_xor_bytes(stage1, stage3, 20);
+    return out;
+  }
+  if plugin == "caching_sha2_password" {
+    let stage1 = sha256(mysql_text_bytes(password));
+    let stage2 = sha256(stage1);
+    let combined = Buf();
+    mysql_buf_bytes(ref combined, stage2);
+    mysql_buf_bytes(ref combined, scramble);
+    let stage3 = sha256(bytes(combined));
+    let out = mysql_xor_bytes(stage1, stage3, 32);
+    return out;
+  }
+  let empty = buffer(0);
+  return empty;
+}
+
+fn mysql_parse_error(data: string) -> string {
+  if len(data) < 3 { return "mysql: malformed error packet"; }
+  let code = byte_at(data, 1) + byte_at(data, 2) * 256;
+  let pos = 3;
+  if pos < len(data) && byte_at(data, pos) == 35 { pos = pos + 6; }
+  let message = mysql_copy_text(data, pos, len(data) - pos);
+  return "mysql error " + str(code) + ": " + message;
+}
+
+fn mysql_parse_ok(data: string, ref result: DbResult) {
+  let pos = 1;
+  let affected = mysql_lenenc_int(data, ref pos);
+  let last = mysql_lenenc_int(data, ref pos);
+  if affected > 0 { result.affected = affected; }
+  if last > 0 { result.last_id = last; }
+}
+
+fn mysql_is_eof(packet: MysqlPacket) -> bool {
+  return len(packet.data) > 0 && len(packet.data) < 9 &&
+         byte_at(packet.data, 0) == 254;
+}
+
+// ------------------------------------------------------------- handshake
+fn mysql_handshake(ref socket: file, user: string, password: string,
+                   database: string) -> string {
+  let packet = mysql_read_packet(ref socket);
+  if packet.error != "" { return packet.error; }
+  let data = packet.data;
+  if len(data) < 1 || byte_at(data, 0) != 10 {
+    return "mysql: unsupported handshake (protocol 10 required)";
+  }
+  let pos = 1;
+  let server_version = mysql_read_nul(data, ref pos);
+  pos = pos + 4; // connection id
+  let first_part = mysql_copy_bytes(data, pos, 8);
+  pos = pos + 8;
+  pos = pos + 1; // filler
+  let cap_low = mysql_read_u16(data, pos);
+  pos = pos + 2;
+  let cap_high = 0;
+  let second_part = buffer(0);
+  let plugin = "mysql_native_password";
+  if pos < len(data) {
+    pos = pos + 1; // charset
+    pos = pos + 2; // status
+    cap_high = mysql_read_u16(data, pos);
+    pos = pos + 2;
+    let auth_len = 0;
+    if pos < len(data) { auth_len = byte_at(data, pos); }
+    pos = pos + 1;
+    pos = pos + 10; // reserved
+    let wanted = auth_len - 8;
+    if wanted < 13 { wanted = 13; }
+    let start = pos;
+    let count = 0;
+    while count < wanted && pos < len(data) && byte_at(data, pos) != 0 {
+      pos = pos + 1;
+      count = count + 1;
+    }
+    second_part = mysql_copy_bytes(data, start, count);
+    if pos < len(data) && byte_at(data, pos) == 0 { pos = pos + 1; }
+    if pos < len(data) {
+      plugin = mysql_read_nul(data, ref pos);
+    }
+  }
+
+  let scramble = Buf();
+  mysql_buf_bytes(ref scramble, first_part);
+  mysql_buf_bytes(ref scramble, second_part);
+  let scramble_bytes = bytes(scramble);
+
+  let server_caps = cap_low + cap_high * 65536;
+  let caps = MYSQL_CLIENT_LONG_PASSWORD | MYSQL_CLIENT_PROTOCOL_41 |
+             MYSQL_CLIENT_TRANSACTIONS | MYSQL_CLIENT_SECURE_CONNECTION |
+             MYSQL_CLIENT_MULTI_RESULTS;
+  if (server_caps & MYSQL_CLIENT_CONNECT_WITH_DB) != 0 && len(database) > 0 {
+    caps = caps | MYSQL_CLIENT_CONNECT_WITH_DB;
+  }
+  if (server_caps & MYSQL_CLIENT_PLUGIN_AUTH) != 0 {
+    caps = caps | MYSQL_CLIENT_PLUGIN_AUTH;
+  }
+  if (server_caps & MYSQL_CLIENT_LONG_PASSWORD) == 0 {
+    return "mysql: server does not support the 4.1 password protocol";
+  }
+
+  let response = Buf();
+  mysql_put_u32(ref response, caps);
+  mysql_put_u32(ref response, MYSQL_MAX_PACKET);
+  append_u8(ref response, MYSQL_CHARSET_UTF8MB4);
+  let zero = 0;
+  while zero < 23 {
+    append_u8(ref response, 0);
+    zero = zero + 1;
+  }
+  mysql_buf_bytes(ref response, mysql_bytes_nul(user));
+  let auth = mysql_auth_response(plugin, password, scramble_bytes);
+  append_u8(ref response, len(auth));
+  mysql_buf_bytes(ref response, auth);
+  if (caps & MYSQL_CLIENT_CONNECT_WITH_DB) != 0 {
+    mysql_buf_bytes(ref response, mysql_bytes_nul(database));
+  }
+  if (caps & MYSQL_CLIENT_PLUGIN_AUTH) != 0 {
+    mysql_buf_bytes(ref response, mysql_bytes_nul(plugin));
+  }
+
+  let error = mysql_write_packet(ref socket, packet.seq + 1, bytes(response));
+  if error != "" { return error; }
+
+  let answer = mysql_read_packet(ref socket);
+  let guard = 0;
+  while guard < 4 {
+    if answer.error != "" { return answer.error; }
+    if len(answer.data) == 0 { return "mysql: empty authentication answer"; }
+    let marker = byte_at(answer.data, 0);
+    if marker == 0 { return ""; }
+    if marker == 255 { return mysql_parse_error(answer.data); }
+    if marker == 254 {
+      let switch_pos = 1;
+      let new_plugin = mysql_read_nul(answer.data, ref switch_pos);
+      let start = switch_pos;
+      let count = 0;
+      while switch_pos < len(answer.data) &&
+            byte_at(answer.data, switch_pos) != 0 {
+        switch_pos = switch_pos + 1;
+        count = count + 1;
+      }
+      let new_scramble = mysql_copy_bytes(answer.data, start, count);
+      let switched = mysql_auth_response(new_plugin, password, new_scramble);
+      let payload = Buf();
+      mysql_buf_bytes(ref payload, switched);
+      let send_error = mysql_write_packet(ref socket, answer.seq + 1,
+                                          bytes(payload));
+      if send_error != "" { return send_error; }
+      answer = mysql_read_packet(ref socket);
+      guard = guard + 1;
+      continue;
+    }
+    if marker == 1 {
+      if len(answer.data) > 1 && byte_at(answer.data, 1) == 3 {
+        answer = mysql_read_packet(ref socket);
+        guard = guard + 1;
+        continue;
+      }
+      return "mysql: caching_sha2_password needs full authentication; " +
+             "use mysql_native_password or a TLS-capable client";
+    }
+    return "mysql: unexpected authentication answer " + str(marker);
+  }
+  return "mysql: authentication did not converge";
+}
+
+// ------------------------------------------------------------- results
+fn mysql_is_integer(kind: int) -> bool {
+  return kind == MYSQL_TYPE_TINY || kind == MYSQL_TYPE_SHORT ||
+         kind == MYSQL_TYPE_LONG || kind == MYSQL_TYPE_LONGLONG ||
+         kind == MYSQL_TYPE_INT24 || kind == MYSQL_TYPE_YEAR;
+}
+
+fn mysql_is_float(kind: int) -> bool {
+  return kind == MYSQL_TYPE_DECIMAL || kind == MYSQL_TYPE_FLOAT ||
+         kind == MYSQL_TYPE_DOUBLE || kind == MYSQL_TYPE_NEWDECIMAL;
+}
+
+fn mysql_is_blob(kind: int) -> bool {
+  return kind == MYSQL_TYPE_TINY_BLOB || kind == MYSQL_TYPE_MEDIUM_BLOB ||
+         kind == MYSQL_TYPE_LONG_BLOB || kind == MYSQL_TYPE_BLOB ||
+         kind == MYSQL_TYPE_BIT || kind == MYSQL_TYPE_GEOMETRY;
+}
+
+fn mysql_value(raw: bytes, kind: int, charset: int) -> DbValue {
+  if mysql_is_integer(kind) {
+    if len(raw) == 0 { return db_int(0); }
+    return db_int(int(string_from_bytes(raw, len(raw))));
+  }
+  if mysql_is_float(kind) {
+    return db_float(string_from_bytes(raw, len(raw)));
+  }
+  if mysql_is_blob(kind) && charset == MYSQL_BINARY_CHARSET {
+    return db_blob_hex(db_hex_encode(raw));
+  }
+  return db_text(string_from_bytes(raw, len(raw)));
+}
+
+fn mysql_parse_column(data: string) -> MysqlColumn {
+  let pos = 0;
+  mysql_skip_lenenc(data, ref pos); // catalog
+  mysql_skip_lenenc(data, ref pos); // schema
+  mysql_skip_lenenc(data, ref pos); // table
+  mysql_skip_lenenc(data, ref pos); // original table
+  let name = mysql_lenenc_text(data, ref pos);
+  mysql_skip_lenenc(data, ref pos); // original name
+  let fixed = mysql_lenenc_int(data, ref pos);
+  let charset = mysql_read_u16(data, pos);
+  let kind = 0;
+  if pos + 6 < len(data) { kind = byte_at(data, pos + 6); }
+  if fixed > 0 { pos = pos + fixed; }
+  return MysqlColumn { name: name, kind: kind, charset: charset };
+}
+
+fn mysql_result(ref socket: file, first: MysqlPacket) -> DbResult {
+  let result = db_result_empty();
+  if first.error != "" {
+    db_result_set_error(ref result, first.error);
+    return result;
+  }
+  if len(first.data) == 0 {
+    db_result_set_error(ref result, "mysql: empty result packet");
+    return result;
+  }
+  let marker = byte_at(first.data, 0);
+  if marker == 0 {
+    mysql_parse_ok(first.data, ref result);
+    return result;
+  }
+  if marker == 255 {
+    db_result_set_error(ref result, mysql_parse_error(first.data));
+    return result;
+  }
+  if marker == 251 {
+    db_result_set_error(ref result, "mysql: LOCAL INFILE is not supported");
+    return result;
+  }
+
+  let pos = 0;
+  let columns = mysql_lenenc_int(first.data, ref pos);
+  if columns <= 0 || columns > 4096 {
+    db_result_set_error(ref result, "mysql: invalid column count");
+    return result;
+  }
+  let kinds = List[int]();
+  let charsets = List[int]();
+  let i = 0;
+  while i < columns {
+    let packet = mysql_read_packet(ref socket);
+    if packet.error != "" {
+      db_result_set_error(ref result, packet.error);
+      return result;
+    }
+    if len(packet.data) > 0 && byte_at(packet.data, 0) == 255 {
+      db_result_set_error(ref result, mysql_parse_error(packet.data));
+      return result;
+    }
+    let column = mysql_parse_column(packet.data);
+    db_result_add_column(ref result, column.name);
+    push(ref kinds, column.kind);
+    push(ref charsets, column.charset);
+    i = i + 1;
+  }
+
+  let eof = mysql_read_packet(ref socket);
+  if eof.error != "" {
+    db_result_set_error(ref result, eof.error);
+    return result;
+  }
+  if len(eof.data) > 0 && byte_at(eof.data, 0) == 255 {
+    db_result_set_error(ref result, mysql_parse_error(eof.data));
+    return result;
+  }
+  if !mysql_is_eof(eof) {
+    db_result_set_error(ref result, "mysql: missing column terminator");
+    return result;
+  }
+
+  let done = 0;
+  while done == 0 {
+    let row = mysql_read_packet(ref socket);
+    if row.error != "" {
+      db_result_set_error(ref result, row.error);
+      done = 1;
+    } else if len(row.data) > 0 && byte_at(row.data, 0) == 255 {
+      db_result_set_error(ref result, mysql_parse_error(row.data));
+      done = 1;
+    } else if mysql_is_eof(row) {
+      done = 1;
+    } else {
+      let at = 0;
+      let c = 0;
+      while c < columns {
+        if at >= len(row.data) {
+          db_result_set_error(ref result, "mysql: truncated row packet");
+          done = 1;
+          c = columns;
+        } else if byte_at(row.data, at) == 251 {
+          at = at + 1;
+          db_result_add_value(ref result, db_null());
+          c = c + 1;
+        } else {
+          let raw = mysql_lenenc_bytes(row.data, ref at);
+          db_result_add_value(ref result,
+                              mysql_value(raw, get(ref kinds, c),
+                                          get(ref charsets, c)));
+          c = c + 1;
+        }
+      }
+      if done == 0 { db_result_end_row(ref result); }
+    }
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------- public
+// mysql_connect opens an authenticated TCP connection. The host must be an
+// IPv4 literal because the portable Seed network layer has no Windows/macOS
+// resolver yet.
+pub fn mysql_connect(host: string, port: int, user: string, password: string,
+                     database: string) -> Result[file, string] {
+  let address = buffer(4);
+  match net_ipv4_parse(host) {
+    Result.Ok(packed) => {
+      let i = 0;
+      while i < 4 {
+        address[i] = net_ipv4_octet(packed, i);
+        i = i + 1;
+      }
+    }
+    Result.Err(message) => {
+      return Result.Err("mysql: host must be an IPv4 literal: " + message);
+    }
+  }
+  match net_connect(address, port) {
+    Result.Ok(socket) => {
+      match net_set_timeout(socket, 30000) {
+        Result.Ok(ignored) => { }
+        Result.Err(message) => {
+          let ignored = try_close(socket);
+          return Result.Err("mysql: " + message);
+        }
+      }
+      let error = mysql_handshake(ref socket, user, password, database);
+      if error != "" {
+        let ignored = try_close(socket);
+        return Result.Err(error);
+      }
+      return Result.Ok(socket);
+    }
+    Result.Err(message) => {
+      return Result.Err("mysql: " + message);
+    }
+  }
+}
+
+// mysql_close consumes the connection handle.
+pub fn mysql_close(socket: file) {
+  let ignored = try_close(socket);
+}
+
+// mysql_query runs one SQL statement. `?` parameters are not used here; see
+// mysql_run.
+pub fn mysql_query(ref socket: file, sql: string) -> DbResult {
+  let payload = Buf();
+  append_u8(ref payload, 3); // COM_QUERY
+  mysql_buf_bytes(ref payload, mysql_text_bytes(sql));
+  let error = mysql_write_packet(ref socket, 0, bytes(payload));
+  if error != "" {
+    let result = db_result_empty();
+    db_result_set_error(ref result, error);
+    return result;
+  }
+  let first = mysql_read_packet(ref socket);
+  return mysql_result(ref socket, first);
+}
+
+fn mysql_hex_text(value: string) -> string {
+  let raw = mysql_text_bytes(value);
+  return db_hex_encode(raw);
+}
+
+fn mysql_hex_ok(text: string) -> bool {
+  if len(text) % 2 != 0 { return false; }
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) ||
+         (c >= 97 && c <= 102)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn mysql_numeric_ok(text: string) -> bool {
+  if len(text) == 0 { return false; }
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if !(c >= 48 && c <= 57) && c != 43 && c != 45 && c != 46 &&
+       c != 69 && c != 101 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn mysql_literal(value: DbValue) -> string {
+  if value.kind == 0 { return "NULL"; }
+  if value.kind == 1 { return str(value.integer); }
+  if value.kind == 2 {
+    if mysql_numeric_ok(value.text) { return value.text; }
+    return "CONVERT(X'" + mysql_hex_text(value.text) + "' USING utf8mb4)";
+  }
+  if value.kind == 4 {
+    if !mysql_hex_ok(value.text) { return "NULL"; }
+    return "X'" + value.text + "'";
+  }
+  return "CONVERT(X'" + mysql_hex_text(value.text) + "' USING utf8mb4)";
+}
+
+fn mysql_build_sql(sql: string, params: List[DbValue]) -> string {
+  let out = "";
+  let start = 0;
+  let i = 0;
+  let index = 0;
+  while i < len(sql) {
+    if byte_at(sql, i) == 63 { // '?'
+      if index < len(params) {
+        out = out + sql[start..i] + mysql_literal(get(ref params, index));
+        start = i + 1;
+      }
+      index = index + 1;
+    }
+    i = i + 1;
+  }
+  return out + sql[start..len(sql)];
+}
+
+// mysql_run substitutes positional `?` parameters and executes the statement.
+// Placeholders inside a quoted SQL string are substituted too; keep literal
+// question marks out of the template.
+pub fn mysql_run(ref socket: file, sql: string, params: List[DbValue]) -> DbResult {
+  return mysql_query(ref socket, mysql_build_sql(sql, params));
+}

@@ -1,0 +1,343 @@
+// postgres_ffi.sd - optional PostgreSQL driver for Seed, built on libpq.
+//
+// The public API uses an opaque integer handle for PGconn and PGresult. C
+// pointers are 64-bit on the three supported targets and Seed's `int` is
+// 64-bit, so libpq's pointer return values travel as ints; only strings and
+// out-parameters use `ptr u8`. This keeps one source for Linux, macOS and
+// Windows.
+//
+// The FFI declarations name the Linux SONAME. The compiler maps it to
+// libpq.dll on Windows and to Homebrew's libpq on macOS.
+//
+// Parameters are inserted with PQescapeLiteral, not by string concatenation,
+// so a text value cannot break out of its SQL literal. `pgf_run` replaces $1,
+// $2, ... in the statement text; placeholders inside a quoted SQL string are
+// replaced too, which is a documented limitation of this small client.
+import "../../db/src/db.sd";
+
+// ---------------------------------------------------------------- C runtime
+extern fn strlen(s: ptr u8) -> int from "libc.so.6";
+extern fn memcpy(dst: ptr u8, src: ptr u8, n: int) -> ptr u8 from "libc.so.6";
+
+// ---------------------------------------------------------------------- libpq
+extern fn PQconnectdb(conninfo: ptr u8) -> int from "libpq.so.5";
+extern fn PQstatus(conn: int) -> int from "libpq.so.5";
+extern fn PQerrorMessage(conn: int) -> ptr u8 from "libpq.so.5";
+extern fn PQfinish(conn: int) from "libpq.so.5";
+extern fn PQexec(conn: int, sql: ptr u8) -> int from "libpq.so.5";
+extern fn PQresultStatus(result: int) -> int from "libpq.so.5";
+extern fn PQresultErrorMessage(result: int) -> ptr u8 from "libpq.so.5";
+extern fn PQntuples(result: int) -> int from "libpq.so.5";
+extern fn PQnfields(result: int) -> int from "libpq.so.5";
+extern fn PQfname(result: int, column: int) -> ptr u8 from "libpq.so.5";
+extern fn PQftype(result: int, column: int) -> int from "libpq.so.5";
+extern fn PQgetisnull(result: int, row: int, column: int) -> int
+  from "libpq.so.5";
+extern fn PQgetvalue(result: int, row: int, column: int) -> ptr u8
+  from "libpq.so.5";
+extern fn PQgetlength(result: int, row: int, column: int) -> int
+  from "libpq.so.5";
+extern fn PQcmdTuples(result: int) -> ptr u8 from "libpq.so.5";
+extern fn PQoidValue(result: int) -> int from "libpq.so.5";
+extern fn PQclear(result: int) from "libpq.so.5";
+extern fn PQescapeLiteral(conn: int, text: ptr u8, bytes: int) -> ptr u8
+  from "libpq.so.5";
+extern fn PQfreemem(data: ptr u8) from "libpq.so.5";
+
+const PGRES_EMPTY_QUERY = 0;
+const PGRES_COMMAND_OK = 1;
+const PGRES_TUPLES_OK = 2;
+const CONNECTION_OK = 0;
+
+const pgf_BOOL = 16;
+const pgf_BYTEA = 17;
+const pgf_INT8 = 20;
+const pgf_INT2 = 21;
+const pgf_INT4 = 23;
+const pgf_OID = 26;
+const pgf_FLOAT4 = 700;
+const pgf_FLOAT8 = 701;
+const pgf_NUMERIC = 1700;
+
+// The last pgf_open failure, since a failed connection has no handle to query.
+let pgf_last_open_error = "";
+
+fn pgf_cbytes(value: string) -> bytes {
+  let out = buffer(len(value) + 1);
+  let i = 0;
+  while i < len(value) {
+    out[i] = byte_at(value, i);
+    i = i + 1;
+  }
+  out[len(value)] = 0;
+  return out;
+}
+
+fn pgf_cstr(text: ptr u8) -> string {
+  unsafe {
+    if text == 0 { return ""; }
+    let count = strlen(text);
+    if count <= 0 { return ""; }
+    let out = buffer(count);
+    memcpy(bytes_ptr(out), text, count);
+    return string_from_bytes(out, count);
+  }
+}
+
+fn pgf_pstr(text: ptr u8, count: int) -> string {
+  if count <= 0 { return ""; }
+  let out = buffer(count);
+  unsafe { memcpy(bytes_ptr(out), text, count); }
+  return string_from_bytes(out, count);
+}
+
+// Conninfo values are single-quoted; inside the quotes a backslash escapes
+// the next character.
+fn pgf_conninfo_value(value: string) -> string {
+  let out = "'";
+  let start = 0;
+  let i = 0;
+  while i < len(value) {
+    let c = byte_at(value, i);
+    if c == 92 || c == 39 {
+      out = out + value[start..i] + "\\" + value[i..i + 1];
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return out + value[start..len(value)] + "'";
+}
+
+fn pgf_escape_literal(conn: int, value: string) -> string {
+  let text = pgf_cbytes(value);
+  unsafe {
+    let escaped: ptr u8 = PQescapeLiteral(conn, bytes_ptr(text), len(value));
+    if escaped == 0 { return "NULL"; }
+    let out = pgf_cstr(escaped);
+    PQfreemem(escaped);
+    return out;
+  }
+}
+
+fn pgf_hex_ok(text: string) -> bool {
+  if len(text) % 2 != 0 { return false; }
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) ||
+         (c >= 97 && c <= 102)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn pgf_numeric_ok(text: string) -> bool {
+  if len(text) == 0 { return false; }
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if !(c >= 48 && c <= 57) && c != 43 && c != 45 && c != 46 &&
+       c != 69 && c != 101 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn pgf_literal(conn: int, value: DbValue) -> string {
+  if value.kind == 0 { return "NULL"; }
+  if value.kind == 1 { return str(value.integer); }
+  if value.kind == 4 {
+    if !pgf_hex_ok(value.text) { return "NULL"; }
+    return "decode('" + value.text + "', 'hex')";
+  }
+  if value.kind == 2 {
+    // The server representation keeps its exponent. Anything that is not a
+    // plain numeric token is escaped as text, so a hand-built DbValue cannot
+    // inject SQL through this path.
+    if pgf_numeric_ok(value.text) { return value.text; }
+    return pgf_escape_literal(conn, value.text);
+  }
+  return pgf_escape_literal(conn, value.text);
+}
+
+// pgf_build_sql substitutes $1..$n outside the quote-aware replacement path.
+// Scanning is byte-oriented, but the chunks copied out start and end on ASCII
+// '$' and digit positions, so UTF-8 text is preserved.
+fn pgf_build_sql(conn: int, sql: string, params: List[DbValue]) -> string {
+  let out = "";
+  let start = 0;
+  let i = 0;
+  while i < len(sql) {
+    if byte_at(sql, i) == 36 { // '$'
+      let j = i + 1;
+      let number = 0;
+      let digits = 0;
+      while j < len(sql) {
+        let c = byte_at(sql, j);
+        if c >= 48 && c <= 57 {
+          number = number * 10 + (c - 48);
+          digits = digits + 1;
+          j = j + 1;
+        } else {
+          break;
+        }
+      }
+      if digits > 0 && number >= 1 && number <= len(params) {
+        out = out + sql[start..i] +
+              pgf_literal(conn, get(ref params, number - 1));
+        i = j;
+        start = j;
+        continue;
+      }
+    }
+    i = i + 1;
+  }
+  return out + sql[start..len(sql)];
+}
+
+fn pgf_cell(result: int, row: int, column: int) -> DbValue {
+  unsafe {
+    if PQgetisnull(result, row, column) != 0 { return db_null(); }
+    let oid = PQftype(result, column);
+    let text: ptr u8 = PQgetvalue(result, row, column);
+    let count = PQgetlength(result, row, column);
+    let value = pgf_pstr(text, count);
+    if oid == pgf_INT8 || oid == pgf_INT2 || oid == pgf_INT4 || oid == pgf_OID {
+      if len(value) > 0 { return db_int(int(value)); }
+      return db_text(value);
+    }
+    if oid == pgf_FLOAT4 || oid == pgf_FLOAT8 || oid == pgf_NUMERIC {
+      return db_float(value);
+    }
+    if oid == pgf_BYTEA {
+      // bytea_output defaults to hex ("\x..."). The escape format is left as
+      // text so it is never silently corrupted.
+      if count >= 2 && byte_at(value, 0) == 92 &&
+         byte_at(value, 1) == 120 {
+        return db_blob_hex(pgf_pstr(text + 2, count - 2));
+      }
+      return db_text(value);
+    }
+    if oid == pgf_BOOL { return db_text(value); }
+    return db_text(value);
+  }
+}
+
+fn pgf_collect(result: int) -> DbResult {
+  let out = db_result_empty();
+  unsafe {
+    let status = PQresultStatus(result);
+    if status == PGRES_TUPLES_OK {
+      let columns = PQnfields(result);
+      let c = 0;
+      while c < columns {
+        db_result_add_column(ref out, pgf_cstr(PQfname(result, c)));
+        c = c + 1;
+      }
+      let rows = PQntuples(result);
+      let r = 0;
+      while r < rows {
+        let column = 0;
+        while column < columns {
+          db_result_add_value(ref out, pgf_cell(result, r, column));
+          column = column + 1;
+        }
+        db_result_end_row(ref out);
+        r = r + 1;
+      }
+      return out;
+    }
+    if status == PGRES_COMMAND_OK || status == PGRES_EMPTY_QUERY {
+      let tuples = pgf_cstr(PQcmdTuples(result));
+      if len(tuples) > 0 { out.affected = int(tuples); }
+      out.last_id = PQoidValue(result);
+      return out;
+    }
+    db_result_set_error(ref out, pgf_cstr(PQresultErrorMessage(result)));
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------- public
+// pgf_open takes a libpq conninfo string, for example
+//   "host=127.0.0.1 port=5432 user=seed dbname=seed"
+// It returns 0 on failure; pgf_open_error() then holds the message.
+pub fn pgf_open(conninfo: string) -> int {
+  let info = pgf_cbytes(conninfo);
+  unsafe {
+    let conn = PQconnectdb(bytes_ptr(info));
+    if conn == 0 {
+      pgf_last_open_error = "libpq: could not allocate a connection";
+      return 0;
+    }
+    if PQstatus(conn) != CONNECTION_OK {
+      pgf_last_open_error = pgf_cstr(PQerrorMessage(conn));
+      PQfinish(conn);
+      return 0;
+    }
+    pgf_last_open_error = "";
+    return conn;
+  }
+}
+
+pub fn pgf_open_error() -> string {
+  return pgf_last_open_error;
+}
+
+// pgf_connect builds a conninfo string from the usual fields. Pass 5432 when
+// the server uses the default port.
+pub fn pgf_connect(host: string, port: int, user: string, password: string,
+                  database: string) -> int {
+  let info = "host=" + pgf_conninfo_value(host) +
+             " port=" + str(port) +
+             " user=" + pgf_conninfo_value(user) +
+             " password=" + pgf_conninfo_value(password) +
+             " dbname=" + pgf_conninfo_value(database) +
+             " connect_timeout=10";
+  return pgf_open(info);
+}
+
+pub fn pgf_close(conn: int) {
+  if conn == 0 { return; }
+  unsafe { PQfinish(conn); }
+}
+
+pub fn pgf_error(conn: int) -> string {
+  if conn == 0 { return pgf_last_open_error; }
+  unsafe { return pgf_cstr(PQerrorMessage(conn)); }
+}
+
+pub fn pgf_exec(conn: int, sql: string) -> DbResult {
+  let result = db_result_empty();
+  if conn == 0 {
+    db_result_set_error(ref result, "postgres: connection is closed");
+    return result;
+  }
+  let statement = pgf_cbytes(sql);
+  unsafe {
+    let raw = PQexec(conn, bytes_ptr(statement));
+    if raw == 0 {
+      db_result_set_error(ref result,
+                          pgf_cstr(PQerrorMessage(conn)));
+      return result;
+    }
+    result = pgf_collect(raw);
+    PQclear(raw);
+  }
+  return result;
+}
+
+// pgf_run substitutes positional $1..$n parameters and executes the statement.
+pub fn pgf_run(conn: int, sql: string, params: List[DbValue]) -> DbResult {
+  if conn == 0 {
+    let result = db_result_empty();
+    db_result_set_error(ref result, "postgres: connection is closed");
+    return result;
+  }
+  let statement = pgf_build_sql(conn, sql, params);
+  return pgf_exec(conn, statement);
+}

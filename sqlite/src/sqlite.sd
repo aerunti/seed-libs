@@ -1,0 +1,312 @@
+// sqlite.sd - SQLite 3 driver for Seed.
+//
+// The public API uses an opaque integer handle. C pointers are 64-bit on the
+// three supported targets and Seed's `int` is 64-bit, so the value returned by
+// sqlite3_open_v2 travels as an int; every later call receives the same bits
+// in a parameter declared as `int`. Only buffers and out-parameters use
+// `ptr u8`, which keeps the source identical on Linux, macOS and Windows.
+//
+// The FFI declarations name the Linux SONAME. The compiler maps it to
+// winsqlite3.dll on Windows and /usr/lib/libsqlite3.dylib on macOS.
+//
+// Limitations:
+//   - floats are returned as their exact text (the language has no f64
+//     conversion), and a float parameter is bound as text;
+//   - a BLOB is exposed as lowercase hexadecimal because a struct field cannot
+//     hold `bytes` in this compiler version;
+//   - callbacks are not supported, so sqlite3_exec is used only for scripts.
+import "../../db/src/db.sd";
+
+// ---------------------------------------------------------------- C runtime
+extern fn strlen(s: ptr u8) -> int from "libc.so.6";
+extern fn memcpy(dst: ptr u8, src: ptr u8, n: int) -> ptr u8 from "libc.so.6";
+
+// -------------------------------------------------------------------- SQLite
+extern fn sqlite3_open_v2(filename: ptr u8, db: ptr u8, flags: int,
+                          vfs: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_close(db: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_errmsg(db: int) -> ptr u8 from "libsqlite3.so.0";
+extern fn sqlite3_exec(db: int, sql: ptr u8, callback: int, argument: int,
+                       error: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_prepare_v2(db: int, sql: ptr u8, bytes: int, stmt: ptr u8,
+                             tail: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_step(stmt: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_finalize(stmt: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_column_count(stmt: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_column_name(stmt: int, column: int) -> ptr u8
+  from "libsqlite3.so.0";
+extern fn sqlite3_column_type(stmt: int, column: int) -> int
+  from "libsqlite3.so.0";
+extern fn sqlite3_column_int64(stmt: int, column: int) -> int
+  from "libsqlite3.so.0";
+extern fn sqlite3_column_text(stmt: int, column: int) -> ptr u8
+  from "libsqlite3.so.0";
+extern fn sqlite3_column_blob(stmt: int, column: int) -> ptr u8
+  from "libsqlite3.so.0";
+extern fn sqlite3_column_bytes(stmt: int, column: int) -> int
+  from "libsqlite3.so.0";
+extern fn sqlite3_changes(db: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_last_insert_rowid(db: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_bind_null(stmt: int, index: int) -> int
+  from "libsqlite3.so.0";
+extern fn sqlite3_bind_int64(stmt: int, index: int, value: int) -> int
+  from "libsqlite3.so.0";
+extern fn sqlite3_bind_text(stmt: int, index: int, text: ptr u8, bytes: int,
+                            destructor: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_bind_blob(stmt: int, index: int, data: ptr u8, bytes: int,
+                            destructor: int) -> int from "libsqlite3.so.0";
+extern fn sqlite3_bind_zeroblob(stmt: int, index: int, bytes: int) -> int
+  from "libsqlite3.so.0";
+
+const SQLITE_OK = 0;
+const SQLITE_ROW = 100;
+const SQLITE_DONE = 101;
+const SQLITE_INTEGER = 1;
+const SQLITE_FLOAT = 2;
+const SQLITE_TEXT = 3;
+const SQLITE_BLOB = 4;
+const SQLITE_OPEN_READWRITE = 2;
+const SQLITE_OPEN_CREATE = 4;
+const SQLITE_TRANSIENT = 0 - 1;
+
+// The last sqlite_open failure, since a failed open has no handle to query.
+let sqlite_last_open_error = "";
+
+fn sqlite_cbytes(value: string) -> bytes {
+  let out = buffer(len(value) + 1);
+  let i = 0;
+  while i < len(value) {
+    out[i] = byte_at(value, i);
+    i = i + 1;
+  }
+  out[len(value)] = 0;
+  return out;
+}
+
+fn sqlite_cstr(text: ptr u8) -> string {
+  unsafe {
+    if text == 0 { return ""; }
+    let count = strlen(text);
+    if count <= 0 { return ""; }
+    let out = buffer(count);
+    memcpy(bytes_ptr(out), text, count);
+    return string_from_bytes(out, count);
+  }
+}
+
+fn sqlite_pstr(text: ptr u8, count: int) -> string {
+  if count <= 0 { return ""; }
+  let out = buffer(count);
+  unsafe { memcpy(bytes_ptr(out), text, count); }
+  return string_from_bytes(out, count);
+}
+
+// ------------------------------------------------------------------- public
+// sqlite_open returns 0 when the database cannot be opened. The path
+// ":memory:" creates a private in-memory database.
+pub fn sqlite_open(path: string) -> int {
+  let name = sqlite_cbytes(path);
+  unsafe {
+    let dummy: int = 0;
+    let raw: ptr u8 = &dummy;
+    let rc = sqlite3_open_v2(bytes_ptr(name), &raw,
+                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0);
+    let handle = 0;
+    if rc == SQLITE_OK {
+      handle = raw;
+      sqlite_last_open_error = "";
+    } else if raw != 0 {
+      let failed = 0;
+      failed = raw;
+      sqlite_last_open_error = sqlite_cstr(sqlite3_errmsg(failed));
+      sqlite3_close(failed);
+    } else {
+      sqlite_last_open_error = "sqlite: could not allocate a connection";
+    }
+    return handle;
+  }
+}
+
+pub fn sqlite_open_error() -> string {
+  return sqlite_last_open_error;
+}
+
+pub fn sqlite_close(db: int) -> int {
+  if db == 0 { return SQLITE_OK; }
+  unsafe { return sqlite3_close(db); }
+}
+
+// sqlite_error returns the connection's last error message, or "".
+pub fn sqlite_error(db: int) -> string {
+  if db == 0 { return ""; }
+  unsafe { return sqlite_cstr(sqlite3_errmsg(db)); }
+}
+
+// sqlite_exec runs one or more statements and ignores any result rows.
+// It reports affected rows and the last inserted rowid.
+pub fn sqlite_exec(db: int, sql: string) -> DbResult {
+  let result = db_result_empty();
+  if db == 0 {
+    db_result_set_error(ref result, "sqlite: connection is closed");
+    return result;
+  }
+  let statement = sqlite_cbytes(sql);
+  unsafe {
+    let rc = sqlite3_exec(db, bytes_ptr(statement), 0, 0, 0);
+    if rc != SQLITE_OK {
+      db_result_set_error(ref result, sqlite_cstr(sqlite3_errmsg(db)));
+    }
+    result.affected = sqlite3_changes(db);
+    result.last_id = sqlite3_last_insert_rowid(db);
+  }
+  return result;
+}
+
+// sqlite_prepare returns a statement handle, or 0. An empty statement also
+// returns 0, so callers should treat 0 as "nothing to run".
+fn sqlite_prepare(db: int, sql: string) -> int {
+  let statement = sqlite_cbytes(sql);
+  unsafe {
+    let dummy: int = 0;
+    let raw: ptr u8 = &dummy;
+    if sqlite3_prepare_v2(db, bytes_ptr(statement), -1, &raw, 0) != SQLITE_OK {
+      return 0;
+    }
+    let handle = 0;
+    handle = raw;
+    return handle;
+  }
+}
+
+fn sqlite_column(stmt: int, column: int) -> DbValue {
+  unsafe {
+    let kind = sqlite3_column_type(stmt, column);
+    if kind == SQLITE_INTEGER {
+      return db_int(sqlite3_column_int64(stmt, column));
+    }
+    if kind == SQLITE_FLOAT {
+      let text: ptr u8 = sqlite3_column_text(stmt, column);
+      let count = sqlite3_column_bytes(stmt, column);
+      return db_float(sqlite_pstr(text, count));
+    }
+    if kind == SQLITE_TEXT {
+      let text: ptr u8 = sqlite3_column_text(stmt, column);
+      let count = sqlite3_column_bytes(stmt, column);
+      return db_text(sqlite_pstr(text, count));
+    }
+    if kind == SQLITE_BLOB {
+      let count = sqlite3_column_bytes(stmt, column);
+      if count <= 0 { return db_blob(buffer(0)); }
+      let raw: ptr u8 = sqlite3_column_blob(stmt, column);
+      let data = buffer(count);
+      memcpy(bytes_ptr(data), raw, count);
+      return db_blob(data);
+    }
+    return db_null();
+  }
+}
+
+// sqlite_collect reads every row of a prepared statement and finalizes it.
+fn sqlite_collect(db: int, stmt: int) -> DbResult {
+  let result = db_result_empty();
+  unsafe {
+    let columns = sqlite3_column_count(stmt);
+    let i = 0;
+    while i < columns {
+      db_result_add_column(ref result,
+                           sqlite_cstr(sqlite3_column_name(stmt, i)));
+      i = i + 1;
+    }
+    let step = sqlite3_step(stmt);
+    while step == SQLITE_ROW {
+      let column = 0;
+      while column < columns {
+        db_result_add_value(ref result, sqlite_column(stmt, column));
+        column = column + 1;
+      }
+      db_result_end_row(ref result);
+      step = sqlite3_step(stmt);
+    }
+    if step != SQLITE_DONE {
+      db_result_set_error(ref result, sqlite_cstr(sqlite3_errmsg(db)));
+    }
+    sqlite3_finalize(stmt);
+    if columns == 0 {
+      result.affected = sqlite3_changes(db);
+      result.last_id = sqlite3_last_insert_rowid(db);
+    }
+  }
+  return result;
+}
+
+// sqlite_query prepares and runs a single statement. For SELECT it returns
+// the column names and rows; for INSERT/UPDATE/DELETE it returns affected and
+// last_id, with no columns.
+pub fn sqlite_query(db: int, sql: string) -> DbResult {
+  let result = db_result_empty();
+  if db == 0 {
+    db_result_set_error(ref result, "sqlite: connection is closed");
+    return result;
+  }
+  let stmt = sqlite_prepare(db, sql);
+  if stmt == 0 {
+    // An empty statement is not an error; a real prepare failure is.
+    let message = sqlite_error(db);
+    if message != "" && message != "not an error" {
+      db_result_set_error(ref result, message);
+    }
+    return result;
+  }
+  return sqlite_collect(db, stmt);
+}
+
+fn sqlite_bind_param(stmt: int, index: int, value: DbValue) {
+  unsafe {
+    if value.kind == 0 {
+      sqlite3_bind_null(stmt, index);
+      return;
+    }
+    if value.kind == 1 {
+      sqlite3_bind_int64(stmt, index, value.integer);
+      return;
+    }
+    if value.kind == 4 {
+      let data = db_hex_decode(value.text);
+      let count = len(data);
+      if count == 0 {
+        sqlite3_bind_zeroblob(stmt, index, 0);
+      } else {
+        sqlite3_bind_blob(stmt, index, bytes_ptr(data), count,
+                          SQLITE_TRANSIENT);
+      }
+      return;
+    }
+    // TEXT and FLOAT are both bound as text; SQLite's column affinity
+    // converts them where the schema declares a numeric type.
+    let text = sqlite_cbytes(value.text);
+    sqlite3_bind_text(stmt, index, bytes_ptr(text), -1, SQLITE_TRANSIENT);
+  }
+}
+
+// sqlite_run is sqlite_query with positional parameters (?1, ?2, ...).
+pub fn sqlite_run(db: int, sql: string, params: List[DbValue]) -> DbResult {
+  let result = db_result_empty();
+  if db == 0 {
+    db_result_set_error(ref result, "sqlite: connection is closed");
+    return result;
+  }
+  let stmt = sqlite_prepare(db, sql);
+  if stmt == 0 {
+    let message = sqlite_error(db);
+    if message != "" && message != "not an error" {
+      db_result_set_error(ref result, message);
+    }
+    return result;
+  }
+  let i = 0;
+  while i < len(params) {
+    sqlite_bind_param(stmt, i + 1, get(ref params, i));
+    i = i + 1;
+  }
+  return sqlite_collect(db, stmt);
+}

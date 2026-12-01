@@ -1,0 +1,200 @@
+// db.sd - shared value and result types for the Seed database clients.
+//
+// Drivers (sqlite, postgres, mysql) return a DbResult. A cell is tagged by
+// kind so a caller never has to guess whether a text column held NULL, an
+// integer, a float or bytes:
+//   0 null, 1 int, 2 float, 3 text, 4 blob
+//
+// The text form is always populated: for int it is the decimal value, for
+// float the server representation, and for blob its lowercase hexadecimal
+// encoding (the current compiler cannot store a `bytes` value in a struct
+// field). `db_hex_decode` returns the bytes.
+
+struct DbValue {
+  kind: int;
+  integer: int;
+  text: string;
+}
+
+// Rows are stored row-major in one flat list: column_count cells per row.
+// The current compiler does not accept a nested generic such as
+// List[List[DbValue]], and a flat list is also cheaper to append to.
+struct DbResult {
+  columns: List[string];
+  values: List[DbValue];
+  row_count: int;
+  column_count: int;
+  affected: int;
+  last_id: int;
+  error: string;
+}
+
+fn db_hex_digit(value: int) -> string {
+  if value < 10 { return str(value); }
+  if value == 10 { return "a"; }
+  if value == 11 { return "b"; }
+  if value == 12 { return "c"; }
+  if value == 13 { return "d"; }
+  if value == 14 { return "e"; }
+  return "f";
+}
+
+pub fn db_hex_encode(value: bytes) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(value) {
+    let b = value[i];
+    out = out + db_hex_digit(b / 16) + db_hex_digit(b % 16);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn db_hex_value(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 65 && c <= 70 { return c - 55; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  return 0;
+}
+
+pub fn db_hex_decode(text: string) -> bytes {
+  let count = len(text) / 2;
+  let out = buffer(count);
+  let i = 0;
+  while i < count {
+    let hi = db_hex_value(byte_at(text, i * 2));
+    let lo = db_hex_value(byte_at(text, i * 2 + 1));
+    out[i] = hi * 16 + lo;
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn db_null() -> DbValue {
+  return DbValue { kind: 0, integer: 0, text: "" };
+}
+
+pub fn db_int(value: int) -> DbValue {
+  return DbValue { kind: 1, integer: value, text: str(value) };
+}
+
+pub fn db_float(text: string) -> DbValue {
+  return DbValue { kind: 2, integer: 0, text: text };
+}
+
+pub fn db_text(value: string) -> DbValue {
+  return DbValue { kind: 3, integer: 0, text: value };
+}
+
+pub fn db_blob(value: bytes) -> DbValue {
+  return DbValue { kind: 4, integer: 0, text: db_hex_encode(value) };
+}
+
+// Drivers that already have a hexadecimal representation (PostgreSQL's hex
+// bytea output, for example) can build the cell without an intermediate copy.
+pub fn db_blob_hex(text: string) -> DbValue {
+  // Copy explicitly: a slice view passed in by a driver must not outlive the
+  // buffer it points into.
+  let raw = bytes(text);
+  let copy = string_from_bytes(raw, len(raw));
+  return DbValue { kind: 4, integer: 0, text: copy };
+}
+
+pub fn db_is_null(value: DbValue) -> bool { return value.kind == 0; }
+pub fn db_is_int(value: DbValue) -> bool { return value.kind == 1; }
+pub fn db_is_float(value: DbValue) -> bool { return value.kind == 2; }
+pub fn db_is_text(value: DbValue) -> bool { return value.kind == 3; }
+pub fn db_is_blob(value: DbValue) -> bool { return value.kind == 4; }
+
+// Parse the integer prefix of a numeric string. A float or decimal cell keeps
+// its exact text, and int() would be fatal on "1.5", so db_as_int truncates
+// here instead: "1.5" -> 1, "-2.9" -> -2, "abc" -> 0.
+fn db_int_prefix(text: string) -> int {
+  let i = 0;
+  let sign = 1;
+  if i < len(text) {
+    if byte_at(text, i) == 45 { sign = 0 - 1; i = i + 1; }
+    else if byte_at(text, i) == 43 { i = i + 1; }
+  }
+  let value = 0;
+  let digits = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c < 48 || c > 57 { break; }
+    value = value * 10 + (c - 48);
+    digits = digits + 1;
+    i = i + 1;
+  }
+  if digits == 0 { return 0; }
+  return sign * value;
+}
+
+pub fn db_as_int(value: DbValue) -> int {
+  if value.kind == 1 { return value.integer; }
+  if value.kind == 2 { return db_int_prefix(value.text); }
+  if value.kind == 3 { return db_int_prefix(value.text); }
+  return 0;
+}
+
+// The language has no int-to-f64 conversion yet, so a float cell exposes its
+// exact text representation through db_as_text; db_as_int truncates it.
+
+pub fn db_as_text(value: DbValue) -> string {
+  return value.text;
+}
+
+pub fn db_result_empty() -> DbResult {
+  return DbResult { columns: List[string](), values: List[DbValue](),
+                    row_count: 0, column_count: 0, affected: 0, last_id: 0,
+                    error: "" };
+}
+
+pub fn db_result_ok(ref result: DbResult) -> bool {
+  return result.error == "";
+}
+
+pub fn db_result_error(ref result: DbResult) -> string {
+  return result.error;
+}
+
+pub fn db_result_set_error(ref result: DbResult, message: string) {
+  result.error = message;
+}
+
+pub fn db_result_column_count(ref result: DbResult) -> int {
+  return result.column_count;
+}
+
+pub fn db_result_row_count(ref result: DbResult) -> int {
+  return result.row_count;
+}
+
+pub fn db_result_column(ref result: DbResult, index: int) -> string {
+  if index < 0 || index >= len(result.columns) { return ""; }
+  return get(ref result.columns, index);
+}
+
+pub fn db_result_value(ref result: DbResult, row: int, column: int) -> DbValue {
+  if row < 0 || row >= result.row_count { return db_null(); }
+  if column < 0 || column >= result.column_count { return db_null(); }
+  let index = row * result.column_count + column;
+  if index < 0 || index >= len(result.values) { return db_null(); }
+  return get(ref result.values, index);
+}
+
+// Drivers append the column names first, then every row's cells in order.
+pub fn db_result_add_column(ref result: DbResult, name: string) {
+  push(ref result.columns, name);
+  result.column_count = len(result.columns);
+}
+
+pub fn db_result_add_value(ref result: DbResult, value: DbValue) {
+  push(ref result.values, value);
+}
+
+pub fn db_result_end_row(ref result: DbResult) {
+  if result.column_count > 0 &&
+     len(result.values) == (result.row_count + 1) * result.column_count {
+    result.row_count = result.row_count + 1;
+  }
+}

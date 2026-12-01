@@ -1,0 +1,64 @@
+import "../src/db.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("db test failed");
+  }
+}
+
+fn main() {
+  let n = db_null();
+  check(db_is_null(n), "null kind");
+  check(db_as_int(n) == 0, "null int");
+
+  let i = db_int(-42);
+  check(db_is_int(i), "int kind");
+  check(db_as_int(i) == -42, "int value");
+  check(db_as_text(i) == "-42", "int text");
+
+  let f = db_float("1.5");
+  check(db_is_float(f), "float kind");
+  check(db_as_text(f) == "1.5", "float text");
+  check(db_as_int(f) == 1, "float truncates");
+  check(db_as_int(db_text("-2.9")) == -2, "negative float truncates");
+  check(db_as_int(db_text("abc")) == 0, "non-numeric text");
+
+  let t = db_text("hello");
+  check(db_is_text(t), "text kind");
+  check(db_as_text(t) == "hello", "text value");
+
+  let b = db_blob(bytes("abc"));
+  check(db_is_blob(b), "blob kind");
+  check(len(db_hex_decode(db_as_text(b))) == 3, "blob length");
+  check(db_as_text(b) == "616263", "blob hex");
+
+  let result = db_result_empty();
+  check(db_result_column_count(ref result) == 0, "empty columns");
+  check(db_result_row_count(ref result) == 0, "empty rows");
+  check(db_result_column(ref result, 0) == "", "empty column");
+  check(db_result_value(ref result, 0, 0).kind == 0, "empty value");
+
+  db_result_add_column(ref result, "id");
+  db_result_add_column(ref result, "name");
+  db_result_add_value(ref result, db_int(7));
+  db_result_add_value(ref result, db_text("ok"));
+  db_result_end_row(ref result);
+  db_result_add_value(ref result, db_int(8));
+  db_result_add_value(ref result, db_null());
+  db_result_end_row(ref result);
+  check(db_result_column_count(ref result) == 2, "column count");
+  check(db_result_row_count(ref result) == 2, "row count");
+  check(db_result_column(ref result, 1) == "name", "column name");
+  check(db_as_int(db_result_value(ref result, 0, 0)) == 7, "cell 0,0");
+  check(db_as_text(db_result_value(ref result, 0, 1)) == "ok", "cell 0,1");
+  check(db_as_int(db_result_value(ref result, 1, 0)) == 8, "cell 1,0");
+  check(db_is_null(db_result_value(ref result, 1, 1)), "cell 1,1");
+  check(db_is_null(db_result_value(ref result, 2, 0)), "row out of range");
+  check(db_result_ok(ref result), "result ok");
+  db_result_set_error(ref result, "boom");
+  check(!db_result_ok(ref result), "result error");
+  check(db_result_error(ref result) == "boom", "error text");
+
+  print("ok");
+}

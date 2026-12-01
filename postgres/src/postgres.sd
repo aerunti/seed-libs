@@ -1,0 +1,883 @@
+// postgres.sd - native PostgreSQL frontend/backend protocol client for Seed.
+//
+// This package speaks the PostgreSQL v3 wire protocol directly over the core
+// TCP builtins. It needs no libpq, no C shim and no compiler library mapping,
+// so the same source runs on Linux, macOS and Windows.
+//
+// Supported:
+//   - startup with user/database/client_encoding;
+//   - cleartext and SCRAM-SHA-256 authentication;
+//   - simple query protocol (pg_query);
+//   - extended query protocol with real text-format parameters (pg_run);
+//   - RowDescription, DataRow, CommandComplete, ErrorResponse and ReadyForQuery;
+//   - int/float/text/bytea result mapping into the shared db package.
+//
+// Not supported yet:
+//   - TLS (use postgres_ffi when libpq's sslmode is required);
+//   - MD5 authentication (use postgres_ffi for old servers);
+//   - COPY, notifications, cancellation and binary result formats;
+//   - multiple result sets in one simple-query message.
+//
+// The caller owns the socket: pg_connect returns Result[file, string] and every
+// query borrows it with `ref`. pg_close consumes it.
+import "../../db/src/db.sd";
+import "../../net/src/net.sd";
+import "../../crypto/src/crypto.sd";
+import "../../text/src/text.sd";
+
+const PG_PROTOCOL_3 = 196608;
+
+const PG_AUTH_OK = 0;
+const PG_AUTH_CLEARTEXT = 3;
+const PG_AUTH_MD5 = 5;
+const PG_AUTH_SASL = 10;
+const PG_AUTH_SASL_CONTINUE = 11;
+const PG_AUTH_SASL_FINAL = 12;
+
+const PG_TYPE_BOOL = 16;
+const PG_TYPE_BYTEA = 17;
+const PG_TYPE_INT8 = 20;
+const PG_TYPE_INT2 = 21;
+const PG_TYPE_INT4 = 23;
+const PG_TYPE_OID = 26;
+const PG_TYPE_XID = 28;
+const PG_TYPE_CID = 29;
+const PG_TYPE_FLOAT4 = 700;
+const PG_TYPE_FLOAT8 = 701;
+const PG_TYPE_NUMERIC = 1700;
+
+struct PgMessage {
+  kind: int;
+  data: string;
+  error: string;
+}
+
+struct PgColumn {
+  name: string;
+  oid: int;
+}
+
+// ------------------------------------------------------------ byte helpers
+fn pg_copy_bytes(data: string, start: int, count: int) -> bytes {
+  let out = buffer(count);
+  let i = 0;
+  while i < count {
+    out[i] = byte_at(data, start + i);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn pg_copy_text(data: string, start: int, count: int) -> string {
+  if count <= 0 { return ""; }
+  let raw = pg_copy_bytes(data, start, count);
+  return string_from_bytes(raw, count);
+}
+
+fn pg_buf_bytes(ref out: Buf, data: bytes) {
+  let i = 0;
+  while i < len(data) {
+    append_u8(ref out, data[i]);
+    i = i + 1;
+  }
+}
+
+fn pg_bytes_nul(value: string) -> bytes {
+  let raw = bytes(value);
+  let out = buffer(len(raw) + 1);
+  let i = 0;
+  while i < len(raw) {
+    out[i] = raw[i];
+    i = i + 1;
+  }
+  out[len(raw)] = 0;
+  return out;
+}
+
+fn pg_put_i16_be(ref out: Buf, value: int) {
+  append_u8(ref out, (value >> 8) & 255);
+  append_u8(ref out, value & 255);
+}
+
+fn pg_put_i32_be(ref out: Buf, value: int) {
+  append_u8(ref out, (value >> 24) & 255);
+  append_u8(ref out, (value >> 16) & 255);
+  append_u8(ref out, (value >> 8) & 255);
+  append_u8(ref out, value & 255);
+}
+
+fn pg_read_i16_be(data: string, at: int) -> int {
+  if at + 1 >= len(data) { return 0; }
+  return byte_at(data, at) * 256 + byte_at(data, at + 1);
+}
+
+fn pg_read_u32_be(data: string, at: int) -> int {
+  if at + 3 >= len(data) { return 0; }
+  return byte_at(data, at) * 16777216 + byte_at(data, at + 1) * 65536 +
+         byte_at(data, at + 2) * 256 + byte_at(data, at + 3);
+}
+
+fn pg_read_i32_be(data: string, at: int) -> int {
+  let value = pg_read_u32_be(data, at);
+  if value >= 2147483648 { value = value - 4294967296; }
+  return value;
+}
+
+fn pg_read_nul(data: string, ref pos: int) -> string {
+  let start = pos;
+  while pos < len(data) && byte_at(data, pos) != 0 {
+    pos = pos + 1;
+  }
+  let out = pg_copy_text(data, start, pos - start);
+  if pos < len(data) { pos = pos + 1; }
+  return out;
+}
+
+// --------------------------------------------------------------- socket I/O
+fn pg_read_exact(ref socket: file, count: int, ref error: string) -> string {
+  let out = "";
+  let left = count;
+  while left > 0 {
+    let want = left;
+    if want > 65536 { want = 65536; }
+    match net_try_read(socket, want) {
+      Result.Ok(chunk) => {
+        if len(chunk) == 0 {
+          error = "postgres: unexpected end of stream";
+          return out;
+        }
+        out = out + chunk;
+        left = left - len(chunk);
+      }
+      Result.Err(message) => {
+        error = "postgres: " + message;
+        return out;
+      }
+    }
+  }
+  return out;
+}
+
+fn pg_write_all(ref socket: file, data: bytes, ref error: string) {
+  let written = 0;
+  while written < len(data) {
+    match net_try_write(socket, data[written..len(data)]) {
+      Result.Ok(count) => {
+        if count <= 0 {
+          error = "postgres: write made no progress";
+          return;
+        }
+        written = written + count;
+      }
+      Result.Err(message) => {
+        error = "postgres: " + message;
+        return;
+      }
+    }
+  }
+}
+
+fn pg_append_message(ref out: Buf, kind: int, payload: bytes) {
+  append_u8(ref out, kind);
+  pg_put_i32_be(ref out, len(payload) + 4);
+  pg_buf_bytes(ref out, payload);
+}
+
+fn pg_send(ref socket: file, kind: int, payload: bytes) -> string {
+  if len(payload) > 67108864 {
+    return "postgres: outgoing message exceeds 64 MiB";
+  }
+  let message = Buf();
+  pg_append_message(ref message, kind, payload);
+  let error = "";
+  pg_write_all(ref socket, bytes(message), ref error);
+  return error;
+}
+
+fn pg_send_startup(ref socket: file, payload: bytes) -> string {
+  if len(payload) > 67108864 {
+    return "postgres: startup message exceeds 64 MiB";
+  }
+  let message = Buf();
+  pg_put_i32_be(ref message, len(payload) + 4);
+  pg_buf_bytes(ref message, payload);
+  let error = "";
+  pg_write_all(ref socket, bytes(message), ref error);
+  return error;
+}
+
+fn pg_read_message(ref socket: file) -> PgMessage {
+  let error = "";
+  let header = pg_read_exact(ref socket, 5, ref error);
+  if error != "" {
+    return PgMessage { kind: 0, data: "", error: error };
+  }
+  let kind = byte_at(header, 0);
+  let length = pg_read_u32_be(header, 1);
+  if length < 4 || length > 67108868 {
+    return PgMessage { kind: kind, data: "",
+                       error: "postgres: invalid message length" };
+  }
+  let data = pg_read_exact(ref socket, length - 4, ref error);
+  if error != "" {
+    return PgMessage { kind: kind, data: "", error: error };
+  }
+  return PgMessage { kind: kind, data: data, error: "" };
+}
+
+// --------------------------------------------------------------- SCRAM helpers
+fn pg_b64_decode(value: string) -> bytes {
+  let size = text_b64_decoded_max_len(len(value));
+  let raw = buffer(size);
+  let count = 0;
+  if !text_b64_decode(value, ref raw, ref count) {
+    let empty = buffer(0);
+    return empty;
+  }
+  let out = buffer(count);
+  let i = 0;
+  while i < count {
+    out[i] = raw[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn pg_xor_bytes(left: bytes, right: bytes) -> bytes {
+  let out = buffer(len(left));
+  let i = 0;
+  while i < len(left) {
+    out[i] = left[i] ^ right[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn pg_pbkdf2_sha256(password: bytes, salt: bytes,
+                    iterations: int) -> bytes {
+  let block = Buf();
+  pg_buf_bytes(ref block, salt);
+  append_u8(ref block, 0);
+  append_u8(ref block, 0);
+  append_u8(ref block, 0);
+  append_u8(ref block, 1);
+  let u = hmac_sha256(password, bytes(block));
+  let out = buffer(len(u));
+  let i = 0;
+  while i < len(u) {
+    out[i] = u[i];
+    i = i + 1;
+  }
+  let round = 1;
+  while round < iterations {
+    u = hmac_sha256(password, u);
+    i = 0;
+    while i < len(out) {
+      out[i] = out[i] ^ u[i];
+      i = i + 1;
+    }
+    round = round + 1;
+  }
+  return out;
+}
+
+fn pg_make_nonce(ref nonce: string, ref error: string) -> bool {
+  let raw = buffer(18);
+  let i = 0;
+  while i < 18 {
+    match net_random_u16() {
+      Result.Ok(value) => {
+        raw[i] = value % 256;
+        raw[i + 1] = value / 256;
+        i = i + 2;
+      }
+      Result.Err(message) => {
+        error = "postgres: " + message;
+        return false;
+      }
+    }
+  }
+  nonce = text_b64_encode_string(raw);
+  if len(nonce) == 0 {
+    error = "postgres: could not encode the SCRAM nonce";
+    return false;
+  }
+  return true;
+}
+
+fn pg_scram_field(message: string, name: string) -> string {
+  let start = 0;
+  let i = 0;
+  while i <= len(message) {
+    if i == len(message) || byte_at(message, i) == 44 {
+      let part = message[start..i];
+      if text_starts_with(part, name + "=") {
+        return part[len(name) + 1..len(part)];
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn pg_scram_client_final(password: string, client_first_bare: string,
+                         server_first: string, ref client_final: string,
+                         ref server_signature: string) -> bool {
+  let server_nonce = pg_scram_field(server_first, "r");
+  let salt_b64 = pg_scram_field(server_first, "s");
+  let iterations_text = pg_scram_field(server_first, "i");
+  if len(server_nonce) == 0 || len(salt_b64) == 0 ||
+     len(iterations_text) == 0 {
+    return false;
+  }
+  let salt = pg_b64_decode(salt_b64);
+  if len(salt) == 0 { return false; }
+  let iterations = 0;
+  match text_to_int(iterations_text) {
+    Option.Some(value) => { iterations = value; }
+    Option.None => { return false; }
+  }
+  if iterations <= 0 || iterations > 1000000 { return false; }
+
+  let salted = pg_pbkdf2_sha256(bytes(password), salt, iterations);
+  let client_key = hmac_sha256(salted, bytes("Client Key"));
+  let stored_key = sha256(client_key);
+  let without_proof = "c=biws,r=" + server_nonce;
+  let auth_message = client_first_bare + "," + server_first + "," +
+                     without_proof;
+  let client_signature = hmac_sha256(stored_key, bytes(auth_message));
+  let proof = pg_xor_bytes(client_key, client_signature);
+  client_final = without_proof + ",p=" + text_b64_encode_string(proof);
+
+  let server_key = hmac_sha256(salted, bytes("Server Key"));
+  server_signature = text_b64_encode_string(
+      hmac_sha256(server_key, bytes(auth_message)));
+  return true;
+}
+
+fn pg_has_scram(data: string) -> bool {
+  let pos = 4;
+  while pos < len(data) {
+    let name = pg_read_nul(data, ref pos);
+    if name == "SCRAM-SHA-256" { return true; }
+    if len(name) == 0 { return false; }
+  }
+  return false;
+}
+
+fn pg_parse_error(data: string) -> string {
+  let pos = 0;
+  let message = "";
+  let detail = "";
+  while pos < len(data) && byte_at(data, pos) != 0 {
+    let code = byte_at(data, pos);
+    pos = pos + 1;
+    let value = pg_read_nul(data, ref pos);
+    if code == 77 { message = value; }
+    else if code == 68 { detail = value; }
+  }
+  if len(message) == 0 { message = "server error"; }
+  if len(detail) > 0 { return "postgres: " + message + " (" + detail + ")"; }
+  return "postgres: " + message;
+}
+
+fn pg_authenticate(ref socket: file, user: string,
+                   password: string) -> string {
+  let client_first_bare = "";
+  let server_first = "";
+  let server_signature = "";
+  let scram_state = 0;
+  let guard = 0;
+  while guard < 32 {
+    let message = pg_read_message(ref socket);
+    if message.error != "" { return message.error; }
+    if message.kind == 69 { return pg_parse_error(message.data); } // E
+    if message.kind == 90 { return ""; }                            // Z
+    if message.kind == 82 {                                          // R
+      let code = pg_read_i32_be(message.data, 0);
+      if code == PG_AUTH_OK { guard = guard + 1; continue; }
+      if code == PG_AUTH_CLEARTEXT {
+        let payload = Buf();
+        pg_buf_bytes(ref payload, pg_bytes_nul(password));
+        let error = pg_send(ref socket, 112, bytes(payload));
+        if error != "" { return error; }
+        guard = guard + 1;
+        continue;
+      }
+      if code == PG_AUTH_MD5 {
+        return "postgres: md5 authentication is not supported by the native " +
+               "driver; use scram-sha-256 or postgres_ffi";
+      }
+      if code == PG_AUTH_SASL {
+        if !pg_has_scram(message.data) {
+          return "postgres: server does not offer SCRAM-SHA-256";
+        }
+        let nonce = "";
+        let error = "";
+        if !pg_make_nonce(ref nonce, ref error) { return error; }
+        client_first_bare = "n=,r=" + nonce;
+        let initial = "n,," + client_first_bare;
+        let payload = Buf();
+        pg_buf_bytes(ref payload, pg_bytes_nul("SCRAM-SHA-256"));
+        pg_put_i32_be(ref payload, len(initial));
+        pg_buf_bytes(ref payload, bytes(initial));
+        let send_error = pg_send(ref socket, 112, bytes(payload));
+        if send_error != "" { return send_error; }
+        scram_state = 1;
+        guard = guard + 1;
+        continue;
+      }
+      if code == PG_AUTH_SASL_CONTINUE {
+        if scram_state != 1 {
+          return "postgres: unexpected SASL continue";
+        }
+        server_first = pg_copy_text(message.data, 4,
+                                    len(message.data) - 4);
+        let server_nonce = pg_scram_field(server_first, "r");
+        let client_nonce = pg_scram_field(client_first_bare, "r");
+        if !text_starts_with(server_nonce, client_nonce) {
+          return "postgres: SCRAM nonce mismatch";
+        }
+        let client_final = "";
+        let signature = "";
+        if !pg_scram_client_final(password, client_first_bare, server_first,
+                                  ref client_final, ref signature) {
+          return "postgres: invalid SCRAM server-first message";
+        }
+        server_signature = signature;
+        let payload = Buf();
+        pg_buf_bytes(ref payload, bytes(client_final));
+        let send_error = pg_send(ref socket, 112, bytes(payload));
+        if send_error != "" { return send_error; }
+        scram_state = 2;
+        guard = guard + 1;
+        continue;
+      }
+      if code == PG_AUTH_SASL_FINAL {
+        if scram_state != 2 {
+          return "postgres: unexpected SASL final";
+        }
+        let final_data = pg_copy_text(message.data, 4,
+                                      len(message.data) - 4);
+        let value = pg_scram_field(final_data, "v");
+        if len(value) == 0 {
+          return "postgres: SCRAM server signature missing";
+        }
+        let expected = pg_b64_decode(server_signature);
+        let actual = pg_b64_decode(value);
+        if db_hex_encode(expected) != db_hex_encode(actual) {
+          return "postgres: SCRAM server signature mismatch";
+        }
+        scram_state = 3;
+        guard = guard + 1;
+        continue;
+      }
+      return "postgres: unsupported authentication code " + str(code);
+    }
+    // ParameterStatus, BackendKeyData, NoticeResponse and notifications are
+    // safe to ignore while the connection is starting.
+    guard = guard + 1;
+  }
+  return "postgres: authentication did not complete";
+}
+
+fn pg_startup(ref socket: file, user: string, password: string,
+              database: string) -> string {
+  let payload = Buf();
+  pg_put_i32_be(ref payload, PG_PROTOCOL_3);
+  pg_buf_bytes(ref payload, pg_bytes_nul("user"));
+  pg_buf_bytes(ref payload, pg_bytes_nul(user));
+  if len(database) > 0 {
+    pg_buf_bytes(ref payload, pg_bytes_nul("database"));
+    pg_buf_bytes(ref payload, pg_bytes_nul(database));
+  }
+  pg_buf_bytes(ref payload, pg_bytes_nul("client_encoding"));
+  pg_buf_bytes(ref payload, pg_bytes_nul("UTF8"));
+  pg_buf_bytes(ref payload, pg_bytes_nul("application_name"));
+  pg_buf_bytes(ref payload, pg_bytes_nul("seed"));
+  pg_buf_bytes(ref payload, pg_bytes_nul("extra_float_digits"));
+  pg_buf_bytes(ref payload, pg_bytes_nul("3"));
+  append_u8(ref payload, 0);
+  let error = pg_send_startup(ref socket, bytes(payload));
+  if error != "" { return error; }
+  return pg_authenticate(ref socket, user, password);
+}
+
+// --------------------------------------------------------------- result mapping
+fn pg_is_int(oid: int) -> bool {
+  return oid == PG_TYPE_INT8 || oid == PG_TYPE_INT2 || oid == PG_TYPE_INT4 ||
+         oid == PG_TYPE_OID || oid == PG_TYPE_XID || oid == PG_TYPE_CID;
+}
+
+fn pg_is_float(oid: int) -> bool {
+  return oid == PG_TYPE_FLOAT4 || oid == PG_TYPE_FLOAT8 ||
+         oid == PG_TYPE_NUMERIC;
+}
+
+fn pg_value(raw: bytes, oid: int) -> DbValue {
+  let value = string_from_bytes(raw, len(raw));
+  if pg_is_int(oid) {
+    if len(value) == 0 { return db_int(0); }
+    return db_int(int(value));
+  }
+  if pg_is_float(oid) { return db_float(value); }
+  if oid == PG_TYPE_BYTEA {
+    if len(value) >= 2 && byte_at(value, 0) == 92 &&
+       byte_at(value, 1) == 120 {
+      return db_blob_hex(value[2..len(value)]);
+    }
+    return db_text(value);
+  }
+  if oid == PG_TYPE_BOOL { return db_text(value); }
+  // Everything else (text, varchar, uuid, date/time, json, arrays) keeps the
+  // server's text representation.
+  return db_text(value);
+}
+
+fn pg_row_description(ref result: DbResult, data: string,
+                      ref columns: List[PgColumn]) -> bool {
+  let count = pg_read_i16_be(data, 0);
+  if count < 0 || count > 4096 {
+    db_result_set_error(ref result, "postgres: invalid column count");
+    return false;
+  }
+  if db_result_column_count(ref result) > 0 {
+    db_result_set_error(ref result,
+                        "postgres: multiple result sets are not supported");
+    return false;
+  }
+  let pos = 2;
+  let i = 0;
+  while i < count {
+    let start = pos;
+    while pos < len(data) && byte_at(data, pos) != 0 { pos = pos + 1; }
+    let name = pg_copy_text(data, start, pos - start);
+    if pos < len(data) { pos = pos + 1; }
+    // table oid (4) + attribute number (2)
+    pos = pos + 6;
+    let oid = pg_read_u32_be(data, pos);
+    pos = pos + 4;
+    // type length (2) + type modifier (4) + format code (2)
+    pos = pos + 8;
+    let column = PgColumn { name: name, oid: oid };
+    push(ref columns, column);
+    db_result_add_column(ref result, name);
+    i = i + 1;
+  }
+  return true;
+}
+
+fn pg_data_row(ref result: DbResult, data: string,
+               ref columns: List[PgColumn]) -> bool {
+  let count = pg_read_i16_be(data, 0);
+  if count != len(columns) {
+    db_result_set_error(ref result, "postgres: row/column count mismatch");
+    return false;
+  }
+  let pos = 2;
+  let i = 0;
+  while i < count {
+    let length = pg_read_i32_be(data, pos);
+    pos = pos + 4;
+    if length < 0 {
+      db_result_add_value(ref result, db_null());
+    } else {
+      if length > len(data) - pos {
+        db_result_set_error(ref result, "postgres: truncated data row");
+        return false;
+      }
+      let raw = pg_copy_bytes(data, pos, length);
+      pos = pos + length;
+      db_result_add_value(ref result, pg_value(raw, get(ref columns, i).oid));
+    }
+    i = i + 1;
+  }
+  db_result_end_row(ref result);
+  return true;
+}
+
+fn pg_parse_int(text: string) -> int {
+  let value = 0;
+  let digits = 0;
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c < 48 || c > 57 { break; }
+    value = value * 10 + (c - 48);
+    digits = digits + 1;
+    i = i + 1;
+  }
+  if digits == 0 { return 0; }
+  return value;
+}
+
+fn pg_command_tag(ref result: DbResult, data: string) {
+  let tag = pg_copy_text(data, 0, len(data));
+  let last = 0;
+  let i = 0;
+  while i < len(tag) {
+    if byte_at(tag, i) == 32 { last = i + 1; }
+    i = i + 1;
+  }
+  result.affected = pg_parse_int(tag[last..len(tag)]);
+  if text_starts_with(tag, "INSERT ") {
+    let start = 7;
+    let end = start;
+    while end < len(tag) && byte_at(tag, end) != 32 { end = end + 1; }
+    if end > start { result.last_id = pg_parse_int(tag[start..end]); }
+  }
+}
+
+fn pg_read_result(ref socket: file, ref result: DbResult) {
+  let columns = List[PgColumn]();
+  let done = 0;
+  let guard = 0;
+  while done == 0 && guard < 1000000 {
+    guard = guard + 1;
+    let message = pg_read_message(ref socket);
+    if message.error != "" {
+      db_result_set_error(ref result, message.error);
+      return;
+    }
+    let kind = message.kind;
+    if kind == 90 { // Z ReadyForQuery
+      done = 1;
+    } else if kind == 69 { // E ErrorResponse
+      if db_result_ok(ref result) {
+        db_result_set_error(ref result, pg_parse_error(message.data));
+      }
+    } else if kind == 84 { // T RowDescription
+      if db_result_ok(ref result) {
+        pg_row_description(ref result, message.data, ref columns);
+      }
+    } else if kind == 68 { // D DataRow
+      if db_result_ok(ref result) {
+        pg_data_row(ref result, message.data, ref columns);
+      }
+    } else if kind == 67 { // C CommandComplete
+      if db_result_ok(ref result) {
+        pg_command_tag(ref result, message.data);
+      }
+    }
+    // Ignore N NoticeResponse, S ParameterStatus, K BackendKeyData,
+    // A NotificationResponse, I EmptyQueryResponse and the extended-query
+    // completion messages (1 ParseComplete, 2 BindComplete, n NoData,
+    // s PortalSuspended).
+  }
+  if done == 0 {
+    db_result_set_error(ref result, "postgres: result did not terminate");
+  }
+}
+
+// --------------------------------------------------------------- parameters
+fn pg_numeric_ok(text: string) -> bool {
+  if len(text) == 0 { return false; }
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if !(c >= 48 && c <= 57) && c != 43 && c != 45 && c != 46 &&
+       c != 69 && c != 101 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn pg_hex_ok(text: string) -> bool {
+  if len(text) % 2 != 0 { return false; }
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) ||
+         (c >= 97 && c <= 102)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn pg_param_bytes(value: DbValue, ref error: string) -> bytes {
+  if value.kind == 1 {
+    let out = bytes(str(value.integer));
+    return out;
+  }
+  if value.kind == 2 {
+    if !pg_numeric_ok(value.text) {
+      error = "postgres: invalid numeric parameter";
+      let empty = buffer(0);
+      return empty;
+    }
+    let out = bytes(value.text);
+    return out;
+  }
+  if value.kind == 4 {
+    if !pg_hex_ok(value.text) {
+      error = "postgres: invalid bytea parameter";
+      let empty = buffer(0);
+      return empty;
+    }
+    let out = bytes("\\x" + value.text);
+    return out;
+  }
+  let out = bytes(value.text);
+  return out;
+}
+
+fn pg_bind_params(ref bind: Buf, params: List[DbValue],
+                  ref error: string) -> bool {
+  let count = len(params);
+  if count > 65535 {
+    error = "postgres: too many parameters";
+    return false;
+  }
+  pg_put_i16_be(ref bind, count);
+  let i = 0;
+  while i < count {
+    let value = get(ref params, i);
+    if value.kind == 0 {
+      pg_put_i32_be(ref bind, 0 - 1);
+    } else {
+      let raw = pg_param_bytes(value, ref error);
+      if error != "" { return false; }
+      pg_put_i32_be(ref bind, len(raw));
+      pg_buf_bytes(ref bind, raw);
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// ------------------------------------------------------------------- public
+fn pg_connect_socket(host: string, port: int) -> Result[file, string] {
+  if text_contains(host, ":") {
+    match net_ipv6_parse(host) {
+      Result.Ok(groups) => {
+        let address = net_ipv6_octets(ref groups);
+        return net_connect6(address, port);
+      }
+      Result.Err(message) => {
+        return Result.Err("invalid IPv6 address: " + message);
+      }
+    }
+  }
+  match net_ipv4_parse(host) {
+    Result.Ok(packed) => {
+      let address = buffer(4);
+      let i = 0;
+      while i < 4 {
+        address[i] = net_ipv4_octet(packed, i);
+        i = i + 1;
+      }
+      return net_connect(address, port);
+    }
+    Result.Err(message) => {
+      return Result.Err("invalid IPv4 address: " + message);
+    }
+  }
+}
+
+// pg_connect opens and authenticates a connection. The host may be an IPv4 or
+// IPv6 literal; because the portable Seed resolver is Linux-only, a hostname
+// is not resolved here.
+pub fn pg_connect(host: string, port: int, user: string, password: string,
+                  database: string) -> Result[file, string] {
+  match pg_connect_socket(host, port) {
+    Result.Ok(socket) => {
+      match net_set_timeout(socket, 30000) {
+        Result.Ok(ignored) => { }
+        Result.Err(message) => {
+          let closed = try_close(socket);
+          return Result.Err("postgres: " + message);
+        }
+      }
+      let error = pg_startup(ref socket, user, password, database);
+      if error != "" {
+        let closed = try_close(socket);
+        return Result.Err(error);
+      }
+      return Result.Ok(socket);
+    }
+    Result.Err(message) => {
+      return Result.Err("postgres: " + message);
+    }
+  }
+}
+
+// pg_close consumes the connection handle.
+pub fn pg_close(socket: file) {
+  let closed = try_close(socket);
+}
+
+// pg_query runs one statement through the simple query protocol. Use pg_run
+// when the statement has parameters. Multiple result sets in one message are
+// refused rather than silently mixed.
+pub fn pg_query(ref socket: file, sql: string) -> DbResult {
+  let result = db_result_empty();
+  let payload = Buf();
+  pg_buf_bytes(ref payload, bytes(sql));
+  append_u8(ref payload, 0);
+  let error = pg_send(ref socket, 81, bytes(payload));
+  if error != "" {
+    db_result_set_error(ref result, error);
+    return result;
+  }
+  pg_read_result(ref socket, ref result);
+  return result;
+}
+
+// pg_exec is the script-oriented alias used by the FFI package, kept here so a
+// caller can switch drivers without changing the call shape.
+pub fn pg_exec(ref socket: file, sql: string) -> DbResult {
+  return pg_query(ref socket, sql);
+}
+
+// pg_run sends Parse/Bind/Describe/Execute/Sync and binds every value in text
+// format. A NULL value is sent as length -1; blobs are sent as bytea text.
+pub fn pg_run(ref socket: file, sql: string, params: List[DbValue]) -> DbResult {
+  let result = db_result_empty();
+
+  let parse = Buf();
+  append_u8(ref parse, 0); // unnamed statement
+  pg_buf_bytes(ref parse, bytes(sql));
+  append_u8(ref parse, 0);
+  pg_put_i16_be(ref parse, 0); // let the server infer parameter types
+
+  let bind = Buf();
+  append_u8(ref bind, 0); // unnamed portal
+  append_u8(ref bind, 0); // unnamed statement
+  pg_put_i16_be(ref bind, 0); // all parameters use text format
+  let parameter_error = "";
+  if !pg_bind_params(ref bind, params, ref parameter_error) {
+    db_result_set_error(ref result, parameter_error);
+    return result;
+  }
+  pg_put_i16_be(ref bind, 0); // all results use text format
+
+  let describe = Buf();
+  append_u8(ref describe, 80); // 'P': describe the portal
+  append_u8(ref describe, 0);
+  let execute = Buf();
+  append_u8(ref execute, 0); // unnamed portal
+  pg_put_i32_be(ref execute, 0);
+  let sync = Buf();
+
+  // One write keeps the extended-query round trip in one TCP segment; five
+  // small writes otherwise run into delayed ACK/Nagle across platforms.
+  let batch = Buf();
+  pg_append_message(ref batch, 80, bytes(parse));
+  pg_append_message(ref batch, 66, bytes(bind));
+  pg_append_message(ref batch, 68, bytes(describe));
+  pg_append_message(ref batch, 69, bytes(execute));
+  pg_append_message(ref batch, 83, bytes(sync));
+  let error = "";
+  pg_write_all(ref socket, bytes(batch), ref error);
+  if error != "" {
+    db_result_set_error(ref result, error);
+    return result;
+  }
+  pg_read_result(ref socket, ref result);
+  return result;
+}

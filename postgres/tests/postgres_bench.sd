@@ -1,0 +1,159 @@
+// postgres_bench.sd - native vs libpq, outside the unit suite.
+//
+//   seedc postgres_bench.sd postgres_bench.elf
+//   ./postgres_bench.elf
+//
+// It expects a local server at 127.0.0.1:5432 with user/password/database
+// seed/seed/seed, as the package tests do. Both drivers run the same statements.
+import "../src/postgres.sd";
+import "../../postgres_ffi/src/postgres_ffi.sd";
+
+const BENCH_ITERATIONS = 200;
+
+fn bench_setup() -> bool {
+  match pg_connect("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      pg_query(ref socket, "drop table if exists seed_pg_bench");
+      let ddl = pg_query(ref socket,
+        "create table seed_pg_bench (id int primary key, name text, score double precision)");
+      if !db_result_ok(ref ddl) {
+        pg_close(socket);
+        return false;
+      }
+      let i = 0;
+      while i < 100 {
+        let values = List[DbValue]();
+        push(ref values, db_int(i));
+        push(ref values, db_text("name-" + str(i)));
+        push(ref values, db_float(str(i) + ".5"));
+        let result = pg_run(ref socket,
+          "insert into seed_pg_bench (id, name, score) values ($1, $2, $3)",
+          values);
+        if !db_result_ok(ref result) {
+          pg_close(socket);
+          return false;
+        }
+        i = i + 1;
+      }
+      pg_close(socket);
+      return true;
+    }
+    Result.Err(message) => { return false; }
+  }
+}
+
+fn bench_cleanup() {
+  match pg_connect("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      pg_query(ref socket, "drop table seed_pg_bench");
+      pg_close(socket);
+    }
+    Result.Err(message) => { }
+  }
+}
+
+fn bench_native_simple(iterations: int) -> int {
+  match pg_connect("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let start = clock_monotonic_ms();
+      let i = 0;
+      while i < iterations {
+        let result = pg_query(ref socket,
+          "select id, name, score from seed_pg_bench where id = 50");
+        if !db_result_ok(ref result) || db_result_row_count(ref result) != 1 {
+          pg_close(socket);
+          return 0 - 1;
+        }
+        i = i + 1;
+      }
+      let elapsed = clock_monotonic_ms() - start;
+      pg_close(socket);
+      return elapsed;
+    }
+    Result.Err(message) => { return 0 - 1; }
+  }
+}
+
+fn bench_ffi_simple(iterations: int) -> int {
+  let conn = pgf_connect("127.0.0.1", 5432, "seed", "seed", "seed");
+  if conn == 0 { return 0 - 1; }
+  let start = clock_monotonic_ms();
+  let i = 0;
+  while i < iterations {
+    let result = pgf_exec(conn,
+      "select id, name, score from seed_pg_bench where id = 50");
+    if !db_result_ok(ref result) || db_result_row_count(ref result) != 1 {
+      pgf_close(conn);
+      return 0 - 1;
+    }
+    i = i + 1;
+  }
+  let elapsed = clock_monotonic_ms() - start;
+  pgf_close(conn);
+  return elapsed;
+}
+
+fn bench_native_params(iterations: int) -> int {
+  match pg_connect("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let start = clock_monotonic_ms();
+      let i = 0;
+      while i < iterations {
+        let values = List[DbValue]();
+        push(ref values, db_int(50));
+        let result = pg_run(ref socket,
+          "select id, name, score from seed_pg_bench where id = $1", values);
+        if !db_result_ok(ref result) || db_result_row_count(ref result) != 1 {
+          pg_close(socket);
+          return 0 - 1;
+        }
+        i = i + 1;
+      }
+      let elapsed = clock_monotonic_ms() - start;
+      pg_close(socket);
+      return elapsed;
+    }
+    Result.Err(message) => { return 0 - 1; }
+  }
+}
+
+fn bench_ffi_params(iterations: int) -> int {
+  let conn = pgf_connect("127.0.0.1", 5432, "seed", "seed", "seed");
+  if conn == 0 { return 0 - 1; }
+  let start = clock_monotonic_ms();
+  let i = 0;
+  while i < iterations {
+    let values = List[DbValue]();
+    push(ref values, db_int(50));
+    let result = pgf_run(conn,
+      "select id, name, score from seed_pg_bench where id = $1", values);
+    if !db_result_ok(ref result) || db_result_row_count(ref result) != 1 {
+      pgf_close(conn);
+      return 0 - 1;
+    }
+    i = i + 1;
+  }
+  let elapsed = clock_monotonic_ms() - start;
+  pgf_close(conn);
+  return elapsed;
+}
+
+fn report(name: string, elapsed: int) {
+  if elapsed < 0 {
+    print(name + "=skipped");
+  } else {
+    print(name + "=" + str(elapsed) + "ms");
+  }
+}
+
+fn main() {
+  if !bench_setup() {
+    print("postgres benchmark: skipped (server or credentials unavailable)");
+    return;
+  }
+  report("native_simple", bench_native_simple(BENCH_ITERATIONS));
+  report("ffi_simple", bench_ffi_simple(BENCH_ITERATIONS));
+  report("native_params", bench_native_params(BENCH_ITERATIONS));
+  report("ffi_params", bench_ffi_params(BENCH_ITERATIONS));
+  bench_cleanup();
+}

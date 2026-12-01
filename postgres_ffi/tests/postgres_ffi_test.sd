@@ -1,0 +1,94 @@
+import "../src/postgres_ffi.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("postgres ffi test failed");
+  }
+}
+
+fn offline() {
+  let missing = pgf_open("host=127.0.0.1 port=1 connect_timeout=1");
+  check(missing == 0, "unreachable server");
+  check(pgf_open_error() != "", "open error text");
+  let closed = pgf_exec(0, "select 1");
+  check(!db_result_ok(ref closed), "closed connection error");
+}
+
+fn live() {
+  let conn = pgf_connect("127.0.0.1", 5432, "seed", "seed", "seed");
+  if conn == 0 {
+    // No local test server: the offline checks above still ran.
+    return;
+  }
+  check(pgf_error(conn) == "", "connect clean");
+
+  let drop = pgf_exec(conn, "drop table if exists seed_pgf_test");
+  check(db_result_ok(ref drop), "drop");
+
+  let ddl = pgf_exec(conn,
+    "create table seed_pgf_test (id serial primary key, name text, score double precision, data bytea, note text)");
+  check(db_result_ok(ref ddl), "create");
+
+  let insert = pgf_exec(conn,
+    "insert into seed_pgf_test (name, score, data) values ('seed', 1.5, decode('0102', 'hex'))");
+  check(db_result_ok(ref insert), "insert");
+  check(insert.affected == 1, "insert affected");
+
+  let all = pgf_exec(conn,
+    "select id, name, score, data, note from seed_pgf_test order by id");
+  check(db_result_ok(ref all), "select");
+  check(db_result_column_count(ref all) == 5, "column count");
+  check(db_result_column(ref all, 0) == "id", "column id");
+  check(db_result_row_count(ref all) == 1, "row count");
+  check(db_is_int(db_result_value(ref all, 0, 0)), "id int");
+  check(db_as_int(db_result_value(ref all, 0, 0)) == 1, "id value");
+  check(db_is_text(db_result_value(ref all, 0, 1)), "name text");
+  check(db_as_text(db_result_value(ref all, 0, 1)) == "seed", "name value");
+  check(db_is_float(db_result_value(ref all, 0, 2)), "score float");
+  check(db_as_text(db_result_value(ref all, 0, 2)) == "1.5", "score text");
+  check(db_is_blob(db_result_value(ref all, 0, 3)), "data blob");
+  check(db_as_text(db_result_value(ref all, 0, 3)) == "0102", "data hex");
+  check(db_is_null(db_result_value(ref all, 0, 4)), "note null");
+
+  let values = List[DbValue]();
+  push(ref values, db_text("second"));
+  push(ref values, db_float("2.25"));
+  push(ref values, db_blob(bytes("xyz")));
+  let inserted = pgf_run(conn,
+    "insert into seed_pgf_test (name, score, data) values ($1, $2, $3)",
+    values);
+  check(db_result_ok(ref inserted), "run insert");
+  check(inserted.affected == 1, "run affected");
+
+  let selector = List[DbValue]();
+  push(ref selector, db_int(2));
+  let one = pgf_run(conn,
+    "select name, score, data from seed_pgf_test where id = $1", selector);
+  check(db_result_ok(ref one), "run select");
+  check(db_result_row_count(ref one) == 1, "run row count");
+  check(db_as_text(db_result_value(ref one, 0, 0)) == "second", "run name");
+  check(db_as_text(db_result_value(ref one, 0, 1)) == "2.25", "run score");
+  check(db_as_text(db_result_value(ref one, 0, 2)) == "78797a", "run data");
+
+  let quote_values = List[DbValue]();
+  push(ref quote_values, db_text("O'Reilly"));
+  let quoted = pgf_run(conn,
+    "select name from seed_pgf_test where name = $1", quote_values);
+  check(db_result_ok(ref quoted), "quoted select");
+  // The row inserted above is 'second'; this only proves the literal escaped
+  // without a syntax error.
+  check(db_result_row_count(ref quoted) == 0, "quoted row count");
+
+  let bad = pgf_exec(conn, "select * from seed_pgf_missing");
+  check(!db_result_ok(ref bad), "bad query error");
+
+  pgf_exec(conn, "drop table seed_pgf_test");
+  pgf_close(conn);
+}
+
+fn main() {
+  offline();
+  live();
+  print("ok");
+}

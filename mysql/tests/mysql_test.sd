@@ -1,0 +1,96 @@
+import "../src/mysql.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("mysql test failed");
+  }
+}
+
+fn offline() {
+  match mysql_connect("127.0.0.1", 1, "nobody", "nobody", "") {
+    Result.Ok(socket) => {
+      mysql_close(socket);
+      die("unexpected connection to port 1");
+    }
+    Result.Err(message) => {
+      check(len(message) > 0, "connect error text");
+    }
+  }
+}
+
+fn live() {
+  match mysql_connect("127.0.0.1", 3306, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let drop = mysql_query(ref socket, "drop table if exists seed_mysql_test");
+      check(db_result_ok(ref drop), "drop");
+
+      let ddl = mysql_query(ref socket,
+        "create table seed_mysql_test (id int auto_increment primary key, name varchar(64), score double, data blob, note text)");
+      check(db_result_ok(ref ddl), "create");
+
+      let insert = mysql_query(ref socket,
+        "insert into seed_mysql_test (name, score, data) values ('seed', 1.5, x'0102')");
+      check(db_result_ok(ref insert), "insert");
+      check(insert.affected == 1, "insert affected");
+      check(insert.last_id == 1, "insert id");
+
+      let all = mysql_query(ref socket,
+        "select id, name, score, data, note from seed_mysql_test order by id");
+      check(db_result_ok(ref all), "select");
+      check(db_result_column_count(ref all) == 5, "column count");
+      check(db_result_column(ref all, 0) == "id", "column id");
+      check(db_result_row_count(ref all) == 1, "row count");
+      check(db_is_int(db_result_value(ref all, 0, 0)), "id int");
+      check(db_as_int(db_result_value(ref all, 0, 0)) == 1, "id value");
+      check(db_as_text(db_result_value(ref all, 0, 1)) == "seed", "name");
+      check(db_is_float(db_result_value(ref all, 0, 2)), "score float");
+      check(db_as_text(db_result_value(ref all, 0, 2)) == "1.5", "score text");
+      check(db_is_blob(db_result_value(ref all, 0, 3)), "data blob");
+      check(db_as_text(db_result_value(ref all, 0, 3)) == "0102", "data hex");
+      check(db_is_null(db_result_value(ref all, 0, 4)), "note null");
+
+      let values = List[DbValue]();
+      push(ref values, db_text("second"));
+      push(ref values, db_float("2.25"));
+      push(ref values, db_blob(bytes("xyz")));
+      let inserted = mysql_run(ref socket,
+        "insert into seed_mysql_test (name, score, data) values (?, ?, ?)",
+        values);
+      check(db_result_ok(ref inserted), "run insert");
+      check(inserted.affected == 1, "run affected");
+      check(inserted.last_id == 2, "run id");
+
+      let selector = List[DbValue]();
+      push(ref selector, db_int(2));
+      let one = mysql_run(ref socket,
+        "select name, score, data from seed_mysql_test where id = ?", selector);
+      check(db_result_ok(ref one), "run select");
+      check(db_result_row_count(ref one) == 1, "run row count");
+      check(db_as_text(db_result_value(ref one, 0, 0)) == "second", "run name");
+      check(db_as_text(db_result_value(ref one, 0, 1)) == "2.25", "run score");
+      check(db_as_text(db_result_value(ref one, 0, 2)) == "78797a", "run data");
+
+      let quoted = List[DbValue]();
+      push(ref quoted, db_text("O'Reilly"));
+      let quoted_row = mysql_run(ref socket,
+        "select name from seed_mysql_test where name = ?", quoted);
+      check(db_result_ok(ref quoted_row), "quoted select");
+
+      let bad = mysql_query(ref socket, "select * from seed_mysql_missing");
+      check(!db_result_ok(ref bad), "bad query error");
+
+      mysql_query(ref socket, "drop table seed_mysql_test");
+      mysql_close(socket);
+    }
+    Result.Err(message) => {
+      // No local server: the offline check above still ran.
+    }
+  }
+}
+
+fn main() {
+  offline();
+  live();
+  print("ok");
+}

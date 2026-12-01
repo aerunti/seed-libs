@@ -37,7 +37,7 @@ The canonical target matrix, CI topology and port order are in
 library suite is validated on **Linux x86-64**; Windows is a **supported subset
 (beta)** at the compiler/runtime level with partial adapters documented in
 `../seed-lang/docs/WINDOWS_SUPPORT.md`, not full library parity. **macOS arm64**
-runs the 25 package unit tests below natively through the Mach-O backend
+runs the package unit tests below natively through the Mach-O backend
 (`make macos-arm64-libs` in `../seed-lang`), including an OpenSSL 3 HTTPS
 client handshake and the `io` event loop through `io_macos.sd`. iOS and
 Android are not validated.
@@ -72,6 +72,11 @@ seed-libs/
   ecdsa/src/ecdsa.sd   ECDSA P-256 and P-384 point reader and signature verifier
   x509/src/x509.sd     X.509 certificate reader and name matching
   tls/src/tls.sd       TLS 1.3 records and client sessions over those libs
+  db/src/db.sd         shared database value and result types
+  sqlite/src/sqlite.sd SQLite 3 driver over the system library
+  postgres/src/postgres.sd native PostgreSQL v3 protocol client
+  postgres_ffi/src/postgres_ffi.sd optional libpq wrapper
+  mysql/src/mysql.sd   pure Seed MySQL/MariaDB text-protocol client
   */tests/*.sd         self-checking programs, one `ok` line on success
   run-tests.sh         Linux/macOS runner; builds the compiler from ../seed-lang
   run-tests.ps1        Windows PowerShell 7 runner; no Bash required
@@ -82,8 +87,8 @@ subset without duplicate definitions. Functions carry a package prefix
 (`text_`, `cli_`, `fs_`).
 
 The compiler resolves source imports textually; `seed.toml` declares local
-source trees for the installed project build. The three starter packages are
-tested together by the real `sortfield` consumer.
+source trees for the installed project build. The original starter packages
+`text`, `cli` and `fs` are tested together by the real `sortfield` consumer.
 
 The web packages are explicitly experimental. `net_try_read(f, n)` returns
 read failures as `Result` and caps a read at 1 MiB. `net_ipv4_parse` returns an
@@ -316,6 +321,63 @@ automation are not implemented yet.
 | `ecdsa` | ECDSA over NIST P-256 with SHA-256 and P-384 with SHA-384: SPKI and certificate point reading, DER and raw `(r, s)` verification, on-curve checks | experimental; verifies, never signs; no constant-time path — a scalar multiplication's shape follows the scalar |
 | `x509` | X.509 certificate fields, validity window and RFC 6125 name matching over the caller's DER | experimental; parses and reports, verifies no signature and builds no chain — `rsa` and `ecdsa` do the verification |
 | `tls` | TLS 1.3 records, client sessions and a shape for a caller that owns its transport, all over `crypto`, `x509`, `rsa` and `ecdsa` | experimental; client only — TLS 1.2, a server and Windows are open; `tests/tls_interop.sh` runs it against an OpenSSL server |
+| `db` | shared `DbValue`/`DbResult`, accessors and blob hex conversion | starter; a float cell exposes its exact text because the language has no f64 conversion |
+| `sqlite` | SQLite 3: open, scripts, prepared queries, typed rows, blobs and `?` parameters | starter; uses the system SQLite (`winsqlite3.dll` on Windows) |
+| `postgres` | native PostgreSQL v3 protocol: cleartext/SCRAM-SHA-256 auth, simple and extended queries, typed text results | experimental; no TLS or MD5 yet, IPv4/IPv6 literals, one result set per query |
+| `postgres_ffi` | optional libpq wrapper: connections, commands, result sets and escaped `$1..$n` parameters | experimental; fallback/comparison, needs `libpq.so.5`/`libpq.dll`/Homebrew `libpq` |
+| `mysql` | pure Seed MySQL/MariaDB text protocol: native and caching_sha2 fast auth, typed rows and `?` parameters | experimental; IPv4 literals only, no TLS, DNS, `LOCAL INFILE` or binary prepared statements |
+
+### Databases
+
+`db` is the shared vocabulary: `DbValue` has kind `0` null, `1` int, `2` float,
+`3` text, `4` blob, and `DbResult` holds flat row-major values plus `affected`,
+`last_id` and `error`. A float cell keeps the exact server text (the language
+has no int-to-f64 conversion yet) and a blob cell keeps lowercase hexadecimal
+(the compiler does not allow a `bytes` struct field); `db_hex_decode` returns
+the bytes.
+
+`sqlite` opens with `sqlite_open(path)`, runs scripts with `sqlite_exec`, and
+runs one prepared statement with `sqlite_query` or `sqlite_run` (positional
+`?` parameters). Native `postgres` opens with
+`pg_connect(host, port, user, password, database)`, which returns
+`Result[file, string]`; `pg_query`/`pg_run` borrow that socket and use `$1..$n`
+parameters through the extended query protocol. `postgres_ffi` keeps the libpq
+wrapper with `pgf_*` functions and opaque integer handles for comparison or for
+`sslmode`/MD5 servers. `mysql` returns `Result[file, string]` from
+`mysql_connect`, and the caller passes the socket by reference to
+`mysql_query`/`mysql_run` with `?` parameters. All drivers return the same
+`DbResult`, so a program can render or serialize rows without driver-specific
+code.
+
+Dependencies are deliberately small. SQLite is the system library (Windows
+10/11 ships `winsqlite3.dll`; macOS ships `/usr/lib/libsqlite3.dylib`). The
+source names the Linux SONAME; the compiler maps `libsqlite3.so.0` to the
+Windows and macOS names, so a compiler older than that mapping can only load
+the SQLite FFI on Linux. Native PostgreSQL has no client-library dependency: it
+speaks protocol v3 over the core TCP builtins. `postgres_ffi` is the optional
+libpq comparison/fallback and needs `libpq.so.5`, `libpq.dll` on `PATH`, or
+`brew install libpq` on macOS (keg-only, mapped to
+`/opt/homebrew/opt/libpq/lib/libpq.5.dylib`). MySQL has no client-library
+dependency either. Because the portable Seed resolver is Linux-only,
+`mysql_connect` accepts an IPv4 literal and `pg_connect` accepts IPv4 or IPv6
+literals; neither performs DNS.
+
+TLS is not built into the native drivers. `postgres_ffi` exposes libpq's
+`sslmode` in the conninfo string, which is the current path for TLS and for
+MD5-only servers. SQLite has no network surface, and MySQL TLS /
+`caching_sha2_password` full authentication remain open.
+
+`db`, `sqlite`, `mysql` and native `postgres` are in `tests/units.txt`.
+`postgres_ffi` is opt-in because the dynamic loader needs libpq before `main`
+runs: use `pwsh -File run-tests.ps1 -Package postgres_ffi` on Windows, or
+`RUN_UNITS_EXTRA=postgres_ffi ./run-tests.sh` on Linux/macOS.
+
+`postgres/tests/postgres_bench.sd` compares the two drivers on the same
+statements. On the Linux host used for this work, 200 simple selects took
+18 ms native and 21 ms through libpq; 200 extended-protocol selects with one
+parameter took 22 ms native and 19 ms through libpq. Those numbers exclude
+connection setup and are dominated by the server and network, so treat them as
+a harness rather than a portable score.
 
 The cost of verifying with them, measured by `rsa/tests/bench.sd` (outside the
 suite) on the Debian 13 host below: a 2048-bit key set-up, `bn_new`, is
@@ -362,13 +424,17 @@ distributions, kernel versions and operating systems are not yet validated.
 | Feature | Runtime requirement and limit |
 |---|---|
 | Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. macOS arm64 uses the BSD syscall bridge in `../seed-lang/compiler/macos_arm64.sd`, and ad-hoc signing is a separate `codesign` step. |
-| macOS arm64 | The 25 packages in `../seed-lang/tests/macos_arm64_libs.sh` (text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io) pass natively. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. |
-| Windows library runner | PowerShell 7 and `../seed-lang/tools/seedbuild.ps1`; 17 package tests plus `sortfield` pass in the recorded run. `io`, `sync`, `channel`, `task` and `mem` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in because of current Windows compiler/runtime gaps. Shell integration suites are not run. |
+| macOS arm64 | The gate runs every package in `tests/units.txt` plus `io` from the overlay, including `db`, `sqlite`, `mysql` and native `postgres`: text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io, db, sqlite, mysql and postgres. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. `postgres_ffi` is opt-in there because Homebrew's `libpq` is keg-only. |
+| Windows library runner | PowerShell 7 and `../seed-lang/tools/seedbuild.ps1`; 20 package tests plus `sortfield` pass in the recorded run, including `db`, `sqlite`, `mysql` and native `postgres`. `io`, `sync`, `channel`, `task` and `mem` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in because of current Windows compiler/runtime gaps, and `postgres_ffi` is opt-in because it needs `libpq.dll` on `PATH`. Shell integration suites are not run. |
 | Shared words (`sync`, `channel`, `task`) | The runtime maps the peek/poke window pinned at `0x1000`, so a binary that names `peek64`/`poke64` needs `vm.mmap_min_addr` at or below that address. Measured on the Debian 13 host (`65536`): `sync/tests/sync_test.sd` compiles, runs as root and dies at startup as an unprivileged user with `seedc: mmio window unavailable`. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |
 | IPv6 | Kernel and host must have IPv6 enabled. Loopback integration coverage is skipped when `::1` is unavailable. |
 | HTTPS client/server | Optional dynamic dependency on `libssl.so.3`, glibc, and its dynamic loader; TLS support requires OpenSSL 3. |
+| SQLite | System `libsqlite3.so.0`, Windows `winsqlite3.dll`, or macOS `/usr/lib/libsqlite3.dylib`; no bundled SQLite. |
+| PostgreSQL (native) | No external library; IPv4/IPv6 literals, text-format results, no TLS or MD5 yet. |
+| PostgreSQL (`postgres_ffi`) | Optional `libpq.so.5`, `libpq.dll` on `PATH`, or Homebrew `libpq`; the text result format is used. |
+| MySQL | Core TCP only; IPv4 literals, no DNS resolver, no TLS and no `caching_sha2_password` full authentication. |
 
 This is a limited validation record, not a claim that every Linux distribution
 or kernel in these ranges has passed the suite.
@@ -429,14 +495,16 @@ pwsh -NoProfile -File .\run-tests.ps1
 
 It builds `seedc.exe` with `../seed-lang/tools/seedbuild.ps1`, compiles the
 portable package tests and runs `sortfield`. The recorded Windows run is
-**pass=17 fail=0 skip=18** (`text`, `cli`, `fs`, `scan`, `json`, `net`, `guard`,
+**pass=21 fail=0 skip=19**, meaning twenty package tests plus `sortfield`
+(`text`, `cli`, `fs`, `scan`, `json`, `net`, `guard`,
 `http`, `web`, `markdown`, `template`, `i18n`, `crypto`, `asn1`, `x509`,
-`bignum` and `sortfield`). The Linux-only `io`, `sync`, `channel`, `task` and
-`mem` packages are skipped; `tls`, `rsa`, `ecdsa` and `log` are opt-in because
-of current Windows compiler/runtime gaps. The shell integration suites are
-reported as skipped. `-Package NAME,...` selects a subset and `-Seedc PATH`
-reuses an existing compiler. Set `SEED_LANG` to point at a non-sibling language
-checkout.
+`bignum`, `db`, `sqlite`, `mysql`, `postgres` and `sortfield`). The Linux-only
+`io`, `sync`, `channel`, `task` and `mem` packages are skipped; `tls`, `rsa`,
+`ecdsa` and `log` are opt-in because of current Windows compiler/runtime gaps,
+and `postgres_ffi` is opt-in because running it needs `libpq.dll` on `PATH`. The shell
+integration suites are reported as skipped. `-Package NAME,...` selects a
+subset and `-Seedc PATH` reuses an existing compiler. Set `SEED_LANG` to point
+at a non-sibling language checkout.
 
 ## Using a library
 
