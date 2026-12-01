@@ -4,6 +4,11 @@ Ordinary Seed libraries for the current `seed-lang` subset. They exist to be a
 **consumer** of the resource and error surfaces: if a library cannot be written
 without a language feature, that feature is the next compiler slice.
 
+- Language and compiler: <https://github.com/aerunti/seed-lang>
+- Website: <https://seed-lang.com>
+- Libraries guide: <https://seed-lang.com/libs/>
+- Releases: <https://github.com/aerunti/seed-libs/releases>
+
 Some API shapes were inspired by the operational Seed tree in `seed-a`; it is
 not a build or runtime dependency, and its roadmaps are only a source of ideas.
 The source here targets the smaller `seed-lang` subset: free functions,
@@ -436,7 +441,7 @@ checkout.
 ## Using a library
 
 ```seed
-import "../libs/text/src/text.sd";
+import "../seed-libs/text/src/text.sd";
 
 fn main() {
   let lines = text_lines("a\nb\n");
@@ -444,10 +449,28 @@ fn main() {
 }
 ```
 
+A single-file build resolves the import relative to the file. A **project**
+build (`seed build`) keeps imports inside the project, so vendor the package
+under `src/deps` and declare it in `seed.toml`:
+
+```sh
+mkdir -p src/deps
+cp -R ../seed-libs/text src/deps/text
+```
+
+```toml
+[dependencies]
+text = "src/deps/text"
+```
+
+```seed
+import "deps/text/src/text.sd";
+```
+
 HTTPS is an optional module and requires OpenSSL 3 at runtime:
 
 ```seed
-import "../libs/http/src/http_tls.sd";
+import "../seed-libs/http/src/http_tls.sd";
 
 fn main() {
   let response = https_get_url("https://example.com/", 5);
