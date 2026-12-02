@@ -2,6 +2,7 @@
 import "../../net/src/net.sd";
 const HTTP_MAX_HEAD = 65536;
 const HTTP_MAX_BODY = 1048576;
+const HTTP_STREAM_MAX_BODY = 67108864;
 const HTTP_MAX_TARGET = 8192;
 const HTTP_MAX_ROUTE_CONFIG = 1048576;
 const HTTP_MAX_POOL_WORKERS = 64;
@@ -1764,8 +1765,14 @@ pub fn http_serve_static_text_once(socket: file,
 // Parse one complete HTTP/1.x response. Call with eof=true only after the
 // transport has reached a clean end-of-stream; unframed bodies use that EOF as
 // their delimiter. Explicit Content-Length and chunked framing stay strict.
-fn http_parse_response_mode(raw: string, eof: bool) -> HttpResponse {
-  if len(raw) > HTTP_MAX_HEAD + HTTP_MAX_BODY { return http_response_error("HTTP response exceeds limit"); }
+// head_limit/body_limit let a streaming route grow past the default 1 MiB cap.
+fn http_parse_response_mode_limits(raw: string, eof: bool, head_limit: int,
+                                   body_limit: int) -> HttpResponse {
+  if head_limit < 1 || head_limit > HTTP_MAX_HEAD ||
+     body_limit < 0 || body_limit > HTTP_STREAM_MAX_BODY {
+    return http_response_error("HTTP response limits out of range");
+  }
+  if len(raw) > head_limit + body_limit { return http_response_error("HTTP response exceeds limit"); }
   let data = bytes(raw);
   let split = -1;
   let scan = 0;
@@ -1777,7 +1784,7 @@ fn http_parse_response_mode(raw: string, eof: bool) -> HttpResponse {
     } else { scan = scan + 1; }
   }
   if split < 0 { return http_response_error("incomplete HTTP headers"); }
-  if split > HTTP_MAX_HEAD { return http_response_error("HTTP headers exceed limit"); }
+  if split > head_limit { return http_response_error("HTTP headers exceed limit"); }
   let line_end = -1;
   scan = 0;
   while scan + 1 < split {
@@ -1852,7 +1859,7 @@ fn http_parse_response_mode(raw: string, eof: bool) -> HttpResponse {
       while p < end_value {
         let digit = data[p] - 48;
         if digit < 0 || digit > 9 { return http_response_error("invalid Content-Length"); }
-        if content_length > (HTTP_MAX_BODY - digit) / 10 {
+        if content_length > (body_limit - digit) / 10 {
           return http_response_error("HTTP body exceeds limit");
         }
         content_length = content_length * 10 + digit;
@@ -1868,14 +1875,14 @@ fn http_parse_response_mode(raw: string, eof: bool) -> HttpResponse {
   }
   if chunked {
     let decoded = http_decode_chunked(raw, split + crlf_len * 2,
-                                      HTTP_MAX_BODY, HTTP_MAX_HEAD);
+                                      body_limit, head_limit);
     if !decoded.complete { return http_response_error("incomplete HTTP body"); }
     if decoded.error != "" { return http_response_error(decoded.error); }
     return HttpResponse { status: status, reason: reason, headers: headers,
                           body: decoded.body, error: "" };
   }
   let body = raw[split + crlf_len * 2..len(raw)];
-  if len(body) > HTTP_MAX_BODY { return http_response_error("HTTP body exceeds limit"); }
+  if len(body) > body_limit { return http_response_error("HTTP body exceeds limit"); }
   if content_length < 0 && !eof && len(body) == 0 {
     return http_response_error("incomplete HTTP body");
   }
@@ -1888,39 +1895,87 @@ fn http_parse_response_mode(raw: string, eof: bool) -> HttpResponse {
 
 // Parse a complete response whose framing ended at transport EOF.
 pub fn http_parse_response(raw: string) -> HttpResponse {
-  return http_parse_response_mode(raw, false);
+  return http_parse_response_mode_limits(raw, false, HTTP_MAX_HEAD,
+                                         HTTP_MAX_BODY);
 }
 
 pub fn http_parse_response_eof(raw: string) -> HttpResponse {
-  return http_parse_response_mode(raw, true);
+  return http_parse_response_mode_limits(raw, true, HTTP_MAX_HEAD,
+                                         HTTP_MAX_BODY);
+}
+
+pub fn http_parse_response_with_limits(raw: string, head_limit: int,
+                                       body_limit: int) -> HttpResponse {
+  return http_parse_response_mode_limits(raw, false, head_limit, body_limit);
+}
+
+pub fn http_parse_response_eof_with_limits(raw: string, head_limit: int,
+                                           body_limit: int) -> HttpResponse {
+  return http_parse_response_mode_limits(raw, true, head_limit, body_limit);
 }
 
 pub fn http_response_ok(response: HttpResponse) -> bool { return response.status != 0; }
 
-fn http_read_response_inner(ref socket: file) -> HttpResponse {
+fn http_read_response_limits_inner(ref socket: file, head_limit: int,
+                                   body_limit: int,
+                                   timeout_ms: int) -> HttpResponse {
+  if head_limit < 1 || head_limit > HTTP_MAX_HEAD ||
+     body_limit < 0 || body_limit > HTTP_STREAM_MAX_BODY {
+    return http_response_error("HTTP response limits out of range");
+  }
+  if timeout_ms < 1 || timeout_ms > 600000 {
+    return http_response_error("HTTP response timeout must be 1..600000 ms");
+  }
   let started = clock_monotonic_ms();
   if started < 0 { return http_response_error("monotonic clock failed"); }
-  let deadline = started + HTTP_IO_TIMEOUT_MS;
+  let deadline = started + timeout_ms;
   let raw = "";
-  while len(raw) <= HTTP_MAX_HEAD + HTTP_MAX_BODY {
-    let response = http_parse_response(raw);
-    if http_response_ok(response) { return response; }
-    if response.error != "incomplete HTTP headers" &&
-       response.error != "incomplete HTTP body" &&
-       response.error != "body requires Content-Length" {
-      return response;
+  let crlf = http_crlf();
+  let body_chunked = false;
+  let chunked_known = false;
+  let skip_parse = false;
+  while len(raw) <= head_limit + body_limit {
+    if skip_parse && body_chunked {
+      if len(raw) >= 5 &&
+         raw[len(raw) - 5..len(raw)] == crlf + "0" + crlf + crlf {
+        skip_parse = false;
+      }
+    }
+    let response = http_response_error("incomplete HTTP body");
+    if !skip_parse {
+      response = http_parse_response_with_limits(raw, head_limit, body_limit);
+      if http_response_ok(response) { return response; }
+      if response.error != "incomplete HTTP headers" &&
+         response.error != "incomplete HTTP body" &&
+         response.error != "body requires Content-Length" {
+        return response;
+      }
     }
     if response.error == "incomplete HTTP body" {
-      let body_length = http_fixed_body_length(raw);
-      if body_length >= 0 {
-        let crlf = http_crlf();
-        let body_start = http_find(raw, crlf + crlf, 0) + len(crlf) * 2;
-        let body_read = http_read_fixed_body(ref socket, raw, body_start,
-            body_length, deadline);
-        if body_read.error != "" {
-          return http_response_error(body_read.error);
+      if !chunked_known {
+        let split = http_find(raw, crlf + crlf, 0);
+        if split >= 0 {
+          body_chunked = http_header_value(raw[0..split],
+              "transfer-encoding") == "chunked";
+          chunked_known = true;
         }
-        return http_parse_response(body_read.raw);
+      }
+      if body_chunked {
+        let has_tail = len(raw) >= 5 &&
+            raw[len(raw) - 5..len(raw)] == crlf + "0" + crlf + crlf;
+        skip_parse = !has_tail;
+      } else {
+        let body_length = http_fixed_body_length(raw);
+        if body_length >= 0 {
+          let body_start = http_find(raw, crlf + crlf, 0) + len(crlf) * 2;
+          let body_read = http_read_fixed_body(ref socket, raw, body_start,
+              body_length, deadline);
+          if body_read.error != "" {
+            return http_response_error(body_read.error);
+          }
+          return http_parse_response_with_limits(body_read.raw, head_limit,
+                                                 body_limit);
+        }
       }
     }
     let now = clock_monotonic_ms();
@@ -1933,9 +1988,12 @@ fn http_read_response_inner(ref socket: file) -> HttpResponse {
         return http_response_error("socket timeout failed: " + error);
       }
     }
-    match net_try_read(socket, 4096) {
+    match net_try_read(socket, 65536) {
       Result.Ok(chunk) => {
-        if len(chunk) == 0 { return http_parse_response_eof(raw); }
+        if len(chunk) == 0 {
+          return http_parse_response_eof_with_limits(raw, head_limit,
+                                                     body_limit);
+        }
         let after = clock_monotonic_ms();
         if after < 0 || after >= deadline {
           return http_response_error("HTTP response timed out");
@@ -1954,6 +2012,10 @@ fn http_read_response_inner(ref socket: file) -> HttpResponse {
   return http_response_error("HTTP response exceeds limit");
 }
 
+fn http_read_response_inner(ref socket: file) -> HttpResponse {
+  return http_read_response_limits_inner(ref socket, HTTP_MAX_HEAD,
+                                         HTTP_MAX_BODY, HTTP_IO_TIMEOUT_MS);
+}
 // Own and close the response socket; connection reuse is not supported.
 pub fn http_read_response(socket: file) -> HttpResponse {
   let response = http_read_response_inner(ref socket);
@@ -2335,9 +2397,11 @@ pub fn http_request_header_reserved(name: string) -> bool {
          lower == "connection" || lower == "transfer-encoding";
 }
 
-fn http_request_connected(ref socket: file, host: string, method: string,
-                          path: string, headers: List[string], body: string,
-                          timeout_ms: int) -> HttpResponse {
+fn http_request_connected_limits(ref socket: file, host: string,
+                                 method: string, path: string,
+                                 headers: List[string], body: string,
+                                 timeout_ms: int,
+                                 response_body_limit: int) -> HttpResponse {
   if !http_method_valid(method) {
     return http_response_error("invalid HTTP method");
   }
@@ -2352,6 +2416,9 @@ fn http_request_connected(ref socket: file, host: string, method: string,
   }
   if timeout_ms < 1 || timeout_ms > 600000 {
     return http_response_error("HTTP request timeout must be 1..600000 ms");
+  }
+  if response_body_limit < 1 || response_body_limit > HTTP_STREAM_MAX_BODY {
+    return http_response_error("HTTP response body limit out of range");
   }
   let crlf = http_crlf();
   let extra = "";
@@ -2383,7 +2450,16 @@ fn http_request_connected(ref socket: file, host: string, method: string,
     }
     Result.Ok(count) => { }
   }
-  return http_read_response_inner(ref socket);
+  return http_read_response_limits_inner(ref socket, HTTP_MAX_HEAD,
+                                         response_body_limit, timeout_ms);
+}
+
+fn http_request_connected(ref socket: file, host: string, method: string,
+                          path: string, headers: List[string], body: string,
+                          timeout_ms: int) -> HttpResponse {
+  return http_request_connected_limits(ref socket, host, method, path,
+                                       headers, body, timeout_ms,
+                                       HTTP_MAX_BODY);
 }
 
 // A generic one-shot HTTP request. The body is framed with Content-Length;
@@ -2419,6 +2495,46 @@ pub fn http_request_ipv6(address: bytes, port: int, host: string,
     Result.Ok(socket) => {
       let response = http_request_connected(ref socket, host, method, path,
                                             headers, body, timeout_ms);
+      close(socket);
+      return response;
+    }
+  }
+}
+
+pub fn http_request_ipv4_response_limits(address: bytes, port: int,
+                                         host: string, method: string,
+                                         path: string,
+                                         headers: List[string], body: string,
+                                         timeout_ms: int,
+                                         response_body_limit: int) -> HttpResponse {
+  if len(address) != 4 {
+    return http_response_error("HTTP IPv4 address must contain 4 bytes");
+  }
+  match net_connect(address, port) {
+    Result.Err(error) => { return http_response_error("connect failed: " + error); }
+    Result.Ok(socket) => {
+      let response = http_request_connected_limits(ref socket, host, method,
+          path, headers, body, timeout_ms, response_body_limit);
+      close(socket);
+      return response;
+    }
+  }
+}
+
+pub fn http_request_ipv6_response_limits(address: bytes, port: int,
+                                         host: string, method: string,
+                                         path: string,
+                                         headers: List[string], body: string,
+                                         timeout_ms: int,
+                                         response_body_limit: int) -> HttpResponse {
+  if len(address) != 16 {
+    return http_response_error("HTTP IPv6 address must contain 16 bytes");
+  }
+  match net_connect6(address, port) {
+    Result.Err(error) => { return http_response_error("connect failed: " + error); }
+    Result.Ok(socket) => {
+      let response = http_request_connected_limits(ref socket, host, method,
+          path, headers, body, timeout_ms, response_body_limit);
       close(socket);
       return response;
     }
@@ -2720,4 +2836,105 @@ pub fn http_response_json(status: int, reason: string, json: string,
                           headers: List[string], keep_alive: bool) -> string {
   return http_response_headers(status, reason,
       "application/json; charset=utf-8", headers, json, keep_alive);
+}
+
+// ---------------------------------------------------- chunked/streaming writer
+fn http_chunk_hex(value: int) -> string {
+  if value == 0 { return "0"; }
+  let digits = "0123456789abcdef";
+  let out = "";
+  while value > 0 {
+    let digit = value & 15;
+    out = digits[digit..digit + 1] + out;
+    value = value >> 4;
+  }
+  return out;
+}
+
+// A header block for an HTTP/1.1 chunked response. No Content-Length is sent;
+// the caller writes chunks with http_stream_write and terminates with
+// http_stream_end. A route-level limit is enforced by http_stream_write_limited.
+pub fn http_stream_response_headers(status: int, reason: string,
+                                    content_type: string,
+                                    headers: List[string],
+                                    keep_alive: bool) -> string {
+  if status < 100 || status > 599 { die("HTTP status out of range"); }
+  if len(reason) > 128 { die("HTTP reason phrase exceeds 128 bytes"); }
+  let i = 0;
+  while i < len(reason) {
+    let c = byte_at(reason, i);
+    if c == 127 || c == 13 || c == 10 || (c < 32 && c != 9) {
+      die("HTTP reason phrase contains a control byte");
+    }
+    i = i + 1;
+  }
+  let crlf = http_crlf();
+  let extra = "";
+  i = 0;
+  while i < len(headers) {
+    let line = get(ref headers, i);
+    if !http_header_line_valid(line) { die("invalid HTTP response header"); }
+    let name = http_header_line_name(line);
+    if http_header_name_reserved(name) {
+      die("reserved HTTP response header: " + name);
+    }
+    extra = extra + line + crlf;
+    i = i + 1;
+  }
+  let connection = "close";
+  if keep_alive { connection = "keep-alive"; }
+  let type_line = "";
+  if len(content_type) > 0 {
+    let j = 0;
+    while j < len(content_type) {
+      let c = byte_at(content_type, j);
+      if c == 13 || c == 10 || c == 0 {
+        die("HTTP content type contains a control byte");
+      }
+      j = j + 1;
+    }
+    type_line = "Content-Type: " + content_type + crlf;
+  }
+  return "HTTP/1.1 " + str(status) + " " + reason + crlf + extra +
+    "Transfer-Encoding: chunked" + crlf + "Connection: " + connection +
+    crlf + type_line + crlf;
+}
+
+// Frame and write one chunk. Returns the number of body bytes written.
+pub fn http_stream_write(ref socket: file, data: string,
+                         timeout_ms: int) -> Result[int, string] {
+  if len(data) == 0 { return Result.Ok(0); }
+  if timeout_ms < 1 || timeout_ms > 600000 {
+    return Result.Err("HTTP stream timeout must be 1..600000 ms");
+  }
+  let crlf = http_crlf();
+  let frame = http_chunk_hex(len(data)) + crlf + data + crlf;
+  match http_write_all_with_timeout(ref socket, frame, timeout_ms) {
+    Result.Err(error) => { return Result.Err(error); }
+    Result.Ok(count) => { return Result.Ok(len(data)); }
+  }
+}
+
+// Write a chunk while enforcing a per-route body limit. `sent_total` is the
+// body byte count already written; the return value is the new total.
+pub fn http_stream_write_limited(ref socket: file, data: string,
+                                 timeout_ms: int, limit: int,
+                                 sent_total: int) -> Result[int, string] {
+  if limit < 0 || sent_total < 0 || sent_total > limit ||
+     len(data) > limit - sent_total {
+    return Result.Err("HTTP stream body exceeds route limit");
+  }
+  match http_stream_write(ref socket, data, timeout_ms) {
+    Result.Err(error) => { return Result.Err(error); }
+    Result.Ok(count) => { return Result.Ok(sent_total + count); }
+  }
+}
+
+pub fn http_stream_end(ref socket: file,
+                       timeout_ms: int) -> Result[int, string] {
+  if timeout_ms < 1 || timeout_ms > 600000 {
+    return Result.Err("HTTP stream timeout must be 1..600000 ms");
+  }
+  let terminator = "0" + http_crlf() + http_crlf();
+  return http_write_all_with_timeout(ref socket, terminator, timeout_ms);
 }

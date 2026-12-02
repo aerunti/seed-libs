@@ -182,6 +182,15 @@ else
   echo "skip static HTTP security integration (python3 is optional test dependency)"
 fi
 
+# Chunked/streaming writer and >10 MiB response reader; no TLS dependency.
+echo "seed-libs: HTTP chunked streaming"
+if bash "$ROOT/http/tests/http_stream.sh" "$TMP/seedc"; then
+  pass=$((pass + 1))
+else
+  echo "FAIL HTTP chunked streaming"
+  fail=$((fail + 1))
+fi
+
 # HTTPS is an optional OpenSSL 3 integration. Exercise verified TLS whenever
 # the host provides the matching runtime and certificate tooling.
 if command -v openssl >/dev/null && command -v python3 >/dev/null &&

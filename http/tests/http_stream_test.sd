@@ -1,0 +1,124 @@
+import "../src/http.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("http stream test failed: " + message); }
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn ends_with(text: string, suffix: string) -> bool {
+  if len(suffix) > len(text) { return false; }
+  return text[len(text) - len(suffix)..len(text)] == suffix;
+}
+
+fn serve_stream(port: int, route_limit: int) {
+  let address = loopback();
+  match net_listen(address, port) {
+    Result.Err(error) => { die("listen failed: " + error); }
+    Result.Ok(listener) => {
+      print("ready");
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("accept failed: " + error); }
+        Result.Ok(socket) => {
+          let request = http_read_request_with_limits(ref socket, 65536,
+                                                      1048576, 5000);
+          check(http_request_ok(request), "request: " + request.target);
+          if http_header_value(request.headers, "authorization") !=
+             "Bearer stream-test" {
+            let empty_headers = List[string]();
+            let response = http_response_json(401, "Unauthorized",
+                "{\"error\":\"unauthorized\"}", empty_headers, false);
+            let ignored = http_write_all_with_timeout(ref socket, response, 5000);
+            close(socket);
+            close(listener);
+            print("unauthorized");
+            return;
+          }
+          let headers = List[string]();
+          http_header_add(ref headers, "Cache-Control", "no-store");
+          let head = http_stream_response_headers(200, "OK", "text/plain",
+                                                  headers, false);
+          match http_write_all_with_timeout(ref socket, head, 5000) {
+            Result.Err(error) => { close(socket); close(listener); die(error); }
+            Result.Ok(count) => { }
+          }
+          let pattern = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+          let chunk_buf = Buf();
+          let repeat = 0;
+          while repeat < 1024 {
+            append_bytes(ref chunk_buf, pattern);
+            repeat = repeat + 1;
+          }
+          let chunk_raw = bytes(chunk_buf);
+          let chunk = string_from_bytes(chunk_raw, len(chunk_buf));
+          let sent = 0;
+          let index = 0;
+          while index < 161 {
+            match http_stream_write_limited(ref socket, chunk, 10000,
+                                            route_limit, sent) {
+              Result.Ok(total) => { sent = total; }
+              Result.Err(error) => {
+                close(socket);
+                close(listener);
+                die(error);
+              }
+            }
+            index = index + 1;
+          }
+          match http_stream_write_limited(ref socket, "STREAM-END", 10000,
+                                          route_limit, sent) {
+            Result.Ok(total) => { sent = total; }
+            Result.Err(error) => { close(socket); close(listener); die(error); }
+          }
+          match http_stream_end(ref socket, 10000) {
+            Result.Err(error) => { close(socket); close(listener); die(error); }
+            Result.Ok(count) => { }
+          }
+          close(socket);
+        }
+      }
+      close(listener);
+    }
+  }
+  print("ok");
+}
+
+fn run_client(port: int, response_limit: int) {
+  let headers = List[string]();
+  http_header_add(ref headers, "Authorization", "Bearer stream-test");
+  let response = http_request_ipv4_response_limits(loopback(), port,
+      "127.0.0.1:" + str(port), "GET", "/stream", headers, "", 15000,
+      response_limit);
+  if response_limit < 10485760 {
+    check(!http_response_ok(response), "low response limit was accepted");
+    check(response.error == "HTTP response exceeds limit",
+          "low response limit error: " + response.error);
+    print("ok");
+    return;
+  }
+  check(http_response_ok(response), "client: " + response.error);
+  check(response.status == 200, "status " + str(response.status));
+  check(len(response.body) > 10485760, "body length " + str(len(response.body)));
+  check(ends_with(response.body, "STREAM-END"), "stream terminator");
+  print("ok");
+}
+
+fn main() {
+  let argv = args();
+  if len(argv) < 1 { die("expected server|client"); }
+  let mode = get(ref argv, 0);
+  if mode == "server" {
+    if len(argv) < 3 { die("expected server PORT LIMIT"); }
+    serve_stream(int(get(ref argv, 1)), int(get(ref argv, 2)));
+  } else if mode == "client" {
+    if len(argv) < 3 { die("expected client PORT RESPONSE_LIMIT"); }
+    run_client(int(get(ref argv, 1)), int(get(ref argv, 2)));
+  } else {
+    die("unknown mode " + mode);
+  }
+}
