@@ -408,7 +408,9 @@ fn mysql_handshake(ref socket: file, user: string, password: string,
   if (server_caps & MYSQL_CLIENT_PLUGIN_AUTH) != 0 {
     caps = caps | MYSQL_CLIENT_PLUGIN_AUTH;
   }
-  if (server_caps & MYSQL_CLIENT_LONG_PASSWORD) == 0 {
+  // MariaDB clears CLIENT_LONG_PASSWORD while still speaking the 4.1
+  // protocol, so the protocol bit, not the password bit, is the gate.
+  if (server_caps & MYSQL_CLIENT_PROTOCOL_41) == 0 {
     return "mysql: server does not support the 4.1 password protocol";
   }
 
