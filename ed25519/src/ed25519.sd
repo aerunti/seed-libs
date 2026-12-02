@@ -1,0 +1,582 @@
+// ed25519.sd - Ed25519 signing and verification (RFC 8032).
+//
+// The field and group arithmetic come from seed-libs/bignum; SHA-512 comes from
+// seed-libs/crypto. A field element is a bignum operand kept in Montgomery form;
+// a scalar is a bignum operand modulo the group order L. Points use extended
+// Edwards coordinates (X:Y:Z:T) so addition and doubling need no inversion.
+//
+// This is a deterministic signature scheme: signing needs no randomness, which
+// matters on the bare host and in tests. Sign/verify are written for DBMesh
+// grants and outbox batches; they are not constant-time and must not be used to
+// protect a long-term key against a local timing attacker.
+import "../../bignum/src/bignum.sd";
+import "../../crypto/src/crypto.sd";
+
+struct EdCurve {
+  p: List[int];
+  l: List[int];
+  d: List[int];
+  sqrtm1: List[int];
+  base: List[int];
+}
+
+fn ed_bytes32(fill: int, first: int, last: int) -> bytes {
+  let b = buffer(32);
+  let i = 0;
+  while i < 32 {
+    b[i] = fill;
+    i = i + 1;
+  }
+  b[0] = first;
+  b[31] = last;
+  return b;
+}
+
+fn ed_p_bytes() -> bytes {
+  // 2^255 - 19
+  return ed_bytes32(255, 127, 237);
+}
+
+fn ed_hex_nibble(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  if c >= 65 && c <= 70 { return c - 55; }
+  return 0;
+}
+
+fn ed_hex_pair(text: string, at: int) -> int {
+  return ed_hex_nibble(byte_at(text, at)) * 16 +
+         ed_hex_nibble(byte_at(text, at + 1));
+}
+
+fn ed_l_bytes() -> bytes {
+  // 2^252 + 27742317777372353535851937790883648493
+  let b = buffer(32);
+  let hex = "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed";
+  let i = 0;
+  while i < 32 {
+    b[i] = ed_hex_pair(hex, i * 2);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn ed_cat(a: bytes, b: bytes) -> bytes {
+  let out = buffer(len(a) + len(b));
+  let i = 0;
+  while i < len(a) {
+    out[i] = a[i];
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(b) {
+    out[len(a) + i] = b[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ed_reverse32(src: bytes) -> bytes {
+  let out = buffer(32);
+  let i = 0;
+  while i < 32 {
+    out[i] = src[31 - i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ed_copy_range(src: bytes, start: int, count: int) -> bytes {
+  let out = buffer(count);
+  let i = 0;
+  while i < count {
+    out[i] = src[start + i];
+    i = i + 1;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ field elements
+fn ed_limbs(ref c: EdCurve) -> int {
+  let ctx = c.p;
+  return bn_limbs(ref ctx);
+}
+
+fn ed_one(ref c: EdCurve) -> List[int] {
+  let ctx = c.p;
+  let v = bn_list(ref ctx);
+  set(ref v, 0, 1);
+  bn_to_mont(ref ctx, ref v);
+  return v;
+}
+
+fn ed_zero(ref c: EdCurve) -> List[int] {
+  let ctx = c.p;
+  return bn_list(ref ctx);
+}
+
+fn ed_f_const(ref c: EdCurve, value: int) -> List[int] {
+  let ctx = c.p;
+  let b = buffer(8);
+  let v = value;
+  let i = 7;
+  while i >= 0 {
+    b[i] = v & 255;
+    v = v >> 8;
+    i = i - 1;
+  }
+  let out = bn_list(ref ctx);
+  let ok = bn_load_reduce(ref ctx, b, ref out);
+  if !ok { return bn_list(ref ctx); }
+  bn_to_mont(ref ctx, ref out);
+  return out;
+}
+
+fn ed_f_from_be(ref c: EdCurve, be: bytes) -> List[int] {
+  let ctx = c.p;
+  let out = bn_list(ref ctx);
+  let ok = bn_load_reduce(ref ctx, be, ref out);
+  if !ok { return bn_list(ref ctx); }
+  bn_to_mont(ref ctx, ref out);
+  return out;
+}
+
+fn ed_f_from_le(ref c: EdCurve, le: bytes) -> List[int] {
+  let reversed = ed_reverse32(le);
+  return ed_f_from_be(ref c, reversed);
+}
+
+fn ed_f_to_le(ref c: EdCurve, a: List[int]) -> bytes {
+  let ctx = c.p;
+  let plain = a;
+  bn_from_mont(ref ctx, ref plain);
+  let be = bn_bytes_of(ref ctx, ref plain);
+  return ed_reverse32(be);
+}
+
+fn ed_f_add(ref c: EdCurve, a: List[int], b: List[int]) -> List[int] {
+  let ctx = c.p;
+  let out = a;
+  bn_addmod(ref ctx, ref out, ref b);
+  return out;
+}
+
+fn ed_f_sub(ref c: EdCurve, a: List[int], b: List[int]) -> List[int] {
+  let ctx = c.p;
+  let out = a;
+  bn_submod(ref ctx, ref out, ref b);
+  return out;
+}
+
+fn ed_f_mul(ref c: EdCurve, a: List[int], b: List[int]) -> List[int] {
+  let ctx = c.p;
+  let out = a;
+  bn_mulmod(ref ctx, ref out, ref b);
+  return out;
+}
+
+fn ed_f_sqr(ref c: EdCurve, a: List[int]) -> List[int] {
+  let ctx = c.p;
+  let out = a;
+  let t = bn_list(ref ctx);
+  bn_mov(ref ctx, ref t, ref out);
+  bn_mulmod(ref ctx, ref out, ref t);
+  return out;
+}
+
+fn ed_f_neg(ref c: EdCurve, a: List[int]) -> List[int] {
+  let zero = ed_zero(ref c);
+  return ed_f_sub(ref c, zero, a);
+}
+
+fn ed_f_inv(ref c: EdCurve, a: List[int]) -> List[int] {
+  let ctx = c.p;
+  let plain = a;
+  bn_from_mont(ref ctx, ref plain);
+  let out = bn_list(ref ctx);
+  if !bn_invmod(ref ctx, ref plain, ref out) {
+    return bn_list(ref ctx);
+  }
+  bn_to_mont(ref ctx, ref out);
+  return out;
+}
+
+fn ed_f_pow(ref c: EdCurve, a: List[int], exp: bytes) -> List[int] {
+  let ctx = c.p;
+  let base = a;
+  bn_from_mont(ref ctx, ref base);
+  let out = bn_list(ref ctx);
+  bn_powmod_be(ref ctx, ref base, exp, ref out);
+  bn_to_mont(ref ctx, ref out);
+  return out;
+}
+
+fn ed_f_eq(a: List[int], b: List[int]) -> bool {
+  if len(a) != len(b) { return false; }
+  return bn_cmp_to(ref a, ref b) == 0;
+}
+
+// --------------------------------------------------------------- points
+fn ed_slot(pt: List[int], off: int, n: int) -> List[int] {
+  let out = List[int]();
+  let i = 0;
+  while i < n {
+    push(ref out, get(ref pt, off + i));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ed_put(ref pt: List[int], off: int, v: List[int]) {
+  let i = 0;
+  while i < len(v) {
+    set(ref pt, off + i, get(ref v, i));
+    i = i + 1;
+  }
+}
+
+fn ed_identity(ref c: EdCurve) -> List[int] {
+  let n = ed_limbs(ref c);
+  let pt = List[int]();
+  let i = 0;
+  while i < 4 * n {
+    push(ref pt, 0);
+    i = i + 1;
+  }
+  let one = ed_one(ref c);
+  ed_put(ref pt, n, one);
+  ed_put(ref pt, 2 * n, one);
+  return pt;
+}
+
+fn ed_add(ref c: EdCurve, p1: List[int], p2: List[int]) -> List[int] {
+  let n = ed_limbs(ref c);
+  let x1 = ed_slot(p1, 0, n);
+  let y1 = ed_slot(p1, n, n);
+  let z1 = ed_slot(p1, 2 * n, n);
+  let t1 = ed_slot(p1, 3 * n, n);
+  let x2 = ed_slot(p2, 0, n);
+  let y2 = ed_slot(p2, n, n);
+  let z2 = ed_slot(p2, 2 * n, n);
+  let t2 = ed_slot(p2, 3 * n, n);
+  let y1mx1 = ed_f_sub(ref c, y1, x1);
+  let y2mx2 = ed_f_sub(ref c, y2, x2);
+  let a = ed_f_mul(ref c, y1mx1, y2mx2);
+  let y1px1 = ed_f_add(ref c, y1, x1);
+  let y2px2 = ed_f_add(ref c, y2, x2);
+  let b = ed_f_mul(ref c, y1px1, y2px2);
+  let two = ed_f_const(ref c, 2);
+  let d2 = ed_f_mul(ref c, c.d, two);
+  let t2d = ed_f_mul(ref c, d2, t2);
+  let cc = ed_f_mul(ref c, t1, t2d);
+  let twoz2 = ed_f_mul(ref c, two, z2);
+  let dd = ed_f_mul(ref c, z1, twoz2);
+  let e = ed_f_sub(ref c, b, a);
+  let f = ed_f_sub(ref c, dd, cc);
+  let g = ed_f_add(ref c, dd, cc);
+  let h = ed_f_add(ref c, b, a);
+  let x3 = ed_f_mul(ref c, e, f);
+  let y3 = ed_f_mul(ref c, g, h);
+  let t3 = ed_f_mul(ref c, e, h);
+  let z3 = ed_f_mul(ref c, f, g);
+  let out = ed_identity(ref c);
+  ed_put(ref out, 0, x3);
+  ed_put(ref out, n, y3);
+  ed_put(ref out, 2 * n, z3);
+  ed_put(ref out, 3 * n, t3);
+  return out;
+}
+
+fn ed_double(ref c: EdCurve, p1: List[int]) -> List[int] {
+  let n = ed_limbs(ref c);
+  let x1 = ed_slot(p1, 0, n);
+  let y1 = ed_slot(p1, n, n);
+  let z1 = ed_slot(p1, 2 * n, n);
+  let a = ed_f_sqr(ref c, x1);
+  let b = ed_f_sqr(ref c, y1);
+  let two = ed_f_const(ref c, 2);
+  let z2 = ed_f_sqr(ref c, z1);
+  let cc = ed_f_mul(ref c, two, z2);
+  let d = ed_f_neg(ref c, a);
+  let xy = ed_f_add(ref c, x1, y1);
+  let xy2 = ed_f_sqr(ref c, xy);
+  let e0 = ed_f_sub(ref c, xy2, a);
+  let e = ed_f_sub(ref c, e0, b);
+  let g = ed_f_add(ref c, d, b);
+  let f = ed_f_sub(ref c, g, cc);
+  let h = ed_f_sub(ref c, d, b);
+  let x3 = ed_f_mul(ref c, e, f);
+  let y3 = ed_f_mul(ref c, g, h);
+  let t3 = ed_f_mul(ref c, e, h);
+  let z3 = ed_f_mul(ref c, f, g);
+  let out = ed_identity(ref c);
+  ed_put(ref out, 0, x3);
+  ed_put(ref out, n, y3);
+  ed_put(ref out, 2 * n, z3);
+  ed_put(ref out, 3 * n, t3);
+  return out;
+}
+
+fn ed_neg(ref c: EdCurve, p1: List[int]) -> List[int] {
+  let n = ed_limbs(ref c);
+  let x = ed_slot(p1, 0, n);
+  let y = ed_slot(p1, n, n);
+  let z = ed_slot(p1, 2 * n, n);
+  let t = ed_slot(p1, 3 * n, n);
+  let nx = ed_f_neg(ref c, x);
+  let nt = ed_f_neg(ref c, t);
+  let out = ed_identity(ref c);
+  ed_put(ref out, 0, nx);
+  ed_put(ref out, n, y);
+  ed_put(ref out, 2 * n, z);
+  ed_put(ref out, 3 * n, nt);
+  return out;
+}
+
+fn ed_bit(scalar: List[int], bit: int) -> int {
+  let limb = bit / 31;
+  let shift = bit - limb * 31;
+  return (get(ref scalar, limb) >> shift) & 1;
+}
+
+fn ed_top_bit(scalar: List[int]) -> int {
+  let i = len(scalar) - 1;
+  while i >= 0 {
+    let v = get(ref scalar, i);
+    if v != 0 {
+      let b = 0;
+      let t = v;
+      while t != 0 {
+        b = b + 1;
+        t = t >> 1;
+      }
+      return i * 31 + b - 1;
+    }
+    i = i - 1;
+  }
+  return -1;
+}
+
+fn ed_mul(ref c: EdCurve, pt: List[int], scalar: List[int]) -> List[int] {
+  let result = ed_identity(ref c);
+  let top = ed_top_bit(scalar);
+  let bit = top;
+  while bit >= 0 {
+    result = ed_double(ref c, result);
+    if ed_bit(scalar, bit) != 0 {
+      result = ed_add(ref c, result, pt);
+    }
+    bit = bit - 1;
+  }
+  return result;
+}
+
+fn ed_multiply_base(ref c: EdCurve, scalar: List[int]) -> List[int] {
+  let n = ed_limbs(ref c);
+  let base = ed_slot(c.base, 0, 4 * n);
+  return ed_mul(ref c, base, scalar);
+}
+
+fn ed_encode(ref c: EdCurve, pt: List[int]) -> bytes {
+  let n = ed_limbs(ref c);
+  let x = ed_slot(pt, 0, n);
+  let y = ed_slot(pt, n, n);
+  let z = ed_slot(pt, 2 * n, n);
+  let zi = ed_f_inv(ref c, z);
+  let xa = ed_f_mul(ref c, x, zi);
+  let ya = ed_f_mul(ref c, y, zi);
+  let out = ed_f_to_le(ref c, ya);
+  let xb = ed_f_to_le(ref c, xa);
+  out[31] = (out[31] & 127) | ((xb[0] & 1) << 7);
+  return out;
+}
+
+fn ed_decompress(ref c: EdCurve, key: bytes) -> List[int] {
+  if len(key) != 32 { let empty = List[int]();
+    return empty; }
+  let sign = (key[31] >> 7) & 1;
+  let yb = buffer(32);
+  let i = 0;
+  while i < 32 {
+    yb[i] = key[i];
+    i = i + 1;
+  }
+  yb[31] = yb[31] & 127;
+  let y = ed_f_from_le(ref c, yb);
+  let y2 = ed_f_sqr(ref c, y);
+  let one = ed_one(ref c);
+  let u = ed_f_sub(ref c, y2, one);
+  let dy2 = ed_f_mul(ref c, c.d, y2);
+  let v = ed_f_add(ref c, dy2, one);
+  let v2 = ed_f_sqr(ref c, v);
+  let v3 = ed_f_mul(ref c, v2, v);
+  let v6 = ed_f_sqr(ref c, v3);
+  let v7 = ed_f_mul(ref c, v6, v);
+  let exp = ed_bytes32(255, 15, 253);          // (p-5)/8 = 2^252 - 3
+  let uv7 = ed_f_mul(ref c, u, v7);
+  let power = ed_f_pow(ref c, uv7, exp);
+  let uv3 = ed_f_mul(ref c, u, v3);
+  let x = ed_f_mul(ref c, uv3, power);
+  let x2 = ed_f_sqr(ref c, x);
+  let check = ed_f_mul(ref c, v, x2);
+  if !ed_f_eq(check, u) {
+    x = ed_f_mul(ref c, x, c.sqrtm1);
+    x2 = ed_f_sqr(ref c, x);
+    check = ed_f_mul(ref c, v, x2);
+    if !ed_f_eq(check, u) { let empty = List[int]();
+    return empty; }
+  }
+  let xb = ed_f_to_le(ref c, x);
+  if (xb[0] & 1) != sign {
+    x = ed_f_neg(ref c, x);
+  }
+  if sign == 1 {
+    let zero = ed_zero(ref c);
+    if ed_f_eq(x, zero) { let empty = List[int]();
+    return empty; }
+  }
+  let t = ed_f_mul(ref c, x, y);
+  let n = ed_limbs(ref c);
+  let z = ed_one(ref c);
+  let out = ed_identity(ref c);
+  ed_put(ref out, 0, x);
+  ed_put(ref out, n, y);
+  ed_put(ref out, 2 * n, z);
+  ed_put(ref out, 3 * n, t);
+  return out;
+}
+
+// --------------------------------------------------------------- scalars
+fn ed_scalar_from_le(ref c: EdCurve, le: bytes) -> List[int] {
+  let ctx = c.l;
+  let out = bn_list(ref ctx);
+  let one = bn_list(ref ctx);
+  set(ref one, 0, 1);
+  let bit = len(le) * 8 - 1;
+  while bit >= 0 {
+    bn_dblmod(ref ctx, ref out);
+    let byte = le[bit / 8];
+    if ((byte >> (bit & 7)) & 1) != 0 {
+      bn_addmod(ref ctx, ref out, ref one);
+    }
+    bit = bit - 1;
+  }
+  return out;
+}
+
+fn ed_scalar_mul(ref c: EdCurve, a: List[int], b: List[int]) -> List[int] {
+  let ctx = c.l;
+  let am = a;
+  let bm = b;
+  bn_to_mont(ref ctx, ref am);
+  bn_to_mont(ref ctx, ref bm);
+  bn_mulmod(ref ctx, ref am, ref bm);
+  bn_from_mont(ref ctx, ref am);
+  return am;
+}
+
+fn ed_scalar_add(ref c: EdCurve, a: List[int], b: List[int]) -> List[int] {
+  let ctx = c.l;
+  let out = a;
+  bn_addmod(ref ctx, ref out, ref b);
+  return out;
+}
+
+fn ed_scalar_store_le(ref c: EdCurve, s: List[int]) -> bytes {
+  let ctx = c.l;
+  let be = bn_bytes_of(ref ctx, ref s);
+  return ed_reverse32(be);
+}
+
+// --------------------------------------------------------------- curve
+fn ed_curve() -> EdCurve {
+  let p = bn_new(ed_p_bytes());
+  let l = bn_new(ed_l_bytes());
+  let c = EdCurve { p: p, l: l, d: List[int](),
+                    sqrtm1: List[int](), base: List[int]() };
+  let a = ed_f_const(ref c, 121665);
+  let na = ed_f_neg(ref c, a);
+  let b = ed_f_const(ref c, 121666);
+  let bi = ed_f_inv(ref c, b);
+  let d = ed_f_mul(ref c, na, bi);
+  c.d = d;
+  let two = ed_f_const(ref c, 2);
+  let exp = ed_bytes32(255, 31, 251);          // (p-1)/4 = 2^253 - 5
+  c.sqrtm1 = ed_f_pow(ref c, two, exp);
+  let base_bytes = ed_bytes32(102, 88, 102);   // 4/5 with x sign bit clear
+  c.base = ed_decompress(ref c, base_bytes);
+  return c;
+}
+
+// --------------------------------------------------------------- API
+pub fn ed25519_public_key(seed: bytes) -> bytes {
+  if len(seed) != 32 {
+    let empty = buffer(0);
+    return empty;
+  }
+  let c = ed_curve();
+  let h = sha512(seed);
+  let clamped = ed_copy_range(h, 0, 32);
+  clamped[0] = clamped[0] & 248;
+  clamped[31] = (clamped[31] & 127) | 64;
+  let scalar = ed_scalar_from_le(ref c, clamped);
+  let point = ed_multiply_base(ref c, scalar);
+  return ed_encode(ref c, point);
+}
+
+pub fn ed25519_sign(seed: bytes, message: bytes) -> bytes {
+  if len(seed) != 32 {
+    let empty = buffer(0);
+    return empty;
+  }
+  let c = ed_curve();
+  let h = sha512(seed);
+  let clamped = ed_copy_range(h, 0, 32);
+  clamped[0] = clamped[0] & 248;
+  clamped[31] = (clamped[31] & 127) | 64;
+  let a = ed_scalar_from_le(ref c, clamped);
+  let prefix = ed_copy_range(h, 32, 32);
+  let public_point = ed_multiply_base(ref c, a);
+  let public = ed_encode(ref c, public_point);
+  let prefix_message = ed_cat(prefix, message);
+  let r = ed_scalar_from_le(ref c, sha512(prefix_message));
+  let r_point = ed_multiply_base(ref c, r);
+  let rb = ed_encode(ref c, r_point);
+  let rb_public = ed_cat(rb, public);
+  let full = ed_cat(rb_public, message);
+  let k = ed_scalar_from_le(ref c, sha512(full));
+  let ka = ed_scalar_mul(ref c, k, a);
+  let s = ed_scalar_add(ref c, r, ka);
+  let sb = ed_scalar_store_le(ref c, s);
+  return ed_cat(rb, sb);
+}
+
+pub fn ed25519_verify(public_key: bytes, message: bytes,
+                      signature: bytes) -> bool {
+  if len(public_key) != 32 || len(signature) != 64 { return false; }
+  let c = ed_curve();
+  let a = ed_decompress(ref c, public_key);
+  if len(a) == 0 { return false; }
+  let r_encoded = ed_copy_range(signature, 0, 32);
+  let s_le = ed_copy_range(signature, 32, 32);
+  let s_be = ed_reverse32(s_le);
+  let ctx_l = c.l;
+  let s = bn_list(ref ctx_l);
+  if !bn_load(ref ctx_l, s_be, ref s) { return false; }
+  let r_point = ed_decompress(ref c, r_encoded);
+  if len(r_point) == 0 { return false; }
+  let r_a = ed_cat(r_encoded, public_key);
+  let signed = ed_cat(r_a, message);
+  let k = ed_scalar_from_le(ref c, sha512(signed));
+  let left = ed_multiply_base(ref c, s);
+  let ka = ed_mul(ref c, a, k);
+  let right = ed_add(ref c, r_point, ka);
+  let left_b = ed_encode(ref c, left);
+  let right_b = ed_encode(ref c, right);
+  let i = 0;
+  while i < 32 {
+    if left_b[i] != right_b[i] { return false; }
+    i = i + 1;
+  }
+  return true;
+}
