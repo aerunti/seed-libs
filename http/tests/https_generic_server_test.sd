@@ -1,0 +1,66 @@
+import "../src/http.sd";
+import "../src/http_tls.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("https server primitive test failed: " + message); }
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn contains(text: string, needle: string) -> bool {
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    if text[i..i + len(needle)] == needle { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn main() {
+  let argv = args();
+  if len(argv) < 3 { die("expected PORT CERT_FILE KEY_FILE"); }
+  let port = int(get(ref argv, 0));
+  let cert_file = get(ref argv, 1);
+  let key_file = get(ref argv, 2);
+  let address = loopback();
+  match net_listen(address, port) {
+    Result.Err(error) => { die("listen failed: " + error); }
+    Result.Ok(listener) => {
+      match net_accept(listener) {
+        Result.Err(error) => { close(listener); die("accept failed: " + error); }
+        Result.Ok(socket) => {
+          let conn = https_conn_server(ref socket, cert_file, key_file);
+          check(conn.ok, "server handshake: " + conn.error);
+          let request = https_read_request_with_limits(ref conn, ref socket,
+              65536, 1048576, 5000);
+          check(http_request_ok(request), "request: " + request.target);
+          check(request.method == "POST", "method " + request.method);
+          check(request.target == "/echo", "target " + request.target);
+          check(http_header_value(request.headers, "authorization") ==
+                "Bearer seed-test", "authorization header");
+          check(http_header_value(request.headers, "idempotency-key") ==
+                "https-conn", "idempotency header");
+          check(contains(request.body, "\"operation_id\":\"op-https\""),
+                "request body " + request.body);
+          let headers = List[string]();
+          http_header_add(ref headers, "Cache-Control", "no-store");
+          let response = http_response_json(200, "OK",
+              "{\"authorized\":true,\"server\":\"seed\"}", headers, false);
+          match https_conn_write(ref conn, ref socket, response, 5000) {
+            Result.Err(error) => { die("write failed: " + error); }
+            Result.Ok(written) => { check(written == len(response), "write count"); }
+          }
+          https_conn_close(ref conn);
+          close(socket);
+        }
+      }
+      close(listener);
+    }
+  }
+  print("ok");
+}

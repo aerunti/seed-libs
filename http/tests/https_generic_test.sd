@@ -1,0 +1,84 @@
+import "../src/http.sd";
+import "../src/http_tls.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("https generic test failed: " + message); }
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn main() {
+  let argv = args();
+  if len(argv) < 3 { die("expected PORT CA_FILE BAD_CA_FILE"); }
+  let port = int(get(ref argv, 0));
+  let ca_file = get(ref argv, 1);
+  let bad_ca = get(ref argv, 2);
+  let address = loopback();
+
+  let headers = List[string]();
+  http_header_add(ref headers, "Authorization", "Bearer seed-test");
+  http_header_add(ref headers, "Content-Type", "application/json");
+  http_header_add(ref headers, "Idempotency-Key", "https-test-1");
+  let body = "{\"operation_id\":\"op-https\",\"type\":\"item.create\"}";
+
+  let response = http_tls_request_ipv4_with_ca(address, port, "localhost",
+      "POST", "/echo", headers, body, ca_file);
+  check(http_response_ok(response), "authenticated POST: " + response.error);
+  check(response.status == 200, "POST status " + str(response.status));
+  check(contains(response.body, "\"authorized\":true"),
+        "POST body " + response.body);
+  check(contains(response.body, "\"idempotent\":true"),
+        "POST idempotency header " + response.body);
+
+  let bad = http_tls_request_ipv4_with_ca(address, port, "localhost",
+      "POST", "/echo", headers, body, bad_ca);
+  check(!http_response_ok(bad), "invalid CA was accepted");
+  check(contains(bad.error, "verification") ||
+        contains(bad.error, "handshake") ||
+        contains(bad.error, "certificate"),
+        "invalid CA error: " + bad.error);
+
+  match net_connect(address, port) {
+    Result.Err(error) => { die("conn connect failed: " + error); }
+    Result.Ok(socket) => {
+      let conn = https_conn_client(ref socket, "localhost", port, ca_file);
+      check(conn.ok, "conn client: " + conn.error);
+      let request = "POST /echo HTTP/1.1" + str(rune(13)) + "\n" +
+          "Host: localhost:" + str(port) + str(rune(13)) + "\n" +
+          "Authorization: Bearer seed-test" + str(rune(13)) + "\n" +
+          "Content-Type: application/json" + str(rune(13)) + "\n" +
+          "Idempotency-Key: https-conn" + str(rune(13)) + "\n" +
+          "Connection: close" + str(rune(13)) + "\n" +
+          "Content-Length: " + str(len(body)) + str(rune(13)) + "\n" +
+          str(rune(13)) + "\n" + body;
+      match https_conn_write(ref conn, ref socket, request, 5000) {
+        Result.Err(error) => { die("conn write failed: " + error); }
+        Result.Ok(written) => { check(written == len(request), "conn write count"); }
+      }
+      let conn_response = https_read_response_limits(ref conn, ref socket,
+          65536, 1048576, 5000);
+      check(http_response_ok(conn_response),
+            "conn response: " + conn_response.error);
+      check(conn_response.status == 200, "conn status " + str(conn_response.status));
+      check(contains(conn_response.body, "\"authorized\":true"),
+            "conn body " + conn_response.body);
+      https_conn_close(ref conn);
+      close(socket);
+    }
+  }
+  print("ok");
+}
+
+fn contains(text: string, needle: string) -> bool {
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    if text[i..i + len(needle)] == needle { return true; }
+    i = i + 1;
+  }
+  return false;
+}

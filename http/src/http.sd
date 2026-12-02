@@ -505,7 +505,7 @@ pub fn http_query_value(query: string, name: string) -> string {
   return "";
 }
 
-fn http_error(message: string) -> HttpRequest {
+pub fn http_error(message: string) -> HttpRequest {
   return HttpRequest { method: "", target: message, version: "", headers: "", body: "" };
 }
 
@@ -2311,7 +2311,7 @@ pub fn http_get_ipv6(address: bytes, port: int, host: string,
     Result.Err(error) => { return http_response_error("connect failed: " + error); }
   }
 }
-fn http_method_valid(method: string) -> bool {
+pub fn http_method_valid(method: string) -> bool {
   if len(method) == 0 || len(method) > 16 { return false; }
   let i = 0;
   while i < len(method) {
@@ -2322,7 +2322,7 @@ fn http_method_valid(method: string) -> bool {
   return true;
 }
 
-fn http_request_header_reserved(name: string) -> bool {
+pub fn http_request_header_reserved(name: string) -> bool {
   let lower = "";
   let i = 0;
   while i < len(name) {
@@ -2620,7 +2620,7 @@ pub fn http_header_add(ref headers: List[string], name: string,
   push(ref headers, name + ": " + value);
 }
 
-fn http_header_line_valid(line: string) -> bool {
+pub fn http_header_line_valid(line: string) -> bool {
   if len(line) == 0 || len(line) > 4096 { return false; }
   let colon = -1;
   let i = 0;
@@ -2644,7 +2644,7 @@ fn http_header_line_valid(line: string) -> bool {
   return true;
 }
 
-fn http_header_line_name(line: string) -> string {
+pub fn http_header_line_name(line: string) -> string {
   let i = 0;
   while i < len(line) {
     if byte_at(line, i) == 58 { return line[0..i]; }

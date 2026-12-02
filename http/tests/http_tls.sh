@@ -8,9 +8,11 @@ command -v python3 >/dev/null || { echo "http-tls: python3 required" >&2; exit 2
 TMP="$(mktemp -d)"
 SERVER_PID=""
 SEED_SERVER_PID=""
+GEN_SERVER_PID=""
 cleanup() {
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
   if [ -n "$SEED_SERVER_PID" ]; then kill "$SEED_SERVER_PID" 2>/dev/null || true; fi
+  if [ -n "$GEN_SERVER_PID" ]; then kill "$GEN_SERVER_PID" 2>/dev/null || true; fi
   if [ "${KEEP_HTTP_TLS_TMP:-0}" = 1 ]; then
     echo "http-tls: preserved $TMP"
   else
@@ -92,6 +94,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
         if self.path == "/abrupt-close":
             self.connection.close()
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        authorized = (self.path == "/echo" and
+                      self.headers.get("Authorization") == "Bearer seed-test")
+        if authorized and self.headers.get("Idempotency-Key"):
+            status, payload = 200, b'{"authorized":true,"idempotent":true}'
+        elif self.path != "/echo":
+            status, payload = 404, b'{"authorized":false,"error":"not found"}'
+        else:
+            status, payload = 401, b'{"authorized":false}'
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
     def log_message(self, *args):
         pass
 class Server(http.server.ThreadingHTTPServer):
@@ -150,6 +168,15 @@ output="$(cd "$TMP" && ./http_tls_test \
   "$(cat "$TMP/port"),$(cat "$TMP/port6"),$(cat "$TMP/expired-port")" \
   "$TMP/ca.pem" "$TMP/other-ca.pem")"
 [ "$output" = "ok" ] || { echo "http-tls: unexpected output: $output" >&2; exit 1; }
+
+"$SEEDC" "$ROOT/http/tests/https_generic_test.sd" "$TMP/https_generic" >/dev/null
+chmod +x "$TMP/https_generic"
+output="$("$TMP/https_generic" "$(cat "$TMP/port")" \
+  "$TMP/ca.pem" "$TMP/other-ca.pem")"
+[ "$output" = "ok" ] || {
+  echo "http-tls: generic HTTPS client failed: $output" >&2
+  exit 1
+}
 
 "$SEEDC" "$ROOT/http/tests/http_tls_server_test.sd" \
   "$TMP/http_tls_server" >/dev/null
@@ -391,6 +418,53 @@ SEED_SERVER_PID=""
 [ "$(cat "$TMP/seed-server.log")" = "ok" ] || {
   echo "http-tls: Seed server did not finish cleanly" >&2
   cat "$TMP/seed-server.log" >&2
+  exit 1
+}
+GEN_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+"$SEEDC" "$ROOT/http/tests/https_generic_server_test.sd" \
+  "$TMP/https_generic_server" >/dev/null
+chmod +x "$TMP/https_generic_server"
+"$TMP/https_generic_server" "$GEN_PORT" "$TMP/server.pem" "$TMP/server.key" \
+  >"$TMP/generic-server.log" 2>&1 &
+GEN_SERVER_PID=$!
+python3 - "$GEN_PORT" "$TMP" <<'PY'
+import http.client, pathlib, ssl, sys, time
+port = int(sys.argv[1])
+root = pathlib.Path(sys.argv[2])
+context = ssl.create_default_context(cafile=str(root / "ca.pem"))
+body = b'{"operation_id":"op-https","payload":{"id":1}}'
+headers = {
+    "Authorization": "Bearer seed-test",
+    "Content-Type": "application/json",
+    "Idempotency-Key": "https-conn",
+}
+for attempt in range(50):
+    try:
+        connection = http.client.HTTPSConnection("localhost", port,
+                                                  context=context, timeout=5)
+        connection.request("POST", "/echo", body=body, headers=headers)
+        response = connection.getresponse()
+        payload = response.read()
+        connection.close()
+        if (response.status != 200 or b'"authorized":true' not in payload or
+                b'"server":"seed"' not in payload):
+            raise RuntimeError("unexpected generic HTTPS server response: %r %r" %
+                               (response.status, payload))
+        break
+    except ConnectionRefusedError:
+        time.sleep(0.05)
+else:
+    raise RuntimeError("Seed HTTPS primitive server did not start")
+PY
+if ! wait "$GEN_SERVER_PID"; then
+  echo "http-tls: Seed HTTPS primitive server failed" >&2
+  cat "$TMP/generic-server.log" >&2
+  exit 1
+fi
+GEN_SERVER_PID=""
+[ "$(cat "$TMP/generic-server.log")" = "ok" ] || {
+  echo "http-tls: Seed HTTPS primitive server did not finish cleanly" >&2
+  cat "$TMP/generic-server.log" >&2
   exit 1
 }
 echo "http-tls: ok"

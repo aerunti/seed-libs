@@ -4,35 +4,35 @@ import "http.sd";
 
 extern fn TLS_client_method() -> ptr u8 from "libssl.so.3";
 extern fn TLS_server_method() -> ptr u8 from "libssl.so.3";
-extern fn SSL_CTX_new(method: ptr u8) -> ptr u8 from "libssl.so.3";
-extern fn SSL_CTX_set_default_verify_paths(ctx: ptr u8) -> int from "libssl.so.3";
-extern fn SSL_CTX_load_verify_file(ctx: ptr u8, file: ptr u8) -> int
+extern fn SSL_CTX_new(method: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_CTX_set_default_verify_paths(ctx: int) -> int from "libssl.so.3";
+extern fn SSL_CTX_load_verify_file(ctx: int, file: ptr u8) -> int
   from "libssl.so.3";
-extern fn SSL_CTX_use_certificate_chain_file(ctx: ptr u8, file: ptr u8) -> int
+extern fn SSL_CTX_use_certificate_chain_file(ctx: int, file: ptr u8) -> int
   from "libssl.so.3";
-extern fn SSL_CTX_use_PrivateKey_file(ctx: ptr u8, file: ptr u8,
+extern fn SSL_CTX_use_PrivateKey_file(ctx: int, file: ptr u8,
                                       file_type: int) -> int from "libssl.so.3";
-extern fn SSL_CTX_check_private_key(ctx: ptr u8) -> int from "libssl.so.3";
-extern fn SSL_CTX_set_verify(ctx: ptr u8, mode: int, callback: int)
+extern fn SSL_CTX_check_private_key(ctx: int) -> int from "libssl.so.3";
+extern fn SSL_CTX_set_verify(ctx: int, mode: int, callback: int)
   from "libssl.so.3";
-extern fn SSL_CTX_ctrl(ctx: ptr u8, command: int, value: int,
+extern fn SSL_CTX_ctrl(ctx: int, command: int, value: int,
                        argument: int) -> int from "libssl.so.3";
-extern fn SSL_new(ctx: ptr u8) -> ptr u8 from "libssl.so.3";
-extern fn SSL_set_fd(ssl: ptr u8, fd: int) -> int from "libssl.so.3";
-extern fn SSL_set1_host(ssl: ptr u8, host: ptr u8) -> int from "libssl.so.3";
-extern fn SSL_ctrl(ssl: ptr u8, command: int, value: int,
+extern fn SSL_new(ctx: int) -> int from "libssl.so.3";
+extern fn SSL_set_fd(ssl: int, fd: int) -> int from "libssl.so.3";
+extern fn SSL_set1_host(ssl: int, host: ptr u8) -> int from "libssl.so.3";
+extern fn SSL_ctrl(ssl: int, command: int, value: int,
                    argument: ptr u8) -> int from "libssl.so.3";
-extern fn SSL_connect(ssl: ptr u8) -> int from "libssl.so.3";
-extern fn SSL_accept(ssl: ptr u8) -> int from "libssl.so.3";
-extern fn SSL_get_verify_result(ssl: ptr u8) -> int from "libssl.so.3";
-extern fn SSL_get_error(ssl: ptr u8, result: int) -> int from "libssl.so.3";
-extern fn SSL_write(ssl: ptr u8, data: ptr u8, length: int) -> int
+extern fn SSL_connect(ssl: int) -> int from "libssl.so.3";
+extern fn SSL_accept(ssl: int) -> int from "libssl.so.3";
+extern fn SSL_get_verify_result(ssl: int) -> int from "libssl.so.3";
+extern fn SSL_get_error(ssl: int, result: int) -> int from "libssl.so.3";
+extern fn SSL_write(ssl: int, data: ptr u8, length: int) -> int
   from "libssl.so.3";
-extern fn SSL_read(ssl: ptr u8, data: ptr u8, length: int) -> int
+extern fn SSL_read(ssl: int, data: ptr u8, length: int) -> int
   from "libssl.so.3";
-extern fn SSL_shutdown(ssl: ptr u8) -> int from "libssl.so.3";
-extern fn SSL_free(ssl: ptr u8) from "libssl.so.3";
-extern fn SSL_CTX_free(ctx: ptr u8) from "libssl.so.3";
+extern fn SSL_shutdown(ssl: int) -> int from "libssl.so.3";
+extern fn SSL_free(ssl: int) from "libssl.so.3";
+extern fn SSL_CTX_free(ctx: int) from "libssl.so.3";
 extern fn fcntl(fd: int, command: int, argument: int) -> int from "libc.so.6";
 extern fn poll(fds: ptr u8, count: int, timeout_ms: int) -> int
   from "libc.so.6";
@@ -184,7 +184,7 @@ fn http_tls_fixed_body_length(raw: string) -> int {
   return -1;
 }
 
-fn http_tls_read_fixed_body(ssl: ptr u8, ref socket: file, raw: string,
+fn http_tls_read_fixed_body(ssl: int, ref socket: file, raw: string,
                             body_start: int, body_length: int,
                             deadline: int,
                             ref result: HttpTlsBodyRead) -> int {
@@ -285,7 +285,7 @@ fn http_tls_ignore_sigpipe() {
 
 // Drive SSL_accept on a nonblocking descriptor so the whole handshake, rather
 // than each individual read, is bounded by one monotonic deadline.
-fn http_tls_server_handshake(ssl: ptr u8, fd: int,
+fn http_tls_server_handshake(ssl: int, fd: int,
                              timeout_ms: int) -> Result[int, string] {
   let original_flags = 0;
   unsafe { original_flags = fcntl(fd, 3, 0); } // F_GETFL
@@ -361,7 +361,7 @@ fn http_tls_error(message: string) -> HttpResponse {
 
 // SSL_write may report a successful short write. Keep advancing until every
 // byte is accepted; a negative result encodes the OpenSSL error number.
-fn http_tls_write_all(ref socket: file, ssl: ptr u8, data: bytes,
+fn http_tls_write_all(ref socket: file, ssl: int, data: bytes,
                       timeout_ms: int) -> Result[int, string] {
   if timeout_ms < 1 || timeout_ms > 600000 {
     return Result.Err("TLS write timeout must be 1..600000 ms");
@@ -398,11 +398,13 @@ fn http_tls_write_all(ref socket: file, ssl: ptr u8, data: bytes,
   return Result.Ok(offset);
 }
 
-// Make one bounded GET over a TLS connection. The system trust store is always
-// enabled; ca_file, when non-empty, adds a PEM trust bundle for private PKI.
-// Certificate verification and hostname validation cannot be disabled.
-fn http_tls_get_connected(socket: file, port: int, host: string,
-                          path: string, ca_file: string) -> HttpResponse {
+// Make one bounded request over a TLS connection. The system trust store is
+// always enabled; ca_file, when non-empty, adds a PEM trust bundle for private
+// PKI. Certificate verification and hostname validation cannot be disabled.
+fn http_tls_request_connected(socket: file, port: int, host: string,
+                              method: string, path: string,
+                              headers: List[string], body: string,
+                              ca_file: string) -> HttpResponse {
   http_tls_ignore_sigpipe();
   if port < 1 || port > 65535 {
     close(socket);
@@ -414,14 +416,39 @@ fn http_tls_get_connected(socket: file, port: int, host: string,
     close(socket);
     return http_tls_error("invalid TLS hostname");
   }
+  if !http_method_valid(method) {
+    close(socket);
+    return http_tls_error("invalid HTTP method");
+  }
   if !http_valid_origin_target(path) {
     close(socket);
     return http_tls_error("invalid HTTP origin-form request target");
+  }
+  if len(body) > HTTP_TLS_MAX_BODY {
+    close(socket);
+    return http_tls_error("HTTPS request body exceeds limit");
   }
   if len(ca_file) > 0 &&
      (http_tls_has_line_break(ca_file) || http_tls_has_nul(ca_file)) {
     close(socket);
     return http_tls_error("invalid CA file path");
+  }
+  let crlf = http_tls_crlf();
+  let extra = "";
+  let header_index = 0;
+  while header_index < len(headers) {
+    let line = get(ref headers, header_index);
+    if !http_header_line_valid(line) {
+      close(socket);
+      return http_tls_error("invalid HTTPS request header");
+    }
+    let name = http_header_line_name(line);
+    if http_request_header_reserved(name) {
+      close(socket);
+      return http_tls_error("reserved HTTPS request header: " + name);
+    }
+    extra = extra + line + crlf;
+    header_index = header_index + 1;
   }
   match net_set_timeout(socket, HTTP_TLS_IO_TIMEOUT_MS) {
     Result.Err(error) => {
@@ -434,13 +461,13 @@ fn http_tls_get_connected(socket: file, port: int, host: string,
   let host_bytes = http_tls_c_bytes(host);
   let ca_bytes = http_tls_c_bytes(ca_file);
   let host_header = http_tls_host_header(host, port);
-  let request = bytes("GET " + path + " HTTP/1.1" + http_tls_crlf() +
-      "Host: " + host_header + http_tls_crlf() + "Connection: close" +
-      http_tls_crlf() + http_tls_crlf());
+  let request = bytes(method + " " + path + " HTTP/1.1" + crlf +
+      "Host: " + host_header + crlf + "Connection: close" + crlf + extra +
+      "Content-Length: " + str(len(body)) + crlf + crlf + body);
   unsafe {
     let method: ptr u8 = TLS_client_method();
     if method == 0 { close(socket); return http_tls_error("OpenSSL TLS client method unavailable"); }
-    let context: ptr u8 = SSL_CTX_new(method);
+    let context: int = SSL_CTX_new(method);
     if context == 0 { close(socket); return http_tls_error("OpenSSL could not create TLS context"); }
     SSL_CTX_set_verify(context, HTTP_TLS_VERIFY_PEER, 0);
     if SSL_CTX_set_default_verify_paths(context) != 1 {
@@ -460,7 +487,7 @@ fn http_tls_get_connected(socket: file, port: int, host: string,
       close(socket);
       return http_tls_error("OpenSSL could not load the requested CA file");
     }
-    let ssl: ptr u8 = SSL_new(context);
+    let ssl: int = SSL_new(context);
     if ssl == 0 {
       SSL_CTX_free(context);
       close(socket);
@@ -552,6 +579,352 @@ fn http_tls_get_connected(socket: file, port: int, host: string,
   }
   close(socket);
   return result;
+}
+
+fn http_tls_get_connected(socket: file, port: int, host: string,
+                          path: string, ca_file: string) -> HttpResponse {
+  let headers = List[string]();
+  return http_tls_request_connected(socket, port, host, "GET", path,
+                                    headers, "", ca_file);
+}
+
+pub fn http_tls_request_ipv4_with_ca(address: bytes, port: int, host: string,
+                                     method: string, path: string,
+                                     headers: List[string], body: string,
+                                     ca_file: string) -> HttpResponse {
+  if len(address) != 4 { return http_tls_error("TLS IPv4 address must contain 4 bytes"); }
+  match net_connect(address, port) {
+    Result.Err(error) => { return http_tls_error("TLS connect failed: " + error); }
+    Result.Ok(socket) => {
+      return http_tls_request_connected(socket, port, host, method, path,
+                                        headers, body, ca_file);
+    }
+  }
+}
+
+pub fn http_tls_request_ipv6_with_ca(address: bytes, port: int, host: string,
+                                     method: string, path: string,
+                                     headers: List[string], body: string,
+                                     ca_file: string) -> HttpResponse {
+  if len(address) != 16 { return http_tls_error("TLS IPv6 address must contain 16 bytes"); }
+  match net_connect6(address, port) {
+    Result.Err(error) => { return http_tls_error("TLS connect failed: " + error); }
+    Result.Ok(socket) => {
+      return http_tls_request_connected(socket, port, host, method, path,
+                                        headers, body, ca_file);
+    }
+  }
+}
+
+pub fn http_tls_request_ipv4(address: bytes, port: int, host: string,
+                             method: string, path: string,
+                             headers: List[string], body: string) -> HttpResponse {
+  return http_tls_request_ipv4_with_ca(address, port, host, method, path,
+                                       headers, body, "");
+}
+
+pub fn http_tls_request_ipv6(address: bytes, port: int, host: string,
+                             method: string, path: string,
+                             headers: List[string], body: string) -> HttpResponse {
+  return http_tls_request_ipv6_with_ca(address, port, host, method, path,
+                                       headers, body, "");
+}
+
+// ---------------------------------------------------- TLS connection handles
+// The handle owns SSL and SSL_CTX; the socket stays owned by the caller, so a
+// server can reuse the accepted descriptor for logging or shutdown.
+struct HttpsConn {
+  ssl: int;
+  context: int;
+  ok: bool;
+  error: string;
+}
+
+fn https_conn_new(ssl: int, context: int) -> HttpsConn {
+  return HttpsConn { ssl: ssl, context: context, ok: true, error: "" };
+}
+
+fn https_conn_ssl(ref conn: HttpsConn) -> int {
+  return conn.ssl;
+}
+
+fn https_conn_error(message: string) -> HttpsConn {
+  return HttpsConn { ssl: 0, context: 0, ok: false, error: message };
+}
+
+fn https_conn_context(ref conn: HttpsConn) -> int {
+  return conn.context;
+}
+pub fn https_conn_client(ref socket: file, host: string, port: int,
+                         ca_file: string) -> HttpsConn {
+  http_tls_ignore_sigpipe();
+  if port < 1 || port > 65535 { return https_conn_error("TLS port must be 1..65535"); }
+  if len(host) == 0 || len(host) > 253 || http_tls_has_line_break(host) ||
+     http_tls_has_nul(host) ||
+     !http_valid_host_header(http_tls_host_header(host, port)) {
+    return https_conn_error("invalid TLS hostname");
+  }
+  if len(ca_file) > 0 &&
+     (http_tls_has_line_break(ca_file) || http_tls_has_nul(ca_file)) {
+    return https_conn_error("invalid CA file path");
+  }
+  match net_set_timeout(socket, HTTP_TLS_IO_TIMEOUT_MS) {
+    Result.Err(error) => { return https_conn_error("TLS timeout setup failed: " + error); }
+    Result.Ok(value) => { }
+  }
+  let host_bytes = http_tls_c_bytes(host);
+  let ca_bytes = http_tls_c_bytes(ca_file);
+  unsafe {
+    let method: ptr u8 = TLS_client_method();
+    if method == 0 { return https_conn_error("OpenSSL TLS client method unavailable"); }
+    let context: int = SSL_CTX_new(method);
+    if context == 0 { return https_conn_error("OpenSSL could not create TLS context"); }
+    SSL_CTX_set_verify(context, HTTP_TLS_VERIFY_PEER, 0);
+    if SSL_CTX_set_default_verify_paths(context) != 1 {
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not load system trust roots");
+    }
+    if SSL_CTX_ctrl(context, HTTP_TLS_CTRL_SET_MIN_PROTO_VERSION,
+                    HTTP_TLS_VERSION_1_2, 0) != 1 {
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not require TLS 1.2 or newer");
+    }
+    if len(ca_file) > 0 &&
+       SSL_CTX_load_verify_file(context, bytes_ptr(ca_bytes)) != 1 {
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not load the requested CA file");
+    }
+    let ssl: int = SSL_new(context);
+    if ssl == 0 {
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not create TLS connection");
+    }
+    if SSL_set_fd(ssl, file_fd(socket)) != 1 {
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not attach the socket");
+    }
+    if SSL_set1_host(ssl, bytes_ptr(host_bytes)) != 1 {
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL rejected the expected hostname");
+    }
+    if !http_tls_is_ip(host) {
+      if SSL_ctrl(ssl, HTTP_TLS_CTRL_SET_SNI, HTTP_TLS_SNI_HOST_NAME,
+                  bytes_ptr(host_bytes)) != 1 {
+        SSL_free(ssl);
+        SSL_CTX_free(context);
+        return https_conn_error("OpenSSL could not set TLS SNI");
+      }
+    }
+    let handshake = http_tls_signed32(SSL_connect(ssl));
+    if handshake != 1 {
+      let verify = SSL_get_verify_result(ssl);
+      let error = SSL_get_error(ssl, handshake);
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      if verify != 0 {
+        return https_conn_error("TLS certificate verification failed (X509 " + str(verify) + ")");
+      }
+      return https_conn_error("TLS handshake failed (OpenSSL " + str(error) + ")");
+    }
+    if SSL_get_verify_result(ssl) != 0 {
+      let verify = SSL_get_verify_result(ssl);
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      return https_conn_error("TLS certificate verification failed (X509 " + str(verify) + ")");
+    }
+    return https_conn_new(ssl, context);
+  }
+}
+
+pub fn https_conn_server(ref socket: file, cert_file: string,
+                         key_file: string) -> HttpsConn {
+  http_tls_ignore_sigpipe();
+  if len(cert_file) == 0 || len(key_file) == 0 ||
+     http_tls_has_line_break(cert_file) || http_tls_has_nul(cert_file) ||
+     http_tls_has_line_break(key_file) || http_tls_has_nul(key_file) {
+    return https_conn_error("invalid HTTPS certificate or key path");
+  }
+  match net_set_timeout(socket, HTTP_TLS_IO_TIMEOUT_MS) {
+    Result.Err(error) => { return https_conn_error("TLS timeout setup failed: " + error); }
+    Result.Ok(value) => { }
+  }
+  let cert_bytes = http_tls_c_bytes(cert_file);
+  let key_bytes = http_tls_c_bytes(key_file);
+  unsafe {
+    let method: ptr u8 = TLS_server_method();
+    if method == 0 { return https_conn_error("OpenSSL TLS server method unavailable"); }
+    let context: int = SSL_CTX_new(method);
+    if context == 0 { return https_conn_error("OpenSSL could not create HTTPS server context"); }
+    if SSL_CTX_ctrl(context, HTTP_TLS_CTRL_SET_MIN_PROTO_VERSION,
+                    HTTP_TLS_VERSION_1_2, 0) != 1 {
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not require TLS 1.2 or newer");
+    }
+    if SSL_CTX_use_certificate_chain_file(context, bytes_ptr(cert_bytes)) != 1 {
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not load the server certificate chain");
+    }
+    if SSL_CTX_use_PrivateKey_file(context, bytes_ptr(key_bytes), 1) != 1 ||
+       SSL_CTX_check_private_key(context) != 1 {
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not load a matching PEM server key");
+    }
+    let ssl: int = SSL_new(context);
+    if ssl == 0 {
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not create HTTPS server connection");
+    }
+    if SSL_set_fd(ssl, file_fd(socket)) != 1 {
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      return https_conn_error("OpenSSL could not attach the accepted socket");
+    }
+    let socket_fd = 0;
+    socket_fd = file_fd(socket);
+    match http_tls_server_handshake(ssl, socket_fd,
+                                    HTTP_TLS_HANDSHAKE_TIMEOUT_MS) {
+      Result.Err(error) => {
+        SSL_free(ssl);
+        SSL_CTX_free(context);
+        return https_conn_error("HTTPS handshake failed or timed out");
+      }
+      Result.Ok(value) => { }
+    }
+    return https_conn_new(ssl, context);
+  }
+}
+
+pub fn https_conn_write(ref conn: HttpsConn, ref socket: file, data: string,
+                        timeout_ms: int) -> Result[int, string] {
+  let ssl = https_conn_ssl(ref conn);
+  if ssl == 0 { return Result.Err("HTTPS connection is closed"); }
+  let raw = bytes(data);
+  return http_tls_write_all(ref socket, ssl, raw, timeout_ms);
+}
+
+pub fn https_conn_close(ref conn: HttpsConn) {
+  let ssl = https_conn_ssl(ref conn);
+  let context = https_conn_context(ref conn);
+  unsafe {
+    if ssl != 0 { SSL_shutdown(ssl); SSL_free(ssl); }
+    if context != 0 { SSL_CTX_free(context); }
+  }
+  conn.ssl = 0;
+  conn.context = 0;
+}
+
+pub fn https_read_request_with_limits(ref conn: HttpsConn, ref socket: file,
+                                      head_limit: int, body_limit: int,
+                                      timeout_ms: int) -> HttpRequest {
+  if head_limit < 1 || head_limit > HTTP_TLS_MAX_HEAD ||
+     body_limit < 0 || body_limit > HTTP_TLS_MAX_BODY {
+    return http_error("HTTPS request limits must not exceed compiled limits");
+  }
+  if timeout_ms < 1 || timeout_ms > 600000 {
+    return http_error("HTTPS request timeout must be 1..600000 ms");
+  }
+  let ssl = https_conn_ssl(ref conn);
+  if ssl == 0 { return http_error("HTTPS connection is closed"); }
+  let started = http_tls_monotonic_ms();
+  if started < 0 { return http_error("HTTPS monotonic clock failed"); }
+  let deadline = started + timeout_ms;
+  let raw = "";
+  while len(raw) <= head_limit + body_limit + 4 {
+    let request = http_parse_request_with_limits(raw, head_limit, body_limit);
+    if http_request_ok(request) { return request; }
+    if request.target != "incomplete HTTP headers" &&
+       request.target != "incomplete HTTP body" {
+      return request;
+    }
+    let now = http_tls_monotonic_ms();
+    let remaining = deadline - now;
+    if now < 0 || remaining <= 0 {
+      return http_error("HTTPS request timed out");
+    }
+    match net_set_timeout(socket, remaining) {
+      Result.Err(error) => {
+        return http_error("HTTPS request timeout setup failed: " + error);
+      }
+      Result.Ok(value) => { }
+    }
+    let chunk = buffer(16384);
+    let count = 0;
+    unsafe { count = http_tls_signed32(SSL_read(ssl, bytes_ptr(chunk), len(chunk))); }
+    if count > 0 {
+      raw = raw + string_from_bytes(chunk, count);
+    } else {
+      let error = 0;
+      unsafe { error = SSL_get_error(ssl, count); }
+      let after = http_tls_monotonic_ms();
+      if after < 0 || after >= deadline {
+        return http_error("HTTPS request timed out");
+      }
+      if error == 6 {
+        return http_parse_request_with_limits(raw, head_limit, body_limit);
+      }
+      return http_error("TLS request read failed (OpenSSL " + str(error) + ")");
+    }
+  }
+  return http_error("HTTPS request exceeds limit");
+}
+
+pub fn https_read_response_limits(ref conn: HttpsConn, ref socket: file,
+                                  head_limit: int, body_limit: int,
+                                  timeout_ms: int) -> HttpResponse {
+  if head_limit < 1 || head_limit > HTTP_TLS_MAX_HEAD ||
+     body_limit < 0 || body_limit > HTTP_TLS_MAX_BODY {
+    return http_tls_error("HTTPS response limits must not exceed compiled limits");
+  }
+  if timeout_ms < 1 || timeout_ms > 600000 {
+    return http_tls_error("HTTPS response timeout must be 1..600000 ms");
+  }
+  let ssl = https_conn_ssl(ref conn);
+  if ssl == 0 { return http_tls_error("HTTPS connection is closed"); }
+  let started = http_tls_monotonic_ms();
+  if started < 0 { return http_tls_error("HTTPS monotonic clock failed"); }
+  let deadline = started + timeout_ms;
+  let raw = "";
+  let result = http_tls_error("incomplete HTTPS response");
+  while len(raw) <= head_limit + body_limit {
+    result = http_parse_response(raw);
+    if http_response_ok(result) { return result; }
+    if result.error != "incomplete HTTP headers" &&
+       result.error != "incomplete HTTP body" &&
+       result.error != "body requires Content-Length" {
+      return result;
+    }
+    let now = http_tls_monotonic_ms();
+    let remaining = deadline - now;
+    if now < 0 || remaining <= 0 {
+      return http_tls_error("HTTPS response timed out");
+    }
+    match net_set_timeout(socket, remaining) {
+      Result.Err(error) => {
+        return http_tls_error("HTTPS response timeout setup failed: " + error);
+      }
+      Result.Ok(value) => { }
+    }
+    let chunk = buffer(16384);
+    let count = 0;
+    unsafe { count = http_tls_signed32(SSL_read(ssl, bytes_ptr(chunk), len(chunk))); }
+    if count > 0 {
+      raw = raw + string_from_bytes(chunk, count);
+    } else {
+      let error = 0;
+      unsafe { error = SSL_get_error(ssl, count); }
+      let after = http_tls_monotonic_ms();
+      if after < 0 || after >= deadline {
+        return http_tls_error("HTTPS response timed out");
+      }
+      if error == 6 {
+        return http_parse_response_eof(raw);
+      }
+      return http_tls_error("TLS response read failed (OpenSSL " + str(error) + ")");
+    }
+  }
+  return http_tls_error("HTTPS response exceeds limit");
 }
 
 pub fn http_tls_get_ipv4_with_ca(address: bytes, port: int, host: string,
@@ -796,7 +1169,7 @@ fn https_validate_server_credentials(cert_file: string,
   unsafe {
     let method: ptr u8 = TLS_server_method();
     if method == 0 { return Result.Err("OpenSSL TLS server method unavailable"); }
-    let context: ptr u8 = SSL_CTX_new(method);
+    let context: int = SSL_CTX_new(method);
     if context == 0 {
       return Result.Err("OpenSSL could not create HTTPS server context");
     }
@@ -1376,7 +1749,7 @@ fn http_tls_serve_routes_connection(socket: file, cert_file: string,
       close(socket);
       return Result.Err("OpenSSL TLS server method unavailable");
     }
-    let context: ptr u8 = SSL_CTX_new(method);
+    let context: int = SSL_CTX_new(method);
     if context == 0 {
       close(socket);
       return Result.Err("OpenSSL could not create HTTPS server context");
@@ -1398,7 +1771,7 @@ fn http_tls_serve_routes_connection(socket: file, cert_file: string,
       close(socket);
       return Result.Err("OpenSSL could not load a matching PEM server key");
     }
-    let ssl: ptr u8 = SSL_new(context);
+    let ssl: int = SSL_new(context);
     if ssl == 0 {
       SSL_CTX_free(context);
       close(socket);
