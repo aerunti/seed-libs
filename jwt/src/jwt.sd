@@ -1,0 +1,215 @@
+// jwt.sd - compact JWS verification for DBMesh OIDC.
+//
+// Only what an OIDC resource server needs: split a compact JWT, verify an
+// HS256 or RS256 signature, and expose the decoded header/payload so the caller
+// can check issuer, audience and time claims. No token issuance, no JWKS
+// fetching and no claim policy live here; seed-libs/http already exists for the
+// fetch, and the claim policy belongs to the application.
+//
+// RS256 keys are accepted in two forms: a PEM SubjectPublicKeyInfo (the usual
+// `openssl rsa -pubout` output), a PEM PKCS#1 RSAPublicKey, or a JWK RSA key
+// (`n`/`e` base64url), which is what a JWKS document carries.
+import "../../text/src/text.sd";
+import "../../crypto/src/crypto.sd";
+import "../../asn1/src/asn1.sd";
+import "../../rsa/src/rsa.sd";
+
+// --------------------------------------------------------------- base64url
+fn jwt_b64url_text(part: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(part) {
+    let c = byte_at(part, i);
+    if c == 45 {
+      out = out + "+";
+    } else if c == 95 {
+      out = out + "/";
+    } else {
+      out = out + part[i..i + 1];
+    }
+    i = i + 1;
+  }
+  let pad = (4 - len(out) % 4) % 4;
+  i = 0;
+  while i < pad {
+    out = out + "=";
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn jwt_b64url_decode(part: string, ref out: bytes, ref n: int) -> bool {
+  return text_b64_decode(jwt_b64url_text(part), ref out, ref n);
+}
+
+pub fn jwt_b64url_bytes(part: string) -> bytes {
+  let room = text_b64_decoded_max_len(len(part) + 4) + 4;
+  let raw = buffer(room);
+  let n = 0;
+  if !jwt_b64url_decode(part, ref raw, ref n) {
+    let empty = buffer(0);
+    return empty;
+  }
+  let exact = buffer(n);
+  let i = 0;
+  while i < n {
+    exact[i] = raw[i];
+    i = i + 1;
+  }
+  return exact;
+}
+
+// --------------------------------------------------------------- compact JWS
+pub fn jwt_split(token: string, ref header: string, ref payload: string,
+                 ref signature: string) -> bool {
+  let first = text_find(token, ".");
+  if first < 0 { return false; }
+  let rest = token[first + 1..len(token)];
+  let second = text_find(rest, ".");
+  if second < 0 { return false; }
+  header = token[0..first];
+  payload = rest[0..second];
+  signature = rest[second + 1..len(rest)];
+  return len(header) > 0 && len(payload) > 0 && len(signature) > 0;
+}
+
+pub fn jwt_signing_input(header: string, payload: string) -> string {
+  return header + "." + payload;
+}
+
+pub fn jwt_decode_text(part: string) -> string {
+  let raw = jwt_b64url_bytes(part);
+  return string_from_bytes(raw, len(raw));
+}
+
+// --------------------------------------------------------------- HS256
+pub fn jwt_verify_hs256(token: string, secret: string) -> bool {
+  let header = "";
+  let payload = "";
+  let signature = "";
+  if !jwt_split(token, ref header, ref payload, ref signature) { return false; }
+  let raw = jwt_b64url_bytes(signature);
+  if len(raw) != 32 { return false; }
+  let expected = hmac_sha256(bytes(secret), bytes(jwt_signing_input(header, payload)));
+  if len(expected) != 32 { return false; }
+  let diff = 0;
+  let i = 0;
+  while i < 32 {
+    diff = diff + (raw[i] ^ expected[i]);
+    i = i + 1;
+  }
+  return diff == 0;
+}
+
+// --------------------------------------------------------------- DER helpers
+fn jwt_der_push_len(ref out: Buf, n: int) {
+  if n < 128 {
+    append_u8(ref out, n);
+  } else if n < 256 {
+    append_u8(ref out, 129);
+    append_u8(ref out, n);
+  } else {
+    append_u8(ref out, 130);
+    append_u8(ref out, (n >> 8) & 255);
+    append_u8(ref out, n & 255);
+  }
+}
+
+fn jwt_der_push_tlv(ref out: Buf, tag: int, content: bytes) {
+  append_u8(ref out, tag);
+  jwt_der_push_len(ref out, len(content));
+  let i = 0;
+  while i < len(content) {
+    append_u8(ref out, content[i]);
+    i = i + 1;
+  }
+}
+
+fn jwt_der_integer(raw: bytes) -> bytes {
+  let start = 0;
+  while start + 1 < len(raw) && raw[start] == 0 {
+    start = start + 1;
+  }
+  let count = len(raw) - start;
+  let extra = 0;
+  if count > 0 && (raw[start] & 128) != 0 { extra = 1; }
+  let out = buffer(count + extra);
+  let i = 0;
+  while i < count {
+    out[extra + i] = raw[start + i];
+    i = i + 1;
+  }
+  return out;
+}
+
+// --------------------------------------------------------------- RS256 keys
+// A PEM body is either SubjectPublicKeyInfo (SEQUENCE { AlgorithmIdentifier,
+// BIT STRING }) or a bare PKCS#1 RSAPublicKey (SEQUENCE { INTEGER, INTEGER }).
+pub fn jwt_rsa_public_der(pem: string) -> bytes {
+  let empty = buffer(0);
+  let der = buffer(len(pem) + 4);
+  let n = 0;
+  if !text_pem_body(pem, ref der, ref n) { return empty; }
+  let body = buffer(n);
+  let i = 0;
+  while i < n {
+    body[i] = der[i];
+    i = i + 1;
+  }
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref body, ref pos, ref tag, ref val, ref vlen) { return empty; }
+  if tag != DER_SEQUENCE { return empty; }
+  if der_peek(ref body, val) == DER_INTEGER {
+    return body;
+  }
+  if der_peek(ref body, val) != DER_SEQUENCE { return empty; }
+  pos = val;
+  if !der_skip(ref body, ref pos) { return empty; }
+  if !der_read(ref body, ref pos, ref tag, ref val, ref vlen) { return empty; }
+  if tag != DER_BITSTRING || vlen < 2 || body[val] != 0 { return empty; }
+  let start = val + 1;
+  let count = vlen - 1;
+  let key = buffer(count);
+  i = 0;
+  while i < count {
+    key[i] = body[start + i];
+    i = i + 1;
+  }
+  return key;
+}
+
+// Build the PKCS#1 RSAPublicKey DER that rsa_read_public expects from a JWK's
+// base64url modulus and exponent.
+pub fn jwt_rsa_public_der_from_jwk(n_b64: string, e_b64: string) -> bytes {
+  let empty = buffer(0);
+  let modulus = jwt_b64url_bytes(n_b64);
+  let exponent = jwt_b64url_bytes(e_b64);
+  if len(modulus) == 0 || len(exponent) == 0 { return empty; }
+  let ints = Buf();
+  let n_int = jwt_der_integer(modulus);
+  let e_int = jwt_der_integer(exponent);
+  jwt_der_push_tlv(ref ints, 0x02, n_int);
+  jwt_der_push_tlv(ref ints, 0x02, e_int);
+  let der = Buf();
+  jwt_der_push_tlv(ref der, 0x30, bytes(ints));
+  let result = bytes(der);
+  return result;
+}
+
+pub fn jwt_verify_rs256(token: string, public_der: bytes) -> bool {
+  let header = "";
+  let payload = "";
+  let signature = "";
+  if !jwt_split(token, ref header, ref payload, ref signature) { return false; }
+  let raw = jwt_b64url_bytes(signature);
+  if len(raw) == 0 { return false; }
+  let pos = 0;
+  let e = 0;
+  let ctx = rsa_read_public(public_der, ref pos, ref e);
+  if len(ctx) == 0 { return false; }
+  let digest = sha256(bytes(jwt_signing_input(header, payload)));
+  return rsa_verify_sha256(ref ctx, e, digest, raw);
+}

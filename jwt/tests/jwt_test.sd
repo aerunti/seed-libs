@@ -1,0 +1,62 @@
+import "../src/jwt.sd";
+
+let HS_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+let RS_TOKEN = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3QifQ.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0IiwiYXVkIjoiZGJtZXNoIiwic3ViIjoiZGV2aWNlLTEiLCJleHAiOjIwMDAwMDAwMDAsImlhdCI6MTcwMDAwMDAwMH0.hQmWOaupSwu6eXwDtR8e_tKj94xaeUnlpfCEoUs4LuZ1Uh3NRAXuqfsuVNWn_hxbBBz5rv1R-1gVNYKhSPZpre2Y1vOtfiY1JpxS0zYrwpr0lk__bNdVSk0-czOY7buSn70mh5CRThEOwR-O2aI-zHoSIbtBUh5mzTrHlU6R2vAIQtzgMyYFTlk9lJfjQ7Vlb2hg6AejVn9swigZU9eWJ4oBfROQ1Tyt81NnevompgMjMReZ1rNGDOS4Phgc0bVh6Q5neauVAtiUIELAiHooyPGgNY50cVNO1dsN9AH5Kr-oG14pIfM5eUMC6M_2TOJSFn_8QgbsYzv8NVsPLsrgdw";
+let RS_BODY = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApMbYFNjB0GZN7N49gp63f2mLKfvZg35LdXgye0JGSS2J79ERdez1qknXNaNDuy+gYJ6DYPKAnKyCcxLaAxqebWaQVHSjaY5k4qJd977uu5Z1YC7y7CMzaFDFVKBVaC5EgSjemQv7g5NxvCmXW6Mc+gfA2BG1/QJAHsuqH+Hkgs1eYSfj7C0kpie4igC1Fb51Y92RiquCL099yw4jGOC4CCbGWl7YMIVtVx3yjw0G1f+Y67HyI22mBN1xoi2DwEGQU5ltiUxPmoRoQWYnRSSo2p5vV7fEhXK300iNjPFlqxDBhdsPxrUqpR8KyzrxYZ/m7Dk62iFStJsIwnYuHBRqewIDAQAB";
+let JWK_N = "pMbYFNjB0GZN7N49gp63f2mLKfvZg35LdXgye0JGSS2J79ERdez1qknXNaNDuy-gYJ6DYPKAnKyCcxLaAxqebWaQVHSjaY5k4qJd977uu5Z1YC7y7CMzaFDFVKBVaC5EgSjemQv7g5NxvCmXW6Mc-gfA2BG1_QJAHsuqH-Hkgs1eYSfj7C0kpie4igC1Fb51Y92RiquCL099yw4jGOC4CCbGWl7YMIVtVx3yjw0G1f-Y67HyI22mBN1xoi2DwEGQU5ltiUxPmoRoQWYnRSSo2p5vV7fEhXK300iNjPFlqxDBhdsPxrUqpR8KyzrxYZ_m7Dk62iFStJsIwnYuHBRqew";
+
+fn newline() -> string {
+  let b = buffer(1);
+  b[0] = 10;
+  return string_from_bytes(b, 1);
+}
+
+fn main() {
+  let nl = newline();
+  let header = "";
+  let payload = "";
+  let signature = "";
+  if !jwt_split(HS_TOKEN, ref header, ref payload, ref signature) {
+    die("hs256 token did not split");
+  }
+  if !jwt_verify_hs256(HS_TOKEN, "your-256-bit-secret") {
+    die("hs256 token rejected");
+  }
+  if jwt_verify_hs256(HS_TOKEN, "wrong-secret") {
+    die("hs256 token accepted with the wrong secret");
+  }
+  if jwt_verify_hs256(HS_TOKEN + "x", "your-256-bit-secret") {
+    die("hs256 token with extra signature bytes accepted");
+  }
+  if text_find(jwt_decode_text(header), "HS256") < 0 {
+    die("header did not decode");
+  }
+  if text_find(jwt_decode_text(payload), "John Doe") < 0 {
+    die("payload did not decode");
+  }
+
+  let pem = "-----BEGIN PUBLIC KEY-----" + nl + RS_BODY + nl +
+            "-----END PUBLIC KEY-----" + nl;
+  let pem_der = jwt_rsa_public_der(pem);
+  if len(pem_der) == 0 {
+    die("rs256 PEM was not parsed");
+  }
+  if !jwt_verify_rs256(RS_TOKEN, pem_der) {
+    die("rs256 token rejected");
+  }
+  let broken = "-----BEGIN PUBLIC KEY-----" + nl + "AAAA" + nl +
+               "-----END PUBLIC KEY-----" + nl;
+  if jwt_verify_rs256(RS_TOKEN, jwt_rsa_public_der(broken)) {
+    die("rs256 token accepted with a broken key");
+  }
+
+  let jwk_der = jwt_rsa_public_der_from_jwk(JWK_N, "AQAB");
+  if len(jwk_der) == 0 {
+    die("jwk key was not built");
+  }
+  if !jwt_verify_rs256(RS_TOKEN, jwk_der) {
+    die("rs256 token rejected through a JWK key");
+  }
+
+  print("ok");
+}
