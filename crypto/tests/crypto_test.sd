@@ -47,6 +47,38 @@ fn main() {
   check(hex(sha256(bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) ==
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 two blocks");
 
+  // Streaming SHA-256 must agree with the one-shot digest across split
+  // boundaries, including the 56-byte padding overflow and a full block.
+  let st0 = sha256_stream_new();
+  check(hex(sha256_stream_final(ref st0)) ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sha256 stream empty");
+  let st1 = sha256_stream_new();
+  sha256_stream_update_text(ref st1, "ab");
+  sha256_stream_update_text(ref st1, "c");
+  check(hex(sha256_stream_final(ref st1)) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "sha256 stream abc split");
+  let big = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+  let st2 = sha256_stream_new();
+  sha256_stream_update_text(ref st2, big[0..27]);
+  sha256_stream_update_text(ref st2, big[27..len(big)]);
+  check(hex(sha256_stream_final(ref st2)) ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        "sha256 stream two blocks split");
+  let m56 = "0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+  let st3 = sha256_stream_new();
+  sha256_stream_update_text(ref st3, m56);
+  check(hex(sha256_stream_final(ref st3)) == hex(sha256(bytes(m56))),
+        "sha256 stream 56 boundary");
+  let m64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456701234567";
+  let st4 = sha256_stream_new();
+  sha256_stream_update_text(ref st4, m64[0..32]);
+  sha256_stream_update_text(ref st4, m64[32..len(m64)]);
+  check(hex(sha256_stream_final(ref st4)) == hex(sha256(bytes(m64))),
+        "sha256 stream 64 boundary");
+
+
   // FIPS 180-4 vectors, the same three messages the SHA-256 checks above use.
   check(hex(sha1(buffer(0))) ==
         "da39a3ee5e6b4b0d3255bfef95601890afd80709", "sha1 empty");
