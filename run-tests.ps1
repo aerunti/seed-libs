@@ -220,6 +220,20 @@ try {
         }
     }
 
+    $hostnameScript = Join-Path $Root 'net\tests\net_hostname.ps1'
+    if ($IsWindows -and (Test-Path -LiteralPath $hostnameScript -PathType Leaf)) {
+        $run = Invoke-Process -File 'pwsh' -Arguments @(
+            '-NoProfile', '-File', $hostnameScript, '-Seedc', $Seedc
+        ) -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds
+        if ($run.ExitCode -ne 0 -or $run.Stdout -notmatch 'net-hostname: ok') {
+            Write-Failure "net-hostname: $($run.Stdout.Trim()) $($run.Stderr.Trim())"
+            $fail++
+        } else {
+            Write-Host 'ok net-hostname'
+            $pass++
+        }
+    }
+
     $integration = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.sh' |
         Where-Object { $_.FullName -match '\\tests\\' } |
         Sort-Object FullName)

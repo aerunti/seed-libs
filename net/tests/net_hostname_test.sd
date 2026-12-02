@@ -1,0 +1,105 @@
+import "../src/net.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("net hostname test failed: " + message); }
+}
+
+fn local_check() {
+  let hosts = "127.0.0.1 dbmesh.local\n";
+  match net_dns_ipv4_with_config("dbmesh.local", "hosts: files\n", hosts, "") {
+    Result.Ok(ip) => {
+      check(net_ipv4_octet(ip, 0) == 127 && net_ipv4_octet(ip, 3) == 1,
+            "custom hosts lookup");
+    }
+    Result.Err(error) => { die("custom hosts lookup failed: " + error); }
+  }
+
+  match net_dns_ipv4_system("localhost") {
+    Result.Ok(ip) => {
+      check(net_ipv4_octet(ip, 0) == 127 && net_ipv4_octet(ip, 3) == 1,
+            "system localhost lookup");
+    }
+    Result.Err(error) => { die("system localhost lookup failed: " + error); }
+  }
+
+  let resolved = net_resolve("localhost");
+  check(len(resolved) == 4 && resolved[0] == 127 && resolved[3] == 1,
+        "net_resolve localhost");
+
+  let no_servers = List[int]();
+  match net_dns_ipv4_servers("localhost", no_servers) {
+    Result.Ok(ip) => { die("empty resolver list was accepted"); }
+    Result.Err(error) => {
+      check(error == "no DNS servers configured", "empty resolver list");
+    }
+  }
+}
+
+fn serve(port: int) {
+  let address = net_resolve("localhost");
+  match net_listen(address, port) {
+    Result.Ok(listener) => {
+      print("ready");
+      match net_accept(listener) {
+        Result.Ok(socket) => {
+          let ignored = net_set_timeout(socket, 5000);
+          match net_try_read(socket, 16) {
+            Result.Ok(request) => {
+              check(request == "ping", "server request " + request);
+              match net_try_write(socket, "pong") {
+                Result.Ok(count) => { check(count == 4, "server reply count"); }
+                Result.Err(error) => { die("server reply failed: " + error); }
+              }
+            }
+            Result.Err(error) => { die("server read failed: " + error); }
+          }
+          close(socket);
+        }
+        Result.Err(error) => { die("accept failed: " + error); }
+      }
+      close(listener);
+    }
+    Result.Err(error) => { die("listen failed: " + error); }
+  }
+  print("ok");
+}
+
+fn connect_once(port: int) {
+  let resolved = net_resolve("localhost");
+  match net_connect(resolved, port) {
+    Result.Ok(socket) => {
+      let ignored = net_set_timeout(socket, 5000);
+      match net_try_write(socket, "ping") {
+        Result.Ok(count) => { check(count == 4, "client write count"); }
+        Result.Err(error) => { die("client write failed: " + error); }
+      }
+      match net_try_read(socket, 16) {
+        Result.Ok(reply) => { check(reply == "pong", "client reply " + reply); }
+        Result.Err(error) => { die("client read failed: " + error); }
+      }
+      close(socket);
+    }
+    Result.Err(error) => { die("connect failed: " + error); }
+  }
+  print("ok");
+}
+
+fn main() {
+  let argv = args();
+  if len(argv) < 1 { die("expected check|server|client [PORT]"); }
+  let mode = get(ref argv, 0);
+  local_check();
+  if mode == "check" {
+    print("ok");
+    return;
+  }
+  if len(argv) < 2 { die("expected PORT"); }
+  let port = int(get(ref argv, 1));
+  if mode == "server" {
+    serve(port);
+  } else if mode == "client" {
+    connect_once(port);
+  } else {
+    die("unknown mode " + mode);
+  }
+}

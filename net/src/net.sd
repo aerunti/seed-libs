@@ -1111,16 +1111,150 @@ fn net_system_config(path: string) -> string {
   }
 }
 
+// Portable system hosts lookup. Linux and macOS use /etc/hosts; Windows uses
+// the drivers/etc/hosts path. The first readable file wins.
+fn net_dns_hosts_system_config() -> string {
+  let config = net_system_config("/etc/hosts");
+  if len(config) > 0 { return config; }
+  return net_system_config("C:\\Windows\\System32\\drivers\\etc\\hosts");
+}
+
+fn net_dns_resolv_system_config() -> string {
+  let config = net_system_config("/etc/resolv.conf");
+  if len(config) > 0 { return config; }
+  return net_system_config("C:\\Windows\\System32\\drivers\\etc\\resolv.conf");
+}
+
+pub fn net_dns_ipv4_servers_port(name: string, servers: List[int],
+                             port: int) -> Result[int, string] {
+  if len(servers) == 0 { return Result.Err("no DNS servers configured"); }
+  let last_error = "no DNS servers configured";
+  let i = 0;
+  while i < len(servers) {
+    let ip = get(ref servers, i);
+    let address = buffer(4);
+    let b = 0;
+    while b < 4 {
+      address[b] = net_ipv4_octet(ip, b);
+      b = b + 1;
+    }
+    match net_dns_ipv4(name, address, port) {
+      Result.Ok(answer) => { return Result.Ok(answer); }
+      Result.Err(error) => { last_error = error; }
+    }
+    i = i + 1;
+  }
+  return Result.Err(last_error);
+}
+
+pub fn net_dns_ipv6_servers_port(name: string, servers: List[int],
+                             port: int) -> Result[List[int], string] {
+  if len(servers) == 0 { return Result.Err("no DNS servers configured"); }
+  let last_error = "no DNS servers configured";
+  let i = 0;
+  while i < len(servers) {
+    let ip = get(ref servers, i);
+    let address = buffer(4);
+    let b = 0;
+    while b < 4 {
+      address[b] = net_ipv4_octet(ip, b);
+      b = b + 1;
+    }
+    match net_dns_ipv6(name, address, port) {
+      Result.Ok(answer) => { return Result.Ok(answer); }
+      Result.Err(error) => { last_error = error; }
+    }
+    i = i + 1;
+  }
+  return Result.Err(last_error);
+}
+
+// Explicit resolver lists work on every target, including Windows where there
+// is no /etc/resolv.conf. The port is 53 in the common wrappers.
+pub fn net_dns_ipv4_servers(name: string,
+                            servers: List[int]) -> Result[int, string] {
+  return net_dns_ipv4_servers_port(name, servers, 53);
+}
+
+pub fn net_dns_ipv6_servers(name: string,
+                            servers: List[int]) -> Result[List[int], string] {
+  return net_dns_ipv6_servers_port(name, servers, 53);
+}
+
 pub fn net_dns_ipv4_system(name: string) -> Result[int, string] {
   let nss_config = net_system_config("/etc/nsswitch.conf");
-  let hosts_config = net_system_config("/etc/hosts");
-  let resolv_config = net_system_config("/etc/resolv.conf");
-  return net_dns_ipv4_with_config(name, nss_config, hosts_config, resolv_config);
+  let hosts_config = net_dns_hosts_system_config();
+  let resolv_config = net_dns_resolv_system_config();
+  if len(nss_config) > 0 && len(hosts_config) > 0 && len(resolv_config) > 0 {
+    return net_dns_ipv4_with_config(name, nss_config, hosts_config,
+                                    resolv_config);
+  }
+  let last_error = "";
+  if len(hosts_config) > 0 {
+    match net_hosts_lookup_ipv4(name, hosts_config) {
+      Result.Ok(address) => { return Result.Ok(address); }
+      Result.Err(error) => { last_error = error; }
+    }
+  }
+  if len(resolv_config) > 0 {
+    match net_dns_ipv4_resolv_config(name, resolv_config) {
+      Result.Ok(address) => { return Result.Ok(address); }
+      Result.Err(error) => { last_error = error; }
+    }
+  }
+  if last_error == "" {
+    return Result.Err("no portable system DNS configuration; use net_dns_ipv4_servers");
+  }
+  return Result.Err(last_error);
 }
 
 pub fn net_dns_ipv6_system(name: string) -> Result[List[int], string] {
   let nss_config = net_system_config("/etc/nsswitch.conf");
-  let hosts_config = net_system_config("/etc/hosts");
-  let resolv_config = net_system_config("/etc/resolv.conf");
-  return net_dns_ipv6_with_config(name, nss_config, hosts_config, resolv_config);
+  let hosts_config = net_dns_hosts_system_config();
+  let resolv_config = net_dns_resolv_system_config();
+  if len(nss_config) > 0 && len(hosts_config) > 0 && len(resolv_config) > 0 {
+    return net_dns_ipv6_with_config(name, nss_config, hosts_config,
+                                    resolv_config);
+  }
+  let last_error = "";
+  if len(hosts_config) > 0 {
+    match net_hosts_lookup_ipv6(name, hosts_config) {
+      Result.Ok(groups) => { return Result.Ok(groups); }
+      Result.Err(error) => { last_error = error; }
+    }
+  }
+  if len(resolv_config) > 0 {
+    match net_dns_ipv6_resolv_config(name, resolv_config) {
+      Result.Ok(groups) => { return Result.Ok(groups); }
+      Result.Err(error) => { last_error = error; }
+    }
+  }
+  if last_error == "" {
+    return Result.Err("no portable system DNS configuration; use net_dns_ipv6_servers");
+  }
+  return Result.Err(last_error);
+}
+
+// Convenience wrappers used by the network smoke programs. A failed system
+// lookup is a defined runtime failure, like the other fatal socket helpers.
+pub fn net_resolve(name: string) -> bytes {
+  match net_dns_ipv4_system(name) {
+    Result.Ok(ip) => {
+      let address = buffer(4);
+      let i = 0;
+      while i < 4 {
+        address[i] = net_ipv4_octet(ip, i);
+        i = i + 1;
+      }
+      return address;
+    }
+    Result.Err(error) => { die("net_resolve: " + error); }
+  }
+}
+
+pub fn net_resolve6(name: string) -> bytes {
+  match net_dns_ipv6_system(name) {
+    Result.Ok(groups) => { return net_ipv6_octets(ref groups); }
+    Result.Err(error) => { die("net_resolve6: " + error); }
+  }
 }

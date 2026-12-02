@@ -21,6 +21,21 @@ fn main() {
     }
     Result.Err(error) => { die("A query failed: " + error); }
   }
+  match net_ipv4_parse("127.0.0.1") {
+    Result.Ok(local) => {
+      let servers = List[int]();
+      push(ref servers, local);
+      match net_dns_ipv4_servers_port("alpha.example", servers, port) {
+        Result.Ok(address) => {
+          check(net_ipv4_octet(address, 0) == 203 &&
+                net_ipv4_octet(address, 3) == 7,
+                "explicit resolver list");
+        }
+        Result.Err(error) => { die("explicit resolver list failed: " + error); }
+      }
+    }
+    Result.Err(error) => { die("loopback parse failed: " + error); }
+  }
   match net_dns_ipv4("alias.example", resolver, port) {
     Result.Ok(address) => {
       check(net_ipv4_octet(address, 0) == 203 &&

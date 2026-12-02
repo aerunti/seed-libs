@@ -108,6 +108,14 @@ else
   fail=$((fail + 1))
 fi
 
+echo "seed-libs: portable local hostname resolution"
+if bash "$ROOT/net/tests/net_hostname.sh" "$TMP/seedc"; then
+  pass=$((pass + 1))
+else
+  echo "FAIL portable local hostname resolution"
+  fail=$((fail + 1))
+fi
+
 if command -v python3 >/dev/null; then
   echo "seed-libs: bounded HTTP route server"
   if bash "$ROOT/http/tests/http_route_server.sh" "$TMP/seedc"; then
