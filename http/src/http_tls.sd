@@ -655,8 +655,9 @@ fn https_conn_error(message: string) -> HttpsConn {
 fn https_conn_context(ref conn: HttpsConn) -> int {
   return conn.context;
 }
-pub fn https_conn_client(ref socket: file, host: string, port: int,
-                         ca_file: string) -> HttpsConn {
+pub fn https_conn_client_mtls(ref socket: file, host: string, port: int,
+                              ca_file: string, cert_file: string,
+                              key_file: string) -> HttpsConn {
   http_tls_ignore_sigpipe();
   if port < 1 || port > 65535 { return https_conn_error("TLS port must be 1..65535"); }
   if len(host) == 0 || len(host) > 253 || http_tls_has_line_break(host) ||
@@ -668,12 +669,22 @@ pub fn https_conn_client(ref socket: file, host: string, port: int,
      (http_tls_has_line_break(ca_file) || http_tls_has_nul(ca_file)) {
     return https_conn_error("invalid CA file path");
   }
+  if (len(cert_file) > 0) != (len(key_file) > 0) {
+    return https_conn_error("client certificate and key must be provided together");
+  }
+  if len(cert_file) > 0 &&
+     (http_tls_has_line_break(cert_file) || http_tls_has_nul(cert_file) ||
+      http_tls_has_line_break(key_file) || http_tls_has_nul(key_file)) {
+    return https_conn_error("invalid client certificate or key path");
+  }
   match net_set_timeout(socket, HTTP_TLS_IO_TIMEOUT_MS) {
     Result.Err(error) => { return https_conn_error("TLS timeout setup failed: " + error); }
     Result.Ok(value) => { }
   }
   let host_bytes = http_tls_c_bytes(host);
   let ca_bytes = http_tls_c_bytes(ca_file);
+  let cert_bytes = http_tls_c_bytes(cert_file);
+  let key_bytes = http_tls_c_bytes(key_file);
   unsafe {
     let method: ptr u8 = TLS_client_method();
     if method == 0 { return https_conn_error("OpenSSL TLS client method unavailable"); }
@@ -693,6 +704,18 @@ pub fn https_conn_client(ref socket: file, host: string, port: int,
        SSL_CTX_load_verify_file(context, bytes_ptr(ca_bytes)) != 1 {
       SSL_CTX_free(context);
       return https_conn_error("OpenSSL could not load the requested CA file");
+    }
+    if len(cert_file) > 0 {
+      if SSL_CTX_use_certificate_chain_file(context,
+                                            bytes_ptr(cert_bytes)) != 1 {
+        SSL_CTX_free(context);
+        return https_conn_error("OpenSSL could not load the client certificate");
+      }
+      if SSL_CTX_use_PrivateKey_file(context, bytes_ptr(key_bytes), 1) != 1 ||
+         SSL_CTX_check_private_key(context) != 1 {
+        SSL_CTX_free(context);
+        return https_conn_error("OpenSSL could not load a matching client key");
+      }
     }
     let ssl: int = SSL_new(context);
     if ssl == 0 {
@@ -738,13 +761,24 @@ pub fn https_conn_client(ref socket: file, host: string, port: int,
   }
 }
 
-pub fn https_conn_server(ref socket: file, cert_file: string,
-                         key_file: string) -> HttpsConn {
+pub fn https_conn_client(ref socket: file, host: string, port: int,
+                         ca_file: string) -> HttpsConn {
+  return https_conn_client_mtls(ref socket, host, port, ca_file, "", "");
+}
+
+pub fn https_conn_server_mtls(ref socket: file, cert_file: string,
+                              key_file: string, client_ca_file: string,
+                              require_client_cert: bool) -> HttpsConn {
   http_tls_ignore_sigpipe();
   if len(cert_file) == 0 || len(key_file) == 0 ||
      http_tls_has_line_break(cert_file) || http_tls_has_nul(cert_file) ||
      http_tls_has_line_break(key_file) || http_tls_has_nul(key_file) {
     return https_conn_error("invalid HTTPS certificate or key path");
+  }
+  if len(client_ca_file) > 0 &&
+     (http_tls_has_line_break(client_ca_file) ||
+      http_tls_has_nul(client_ca_file)) {
+    return https_conn_error("invalid client CA file path");
   }
   match net_set_timeout(socket, HTTP_TLS_IO_TIMEOUT_MS) {
     Result.Err(error) => { return https_conn_error("TLS timeout setup failed: " + error); }
@@ -752,6 +786,7 @@ pub fn https_conn_server(ref socket: file, cert_file: string,
   }
   let cert_bytes = http_tls_c_bytes(cert_file);
   let key_bytes = http_tls_c_bytes(key_file);
+  let client_ca_bytes = http_tls_c_bytes(client_ca_file);
   unsafe {
     let method: ptr u8 = TLS_server_method();
     if method == 0 { return https_conn_error("OpenSSL TLS server method unavailable"); }
@@ -770,6 +805,15 @@ pub fn https_conn_server(ref socket: file, cert_file: string,
        SSL_CTX_check_private_key(context) != 1 {
       SSL_CTX_free(context);
       return https_conn_error("OpenSSL could not load a matching PEM server key");
+    }
+    if len(client_ca_file) > 0 {
+      if SSL_CTX_load_verify_file(context, bytes_ptr(client_ca_bytes)) != 1 {
+        SSL_CTX_free(context);
+        return https_conn_error("OpenSSL could not load the client CA file");
+      }
+      let mode = HTTP_TLS_VERIFY_PEER;
+      if require_client_cert { mode = HTTP_TLS_VERIFY_PEER + 2; }
+      SSL_CTX_set_verify(context, mode, 0);
     }
     let ssl: int = SSL_new(context);
     if ssl == 0 {
@@ -792,8 +836,21 @@ pub fn https_conn_server(ref socket: file, cert_file: string,
       }
       Result.Ok(value) => { }
     }
+    if len(client_ca_file) > 0 && require_client_cert {
+      let verify = SSL_get_verify_result(ssl);
+      if verify != 0 {
+        SSL_free(ssl);
+        SSL_CTX_free(context);
+        return https_conn_error("TLS client certificate verification failed (X509 " + str(verify) + ")");
+      }
+    }
     return https_conn_new(ssl, context);
   }
+}
+
+pub fn https_conn_server(ref socket: file, cert_file: string,
+                         key_file: string) -> HttpsConn {
+  return https_conn_server_mtls(ref socket, cert_file, key_file, "", false);
 }
 
 pub fn https_conn_write(ref conn: HttpsConn, ref socket: file, data: string,

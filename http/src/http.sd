@@ -2900,6 +2900,12 @@ pub fn http_stream_response_headers(status: int, reason: string,
     crlf + type_line + crlf;
 }
 
+pub fn http_chunk_frame(data: string) -> string {
+  if len(data) == 0 { return ""; }
+  let crlf = http_crlf();
+  return http_chunk_hex(len(data)) + crlf + data + crlf;
+}
+
 // Frame and write one chunk. Returns the number of body bytes written.
 pub fn http_stream_write(ref socket: file, data: string,
                          timeout_ms: int) -> Result[int, string] {
@@ -2907,8 +2913,7 @@ pub fn http_stream_write(ref socket: file, data: string,
   if timeout_ms < 1 || timeout_ms > 600000 {
     return Result.Err("HTTP stream timeout must be 1..600000 ms");
   }
-  let crlf = http_crlf();
-  let frame = http_chunk_hex(len(data)) + crlf + data + crlf;
+  let frame = http_chunk_frame(data);
   match http_write_all_with_timeout(ref socket, frame, timeout_ms) {
     Result.Err(error) => { return Result.Err(error); }
     Result.Ok(count) => { return Result.Ok(len(data)); }
