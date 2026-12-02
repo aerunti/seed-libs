@@ -65,6 +65,7 @@ const SQLITE_INTEGER = 1;
 const SQLITE_FLOAT = 2;
 const SQLITE_TEXT = 3;
 const SQLITE_BLOB = 4;
+const SQLITE_OPEN_READONLY = 1;
 const SQLITE_OPEN_READWRITE = 2;
 const SQLITE_OPEN_CREATE = 4;
 const SQLITE_TRANSIENT = 0 - 1;
@@ -129,6 +130,30 @@ pub fn sqlite_open(path: string) -> int {
 
 pub fn sqlite_open_error() -> string {
   return sqlite_last_open_error;
+}
+
+// sqlite_open_readonly never creates a database and refuses writes. Use it for
+// a provider that only publishes views from an existing file.
+pub fn sqlite_open_readonly(path: string) -> int {
+  let name = sqlite_cbytes(path);
+  unsafe {
+    let dummy: int = 0;
+    let raw: ptr u8 = &dummy;
+    let rc = sqlite3_open_v2(bytes_ptr(name), &raw, SQLITE_OPEN_READONLY, 0);
+    let handle = 0;
+    if rc == SQLITE_OK {
+      handle = raw;
+      sqlite_last_open_error = "";
+    } else if raw != 0 {
+      let failed = 0;
+      failed = raw;
+      sqlite_last_open_error = sqlite_cstr(sqlite3_errmsg(failed));
+      sqlite3_close(failed);
+    } else {
+      sqlite_last_open_error = "sqlite: could not allocate a connection";
+    }
+    return handle;
+  }
 }
 
 pub fn sqlite_close(db: int) -> int {

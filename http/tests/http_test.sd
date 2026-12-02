@@ -164,5 +164,22 @@ fn main() {
   parsed = http_parse_response_eof(wire);
   check(!http_response_ok(parsed) && parsed.error == "incomplete HTTP body",
         "EOF does not complete truncated Content-Length");
+  check(http_target_path("/v1/items?cursor=2&limit=10") == "/v1/items",
+        "target path");
+  check(http_target_query("/v1/items?cursor=2&limit=10") ==
+        "cursor=2&limit=10", "target query");
+  check(http_query_value("cursor=2&limit=10", "limit") == "10",
+        "query value");
+  check(http_url_decode("a%20b+c") == "a b c", "url decode");
+  let headers = List[string]();
+  http_header_add(ref headers, "Cache-Control", "no-store");
+  let json_response = http_response_json(200, "OK", "{\"ok\":true}",
+                                         headers, false);
+  let crlf = str(rune(13)) + "\n";
+  check(json_response == wire_response("HTTP/1.1 200 OK",
+        "Cache-Control: no-store" + crlf + "Content-Length: 11" + crlf +
+        "Connection: close" + crlf +
+        "Content-Type: application/json; charset=utf-8", "{\"ok\":true}"),
+        "JSON response headers");
   print("ok");
 }
