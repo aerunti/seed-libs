@@ -1,0 +1,16 @@
+// time.sd - portable wall clock and timestamps.
+//
+// `clock_epoch_ms()` is a compiler builtin backed by CLOCK_REALTIME on
+// Linux/macOS and GetSystemTimeAsFileTime on Windows. Unlike
+// clock_monotonic_ms, its values survive process restarts and are comparable
+// across machines. Use clock_monotonic_ms for deadlines and backoff, and this
+// module for grant validity and audit timestamps.
+pub fn time_now_ms() -> int {
+  let now = clock_epoch_ms();
+  if now < 0 { return clock_monotonic_ms(); }
+  return now;
+}
+
+pub fn time_now_seconds() -> int {
+  return time_now_ms() / 1000;
+}
