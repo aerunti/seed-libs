@@ -23,7 +23,7 @@ trap 'rm -rf "$TMP"' EXIT
 MAX_RATIO="${MAX_RATIO:-2}"
 STRICT="${STRICT:-0}"
 
-bash "$ROOT/seed/lang/tools/seedbuild.sh" build "$ROOT/seed/lang/compiler/seedc.sd" \
+bash "$ROOT/seed-lang/tools/seedbuild.sh" build "$ROOT/seed-lang/compiler/seedc.sd" \
   --out "$TMP/seedc" --cache "$TMP/cache" >/dev/null || exit 1
 chmod +x "$TMP/seedc"
 

@@ -64,13 +64,8 @@ if (-not $LangDir) {
     if (Test-Path -LiteralPath $candidate -PathType Container) {
         $LangDir = $candidate
     } else {
-        $fallback = Join-Path $Root '../lang'
-        if (Test-Path -LiteralPath $fallback -PathType Container) {
-            $LangDir = $fallback
-        } else {
-            [Console]::Error.WriteLine('seed-libs: set SEED_LANG or place the compiler checkout at ../seed-lang')
-            exit 1
-        }
+        [Console]::Error.WriteLine('seed-libs: set SEED_LANG or place the compiler checkout at ../seed-lang')
+        exit 1
     }
 }
 $LangDir = (Resolve-Path -LiteralPath $LangDir).Path

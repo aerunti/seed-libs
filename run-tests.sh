@@ -9,9 +9,6 @@ set -o pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 CORE="${SEED_LANG:-$ROOT/../seed-lang}"
-if [ ! -d "$CORE" ] && [ -d "$ROOT/../lang" ]; then
-  CORE="$ROOT/../lang"
-fi
 
 if [ ! -d "$CORE" ]; then
   echo "seed-libs: missing sibling $CORE" >&2

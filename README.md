@@ -16,8 +16,7 @@ structs, enums, `List`/`Map[string,int]`/`Buf`/`bytes`, `file`,
 `Result`/`Option`, `match` and `?`.
 
 Target names (AES-NI, CLMUL, `net_*`, `disk_*`) are not language surface. They
-are listed in `../seed-lang/spec/target-abi.txt` (or `../lang/spec` during the
-rename); `make surface-audit` in
+are listed in `../seed-lang/spec/target-abi.txt`; `make surface-audit` in
 `seed-lang` reports which library consumes each one. This tree must not add a
 name to the language budget.
 
@@ -495,10 +494,10 @@ Linux and macOS use the shell runner:
 ./run-tests.sh
 ```
 
-It builds `seedc` once with `../seed-lang/tools/seedbuild.sh` (falling back to
-`../lang` during the rename), then compiles and runs every test directly,
-installs the toolchain into a temporary prefix, and builds, checks, tests and
-runs `sortfield` with `text`, `cli` and `fs` declared as local dependencies.
+It builds `seedc` once with `../seed-lang/tools/seedbuild.sh`, then compiles and
+runs every test directly, installs the toolchain into a temporary prefix, and
+builds, checks, tests and runs `sortfield` with `text`, `cli` and `fs` declared
+as local dependencies.
 The artifact cache does cover the transitive import closure --
 `tests/seedbuild.sh` step 5b/5c in seed-lang pins it -- but compiling the
 individual tests directly keeps that part independent of cached entries.

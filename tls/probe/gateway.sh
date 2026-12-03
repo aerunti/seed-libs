@@ -12,7 +12,7 @@
 # nobody can rotate. GATEWAY_HOST carries it across runs.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SEEDC="${SEEDC:-$ROOT/../lang/.build/seedc-native}"
+SEEDC="${SEEDC:-$ROOT/../seed-lang/.build/seedc-native}"
 [ -x "$SEEDC" ] || { echo "gateway: set SEEDC to a seedc build" >&2; exit 2; }
 HOST="${1:-${GATEWAY_HOST:-}}"
 [ -n "$HOST" ] || { echo "gateway: pass a host, or set GATEWAY_HOST" >&2; exit 2; }
