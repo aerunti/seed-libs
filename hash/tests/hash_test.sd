@@ -1,0 +1,153 @@
+import "../src/hash.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("hash test failed");
+  }
+}
+
+fn main() {
+  // String keys: more entries than the builtin Map's 2048 cap.
+  let m = hash_new(8192);
+  check(hash_cap(ref m) == 8192, "capacity rounds to hint");
+  let i = 0;
+  while i < 5000 {
+    check(hash_put(ref m, "key" + str(i), i * 3), "put new");
+    i = i + 1;
+  }
+  check(hash_len(ref m) == 5000, "len after inserts");
+  // Every key is reachable and every value is the last one written.
+  i = 0;
+  while i < 5000 {
+    let out = -1;
+    check(hash_get(ref m, "key" + str(i), ref out), "get inserted");
+    check(out == i * 3, "value inserted");
+    check(hash_has(ref m, "key" + str(i)), "has inserted");
+    i = i + 1;
+  }
+  check(!hash_has(ref m, "missing"), "missing");
+
+  // Overwrite reports replace and keeps the count.
+  let before = hash_len(ref m);
+  check(!hash_put(ref m, "key7", 777), "put replace");
+  check(hash_len(ref m) == before, "len after replace");
+  let got = 0;
+  check(hash_get(ref m, "key7", ref got), "get replaced");
+  check(got == 777, "value replaced");
+
+  // Remove a third, then re-insert some: tombstones must be reusable.
+  i = 0;
+  while i < 5000 {
+    if i % 3 == 0 {
+      check(hash_remove(ref m, "key" + str(i)), "remove");
+    }
+    i = i + 1;
+  }
+  check(hash_len(ref m) == 5000 - 1667, "len after removes");
+  check(!hash_has(ref m, "key0"), "removed missing");
+  check(!hash_remove(ref m, "key0"), "double remove");
+  i = 0
+  ;
+  while i < 5000 {
+    if i % 3 == 0 {
+      check(hash_put(ref m, "key" + str(i), i + 1), "reinsert");
+    }
+    i = i + 1;
+  }
+  check(hash_len(ref m) == 5000, "len after reinsert");
+  i = 0;
+  while i < 5000 {
+    if i % 3 == 0 {
+      let v = 0;
+      check(hash_get(ref m, "key" + str(i), ref v), "get reinserted");
+      check(v == i + 1, "value reinserted");
+    }
+    i = i + 1;
+  }
+
+  // Iteration: live slots only, in slot order, each key exactly once.
+  let keys = hash_keys(ref m);
+  check(len(keys) == 5000, "keys count");
+  let slot = 0;
+  let seen = 0;
+  while slot < hash_cap(ref m) {
+    let st = hash_slot_state(ref m, slot);
+    check(st == 0 || st == 1 || st == 2, "slot state");
+    if st == 1 {
+      seen = seen + 1;
+      let k = hash_slot_key(ref m, slot);
+      let v = 0;
+      check(hash_get(ref m, k, ref v), "slot key readable");
+      check(v == hash_slot_value(ref m, slot), "slot value agrees");
+    }
+    slot = slot + 1;
+  }
+  check(seen == 5000, "slot live count");
+
+  // Clear resets states without losing capacity.
+  hash_clear(ref m);
+  check(hash_len(ref m) == 0, "clear len");
+  check(hash_cap(ref m) == 8192, "clear cap");
+  check(!hash_has(ref m, "key1"), "clear lookup");
+  check(hash_put(ref m, "again", 9), "put after clear");
+  check(hash_len(ref m) == 1, "len after clear put");
+
+  // Empty and one-entry maps.
+  let e = hash_new(0);
+  check(hash_cap(ref e) == 16, "minimum capacity");
+  check(hash_len(ref e) == 0, "empty len");
+  check(!hash_has(ref e, "x"), "empty missing");
+  let miss = 0;
+  check(!hash_get(ref e, "x", ref miss), "empty get");
+
+  // Int keys.
+  let n = hash_ii_new(4096);
+  check(hash_ii_cap(ref n) == 4096, "ii capacity");
+  i = 0;
+  while i < 2000 {
+    check(hash_ii_put(ref n, i * 7, i), "ii put");
+    i = i + 1;
+  }
+  check(hash_ii_len(ref n) == 2000, "ii len");
+  i = 0;
+  while i < 2000 {
+    let v = -1;
+    check(hash_ii_get(ref n, i * 7, ref v), "ii get");
+    check(v == i, "ii value");
+    i = i + 1;
+  }
+  check(!hash_ii_has(ref n, -123456), "ii missing");
+  check(!hash_ii_put(ref n, 7, 999), "ii replace");
+  let rv = 0;
+  check(hash_ii_get(ref n, 7, ref rv), "ii get replaced");
+  check(rv == 999, "ii replaced value");
+  i = 0;
+  while i < 2000 {
+    if i % 2 == 0 {
+      check(hash_ii_remove(ref n, i * 7), "ii remove");
+    }
+    i = i + 1;
+  }
+  check(hash_ii_len(ref n) == 1000, "ii len after remove");
+  check(!hash_ii_has(ref n, 0), "ii removed missing");
+  i = 0;
+  while i < 2000 {
+    if i % 2 == 0 {
+      check(hash_ii_put(ref n, i * 7, i + 5), "ii reinsert");
+    }
+    i = i + 1;
+  }
+  check(hash_ii_len(ref n) == 2000, "ii len after reinsert");
+
+  // Negative keys hash deterministically.
+  let neg = hash_ii_new(32);
+  check(hash_ii_put(ref neg, -1, 11), "ii negative put");
+  check(hash_ii_put(ref neg, -2, 22), "ii negative put 2");
+  let nv = 0;
+  check(hash_ii_get(ref neg, -1, ref nv), "ii negative get");
+  check(nv == 11, "ii negative value");
+  check(hash_int(-1) == hash_int(-1), "hash_int stable");
+
+  print("ok");
+}

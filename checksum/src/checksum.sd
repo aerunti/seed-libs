@@ -1,0 +1,75 @@
+// checksum.sd -- CRC-32 (IEEE) and Adler-32 over byte views.
+//
+// Both are incremental: init, update over as many chunks as needed, final.
+// CRC-32 uses the reflected polynomial 0xEDB88320 and the conventional
+// init/final xor of 0xFFFFFFFF, so checksum_crc32(data) equals zlib's
+// crc32(0, data, len). Values are kept as unsigned 32-bit patterns in an int;
+// use u32(x) to print or compare them as unsigned.
+//
+// The bitwise loop is used instead of a generated table on purpose: a table
+// would be a mutable global, and task code cannot read one. It is slower per
+// byte than a table, which is the honest trade for a package that must work
+// everywhere the language does.
+
+pub fn checksum_crc32_init() -> int {
+  return 4294967295;
+}
+
+pub fn checksum_crc32_update(state: int, data: bytes) -> int {
+  let c = state & 4294967295;
+  let i = 0;
+  while i < len(data) {
+    c = c ^ data[i];
+    let k = 0;
+    while k < 8 {
+      if (c & 1) != 0 {
+        c = (c >> 1) ^ 3988292384;  // 0xEDB88320
+      } else {
+        c = c >> 1;
+      }
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  return c;
+}
+
+pub fn checksum_crc32_final(state: int) -> int {
+  return (state ^ 4294967295) & 4294967295;
+}
+
+pub fn checksum_crc32(data: bytes) -> int {
+  return checksum_crc32_final(checksum_crc32_update(checksum_crc32_init(), data));
+}
+
+pub fn checksum_crc32_string(s: string) -> int {
+  return checksum_crc32(bytes(s));
+}
+
+pub fn checksum_adler32_init() -> int {
+  return 1;
+}
+
+pub fn checksum_adler32_update(state: int, data: bytes) -> int {
+  let a = state & 65535;
+  let b = (state >> 16) & 65535;
+  let i = 0;
+  while i < len(data) {
+    a = (a + data[i]) % 65521;
+    b = (b + a) % 65521;
+    i = i + 1;
+  }
+  return (b << 16) | a;
+}
+
+pub fn checksum_adler32_final(state: int) -> int {
+  return state;
+}
+
+pub fn checksum_adler32(data: bytes) -> int {
+  return checksum_adler32_update(checksum_adler32_init(), data);
+}
+
+pub fn checksum_adler32_string(s: string) -> int {
+  return checksum_adler32(bytes(s));
+}

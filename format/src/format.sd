@@ -1,0 +1,435 @@
+// format.sd -- explicit text formatting without variadics.
+//
+// The language has no printf and no automatic f64 conversion, so this package
+// provides the pieces a program actually formats:
+//   - signed and unsigned decimal (unsigned means the u64 bit pattern)
+//   - hex, binary and octal bit patterns with zero padding
+//   - width/pad helpers and a separator join
+//   - f64 fixed and scientific notation with caller-chosen decimals
+//
+// f64 output trims trailing zeros, so format_f64(0.1, 3) is "0.1" and
+// format_f64(1.0 / 3.0, 3) is "0.333" -- the same display convention the
+// language prints. Values at or beyond 1e15 (and magnitudes below 1e-6 in
+// format_f64) use scientific notation. This is display formatting, not a
+// round-trip serialization; use hex digits of the bit pattern when a value
+// must be read back exactly.
+//
+// The contract is finite values. NaN and infinities are outside it: the
+// compiler does not expose a reliable non-finite test (0.1.5 miscompares NaN
+// equality on every backend measured), so format_f64 does not invent one.
+// format_f64_finite_ok() tells a caller whether the digit loop itself works on
+// the running backend. It is true on Linux x86-64, Windows x86-64 and macOS
+// arm64 (the arm64 translator's f64 compare-flag fix landed with this package);
+// a future partial backend can still answer false and callers should skip
+// format_f64* rather than print a wrong number.
+
+const FORMAT_HEX_DIGITS = 16;
+
+fn format_clamp_decimals(decimals: int) -> int {
+  if decimals < 0 {
+    return 0;
+  }
+  if decimals > 12 {
+    return 12;
+  }
+  return decimals;
+}
+
+pub fn format_repeat(ch: u8, n: int) -> string {
+  let out = "";
+  if n <= 0 {
+    return out;
+  }
+  let one = str(rune(ch));
+  let i = 0;
+  while i < n {
+    out = out + one;
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn format_pad_left(s: string, width: int, ch: u8) -> string {
+  let pad = width - len(s);
+  if pad <= 0 {
+    return s;
+  }
+  return format_repeat(ch, pad) + s;
+}
+
+pub fn format_pad_right(s: string, width: int, ch: u8) -> string {
+  let pad = width - len(s);
+  if pad <= 0 {
+    return s;
+  }
+  return s + format_repeat(ch, pad);
+}
+
+// Decimal digits of the unsigned 64-bit pattern of v. For v >= 0 this is the
+// ordinary decimal form; for v < 0 it is 2^64 + v.
+fn format_u64_digits(v: int) -> string {
+  if v >= 0 {
+    return str(v);
+  }
+  if v == -9223372036854775807 - 1 {
+    return "9223372036854775808";
+  }
+  // u = 2^64 + v. Start from the decimal digits of 2^64 and subtract -v.
+  let base = "18446744073709551616";
+  let digs = List[int]();
+  let i = 0;
+  while i < len(base) {
+    push(ref digs, byte_at(base, i) - 48);
+    i = i + 1;
+  }
+  let n = -v;
+  let borrow = 0;
+  let pos = len(digs) - 1;
+  while pos >= 0 {
+    let d = get(ref digs, pos) - (n % 10) - borrow;
+    n = n / 10;
+    if d < 0 {
+      d = d + 10;
+      borrow = 1;
+    } else {
+      borrow = 0;
+    }
+    set(ref digs, pos, d);
+    pos = pos - 1;
+  }
+  let out = "";
+  let started = false;
+  pos = 0;
+  while pos < len(digs) {
+    let d2 = get(ref digs, pos);
+    if d2 != 0 {
+      started = true;
+    }
+    if started {
+      out = out + str(d2);
+    }
+    pos = pos + 1;
+  }
+  if len(out) == 0 {
+    out = "0";
+  }
+  return out;
+}
+
+// Unsigned decimal, right-aligned in width (0 disables padding).
+pub fn format_uint(v: int, width: int) -> string {
+  return format_pad_left(format_u64_digits(v), width, 32);
+}
+
+// Signed decimal, right-aligned in width.
+pub fn format_int(v: int, width: int) -> string {
+  return format_pad_left(str(v), width, 32);
+}
+
+// Signed decimal, zero padded after the sign.
+pub fn format_zero_pad(v: int, width: int) -> string {
+  if v < 0 {
+    return "-" + format_pad_left(format_u64_digits(-v), width - 1, 48);
+  }
+  return format_pad_left(format_u64_digits(v), width, 48);
+}
+
+pub fn format_hex(v: int, width: int, upper: bool) -> string {
+  let alphabet = "0123456789abcdef";
+  if upper {
+    alphabet = "0123456789ABCDEF";
+  }
+  let out = format_radix(v, 4, alphabet, width, 15);
+  return out;
+}
+
+// v is the u64 bit pattern; `shift` is the group width in bits and `mask` the
+// group mask. `max_groups` bounds the digit list (16 for hex, 64 for binary).
+fn format_radix(v: int, shift: int, alphabet: string, width: int, max_groups: int) -> string {
+  let x = u64(v);
+  let digits = List[int]();
+  while x != 0 {
+    push(ref digits, x & ((1 << shift) - 1));
+    x = x >> shift;
+  }
+  if len(digits) == 0 {
+    push(ref digits, 0);
+  }
+  let out = format_repeat(48, width - len(digits));
+  let i = len(digits) - 1;
+  while i >= 0 {
+    let d = get(ref digits, i);
+    out = out + alphabet[d..d + 1];
+    i = i - 1;
+  }
+  return out;
+}
+
+pub fn format_bin(v: int, width: int) -> string {
+  return format_radix(v, 1, "01", width, 64);
+}
+
+pub fn format_oct(v: int, width: int) -> string {
+  return format_radix(v, 3, "01234567", width, 22);
+}
+
+pub fn format_hex_bytes(data: bytes, upper: bool) -> string {
+  let alphabet = "0123456789abcdef";
+  if upper {
+    alphabet = "0123456789ABCDEF";
+  }
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    let b = data[i];
+    let hi = (b >> 4) & 15;
+    let lo = b & 15;
+    out = out + alphabet[hi..hi + 1] + alphabet[lo..lo + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn format_bool(v: bool) -> string {
+  if v {
+    return "true";
+  }
+  return "false";
+}
+
+pub fn format_join(ref parts: List[string], sep: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(parts) {
+    if i != 0 {
+      out = out + sep;
+    }
+    out = out + get(ref parts, i);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn format_f64_abs(v: f64) -> f64 {
+  if v < 0.0 {
+    return -v;
+  }
+  return v;
+}
+
+fn format_f64_runtime_half() -> f64 {
+  let one: f64 = 1.0;
+  let two: f64 = 2.0;
+  return one / two;
+}
+
+fn format_f64_runtime_one() -> f64 {
+  let one: f64 = 1.0;
+  let two: f64 = 2.0;
+  return one + (two - two);
+}
+
+// True when a runtime f64 comparison drives the digit loop correctly. This is
+// the mechanism format_f64 itself depends on, so the probe is the contract.
+// Linux x86-64, Windows x86-64 and macOS arm64 (after the arm64 translator's
+// compare-flag fix) answer true; a backend whose variable comparisons are
+// still incomplete answers false and must not use format_f64* yet.
+pub fn format_f64_finite_ok() -> bool {
+  let x = format_f64_runtime_half();
+  let one = format_f64_runtime_one();
+  let d = 0;
+  while x >= one && d < 9 {
+    x = x - one;
+    d = d + 1;
+  }
+  return d == 0;
+}
+
+fn format_f64_is_negative(v: f64) -> bool {
+  return v < 0.0;
+}
+
+// Absolute value below 1e15, finite, written with `decimals` digits then
+// trailing zeros trimmed. Also handles 1e15.. by switching to scientific.
+// The powers of ten are a descending scalar on purpose: List[f64] reads are
+// not reliable in the current compiler, and the scalar loop is exact for the
+// 15 decimal digits a double carries.
+fn format_f64_core(absv: f64, decimals: int) -> string {
+  if absv >= 1000000000000000.0 {
+    return format_f64_sci_abs(absv, decimals);
+  }
+  let ip = List[int]();
+  let rest = absv;
+  let pw = 100000000000000.0;
+  while pw >= 1.0 {
+    let d = 0;
+    while rest >= pw && d < 9 {
+      rest = rest - pw;
+      d = d + 1;
+    }
+    push(ref ip, d);
+    pw = pw / 10.0;
+  }
+  // One extra fraction digit so the last requested digit can be rounded.
+  let fp = List[int]();
+  let rem = rest;
+  let j = 0;
+  while j <= decimals {
+    rem = rem * 10.0;
+    let d = 0;
+    while rem >= 1.0 && d < 10 {
+      rem = rem - 1.0;
+      d = d + 1;
+    }
+    push(ref fp, d);
+    j = j + 1;
+  }
+  // Round using the extra digit, propagating a carry through the fraction and
+  // then into the integer part.
+  let extra_leading = false;
+  if decimals >= 0 && len(fp) > decimals {
+    let extra = get(ref fp, decimals);
+    if extra >= 5 {
+      let carry = true;
+      let pos = decimals - 1;
+      while pos >= 0 && carry {
+        let d = get(ref fp, pos) + 1;
+        if d == 10 {
+          set(ref fp, pos, 0);
+        } else {
+          set(ref fp, pos, d);
+          carry = false;
+        }
+        pos = pos - 1;
+      }
+      if carry {
+        // Carry out of the fraction: increment the integer digits.
+        let ipos = len(ip) - 1;
+        let icarry = true;
+        while ipos >= 0 && icarry {
+          let d = get(ref ip, ipos) + 1;
+          if d == 10 {
+            set(ref ip, ipos, 0);
+          } else {
+            set(ref ip, ipos, d);
+            icarry = false;
+          }
+          ipos = ipos - 1;
+        }
+        if icarry {
+          extra_leading = true;
+        }
+      }
+    }
+  }
+  // Integer text: skip leading zeros.
+  let int_text = "";
+  if extra_leading {
+    int_text = "1";
+  }
+  let started = extra_leading;
+  let k = 0;
+  while k < len(ip) {
+    let d = get(ref ip, k);
+    if d != 0 {
+      started = true;
+    }
+    if started {
+      int_text = int_text + str(d);
+    }
+    k = k + 1;
+  }
+  if len(int_text) == 0 {
+    int_text = "0";
+  }
+  // Fraction text: keep the requested digits, trim trailing zeros.
+  let frac_text = "";
+  let last = decimals - 1;
+  while last >= 0 {
+    if get(ref fp, last) != 0 {
+      break;
+    }
+    last = last - 1;
+  }
+  let f = 0;
+  while f <= last {
+    frac_text = frac_text + str(get(ref fp, f));
+    f = f + 1;
+  }
+  if len(frac_text) == 0 {
+    return int_text;
+  }
+  return int_text + "." + frac_text;
+}
+
+fn format_f64_sci_abs(absv: f64, decimals: int) -> string {
+  if absv == 0.0 {
+    return "0e+00";
+  }
+  let m = absv;
+  let e = 0;
+  while m >= 10.0 {
+    m = m / 10.0;
+    e = e + 1;
+  }
+  while m < 1.0 {
+    m = m * 10.0;
+    e = e - 1;
+  }
+  let mant = format_f64_core(m, decimals);
+  let sign = "e+";
+  let ae = e;
+  if e < 0 {
+    sign = "e-";
+    ae = -e;
+  }
+  let ed = str(ae);
+  if len(ed) < 2 {
+    ed = "0" + ed;
+  }
+  return mant + sign + ed;
+}
+
+// Display formatting: fixed notation inside [1e-6, 1e15), scientific outside.
+// Finite input only; NaN and infinities are outside the contract.
+pub fn format_f64(v: f64, decimals: int) -> string {
+  let d = format_clamp_decimals(decimals);
+  let neg = format_f64_is_negative(v);
+  let a = format_f64_abs(v);
+  let body = "";
+  if a > 0.0 && a < 0.000001 {
+    body = format_f64_sci_abs(a, d);
+  } else {
+    body = format_f64_core(a, d);
+  }
+  if neg {
+    return "-" + body;
+  }
+  return body;
+}
+
+// Fixed notation with no scientific switch for small values; magnitudes at or
+// beyond 1e15 still use scientific because a 15-digit integer part is all the
+// exact decimal digits a double carries. Finite input only.
+pub fn format_f64_fixed(v: f64, decimals: int) -> string {
+  let d = format_clamp_decimals(decimals);
+  let neg = format_f64_is_negative(v);
+  let a = format_f64_abs(v);
+  let body = format_f64_core(a, d);
+  if neg {
+    return "-" + body;
+  }
+  return body;
+}
+
+// Scientific notation with the requested mantissa decimals. Finite input only.
+pub fn format_f64_sci(v: f64, decimals: int) -> string {
+  let d = format_clamp_decimals(decimals);
+  let neg = format_f64_is_negative(v);
+  let a = format_f64_abs(v);
+  let body = format_f64_sci_abs(a, d);
+  if neg {
+    return "-" + body;
+  }
+  return body;
+}

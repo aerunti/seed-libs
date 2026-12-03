@@ -77,6 +77,14 @@ seed-libs/
   postgres/src/postgres.sd native PostgreSQL v3 protocol client
   postgres_ffi/src/postgres_ffi.sd optional libpq wrapper
   mysql/src/mysql.sd   pure Seed MySQL/MariaDB text-protocol client
+  varint/src/varint.sd LEB128 unsigned and zigzag integers over bytes/Buf
+  checksum/src/checksum.sd CRC-32 (IEEE) and Adler-32, incremental
+  random/src/random.sd xoshiro256** PRNG, ranges, bytes and shuffle
+  format/src/format.sd decimal/hex/bin/oct, padding, join and f64 display
+  hash/src/hash.sd     open-addressing string/int maps above the Map cap
+  pool/src/pool.sd     fixed-capacity slab of fixed-size objects
+  flat_tree/src/flat_tree.sd index-addressed tree arena
+  datetime/src/datetime.sd UTC civil dates and times over Unix seconds
   */tests/*.sd         self-checking programs, one `ok` line on success
   run-tests.sh         Linux/macOS runner; builds the compiler from ../seed-lang
   run-tests.ps1        Windows PowerShell 7 runner; no Bash required
@@ -326,6 +334,14 @@ automation are not implemented yet.
 | `postgres` | native PostgreSQL v3 protocol: cleartext/SCRAM-SHA-256 auth, simple and extended queries, typed text results | experimental; no TLS or MD5 yet, IPv4/IPv6 literals, one result set per query |
 | `postgres_ffi` | optional libpq wrapper: connections, commands, result sets and escaped `$1..$n` parameters | experimental; fallback/comparison, needs `libpq.so.5`/`libpq.dll`/Homebrew `libpq` |
 | `mysql` | pure Seed MySQL/MariaDB text protocol: native and caching_sha2 fast auth, typed rows and `?` parameters | experimental; IPv4 literals only, no TLS, DNS, `LOCAL INFILE` or binary prepared statements |
+| `varint` | LEB128 unsigned 64-bit and zigzag i64, streaming append and exact-size encoders | starter; malformed input is `Result.Err`; `varint_next_*` avoids passing one variable as both value and `ref` |
+| `checksum` | CRC-32 (IEEE) and Adler-32 with incremental init/update/final | starter; the CRC is bitwise on purpose — a lookup table would be a mutable global tasks cannot read |
+| `random` | xoshiro256** with ranges, bytes, fill and Fisher-Yates shuffle | starter; deterministic per seed, not cryptographic |
+| `format` | explicit decimal/hex/binary/octal, padding, join, bool and f64 display | starter; finite f64 only, gated by `format_f64_finite_ok()` (true on Linux x86-64, Windows x86-64 and macOS arm64) |
+| `hash` | open-addressing `MapStrInt` and `MapIntInt` above the builtin Map's 2048-entry cap | starter; capacity is fixed at creation and a full table dies with the fix |
+| `pool` | fixed-capacity slab of fixed-size objects with a freelist and byte/word accessors | starter; 8-byte slot granularity, full slab returns -1 |
+| `flat_tree` | index-addressed tree arena with parent/first-child/next-sibling links | starter; removing a node with children is refused, freed slots are reused |
+| `datetime` | UTC civil dates and times over Unix seconds: convert, validate, format, parse and add | starter; Gregorian years 0..9999, no timezone database and no leap seconds |
 
 ### Databases
 

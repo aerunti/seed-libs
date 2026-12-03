@@ -1,0 +1,324 @@
+// hash.sd -- open-addressing hash maps above the builtin Map limits.
+//
+// The builtin Map[string, int] caps at 2048 entries and cannot be a struct
+// field. These maps live in ordinary List fields, hold any number of entries
+// up to the capacity chosen at creation, and are passed as `ref` so they work
+// inside tasks (no mutable global).
+//
+// Two key types cover the common cases without generics:
+//   MapStrInt  -- string key, int value (route tables, counters by name)
+//   MapIntInt  -- int key, int value (ids, page numbers)
+//
+// Deletion leaves a tombstone so probe chains stay intact; re-inserting the
+// same key reuses it. Capacity is fixed: pick it at creation (rounded up to a
+// power of two). A full table dies with a message that names the fix instead
+// of silently overwriting.
+
+struct MapStrInt {
+  keys: List[string];
+  vals: List[int];
+  state: List[int];   // 0 empty, 1 live, 2 tombstone
+  cap: int;
+  live: int;
+  tomb: int;
+}
+
+struct MapIntInt {
+  keys: List[int];
+  vals: List[int];
+  state: List[int];
+  cap: int;
+  live: int;
+  tomb: int;
+}
+
+fn hash_normalize_cap(hint: int) -> int {
+  let cap = 16;
+  if hint > 0 {
+    while cap < hint {
+      cap = cap * 2;
+    }
+  }
+  return cap;
+}
+
+// FNV-1a over the UTF-8 bytes of s.
+pub fn hash_str(s: string) -> int {
+  let h = -3750763034362895579;  // 0xcbf29ce484222325
+  let i = 0;
+  while i < len(s) {
+    h = (h ^ byte_at(s, i)) * 1099511628211;
+    i = i + 1;
+  }
+  return h;
+}
+
+// splitmix64 finalizer, good enough for integer keys.
+pub fn hash_int(v: int) -> int {
+  let x = v;
+  x = x ^ (u64(x) >> 33);
+  x = x * -4658895280553007687;
+  x = x ^ (u64(x) >> 29);
+  x = x * -7723592293110705685;
+  x = x ^ (u64(x) >> 32);
+  return x;
+}
+
+pub fn hash_new(cap_hint: int) -> MapStrInt {
+  let cap = hash_normalize_cap(cap_hint);
+  let keys = List[string]();
+  let vals = List[int]();
+  let state = List[int]();
+  let i = 0;
+  while i < cap {
+    push(ref keys, "");
+    push(ref vals, 0);
+    push(ref state, 0);
+    i = i + 1;
+  }
+  return MapStrInt { keys: keys, vals: vals, state: state, cap: cap, live: 0, tomb: 0 };
+}
+
+// Inserts a new key (returns true) or replaces a live one (returns false).
+pub fn hash_put(ref h: MapStrInt, key: string, value: int) -> bool {
+  let mask = h.cap - 1;
+  let i = hash_str(key) & mask;
+  let first_tomb = -1;
+  let n = 0;
+  while n < h.cap {
+    let st = get(ref h.state, i);
+    if st == 0 {
+      let at = i;
+      if first_tomb >= 0 {
+        at = first_tomb;
+      }
+      set(ref h.keys, at, key);
+      set(ref h.vals, at, value);
+      set(ref h.state, at, 1);
+      h.live = h.live + 1;
+      return true;
+    }
+    if st == 1 {
+      if get(ref h.keys, i) == key {
+        set(ref h.vals, i, value);
+        return false;
+      }
+    } else {
+      if first_tomb < 0 {
+        first_tomb = i;
+      }
+    }
+    i = (i + 1) & mask;
+    n = n + 1;
+  }
+  if first_tomb >= 0 {
+    set(ref h.keys, first_tomb, key);
+    set(ref h.vals, first_tomb, value);
+    set(ref h.state, first_tomb, 1);
+    h.live = h.live + 1;
+    return true;
+  }
+  die("hash: capacity exhausted; create the map with a larger capacity");
+  return false;
+}
+
+pub fn hash_get(ref h: MapStrInt, key: string, ref out: int) -> bool {
+  let mask = h.cap - 1;
+  let i = hash_str(key) & mask;
+  let n = 0;
+  while n < h.cap {
+    let st = get(ref h.state, i);
+    if st == 0 {
+      return false;
+    }
+    if st == 1 && get(ref h.keys, i) == key {
+      out = get(ref h.vals, i);
+      return true;
+    }
+    i = (i + 1) & mask;
+    n = n + 1;
+  }
+  return false;
+}
+
+pub fn hash_has(ref h: MapStrInt, key: string) -> bool {
+  let scratch = 0;
+  return hash_get(ref h, key, ref scratch);
+}
+
+pub fn hash_remove(ref h: MapStrInt, key: string) -> bool {
+  let mask = h.cap - 1;
+  let i = hash_str(key) & mask;
+  let n = 0;
+  while n < h.cap {
+    let st = get(ref h.state, i);
+    if st == 0 {
+      return false;
+    }
+    if st == 1 && get(ref h.keys, i) == key {
+      set(ref h.state, i, 2);
+      h.live = h.live - 1;
+      h.tomb = h.tomb + 1;
+      return true;
+    }
+    i = (i + 1) & mask;
+    n = n + 1;
+  }
+  return false;
+}
+
+pub fn hash_clear(ref h: MapStrInt) {
+  let i = 0;
+  while i < h.cap {
+    set(ref h.state, i, 0);
+    i = i + 1;
+  }
+  h.live = 0;
+  h.tomb = 0;
+}
+
+pub fn hash_len(ref h: MapStrInt) -> int {
+  return h.live;
+}
+
+pub fn hash_cap(ref h: MapStrInt) -> int {
+  return h.cap;
+}
+
+// Slot access for iteration: walk 0..hash_cap and read live slots only.
+pub fn hash_slot_state(ref h: MapStrInt, slot: int) -> int {
+  return get(ref h.state, slot);
+}
+
+pub fn hash_slot_key(ref h: MapStrInt, slot: int) -> string {
+  return get(ref h.keys, slot);
+}
+
+pub fn hash_slot_value(ref h: MapStrInt, slot: int) -> int {
+  return get(ref h.vals, slot);
+}
+
+// Collects the live keys in slot order.
+pub fn hash_keys(ref h: MapStrInt) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i < h.cap {
+    if get(ref h.state, i) == 1 {
+      push(ref out, get(ref h.keys, i));
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// ---- int key map ---------------------------------------------------------
+
+pub fn hash_ii_new(cap_hint: int) -> MapIntInt {
+  let cap = hash_normalize_cap(cap_hint);
+  let keys = List[int]();
+  let vals = List[int]();
+  let state = List[int]();
+  let i = 0;
+  while i < cap {
+    push(ref keys, 0);
+    push(ref vals, 0);
+    push(ref state, 0);
+    i = i + 1;
+  }
+  return MapIntInt { keys: keys, vals: vals, state: state, cap: cap, live: 0, tomb: 0 };
+}
+
+pub fn hash_ii_put(ref h: MapIntInt, key: int, value: int) -> bool {
+  let mask = h.cap - 1;
+  let i = hash_int(key) & mask;
+  let first_tomb = -1;
+  let n = 0;
+  while n < h.cap {
+    let st = get(ref h.state, i);
+    if st == 0 {
+      let at = i;
+      if first_tomb >= 0 {
+        at = first_tomb;
+      }
+      set(ref h.keys, at, key);
+      set(ref h.vals, at, value);
+      set(ref h.state, at, 1);
+      h.live = h.live + 1;
+      return true;
+    }
+    if st == 1 {
+      if get(ref h.keys, i) == key {
+        set(ref h.vals, i, value);
+        return false;
+      }
+    } else {
+      if first_tomb < 0 {
+        first_tomb = i;
+      }
+    }
+    i = (i + 1) & mask;
+    n = n + 1;
+  }
+  if first_tomb >= 0 {
+    set(ref h.keys, first_tomb, key);
+    set(ref h.vals, first_tomb, value);
+    set(ref h.state, first_tomb, 1);
+    h.live = h.live + 1;
+    return true;
+  }
+  die("hash: capacity exhausted; create the map with a larger capacity");
+  return false;
+}
+
+pub fn hash_ii_get(ref h: MapIntInt, key: int, ref out: int) -> bool {
+  let mask = h.cap - 1;
+  let i = hash_int(key) & mask;
+  let n = 0;
+  while n < h.cap {
+    let st = get(ref h.state, i);
+    if st == 0 {
+      return false;
+    }
+    if st == 1 && get(ref h.keys, i) == key {
+      out = get(ref h.vals, i);
+      return true;
+    }
+    i = (i + 1) & mask;
+    n = n + 1;
+  }
+  return false;
+}
+
+pub fn hash_ii_has(ref h: MapIntInt, key: int) -> bool {
+  let scratch = 0;
+  return hash_ii_get(ref h, key, ref scratch);
+}
+
+pub fn hash_ii_remove(ref h: MapIntInt, key: int) -> bool {
+  let mask = h.cap - 1;
+  let i = hash_int(key) & mask;
+  let n = 0;
+  while n < h.cap {
+    let st = get(ref h.state, i);
+    if st == 0 {
+      return false;
+    }
+    if st == 1 && get(ref h.keys, i) == key {
+      set(ref h.state, i, 2);
+      h.live = h.live - 1;
+      h.tomb = h.tomb + 1;
+      return true;
+    }
+    i = (i + 1) & mask;
+    n = n + 1;
+  }
+  return false;
+}
+
+pub fn hash_ii_len(ref h: MapIntInt) -> int {
+  return h.live;
+}
+
+pub fn hash_ii_cap(ref h: MapIntInt) -> int {
+  return h.cap;
+}

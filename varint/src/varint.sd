@@ -1,0 +1,171 @@
+// varint.sd -- LEB128 variable-length integers over bytes and Buf.
+//
+// Two wire forms are provided:
+//   - varint_*_u64: the raw unsigned 64-bit pattern (SQLite/protobuf style)
+//   - varint_*_i64: zigzag first, so small negative numbers stay small
+//
+// Decoding never reads past the caller's buffer and never panics on malformed
+// input: a truncated group, an over-long group or a group that overflows the
+// 64th bit returns Result.Err. `next` is the offset just past the encoding on
+// success and the offset of the failing byte on error.
+//
+// The package is pure computation: no file, no socket, no target name. It
+// always imports as a single file and carries the `varint_` prefix.
+
+const VARINT_MAX_BYTES = 10;
+
+fn varint_put_group(ref out: bytes, pos: int, group: int, more: bool) {
+  if pos < 0 || pos >= len(out) {
+    die("varint: output buffer exhausted");
+  }
+  let v = u64(group & 127);
+  if more {
+    out[pos] = u8(v | 128);
+  } else {
+    out[pos] = u8(v);
+  }
+}
+
+// Number of bytes varint_put_u64 writes for v (the 64-bit pattern).
+pub fn varint_size_u64(v: int) -> int {
+  let x = u64(v);
+  let n = 1;
+  // x is the unsigned 64-bit pattern carried in an int, so values with the
+  // high bit set compare negative; that still means ">= 128" unsigned.
+  while x < 0 || x >= 128 {
+    x = x >> 7;
+    n = n + 1;
+  }
+  return n;
+}
+
+// Number of bytes varint_put_i64 writes for v after zigzag.
+pub fn varint_size_i64(v: int) -> int {
+  let s = 0;
+  if v < 0 {
+    s = -1;
+  }
+  return varint_size_u64((v << 1) ^ s);
+}
+
+// Writes the unsigned 64-bit pattern of v at out[pos] and returns the offset
+// just past it. Dies when the buffer cannot hold the encoding.
+pub fn varint_put_u64(ref out: bytes, pos: int, v: int) -> int {
+  let x = u64(v);
+  let i = pos;
+  while x < 0 || x >= 128 {
+    varint_put_group(ref out, i, x & 127, true);
+    x = x >> 7;
+    i = i + 1;
+  }
+  varint_put_group(ref out, i, x & 127, false);
+  return i + 1;
+}
+
+// Zigzag maps -1,0,1,-2,2 to 1,0,2,3,4 so small magnitudes stay short.
+pub fn varint_put_i64(ref out: bytes, pos: int, v: int) -> int {
+  let s = 0;
+  if v < 0 {
+    s = -1;
+  }
+  return varint_put_u64(ref out, pos, (v << 1) ^ s);
+}
+
+// Appends the unsigned pattern of v to a Buf.
+pub fn varint_append_u64(ref b: Buf, v: int) {
+  let x = u64(v);
+  while x < 0 || x >= 128 {
+    append_u8(ref b, u8((x & 127) | 128));
+    x = x >> 7;
+  }
+  append_u8(ref b, u8(x & 127));
+}
+
+// Appends the zigzag form of v to a Buf.
+pub fn varint_append_i64(ref b: Buf, v: int) {
+  let s = 0;
+  if v < 0 {
+    s = -1;
+  }
+  varint_append_u64(ref b, (v << 1) ^ s);
+}
+
+// Decodes an unsigned 64-bit varint from data[pos].
+pub fn varint_get_u64(data: bytes, pos: int, ref next: int) -> Result[int, string] {
+  let i = pos;
+  let shift = 0;
+  let out = 0;
+  let groups = 0;
+  while groups < VARINT_MAX_BYTES {
+    if i < 0 || i >= len(data) {
+      next = i;
+      return Result.Err("varint: truncated");
+    }
+    let b = data[i];
+    if shift == 63 {
+      // A continuation at the last possible group means the encoding would
+      // need an eleventh byte; a value bit above the first overflows 64 bits.
+      if (b & 128) != 0 {
+        next = i;
+        return Result.Err("varint: too long");
+      }
+      if (b & 127) > 1 {
+        next = i;
+        return Result.Err("varint: overflow");
+      }
+    }
+    out = out | ((b & 127) << shift);
+    i = i + 1;
+    if (b & 128) == 0 {
+      next = i;
+      return Result.Ok(out);
+    }
+    shift = shift + 7;
+    groups = groups + 1;
+  }
+  next = i;
+  return Result.Err("varint: too long");
+}
+
+// Decodes a zigzag i64 from data[pos].
+pub fn varint_get_i64(data: bytes, pos: int, ref next: int) -> Result[int, string] {
+  let raw = varint_get_u64(data, pos, ref next);
+  match raw {
+    Result.Ok(u) => { return Result.Ok((u >> 1) ^ -(u & 1)); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+// Decodes an unsigned 64-bit varint and advances the cursor. This is the
+// loop-friendly form: `get` needs `pos` and `next` to be distinct variables
+// (the checker refuses the same variable passed by value and by `ref`), so
+// `next` copies the cursor first and the caller writes only `f(data, ref at)`.
+pub fn varint_next_u64(data: bytes, ref cursor: int) -> Result[int, string] {
+  let at = cursor;
+  return varint_get_u64(data, at, ref cursor);
+}
+
+// Decodes a zigzag i64 and advances the cursor.
+pub fn varint_next_i64(data: bytes, ref cursor: int) -> Result[int, string] {
+  let at = cursor;
+  return varint_get_i64(data, at, ref cursor);
+}
+
+// Convenience encoders that allocate exactly the bytes they need.
+pub fn varint_encode_u64(v: int) -> bytes {
+  let out = buffer(varint_size_u64(v));
+  let n = varint_put_u64(ref out, 0, v);
+  if n != len(out) {
+    die("varint: encoder size mismatch");
+  }
+  return out;
+}
+
+pub fn varint_encode_i64(v: int) -> bytes {
+  let out = buffer(varint_size_i64(v));
+  let n = varint_put_i64(ref out, 0, v);
+  if n != len(out) {
+    die("varint: encoder size mismatch");
+  }
+  return out;
+}

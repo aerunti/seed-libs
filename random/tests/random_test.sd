@@ -1,0 +1,177 @@
+import "../src/random.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("random test failed");
+  }
+}
+
+fn main() {
+  // Determinism: the same seed gives the same stream, bit for bit.
+  let r1 = random_new(12345);
+  let r2 = random_new(12345);
+  let i = 0;
+  while i < 100 {
+    check(random_u64(ref r1) == random_u64(ref r2), "deterministic u64");
+    i = i + 1;
+  }
+
+  // Different seeds diverge.
+  let r3 = random_new(12345);
+  let r4 = random_new(12346);
+  let differs = false;
+  i = 0;
+  while i < 8 {
+    if random_u64(ref r3) != random_u64(ref r4) {
+      differs = true;
+    }
+    i = i + 1;
+  }
+  check(differs, "seeds diverge");
+
+  // The zero seed must not produce the all-zero state.
+  let r5 = random_new(0);
+  let any = false;
+  i = 0;
+  while i < 8 {
+    if random_u64(ref r5) != 0 {
+      any = true;
+    }
+    i = i + 1;
+  }
+  check(any, "zero seed non-zero stream");
+
+  // u32 range.
+  let r6 = random_new(7);
+  i = 0;
+  while i < 1000 {
+    let x = random_u32(ref r6);
+    check(x >= 0 && x <= 4294967295, "u32 range");
+    i = i + 1;
+  }
+
+  // below(n) is in range and not constant for a non-power-of-two n.
+  let r7 = random_new(99);
+  let seen = List[int]();
+  let k = 0;
+  while k < 7 {
+    push(ref seen, 0);
+    k = k + 1;
+  }
+  i = 0;
+  while i < 2000 {
+    let v = random_below(ref r7, 7);
+    check(v >= 0 && v < 7, "below range");
+    set(ref seen, v, get(ref seen, v) + 1);
+    i = i + 1;
+  }
+  k = 0;
+  while k < 7 {
+    check(get(ref seen, k) > 0, "below covers bucket");
+    k = k + 1;
+  }
+
+  // n == 1 is always zero; n at the documented maximum works.
+  check(random_below(ref r7, 1) == 0, "below one");
+  i = 0;
+  while i < 50 {
+    let big = random_below(ref r7, 2147483647);
+    check(big >= 0 && big < 2147483647, "below max range");
+    i = i + 1;
+  }
+
+  // range is inclusive on both ends and reaches them.
+  let r8 = random_new(3);
+  let lo_seen = false;
+  let hi_seen = false;
+  i = 0;
+  while i < 500 {
+    let v = random_range(ref r8, -3, 3);
+    check(v >= -3 && v <= 3, "range bounds");
+    if v == -3 {
+      lo_seen = true;
+    }
+    if v == 3 {
+      hi_seen = true;
+    }
+    i = i + 1;
+  }
+  check(lo_seen && hi_seen, "range endpoints");
+
+  // bool produces both values.
+  let r9 = random_new(5);
+  let t = 0;
+  i = 0;
+  while i < 200 {
+    if random_bool(ref r9) {
+      t = t + 1;
+    }
+    i = i + 1;
+  }
+  check(t > 50 && t < 150, "bool mix");
+
+  // bytes: length, fill, and not all zero.
+  let r10 = random_new(11);
+  let b = random_bytes(ref r10, 64);
+  check(len(b) == 64, "bytes len");
+  let nz = 0;
+  i = 0;
+  while i < len(b) {
+    if b[i] != 0 {
+      nz = nz + 1;
+    }
+    i = i + 1;
+  }
+  check(nz > 32, "bytes filled");
+
+  // Reuse of an existing buffer follows the same stream as a fresh one.
+  let r11 = random_new(11);
+  let b2 = buffer(64);
+  random_fill(ref r11, ref b2);
+  i = 0;
+  while i < len(b) {
+    check(b[i] == b2[i], "fill matches bytes");
+    i = i + 1;
+  }
+
+  // shuffle keeps the multiset and depends on the seed.
+  let l = List[int]();
+  let s = 0;
+  i = 0;
+  while i < 100 {
+    push(ref l, i);
+    s = s + i;
+    i = i + 1;
+  }
+  let r12 = random_new(77);
+  random_shuffle(ref r12, ref l);
+  check(len(l) == 100, "shuffle len");
+  let s2 = 0;
+  i = 0;
+  while i < len(l) {
+    let v = get(ref l, i);
+    check(v >= 0 && v < 100, "shuffle value");
+    s2 = s2 + v;
+    i = i + 1;
+  }
+  check(s == s2, "shuffle multiset sum");
+
+  // Not the identity permutation (with overwhelming probability).
+  let identity = true;
+  i = 0;
+  while i < len(l) {
+    if get(ref l, i) != i {
+      identity = false;
+    }
+    i = i + 1;
+  }
+  check(!identity, "shuffle moved");
+
+  // random_seed is usable as a seed.
+  let r13 = random_new(random_seed());
+  let w = random_u64(ref r13);
+  check(w == w, "seed smoke");
+
+  print("ok");
+}

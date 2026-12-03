@@ -1,0 +1,241 @@
+// flat_tree.sd -- an index-addressed tree/DAG arena.
+//
+// Seed has no self-referential structs, so recursive data (ASTs, JSON-like
+// documents, scene graphs, dependency lists) is stored as parallel List[int]
+// arrays addressed by index, exactly the shape the flat JSON DOM uses. Nodes
+// carry a kind plus two integers the caller defines, a parent link and a
+// first-child/next-sibling pair, so both tree walks and sibling scans are O(1)
+// per edge and do not recurse.
+//
+// Dead nodes keep their slot in the free list and are reused by the next add,
+// which keeps long-running parsers from growing without bound. Removing a node
+// with children is refused: detach or move the children first.
+//
+// All operations take the tree as `ref`; it is safe to use inside tasks.
+
+struct FlatTree {
+  kind: List[int];
+  a: List[int];
+  b: List[int];
+  parent: List[int];
+  first: List[int];
+  next: List[int];
+  live: List[int];
+  free: List[int];
+  count: int;
+}
+
+pub fn flat_tree_new() -> FlatTree {
+  return FlatTree {
+    kind: List[int](),
+    a: List[int](),
+    b: List[int](),
+    parent: List[int](),
+    first: List[int](),
+    next: List[int](),
+    live: List[int](),
+    free: List[int](),
+    count: 0
+  };
+}
+
+pub fn flat_tree_count(ref t: FlatTree) -> int {
+  return t.count;
+}
+
+pub fn flat_tree_slots(ref t: FlatTree) -> int {
+  return len(t.kind);
+}
+
+pub fn flat_tree_is_live(ref t: FlatTree, i: int) -> bool {
+  if i < 0 || i >= len(t.kind) {
+    return false;
+  }
+  return get(ref t.live, i) == 1;
+}
+
+pub fn flat_tree_add(ref t: FlatTree, kind: int, a: int, b: int) -> int {
+  let i = -1;
+  if len(t.free) > 0 {
+    i = pop(ref t.free);
+    set(ref t.kind, i, kind);
+    set(ref t.a, i, a);
+    set(ref t.b, i, b);
+    set(ref t.parent, i, -1);
+    set(ref t.first, i, -1);
+    set(ref t.next, i, -1);
+    set(ref t.live, i, 1);
+  } else {
+    i = len(t.kind);
+    push(ref t.kind, kind);
+    push(ref t.a, a);
+    push(ref t.b, b);
+    push(ref t.parent, -1);
+    push(ref t.first, -1);
+    push(ref t.next, -1);
+    push(ref t.live, 1);
+  }
+  t.count = t.count + 1;
+  return i;
+}
+
+fn flat_tree_require_live(ref t: FlatTree, i: int) {
+  if i < 0 || i >= len(t.kind) || get(ref t.live, i) != 1 {
+    die("flat_tree: node is not live");
+  }
+}
+
+// True when `ancestor` is `node` or one of its parents.
+fn flat_tree_is_ancestor(ref t: FlatTree, ancestor: int, node: int) -> bool {
+  let cur = node;
+  while cur >= 0 {
+    if cur == ancestor {
+      return true;
+    }
+    cur = get(ref t.parent, cur);
+  }
+  return false;
+}
+
+// Detaches `child` from its current parent's child list, if any.
+fn flat_tree_unlink(ref t: FlatTree, child: int) {
+  let old = get(ref t.parent, child);
+  if old < 0 {
+    return;
+  }
+  let cur = get(ref t.first, old);
+  if cur == child {
+    set(ref t.first, old, get(ref t.next, child));
+  } else {
+    while cur >= 0 && get(ref t.next, cur) != child {
+      cur = get(ref t.next, cur);
+    }
+    if cur >= 0 {
+      set(ref t.next, cur, get(ref t.next, child));
+    }
+  }
+  set(ref t.parent, child, -1);
+  set(ref t.next, child, -1);
+}
+
+// Links child under parent (prepended to the sibling list). Refuses a cycle.
+pub fn flat_tree_link(ref t: FlatTree, parent: int, child: int) -> bool {
+  flat_tree_require_live(ref t, parent);
+  flat_tree_require_live(ref t, child);
+  if parent == child {
+    return false;
+  }
+  if flat_tree_is_ancestor(ref t, child, parent) {
+    return false;
+  }
+  flat_tree_unlink(ref t, child);
+  set(ref t.parent, child, parent);
+  set(ref t.next, child, get(ref t.first, parent));
+  set(ref t.first, parent, child);
+  return true;
+}
+
+// Removes a leaf; a node with children is refused (returns false).
+pub fn flat_tree_remove(ref t: FlatTree, i: int) -> bool {
+  if !flat_tree_is_live(ref t, i) {
+    return false;
+  }
+  if get(ref t.first, i) >= 0 {
+    return false;
+  }
+  flat_tree_unlink(ref t, i);
+  set(ref t.live, i, 0);
+  push(ref t.free, i);
+  t.count = t.count - 1;
+  return true;
+}
+
+pub fn flat_tree_kind(ref t: FlatTree, i: int) -> int {
+  flat_tree_require_live(ref t, i);
+  return get(ref t.kind, i);
+}
+
+pub fn flat_tree_a(ref t: FlatTree, i: int) -> int {
+  flat_tree_require_live(ref t, i);
+  return get(ref t.a, i);
+}
+
+pub fn flat_tree_b(ref t: FlatTree, i: int) -> int {
+  flat_tree_require_live(ref t, i);
+  return get(ref t.b, i);
+}
+
+pub fn flat_tree_parent(ref t: FlatTree, i: int) -> int {
+  flat_tree_require_live(ref t, i);
+  return get(ref t.parent, i);
+}
+
+pub fn flat_tree_first_child(ref t: FlatTree, i: int) -> int {
+  flat_tree_require_live(ref t, i);
+  return get(ref t.first, i);
+}
+
+pub fn flat_tree_next_sibling(ref t: FlatTree, i: int) -> int {
+  flat_tree_require_live(ref t, i);
+  return get(ref t.next, i);
+}
+
+// Direct children, in sibling-list order (most recently linked first).
+pub fn flat_tree_children(ref t: FlatTree, i: int) -> List[int] {
+  flat_tree_require_live(ref t, i);
+  let out = List[int]();
+  let cur = get(ref t.first, i);
+  while cur >= 0 {
+    push(ref out, cur);
+    cur = get(ref t.next, cur);
+  }
+  return out;
+}
+
+pub fn flat_tree_depth(ref t: FlatTree, i: int) -> int {
+  flat_tree_require_live(ref t, i);
+  let d = 0;
+  let cur = get(ref t.parent, i);
+  while cur >= 0 {
+    d = d + 1;
+    cur = get(ref t.parent, cur);
+  }
+  return d;
+}
+
+// Pre-order walk without recursion; children keep sibling-list order.
+pub fn flat_tree_preorder(ref t: FlatTree, root: int) -> List[int] {
+  let out = List[int]();
+  if !flat_tree_is_live(ref t, root) {
+    return out;
+  }
+  let stack = List[int]();
+  push(ref stack, root);
+  while len(stack) > 0 {
+    let n = pop(ref stack);
+    push(ref out, n);
+    let kids = flat_tree_children(ref t, n);
+    let k = len(kids) - 1;
+    while k >= 0 {
+      push(ref stack, get(ref kids, k));
+      k = k - 1;
+    }
+  }
+  return out;
+}
+
+pub fn flat_tree_subtree_size(ref t: FlatTree, root: int) -> int {
+  return len(flat_tree_preorder(ref t, root));
+}
+
+pub fn flat_tree_clear(ref t: FlatTree) {
+  t.kind = List[int]();
+  t.a = List[int]();
+  t.b = List[int]();
+  t.parent = List[int]();
+  t.first = List[int]();
+  t.next = List[int]();
+  t.live = List[int]();
+  t.free = List[int]();
+  t.count = 0;
+}

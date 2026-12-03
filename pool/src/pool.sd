@@ -1,0 +1,190 @@
+// pool.sd -- a fixed-capacity slab of fixed-size objects over List[int].
+//
+// The safe core has no malloc/free and containers are typed List[int],
+// List[string] or List[f64], so the reusable pool is a flat word array plus a
+// freelist of slot indices. A slot is 8-byte aligned; byte accessors pack and
+// unpack within the word so callers can store headers or page payloads without
+// needing a `bytes` field (structs cannot carry one in the current compiler).
+//
+// Capacity is fixed at creation: pool_alloc returns -1 when the slab is full
+// instead of growing, and pool_free returns false for an unknown, already-free
+// or out-of-range slot. Both are values, not panics. The byte accessors panic
+// on an out-of-range offset because that is a programming error, in the same
+// spirit as an array index.
+//
+// Passing the pool as `ref p` keeps it usable inside tasks: nothing here reads
+// or writes a mutable global.
+
+struct Pool {
+  words: List[int];
+  live: List[int];
+  free: List[int];
+  obj_words: int;
+  cap: int;
+  used: int;
+}
+
+pub fn pool_new(obj_bytes: int, capacity: int) -> Pool {
+  let ob = obj_bytes;
+  if ob < 1 {
+    ob = 1;
+  }
+  let ow = (ob + 7) / 8;
+  let cap = capacity;
+  if cap < 1 {
+    cap = 1;
+  }
+  let words = List[int]();
+  let live = List[int]();
+  let free = List[int]();
+  let i = 0;
+  while i < cap * ow {
+    push(ref words, 0);
+    i = i + 1;
+  }
+  i = 0;
+  while i < cap {
+    push(ref live, 0);
+    i = i + 1;
+  }
+  // Reverse order so the first allocation returns slot 0.
+  i = cap - 1;
+  while i >= 0 {
+    push(ref free, i);
+    i = i - 1;
+  }
+  return Pool { words: words, live: live, free: free, obj_words: ow, cap: cap, used: 0 };
+}
+
+pub fn pool_alloc(ref p: Pool) -> int {
+  if len(p.free) == 0 {
+    return -1;
+  }
+  let i = pop(ref p.free);
+  set(ref p.live, i, 1);
+  p.used = p.used + 1;
+  pool_zero(ref p, i);
+  return i;
+}
+
+pub fn pool_free(ref p: Pool, slot: int) -> bool {
+  if slot < 0 || slot >= p.cap {
+    return false;
+  }
+  if get(ref p.live, slot) == 0 {
+    return false;
+  }
+  set(ref p.live, slot, 0);
+  pool_zero(ref p, slot);
+  p.used = p.used - 1;
+  push(ref p.free, slot);
+  return true;
+}
+
+pub fn pool_is_live(ref p: Pool, slot: int) -> bool {
+  if slot < 0 || slot >= p.cap {
+    return false;
+  }
+  return get(ref p.live, slot) == 1;
+}
+
+pub fn pool_capacity(ref p: Pool) -> int {
+  return p.cap;
+}
+
+pub fn pool_object_bytes(ref p: Pool) -> int {
+  return p.obj_words * 8;
+}
+
+pub fn pool_used(ref p: Pool) -> int {
+  return p.used;
+}
+
+pub fn pool_free_count(ref p: Pool) -> int {
+  return len(p.free);
+}
+
+fn pool_require_slot(ref p: Pool, slot: int) {
+  if slot < 0 || slot >= p.cap {
+    die("pool: slot out of range");
+  }
+  if get(ref p.live, slot) == 0 {
+    die("pool: slot is not allocated");
+  }
+}
+
+fn pool_word_index(ref p: Pool, slot: int, off: int) -> int {
+  pool_require_slot(ref p, slot);
+  if off < 0 || off >= p.obj_words * 8 {
+    die("pool: object offset out of range");
+  }
+  return slot * p.obj_words + off / 8;
+}
+
+pub fn pool_zero(ref p: Pool, slot: int) {
+  if slot < 0 || slot >= p.cap {
+    die("pool: slot out of range");
+  }
+  let w = 0;
+  while w < p.obj_words {
+    set(ref p.words, slot * p.obj_words + w, 0);
+    w = w + 1;
+  }
+}
+
+pub fn pool_read_u8(ref p: Pool, slot: int, off: int) -> int {
+  let wi = pool_word_index(ref p, slot, off);
+  let w = get(ref p.words, wi);
+  let sh = (off % 8) * 8;
+  return (u64(w) >> sh) & 255;
+}
+
+pub fn pool_write_u8(ref p: Pool, slot: int, off: int, v: int) {
+  let wi = pool_word_index(ref p, slot, off);
+  let w = get(ref p.words, wi);
+  let sh = (off % 8) * 8;
+  let mask = 255 << sh;
+  // The compiler has no unary ~, so clear the byte by xoring it out.
+  let nw = (w ^ (w & mask)) | ((v & 255) << sh);
+  set(ref p.words, wi, nw);
+}
+
+pub fn pool_read_u64(ref p: Pool, slot: int, word: int) -> int {
+  if word < 0 || word >= p.obj_words {
+    die("pool: word out of range");
+  }
+  pool_require_slot(ref p, slot);
+  return get(ref p.words, slot * p.obj_words + word);
+}
+
+pub fn pool_write_u64(ref p: Pool, slot: int, word: int, v: int) {
+  if word < 0 || word >= p.obj_words {
+    die("pool: word out of range");
+  }
+  pool_require_slot(ref p, slot);
+  set(ref p.words, slot * p.obj_words + word, v);
+}
+
+pub fn pool_read_bytes(ref p: Pool, slot: int, off: int, n: int) -> bytes {
+  if n < 0 || off + n > p.obj_words * 8 {
+    die("pool: byte range out of range");
+  }
+  let out = buffer(n);
+  let i = 0;
+  while i < n {
+    out[i] = u8(pool_read_u8(ref p, slot, off + i));
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn pool_write_bytes(ref p: Pool, slot: int, off: int, data: bytes) {
+  if off + len(data) > p.obj_words * 8 {
+    die("pool: byte range out of range");
+  }
+  let i = 0;
+  while i < len(data) {
+    pool_write_u8(ref p, slot, off + i, data[i]);
+    i = i + 1;
+  }
+}

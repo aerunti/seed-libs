@@ -1,0 +1,88 @@
+import "../src/pool.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("pool test failed");
+  }
+}
+
+fn main() {
+  let p = pool_new(16, 8);
+  check(pool_capacity(ref p) == 8, "capacity");
+  check(pool_object_bytes(ref p) == 16, "object bytes");
+  check(pool_used(ref p) == 0, "empty used");
+  check(pool_free_count(ref p) == 8, "empty free");
+
+  // Allocate the slab in order, then refuse one more.
+  let slots = List[int]();
+  let i = 0;
+  while i < 8 {
+    let s = pool_alloc(ref p);
+    check(s == i, "alloc order");
+    push(ref slots, s);
+    i = i + 1;
+  }
+  check(pool_alloc(ref p) == -1, "alloc full");
+  check(pool_used(ref p) == 8, "full used");
+  check(pool_free_count(ref p) == 0, "full free");
+
+  // Free two slots; the freelist is LIFO.
+  check(pool_free(ref p, 3), "free 3");
+  check(pool_free(ref p, 4), "free 4");
+  check(pool_used(ref p) == 6, "used after free");
+  check(pool_free(ref p, 3) == false, "double free");
+  check(pool_free(ref p, 99) == false, "free out of range");
+  check(pool_alloc(ref p) == 4, "reuse last freed");
+  check(pool_alloc(ref p) == 3, "reuse first freed");
+  check(pool_alloc(ref p) == -1, "full again");
+
+  // Byte access across word boundaries.
+  pool_write_u8(ref p, 0, 0, 0xAB);
+  check(pool_read_u8(ref p, 0, 0) == 0xAB, "u8 offset 0");
+  pool_write_u8(ref p, 0, 7, 0xCD);
+  check(pool_read_u8(ref p, 0, 7) == 0xCD, "u8 offset 7");
+  pool_write_u8(ref p, 0, 8, 0xEF);
+  check(pool_read_u8(ref p, 0, 8) == 0xEF, "u8 offset 8");
+  check(pool_read_u8(ref p, 0, 0) == 0xAB, "u8 survives neighbours");
+  pool_write_u8(ref p, 0, 0, 0);
+  check(pool_read_u8(ref p, 0, 7) == 0xCD, "u8 clear byte only");
+
+  // Full words keep their 64-bit pattern.
+  pool_write_u64(ref p, 1, 0, 0x0123456789ABCDEF);
+  check(pool_read_u64(ref p, 1, 0) == 0x0123456789ABCDEF, "u64 word 0");
+  pool_write_u64(ref p, 1, 1, -1);
+  check(pool_read_u64(ref p, 1, 1) == -1, "u64 word 1 negative");
+
+  // Byte buffer round trip over a slot that crosses a word.
+  let data = bytes("abcdefghij");
+  pool_write_bytes(ref p, 2, 3, data);
+  let back = pool_read_bytes(ref p, 2, 3, 10);
+  i = 0;
+  while i < len(back) {
+    check(back[i] == data[i], "bytes round trip");
+    i = i + 1;
+  }
+  check(pool_read_u8(ref p, 2, 2) == 0, "no bleed before range");
+  check(pool_read_u8(ref p, 2, 13) == 0, "no bleed after range");
+
+  // A freed slot is zeroed when it is reused, and can be handed out again.
+  check(pool_free(ref p, 2), "free used slot");
+  check(pool_is_live(ref p, 2) == false, "freed not live");
+  let reused = pool_alloc(ref p);
+  check(reused == 2, "reuse slot 2");
+  check(pool_is_live(ref p, 2), "reused live");
+  check(pool_read_u8(ref p, 2, 3) == 0, "reused starts zeroed");
+
+  // One-word objects and a one-slot slab still work.
+  let tiny = pool_new(1, 1);
+  check(pool_object_bytes(ref tiny) == 8, "tiny rounded words");
+  let t = pool_alloc(ref tiny);
+  check(t == 0, "tiny alloc");
+  pool_write_u8(ref tiny, t, 0, 65);
+  check(pool_read_u8(ref tiny, t, 0) == 65, "tiny byte");
+  check(pool_alloc(ref tiny) == -1, "tiny full");
+  check(pool_free(ref tiny, t), "tiny free");
+
+  print("ok");
+}

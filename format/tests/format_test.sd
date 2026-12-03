@@ -1,0 +1,85 @@
+import "../src/format.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("format test failed");
+  }
+}
+
+fn check_s(got: string, want: string, msg: string) {
+  if got != want {
+    print(msg);
+    print("  got:  " + got);
+    print("  want: " + want);
+    die("format test failed");
+  }
+}
+
+fn main() {
+  // Decimal.
+  check_s(format_int(0, 0), "0", "int 0");
+  check_s(format_int(-1, 0), "-1", "int -1");
+  check_s(format_int(42, 4), "  42", "int width");
+  check_s(format_zero_pad(42, 4), "0042", "zero pad");
+  check_s(format_zero_pad(-42, 4), "-042", "zero pad neg");
+  check_s(format_uint(-1, 0), "18446744073709551615", "uint max");
+  check_s(format_uint(-9223372036854775807 - 1, 0), "9223372036854775808", "uint int min");
+  check_s(format_uint(9223372036854775807, 0), "9223372036854775807", "uint max signed");
+
+  // Hex/binary/octal.
+  check_s(format_hex(255, 2, false), "ff", "hex ff");
+  check_s(format_hex(255, 2, true), "FF", "hex FF");
+  check_s(format_hex(0, 4, false), "0000", "hex zero pad");
+  check_s(format_hex(-1, 16, false), "ffffffffffffffff", "hex -1");
+  check_s(format_hex(4096, 0, false), "1000", "hex 4096");
+  check_s(format_bin(5, 8), "00000101", "bin 5");
+  check_s(format_oct(8, 0), "10", "oct 8");
+  check_s(format_hex_bytes(bytes("Hi"), false), "4869", "hex bytes");
+
+  // Padding and join.
+  check_s(format_pad_left("x", 3, 32), "  x", "pad left");
+  check_s(format_pad_right("x", 3, 46), "x..", "pad right");
+  check_s(format_pad_left("abcd", 2, 32), "abcd", "pad no truncate");
+  check_s(format_repeat(65, 3), "AAA", "repeat");
+  let parts = List[string]();
+  push(ref parts, "a");
+  push(ref parts, "b");
+  push(ref parts, "c");
+  check_s(format_join(ref parts, ", "), "a, b, c", "join");
+  let none = List[string]();
+  check_s(format_join(ref none, ","), "", "join empty");
+  check_s(format_bool(true), "true", "bool true");
+  check_s(format_bool(false), "false", "bool false");
+
+  // f64: the display convention is the language's, with the requested digits.
+  // The section is gated on the backend actually running the digit loop; the
+  // probe is true on Linux x86-64, Windows x86-64 and macOS arm64.
+  if format_f64_finite_ok() {
+    check_s(format_f64(0.1, 3), "0.1", "f64 0.1");
+    check_s(format_f64(1.0 / 3.0, 3), "0.333", "f64 1/3");
+    check_s(format_f64(2.0 / 3.0, 3), "0.667", "f64 2/3");
+    check_s(format_f64(-0.5, 3), "-0.5", "f64 negative");
+    check_s(format_f64(0.0, 3), "0", "f64 zero");
+    check_s(format_f64(0.05, 3), "0.05", "f64 0.05");
+    check_s(format_f64(0.0005, 3), "0.001", "f64 0.0005");
+    check_s(format_f64(2.9995, 3), "2.999", "f64 2.9995");
+    check_s(format_f64(100.9999, 3), "101", "f64 carry");
+    check_s(format_f64(1.5 + 0.25, 3), "1.75", "f64 1.75");
+    check_s(format_f64(42.0, 0), "42", "f64 no decimals");
+    check_s(format_f64(42.5, 0), "43", "f64 round half up-ish");
+    check_s(format_f64(123456789.0, 2), "123456789", "f64 fixed large");
+    check_s(format_f64(10000000000000000.0, 2), "1e+16", "f64 sci very large");
+    check_s(format_f64(0.0000001234, 2), "1.23e-07", "f64 sci small");
+    check_s(format_f64_sci(1234.5, 2), "1.23e+03", "f64 sci direct");
+    check_s(format_f64_sci(0.0, 2), "0e+00", "f64 sci zero");
+    check_s(format_f64_fixed(0.0000001234, 6), "0", "f64 fixed small truncates");
+    check_s(format_f64(1000000000000000.0, 2), "1e+15", "f64 boundary sci");
+    check_s(format_f64(999999999999999.0, 2), "999999999999999", "f64 15 digits");
+    check_s(format_f64(10.0, 2), "10", "f64 ten");
+    check_s(format_f64(0.9999999999999999, 3), "1", "f64 near one");
+    check_s(format_f64(0.123456789012345, 20), "0.123456789012", "f64 clamp");
+  }
+
+  print("ok");
+}

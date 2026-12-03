@@ -1,0 +1,149 @@
+import "../src/datetime.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("datetime test failed");
+  }
+}
+
+fn check_s(got: string, want: string, msg: string) {
+  if got != want {
+    print(msg);
+    print("  got:  " + got);
+    print("  want: " + want);
+    die("datetime test failed");
+  }
+}
+
+fn check_dt(dt: DateTime, y: int, mo: int, d: int, h: int, mi: int, s: int, msg: string) {
+  if dt.year != y || dt.month != mo || dt.day != d || dt.hour != h || dt.minute != mi || dt.second != s {
+    print(msg);
+    print("  got:  " + datetime_format_iso(dt));
+    print("  want: " + str(y) + "-" + str(mo) + "-" + str(d));
+    die("datetime test failed");
+  }
+}
+
+fn main() {
+  // Known epochs.
+  let e = datetime_from_unix(0);
+  check_dt(e, 1970, 1, 1, 0, 0, 0, "epoch");
+  check(datetime_weekday(e) == 4, "epoch thursday");
+  check(datetime_day_of_year(e) == 1, "epoch doy");
+  check_s(datetime_format_iso(e), "1970-01-01T00:00:00Z", "epoch iso");
+
+  let t = datetime_from_unix(1234567890);
+  check_dt(t, 2009, 2, 13, 23, 31, 30, "1234567890");
+  check(datetime_weekday(t) == 5, "2009-02-13 friday");
+  check_s(datetime_format_iso(t), "2009-02-13T23:31:30Z", "iso 2009");
+  check_s(datetime_format_space(t), "2009-02-13 23:31:30", "space 2009");
+  check_s(datetime_format_date(t), "2009-02-13", "date 2009");
+  check_s(datetime_format_compact(t), "20090213T233130Z", "compact 2009");
+
+  let pre = datetime_from_unix(-1);
+  check_dt(pre, 1969, 12, 31, 23, 59, 59, "minus one");
+  check(datetime_weekday(pre) == 3, "1969-12-31 wednesday");
+  check(datetime_to_unix(pre) == -1, "minus one round trip");
+
+  let leap = datetime_from_unix(951782400);
+  check_dt(leap, 2000, 2, 29, 0, 0, 0, "2000 leap day");
+  check(datetime_is_leap(2000), "2000 leap");
+  check(!datetime_is_leap(1900), "1900 not leap");
+  check(!datetime_is_leap(2100), "2100 not leap");
+  check(datetime_is_leap(2024), "2024 leap");
+  check(datetime_days_in_month(2024, 2) == 29, "feb 2024");
+  check(datetime_days_in_month(2023, 2) == 28, "feb 2023");
+  check(datetime_days_in_month(2024, 4) == 30, "apr");
+  check(datetime_days_in_month(2024, 12) == 31, "dec");
+
+  let y2024 = datetime_from_unix(1704067200);
+  check_dt(y2024, 2024, 1, 1, 0, 0, 0, "2024 new year");
+  check(datetime_weekday(y2024) == 1, "2024-01-01 monday");
+  check(datetime_day_of_year(y2024) == 1, "2024 doy 1");
+
+  let leapday = datetime_from_unix(1709164800);  // 2024-02-29T00:00:00Z
+  check_dt(leapday, 2024, 2, 29, 0, 0, 0, "2024 leap day");
+  check(datetime_weekday(leapday) == 4, "2024-02-29 thursday");
+  check(datetime_day_of_year(leapday) == 60, "2024-02-29 doy");
+
+  let end = DateTime { year: 2024, month: 12, day: 31, hour: 23, minute: 59, second: 59 };
+  check(datetime_day_of_year(end) == 366, "2024 doy 366");
+  check_s(datetime_format_iso(end), "2024-12-31T23:59:59Z", "end iso");
+  check(datetime_to_unix(end) == 1735689599, "end unix");
+
+  // Round trips over a spread of years, including pre-epoch and boundaries.
+  let values = List[int]();
+  push(ref values, 0);
+  push(ref values, -1);
+  push(ref values, -86400);
+  push(ref values, 951782400);
+  push(ref values, 1234567890);
+  push(ref values, 1735689599);
+  push(ref values, 253402300799);  // 9999-12-31T23:59:59Z
+  for v in values {
+    let dt = datetime_from_unix(v);
+    check(datetime_valid(dt), "round trip valid");
+    check(datetime_to_unix(dt) == v, "round trip unix");
+    let text = datetime_format_iso(dt);
+    let back = DateTime { year: 0, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+    check(datetime_parse(text, ref back), "round trip parse");
+    check(datetime_to_unix(back) == v, "round trip parsed unix");
+  }
+
+  // Parsing variants.
+  let p = DateTime { year: 0, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+  check(datetime_parse("2024-02-29", ref p), "parse date");
+  check_dt(p, 2024, 2, 29, 0, 0, 0, "parse date fields");
+  check(datetime_parse("2024-02-29T12:34:56Z", ref p), "parse T Z");
+  check_dt(p, 2024, 2, 29, 12, 34, 56, "parse T fields");
+  check(datetime_parse("2024-02-29 01:02:03", ref p), "parse space");
+  check_dt(p, 2024, 2, 29, 1, 2, 3, "parse space fields");
+  check(datetime_parse("0000-01-01", ref p), "parse year zero");
+  check_dt(p, 0, 1, 1, 0, 0, 0, "year zero fields");
+
+  // Malformed text is false, and out keeps its previous value.
+  let keep = DateTime { year: 1999, month: 12, day: 31, hour: 23, minute: 59, second: 58 };
+  check(!datetime_parse("2024-02-30", ref keep), "reject feb 30");
+  check(!datetime_parse("2023-02-29", ref keep), "reject non-leap feb 29");
+  check(!datetime_parse("2024-13-01", ref keep), "reject month 13");
+  check(!datetime_parse("2024-00-01", ref keep), "reject month 0");
+  check(!datetime_parse("2024-01-01T24:00:00Z", ref keep), "reject hour 24");
+  check(!datetime_parse("2024-01-01T00:60:00Z", ref keep), "reject minute 60");
+  check(!datetime_parse("2024-01-01T00:00:60Z", ref keep), "reject second 60");
+  check(!datetime_parse("abcd-01-01", ref keep), "reject letters");
+  check(!datetime_parse("2024-01-01T00:00:00X", ref keep), "reject suffix");
+  check(!datetime_parse("2024-1-01", ref keep), "reject short month");
+  check(!datetime_parse("", ref keep), "reject empty");
+  check_dt(keep, 1999, 12, 31, 23, 59, 58, "out unchanged");
+
+  // Arithmetic around a leap day.
+  let feb28 = DateTime { year: 2024, month: 2, day: 28, hour: 23, minute: 59, second: 59 };
+  let plus1 = datetime_add_seconds(feb28, 1);
+  check_dt(plus1, 2024, 2, 29, 0, 0, 0, "add one second");
+  let plus2 = datetime_add_days(feb28, 2);
+  check_dt(plus2, 2024, 3, 1, 23, 59, 59, "add two days");
+  let back1 = datetime_add_days(plus2, -2);
+  check(datetime_to_unix(back1) == datetime_to_unix(feb28), "add days inverse");
+
+  // Milliseconds.
+  let ms = 1234567890123;
+  let mdt = datetime_from_unix_ms(ms);
+  check(datetime_to_unix(mdt) == 1234567890, "ms seconds part");
+  check(datetime_ms_of_ms(ms) == 123, "ms remainder");
+  check(datetime_to_unix_ms(mdt, 123) == ms, "ms round trip");
+  check(datetime_ms_of_ms(-1) == 999, "negative ms floor");
+  check(datetime_to_unix(datetime_from_unix_ms(-1)) == -1, "negative ms seconds");
+
+  // Every month boundary round-trips at the first and last second.
+  let m = 1;
+  while m <= 12 {
+    let last = DateTime { year: 2024, month: m, day: datetime_days_in_month(2024, m), hour: 23, minute: 59, second: 59 };
+    let u = datetime_to_unix(last);
+    let r = datetime_from_unix(u);
+    check(r.day == last.day && r.month == m && r.year == 2024, "month boundary");
+    m = m + 1;
+  }
+
+  print("ok");
+}

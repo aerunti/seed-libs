@@ -1,0 +1,178 @@
+import "../src/varint.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("varint test failed");
+  }
+}
+
+fn check_bytes(b: bytes, a: int, b0: int, n: int, msg: string) {
+  check(len(b) == n, msg + " len");
+  let i = 0;
+  while i < n {
+    check(b[i] == get_expected(a, b0, i), msg + " byte");
+    i = i + 1;
+  }
+}
+
+// Kept deliberately simple: two known vectors are checked inline instead of a
+// table so a failure names the byte.
+fn get_expected(first: int, second: int, i: int) -> int {
+  if i == 0 {
+    return first;
+  }
+  return second;
+}
+
+fn main() {
+  check(varint_size_u64(0) == 1, "size 0");
+  check(varint_size_u64(127) == 1, "size 127");
+  check(varint_size_u64(128) == 2, "size 128");
+  check(varint_size_u64(300) == 2, "size 300");
+  check(varint_size_u64(16383) == 2, "size 16383");
+  check(varint_size_u64(16384) == 3, "size 16384");
+  check(varint_size_u64(-1) == 10, "size u64 max");
+  check(varint_size_i64(-1) == 1, "size i64 -1");
+  check(varint_size_i64(1) == 1, "size i64 1");
+  check(varint_size_i64(-2) == 1, "size i64 -2");
+  check(varint_size_i64(64) == 2, "size i64 64");
+
+  let v128 = varint_encode_u64(128);
+  check_bytes(v128, 0x80, 0x01, 2, "128 bytes");
+  let v300 = varint_encode_u64(300);
+  check_bytes(v300, 0xAC, 0x02, 2, "300 bytes");
+
+  let next = 0;
+  let r = varint_get_u64(v300, 0, ref next);
+  match r {
+    Result.Ok(v) => { check(v == 300, "decode 300"); }
+    Result.Err(e) => { die("decode 300 err: " + e); }
+  }
+  check(next == 2, "next 300");
+
+  // Round trip across every boundary worth naming.
+  let values = List[int]();
+  push(ref values, 0);
+  push(ref values, 1);
+  push(ref values, 127);
+  push(ref values, 128);
+  push(ref values, 300);
+  push(ref values, 16383);
+  push(ref values, 16384);
+  push(ref values, 2147483647);
+  push(ref values, 4294967295);
+  push(ref values, 9223372036854775807);
+  push(ref values, -9223372036854775807 - 1);
+  push(ref values, -1);
+  for v in values {
+    let enc = varint_encode_u64(v);
+    let nn = 0;
+    let got = varint_get_u64(enc, 0, ref nn);
+    match got {
+      Result.Ok(x) => { check(x == v, "round trip u64"); }
+      Result.Err(e2) => { die("round trip u64 err: " + e2); }
+    }
+    check(nn == len(enc), "round trip next");
+  }
+
+  let zi = List[int]();
+  push(ref zi, 0);
+  push(ref zi, -1);
+  push(ref zi, 1);
+  push(ref zi, -2);
+  push(ref zi, 2);
+  push(ref zi, -64);
+  push(ref zi, 64);
+  push(ref zi, -9223372036854775807 - 1);
+  push(ref zi, 9223372036854775807);
+  for v in zi {
+    let enc = varint_encode_i64(v);
+    let nn = 0;
+    let got = varint_get_i64(enc, 0, ref nn);
+    match got {
+      Result.Ok(x) => { check(x == v, "round trip i64"); }
+      Result.Err(e2) => { die("round trip i64 err: " + e2); }
+    }
+    check(nn == len(enc), "zigzag next");
+  }
+
+  // Zigzag canonical forms.
+  let z1 = varint_encode_i64(-1);
+  let z2 = varint_encode_i64(1);
+  let z3 = varint_encode_i64(-2);
+  check(z1[0] == 1, "zigzag -1");
+  check(z2[0] == 2, "zigzag 1");
+  check(z3[0] == 3, "zigzag -2");
+
+  // Two values back to back, decoded with the returned offset.
+  let buf = Buf();
+  varint_append_u64(ref buf, 300);
+  varint_append_u64(ref buf, 16384);
+  varint_append_i64(ref buf, -5);
+  let joined = bytes(buf);
+  let p = 0;
+  let a = varint_next_u64(joined, ref p);
+  match a {
+    Result.Ok(x) => { check(x == 300, "stream 1"); }
+    Result.Err(e) => { die(e); }
+  }
+  let b = varint_next_u64(joined, ref p);
+  match b {
+    Result.Ok(x) => { check(x == 16384, "stream 2"); }
+    Result.Err(e) => { die(e); }
+  }
+  let c = varint_next_i64(joined, ref p);
+  match c {
+    Result.Ok(x) => { check(x == -5, "stream 3"); }
+    Result.Err(e) => { die(e); }
+  }
+  check(p == len(joined), "stream consumed");
+
+  // Malformed input is a value, not a panic.
+  let empty = buffer(0);
+  let n0 = 0;
+  let t = varint_get_u64(empty, 0, ref n0);
+  match t {
+    Result.Ok(x0) => { die("empty decoded"); }
+    Result.Err(e0) => { check(e0 == "varint: truncated", "empty err"); }
+  }
+  let cut = buffer(1);
+  cut[0] = 0x80;
+  let n1 = 0;
+  let t2 = varint_get_u64(cut, 0, ref n1);
+  match t2 {
+    Result.Ok(x1) => { die("truncated decoded"); }
+    Result.Err(e1) => { check(e1 == "varint: truncated", "truncated err"); }
+  }
+  // Eleven continuation bytes: too long.
+  let long = buffer(11);
+  let k = 0;
+  while k < 10 {
+    long[k] = 0x80;
+    k = k + 1;
+  }
+  long[10] = 0x01;
+  let n2 = 0;
+  let t3 = varint_get_u64(long, 0, ref n2);
+  match t3 {
+    Result.Ok(x2) => { die("long decoded"); }
+    Result.Err(e2) => { check(e2 == "varint: too long", "long err"); }
+  }
+  // A final group at shift 63 that carries more than one value bit overflows.
+  let over = buffer(10);
+  k = 0;
+  while k < 9 {
+    over[k] = 0x80;
+    k = k + 1;
+  }
+  over[9] = 0x02;
+  let n3 = 0;
+  let t4 = varint_get_u64(over, 0, ref n3);
+  match t4 {
+    Result.Ok(x3) => { die("overflow decoded"); }
+    Result.Err(e3) => { check(e3 == "varint: overflow", "overflow err"); }
+  }
+
+  print("ok");
+}

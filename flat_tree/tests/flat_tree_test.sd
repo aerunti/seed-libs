@@ -1,0 +1,131 @@
+import "../src/flat_tree.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("flat_tree test failed");
+  }
+}
+
+fn check_list(ref got: List[int], ref want: List[int], msg: string) {
+  if len(got) != len(want) {
+    print(msg);
+    print("  len got " + str(len(got)) + " want " + str(len(want)));
+    die("flat_tree test failed");
+  }
+  let i = 0;
+  while i < len(got) {
+    if get(ref got, i) != get(ref want, i) {
+      print(msg);
+      print("  at " + str(i) + ": got " + str(get(ref got, i)) + " want " + str(get(ref want, i)));
+      die("flat_tree test failed");
+    }
+    i = i + 1;
+  }
+}
+
+fn main() {
+  let t = flat_tree_new();
+  check(flat_tree_count(ref t) == 0, "empty count");
+  check(flat_tree_slots(ref t) == 0, "empty slots");
+  check(!flat_tree_is_live(ref t, 0), "empty not live");
+
+  // root(0) -> c1(1), c2(2); c1 -> g1(3), g2(4)
+  let root = flat_tree_add(ref t, 1, 10, 11);
+  let c1 = flat_tree_add(ref t, 2, 20, 21);
+  let c2 = flat_tree_add(ref t, 3, 30, 31);
+  let g1 = flat_tree_add(ref t, 4, 40, 41);
+  let g2 = flat_tree_add(ref t, 5, 50, 51);
+  check(root == 0 && c1 == 1 && c2 == 2 && g1 == 3 && g2 == 4, "add order");
+  check(flat_tree_count(ref t) == 5, "count after add");
+
+  check(flat_tree_link(ref t, root, c1), "link c1");
+  check(flat_tree_link(ref t, root, c2), "link c2");
+  check(flat_tree_link(ref t, c1, g1), "link g1");
+  check(flat_tree_link(ref t, c1, g2), "link g2");
+  check(flat_tree_count(ref t) == 5, "count after link");
+
+  // Sibling lists are prepended: last linked is first.
+  let kids = flat_tree_children(ref t, root);
+  check(len(kids) == 2, "root child count");
+  check(get(ref kids, 0) == c2, "root first child is c2");
+  check(get(ref kids, 1) == c1, "root second child is c1");
+  check(flat_tree_first_child(ref t, root) == c2, "first child accessor");
+  check(flat_tree_next_sibling(ref t, c2) == c1, "next sibling");
+  check(flat_tree_next_sibling(ref t, c1) == -1, "last sibling");
+  check(flat_tree_parent(ref t, c1) == root, "parent accessor");
+  check(flat_tree_parent(ref t, root) == -1, "root parent");
+
+  check(flat_tree_kind(ref t, g2) == 5, "kind");
+  check(flat_tree_a(ref t, g2) == 50, "a");
+  check(flat_tree_b(ref t, g2) == 51, "b");
+  check(flat_tree_depth(ref t, root) == 0, "root depth");
+  check(flat_tree_depth(ref t, c1) == 1, "c1 depth");
+  check(flat_tree_depth(ref t, g1) == 2, "g1 depth");
+
+  // Pre-order: root, then siblings in list order, depth-first.
+  let pre = flat_tree_preorder(ref t, root);
+  let want = List[int]();
+  push(ref want, root);
+  push(ref want, c2);
+  push(ref want, c1);
+  push(ref want, g2);
+  push(ref want, g1);
+  check_list(ref pre, ref want, "preorder");
+  check(flat_tree_subtree_size(ref t, root) == 5, "subtree size root");
+  check(flat_tree_subtree_size(ref t, c2) == 1, "subtree size leaf");
+  check(flat_tree_subtree_size(ref t, c1) == 3, "subtree size c1");
+
+  // Cycles are refused.
+  check(!flat_tree_link(ref t, g1, root), "cycle refused");
+  check(!flat_tree_link(ref t, c1, c1), "self link refused");
+
+  // Re-parenting moves c1 under c2 and leaves root with only c2.
+  check(flat_tree_link(ref t, c2, c1), "reparent c1");
+  check(flat_tree_parent(ref t, c1) == c2, "c1 new parent");
+  let root_kids = flat_tree_children(ref t, root);
+  check(len(root_kids) == 1, "root one child");
+  check(get(ref root_kids, 0) == c2, "root child c2");
+  let pre2 = flat_tree_preorder(ref t, root);
+  let want2 = List[int]();
+  push(ref want2, root);
+  push(ref want2, c2);
+  push(ref want2, c1);
+  push(ref want2, g2);
+  push(ref want2, g1);
+  check_list(ref pre2, ref want2, "preorder after reparent");
+
+  // Removing a leaf works; removing a node with children does not.
+  check(flat_tree_remove(ref t, g2), "remove leaf g2");
+  check(flat_tree_count(ref t) == 4, "count after remove");
+  check(!flat_tree_is_live(ref t, g2), "removed not live");
+  check(!flat_tree_remove(ref t, c2), "remove with child refused");
+  check(!flat_tree_remove(ref t, g2), "double remove refused");
+
+  // The freed slot is reused by the next add.
+  let n = flat_tree_add(ref t, 9, 90, 91);
+  check(n == g2, "freed slot reused");
+  check(flat_tree_kind(ref t, n) == 9, "reused kind");
+  check(flat_tree_parent(ref t, n) == -1, "reused parent reset");
+  check(flat_tree_first_child(ref t, n) == -1, "reused children reset");
+  check(flat_tree_link(ref t, c1, n), "link reused");
+
+  // Out-of-range and dead accessors are values, not crashes.
+  check(!flat_tree_is_live(ref t, 999), "out of range not live");
+  check(!flat_tree_remove(ref t, 999), "out of range remove");
+
+  // Several roots coexist in one arena.
+  let other = flat_tree_add(ref t, 100, 0, 0);
+  check(flat_tree_parent(ref t, other) == -1, "second root");
+  let pre3 = flat_tree_preorder(ref t, other);
+  check(len(pre3) == 1, "second root preorder");
+
+  // Clear resets the arena; the next add starts at slot 0 again.
+  flat_tree_clear(ref t);
+  check(flat_tree_count(ref t) == 0, "clear count");
+  check(flat_tree_slots(ref t) == 0, "clear slots");
+  check(!flat_tree_is_live(ref t, 0), "clear not live");
+  check(flat_tree_add(ref t, 7, 0, 0) == 0, "add after clear");
+
+  print("ok");
+}
