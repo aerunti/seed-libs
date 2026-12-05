@@ -23,7 +23,11 @@ fn fs_split_lines(s: string) -> List[string] {
   let i = 0;
   while i < len(s) {
     if byte_at(s, i) == 10 {
-      push(ref out, s[start..i]);
+      let end = i;
+      if end > start && byte_at(s, end - 1) == 13 {
+        end = end - 1;
+      }
+      push(ref out, s[start..end]);
       start = i + 1;
     }
     i = i + 1;
@@ -85,6 +89,21 @@ pub fn fs_try_read_lines(path: string) -> Result[List[string], string] {
   let text = try_read_file(path)?;
   let lines = fs_split_lines(text);
   return Result.Ok(lines);
+}
+
+// Existence probe that does not read the file: open and close. On Linux a
+// directory also opens read-only, so this answers "can it be opened" for files
+// and directories alike.
+pub fn fs_exists(path: string) -> bool {
+  match try_open(path, "r") {
+    Result.Ok(f) => {
+      close(f);
+      return true;
+    }
+    Result.Err(e) => {
+      return false;
+    }
+  }
 }
 
 pub fn fs_write_lines(path: string,

@@ -1,0 +1,285 @@
+// sort.sd — stable in-place sorts for the concrete List types the subset has.
+//
+// The language has no user generics, so the API is one function per element
+// type instead of `sort_by`. Every sort is a bottom-up merge sort: stable,
+// O(n log n), no hidden allocation beyond two scratch lists, and byte order for
+// strings (the same rule `text_cmp` and `sortfield` use).
+//
+// The pair sort (`sort_keys_by_count`) is the aggregation primitive: it orders
+// parallel key/count lists by count descending and then key ascending, which is
+// the deterministic "top N" shape a report needs.
+
+pub fn sort_ints(ref values: List[int]) {
+  let n = len(values);
+  if n < 2 { return; }
+  let src = List[int]();
+  let i = 0;
+  while i < n {
+    push(ref src, get(ref values, i));
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        if get(ref src, a) <= get(ref src, b) {
+          set(ref values, k, get(ref src, a));
+          a = a + 1;
+        } else {
+          set(ref values, k, get(ref src, b));
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        set(ref values, k, get(ref src, a));
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        set(ref values, k, get(ref src, b));
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      set(ref src, i, get(ref values, i));
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}
+
+pub fn sort_ints_desc(ref values: List[int]) {
+  let n = len(values);
+  if n < 2 { return; }
+  let src = List[int]();
+  let i = 0;
+  while i < n {
+    push(ref src, get(ref values, i));
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        if get(ref src, a) >= get(ref src, b) {
+          set(ref values, k, get(ref src, a));
+          a = a + 1;
+        } else {
+          set(ref values, k, get(ref src, b));
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        set(ref values, k, get(ref src, a));
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        set(ref values, k, get(ref src, b));
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      set(ref src, i, get(ref values, i));
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}
+
+pub fn sort_strings(ref values: List[string]) {
+  let n = len(values);
+  if n < 2 { return; }
+  let src = List[string]();
+  let i = 0;
+  while i < n {
+    push(ref src, get(ref values, i));
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        // `!(x > y)` is x <= y without relying on a separate operator.
+        if !(get(ref src, a) > get(ref src, b)) {
+          set(ref values, k, get(ref src, a));
+          a = a + 1;
+        } else {
+          set(ref values, k, get(ref src, b));
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        set(ref values, k, get(ref src, a));
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        set(ref values, k, get(ref src, b));
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      set(ref src, i, get(ref values, i));
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}
+
+pub fn sort_strings_desc(ref values: List[string]) {
+  let n = len(values);
+  if n < 2 { return; }
+  let src = List[string]();
+  let i = 0;
+  while i < n {
+    push(ref src, get(ref values, i));
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        if !(get(ref src, a) < get(ref src, b)) {
+          set(ref values, k, get(ref src, a));
+          a = a + 1;
+        } else {
+          set(ref values, k, get(ref src, b));
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        set(ref values, k, get(ref src, a));
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        set(ref values, k, get(ref src, b));
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      set(ref src, i, get(ref values, i));
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}
+
+// Orders parallel key/count lists by count descending, then key ascending.
+// This is the deterministic report order: count wins, byte order breaks ties.
+pub fn sort_keys_by_count(ref keys: List[string], ref counts: List[int]) {
+  let n = len(keys);
+  if n < 2 { return; }
+  let sk = List[string]();
+  let sc = List[int]();
+  let i = 0;
+  while i < n {
+    push(ref sk, get(ref keys, i));
+    push(ref sc, get(ref counts, i));
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        let ca = get(ref sc, a);
+        let cb = get(ref sc, b);
+        let take_a = false;
+        if ca > cb {
+          take_a = true;
+        } else if ca < cb {
+          take_a = false;
+        } else {
+          take_a = !(get(ref sk, a) > get(ref sk, b));
+        }
+        if take_a {
+          set(ref keys, k, get(ref sk, a));
+          set(ref counts, k, get(ref sc, a));
+          a = a + 1;
+        } else {
+          set(ref keys, k, get(ref sk, b));
+          set(ref counts, k, get(ref sc, b));
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        set(ref keys, k, get(ref sk, a));
+        set(ref counts, k, get(ref sc, a));
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        set(ref keys, k, get(ref sk, b));
+        set(ref counts, k, get(ref sc, b));
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      set(ref sk, i, get(ref keys, i));
+      set(ref sc, i, get(ref counts, i));
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}

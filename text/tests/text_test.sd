@@ -71,6 +71,18 @@ fn main() {
   check(get(ref parts, 1) == "", "split_all empty piece");
   check(get(ref parts, 3) == "c", "split_all last");
 
+  // CRLF: one CR immediately before the LF is removed; a CR at EOF stays.
+  let crlf = text_lines("um\r\ndois\r\n");
+  check(len(crlf) == 2, "crlf count");
+  check(get(ref crlf, 0) == "um", "crlf 0");
+  check(get(ref crlf, 1) == "dois", "crlf 1");
+  let eof_cr = text_lines("um\r\ndois\r");
+  check(len(eof_cr) == 2, "crlf eof count");
+  check(get(ref eof_cr, 1) == "dois\r", "crlf eof keeps cr");
+  let blank = text_lines("\r\n");
+  check(len(blank) == 1, "crlf blank count");
+  check(get(ref blank, 0) == "", "crlf blank line");
+
   b64_case();
   hex_case();
   print("ok");

@@ -1,0 +1,56 @@
+// group.sd — counting and top-N aggregation without a Map entry cap.
+//
+// The language's Map is a fixed 8192-entry block, so a general log aggregator
+// cannot rely on it. This package sorts a copy of the input (bytes order),
+// counts equal runs, and can keep the top N rows by count (ties by key). The
+// output is two parallel lists, which the caller can print or zip as it needs.
+// (`hash.sd` also offers a string/int map above the cap; this package adds the
+// counting and top-N *reporting* shape with a deterministic order.)
+//
+// The row order is deterministic: count descending, then key ascending.
+
+import "../../sort/src/sort.sd";
+
+// Counts equal strings into parallel key/count lists, sorted by key.
+pub fn group_count_strings(items: List[string], ref keys: List[string],
+                           ref counts: List[int]) {
+  let copy = List[string]();
+  let i = 0;
+  while i < len(items) {
+    push(ref copy, get(ref items, i));
+    i = i + 1;
+  }
+  sort_strings(ref copy);
+  i = 0;
+  while i < len(copy) {
+    let key = get(ref copy, i);
+    let n = 1;
+    let j = i + 1;
+    while j < len(copy) && get(ref copy, j) == key {
+      n = n + 1;
+      j = j + 1;
+    }
+    push(ref keys, key);
+    push(ref counts, n);
+    i = j;
+  }
+}
+
+// Orders existing key/count rows and keeps at most `top` of them.
+// A negative `top` keeps every row; `top = 0` keeps none.
+pub fn group_top_rows(ref keys: List[string], ref counts: List[int], top: int) {
+  sort_keys_by_count(ref keys, ref counts);
+  if top >= 0 {
+    while len(keys) > top {
+      let dropped_key = pop(ref keys);
+      let dropped_count = pop(ref counts);
+    }
+  }
+}
+
+// Counts and keeps the top rows in one call.
+pub fn group_top_strings(items: List[string], ref keys: List[string],
+                         ref counts: List[int], top: int) {
+  group_count_strings(items, ref keys, ref counts);
+  group_top_rows(ref keys, ref counts, top);
+}
