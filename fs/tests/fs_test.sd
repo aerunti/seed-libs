@@ -7,6 +7,14 @@ fn check(ok: bool, msg: string) {
   }
 }
 
+fn resource_list_open_failure(path: string) -> Result[int, string] {
+  let outputs = List[FsOut]();
+  push(ref outputs, fs_out_open("seed_lib_list_partial.txt"));
+  let second = fs_try_out_open(path)?;
+  push(ref outputs, second);
+  return Result.Ok(len(outputs));
+}
+
 fn main() {
   {
     let path = "seed_lib_fs_test.txt";
@@ -115,6 +123,22 @@ fn main() {
     Result.Err(e) => { check(e == "not found", "open_with error"); }
   }
   check(mem_live() == 0, "open_with error leak");
+  {
+    let outputs = List[FsOut]();
+    push(ref outputs, fs_out_open("seed_lib_list_first.txt"));
+    push(ref outputs, fs_out_open("seed_lib_list_second.txt"));
+    check(fs_out_write(ref outputs[0], "first") == 5, "list borrowed write");
+    let removed = remove_at(ref outputs, 1);
+    check(fs_out_write(ref removed, "second") == 6, "list removed write");
+  }
+  check(mem_live() == 0, "resource list leak");
+  check(fs_read_text("seed_lib_list_first.txt") == "first", "list first content");
+  check(fs_read_text("seed_lib_list_second.txt") == "second", "list second content");
+  match resource_list_open_failure("/no/such/dir/seed_lib.txt") {
+    Result.Ok(n) => { check(false, "list accepted a bad path"); }
+    Result.Err(e) => { check(e == "not found", "list open error"); }
+  }
+  check(mem_live() == 0, "resource list failure leak");
   check(mem_live() == 0, "resource leak");
   print("ok");
 }

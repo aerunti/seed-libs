@@ -82,13 +82,9 @@ pub fn fs_read_lines(path: string) -> List[string] {
 }
 
 pub fn fs_try_read_lines(path: string) -> Result[List[string], string] {
-  match try_read_file(path) {
-    Result.Ok(s) => {
-      let lines = fs_split_lines(s);
-      return Result.Ok(lines);
-    }
-    Result.Err(e) => { return Result.Err(e); }
-  }
+  let text = try_read_file(path)?;
+  let lines = fs_split_lines(text);
+  return Result.Ok(lines);
 }
 
 pub fn fs_write_lines(path: string,
@@ -107,10 +103,7 @@ pub fn fs_copy_text(src: string, dst: string) -> Result[int, string] {
 // A recoverable output file: the caller sees the failure, and the arm that
 // matches owns the wrapper (the generated drop closes it at the arm's end).
 pub fn fs_try_out_open(path: string) -> Result[FsOut, string] {
-  match try_open(path, "w") {
-    Result.Ok(f) => { return Result.Ok(FsOut { f: f }); }
-    Result.Err(e) => { return Result.Err(e); }
-  }
+  return Result.Ok(FsOut { f: try_open(path, "w")? });
 }
 
 // Lines of a file plus one extra marker line, composed with `?`: the List
