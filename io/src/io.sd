@@ -722,3 +722,20 @@ pub fn io_table(slots: int) -> List[int] {
   }
   return t;
 }
+
+// --------------------------------------------------------------- console errors
+// `die` writes to stderr but exits the process. A CLI that must report a usage
+// error and still choose its exit status uses these instead. The unsafe trap is
+// confined to this module, as the file header promises.
+pub fn io_eprint(s: string) {
+  let b = bytes(s);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_WRITE, 2, bytes_ptr(b), len(b), 0, 0, 0);
+  }
+  if rc == 0 - 2 { }
+}
+
+pub fn io_eprintln(s: string) {
+  io_eprint(s + "\n");
+}
