@@ -18,7 +18,18 @@
 run_units() {
   local root="$1" compiler="$2" target="${3:-}" tmo="${4:-0}"
   local list pkg src bin rc out
-  list="$(cat "$root/tests/units.txt") ${RUN_UNITS_EXTRA:-}"
+  # The explicit list is the default because target gates append packages and
+  # overlay one (io). Setting SEED_UNITS_DISCOVER=1 discovers every
+  # <pkg>/tests/<pkg>_test.sd instead; a missing units.txt falls back to it.
+  if [ "${SEED_UNITS_DISCOVER:-0}" = "1" ] || [ ! -f "$root/tests/units.txt" ]; then
+    list="$(cd "$root" && for d in */; do
+      pkg="${d%/}"
+      if [ -f "$pkg/tests/${pkg}_test.sd" ]; then printf '%s\n' "$pkg"; fi
+    done | sort -u)"
+  else
+    list="$(cat "$root/tests/units.txt")"
+  fi
+  list="$(printf '%s\n' $list ${RUN_UNITS_EXTRA:-} | awk '!seen[$0]++')"
   for pkg in $list; do
     src="$root/$pkg/tests/${pkg}_test.sd"
     if [ -n "${RUN_UNITS_OVERLAY:-}" ] &&
