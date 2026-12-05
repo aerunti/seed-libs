@@ -1,0 +1,51 @@
+// test.sd — named assertions for the seed-libs test convention.
+//
+// A package test compiles, runs and prints exactly `ok`; a failed check must
+// stop it with a non-zero status and a useful message on stderr. These helpers
+// make that the default: success is silent, failure goes through `die` with the
+// check name and the got/want values.
+//
+// Usage in a package test:
+//
+//   import "../src/test.sd";
+//   fn main() {
+//     assert_eq_int(1 + 1, 2, "sum");
+//     print("ok");
+//   }
+
+pub fn assert_true(cond: bool, name: string) {
+  if !cond {
+    die("assert failed: " + name);
+  }
+}
+
+pub fn assert_false(cond: bool, name: string) {
+  assert_true(!cond, name);
+}
+
+pub fn assert_eq_int(got: int, want: int, name: string) {
+  if got != want {
+    die("assert failed: " + name + ": got " + str(got) + ", want " + str(want));
+  }
+}
+
+pub fn assert_eq_string(got: string, want: string, name: string) {
+  if got != want {
+    die("assert failed: " + name + ": got [" + got + "], want [" + want + "]");
+  }
+}
+
+pub fn assert_eq_bool(got: bool, want: bool, name: string) {
+  if got != want {
+    let g = "false";
+    let w = "false";
+    if got { g = "true"; }
+    if want { w = "true"; }
+    die("assert failed: " + name + ": got " + g + ", want " + w);
+  }
+}
+
+// A deliberate failure, for exercising a negative path in a test runner.
+pub fn assert_fail(name: string) {
+  die("assert failed: " + name);
+}
