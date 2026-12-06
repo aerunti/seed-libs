@@ -200,14 +200,23 @@ fn sort_list(ref xs: List[string]) -> List[string] {
 }
 
 fn q(s: string) -> string {
-  let out = "'";
+  let out = Buf();
+  append_u8(ref out, 39);
   let i = 0;
   while i < len(s) {
-    if byte_at(s, i) == 39 { out = out + "'\\''"; }
-    else { out = out + s[i .. i + 1]; }
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
     i = i + 1;
   }
-  return out + "'";
+  append_u8(ref out, 39);
+  return str(bytes(out));
 }
 
 fn sh_line(args: List[string]) -> string {
@@ -324,26 +333,26 @@ fn is_version(s: string) -> bool {
 }
 
 fn jesc(s: string) -> string {
-  let out = "";
+  let out = Buf();
   let i = 0;
   while i < len(s) {
     let b = byte_at(s, i);
     if b == 34 {
-      out = out + "\\\"";
+      append_bytes(ref out, "\\\"");
     } else if b == 92 {
-      out = out + "\\\\";
+      append_bytes(ref out, "\\\\");
     } else if b == 10 {
-      out = out + "\\n";
+      append_bytes(ref out, "\\n");
     } else if b == 13 {
-      out = out + "\\r";
+      append_bytes(ref out, "\\r");
     } else if b == 9 {
-      out = out + "\\t";
+      append_bytes(ref out, "\\t");
     } else {
-      out = out + s[i .. i + 1];
+      append_u8(ref out, b);
     }
     i = i + 1;
   }
-  return out;
+  return str(bytes(out));
 }
 
 fn set_toml(sec: string, key: string, value: string) {
