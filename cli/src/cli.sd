@@ -61,13 +61,10 @@ fn cli_to_int(s: string) -> Option[int] {
 }
 
 pub fn cli_has(args: List[string], short: string, long: string) -> bool {
-  let i = 0;
-  while i < len(args) {
-    let a = get(ref args, i);
+  for a in args {
     if a == short || a == long {
       return true;
     }
-    i = i + 1;
   }
   return false;
 }
@@ -89,12 +86,10 @@ fn cli_is_named(a: string, short: string, long: string) -> bool {
 // without parsing the whole command line twice.
 pub fn cli_count(args: List[string], short: string, long: string) -> int {
   let n = 0;
-  let i = 0;
-  while i < len(args) {
-    if cli_is_named(get(ref args, i), short, long) {
+  for a in args {
+    if cli_is_named(a, short, long) {
       n = n + 1;
     }
-    i = i + 1;
   }
   return n;
 }
@@ -142,10 +137,10 @@ pub fn cli_value(args: List[string], short: string,
                  long: string) -> Option[string] {
   let i = 0;
   while i < len(args) {
-    let a = get(ref args, i);
+    let a = args[i];
     if a == short || a == long {
       if i + 1 < len(args) {
-        return Option.Some(get(ref args, i + 1));
+        return Option.Some(args[i + 1]);
       }
       return Option.None;
     }
@@ -170,12 +165,12 @@ pub fn cli_positionals(args: List[string]) -> List[string] {
   let out = List[string]();
   let i = 0;
   while i < len(args) {
-    let a = get(ref args, i);
+    let a = args[i];
     if len(a) > 0 && byte_at(a, 0) == 45 {
       // Options consume a following non-option argument unless it is
       // `--name=value` or a flag. This is a heuristic, not a schema.
       if cli_find_byte(a, 61) < 0 && i + 1 < len(args) {
-        let next = get(ref args, i + 1);
+        let next = args[i + 1];
         if len(next) == 0 || byte_at(next, 0) != 45 {
           i = i + 1;
         }
