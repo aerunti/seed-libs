@@ -1,11 +1,16 @@
+import "../../text/src/text.sd";
+import "../../json/src/json.sd";
+import "../../toml/src/toml.sd";
+import "../../process/src/process.sd";
+
 // store.sd - project lock/store helpers shared by the dependency and project
 // tools.
 //
 // A store entry is named <name>-<digest12>. A lock is canonical JSON with
 // sorted keys and two-space indentation. File sets travel as newline-separated
 // "relative<TAB>sha256" records, which keeps them copyable in the subset.
-import "../../json/src/json.sd";
-import "../../text/src/text.sd";
+
+
 
 pub fn store_canonical_lock(text: string) -> string {
   let d = json_new();
@@ -68,4 +73,922 @@ pub fn store_default(user: bool, uid: int) -> string {
     return env("HOME") + "/.local/share/seed";
   }
   return "/usr/local/lib/seed";
+}
+
+let G_TD_KEYS = List[string]();
+let G_TD_VALS = List[string]();
+let G_TOML = Map[string, int]();
+let G_TOML_VAL = List[string]();
+let G_DS = Map[string, int]();
+let G_HASHES = List[string]();
+let G_TOTAL = 0;
+let G_TMP = "";
+let G_STORE = "";
+let G_TARGET = "x86_64-linux";
+let G_ABI = "seed-abi-1";
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn starts(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn ends(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let off = len(s) - len(p);
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, off + i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn index_of(s: string, p: string, from: int) -> int {
+  if len(p) == 0 { return from; }
+  let i = from;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) {
+      j = j + 1;
+    }
+    if j == len(p) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn split_char(s: string, ch: int) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == ch {
+      push(ref out, s[start .. i]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  push(ref out, s[start .. len(s)]);
+  return out;
+}
+
+fn lines(s: string) -> List[string] {
+  return split_char(s, 10);
+}
+
+fn join_list(ref xs: List[string], sep: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(xs) {
+    if i > 0 { out = out + sep; }
+    out = out + get(ref xs, i);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn contains(ref xs: List[string], x: string) -> bool {
+  let i = 0;
+  while i < len(xs) {
+    if get(ref xs, i) == x { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn sort_list(ref xs: List[string]) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i < len(xs) {
+    let v = get(ref xs, i);
+    let j = 0;
+    while j < len(out) && get(ref out, j) < v { j = j + 1; }
+    let next = List[string]();
+    let k = 0;
+    while k < j {
+      push(ref next, get(ref out, k));
+      k = k + 1;
+    }
+    push(ref next, v);
+    while k < len(out) {
+      push(ref next, get(ref out, k));
+      k = k + 1;
+    }
+    out = next;
+    i = i + 1;
+  }
+  return out;
+}
+
+fn q(s: string) -> string {
+  let out = "'";
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 39 { out = out + "'\\''"; }
+    else { out = out + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out + "'";
+}
+
+fn sh_line(args: List[string]) -> string {
+  let line = "";
+  let i = 0;
+  while i < len(args) {
+    line = line + q(get(ref args, i)) + " ";
+    i = i + 1;
+  }
+  return line;
+}
+
+fn sh_argv(args: List[string]) -> List[string] {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, sh_line(args));
+  return a;
+}
+
+fn cap(args: List[string]) -> string {
+  let out = proc_capture_shell(args);
+  if proc_status() != 0 { return ""; }
+  return out;
+}
+
+fn status_of(args: List[string]) -> int {
+  return proc_status_shell(args);
+}
+
+fn run(args: List[string]) -> int {
+  return proc_run_shell(args);
+}
+fn run_err(args: List[string]) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, sh_line(args) + " >&2");
+  return process_run(a);
+}
+
+fn refuse(msg: string) {
+  let a = List[string]();
+  push(ref a, "printf");
+  push(ref a, "%s\n");
+  push(ref a, "seed deps: refused -- " + msg);
+  run_err(a);
+  exit(1);
+}
+
+fn die2(msg: string) {
+  let a = List[string]();
+  push(ref a, "printf");
+  push(ref a, "%s\n");
+  push(ref a, "seed deps: " + msg);
+  run_err(a);
+  exit(1);
+}
+
+fn out(msg: string) {
+  let a = List[string]();
+  push(ref a, "printf");
+  push(ref a, "%s\n");
+  push(ref a, msg);
+  run(a);
+}
+
+fn tmp_path(name: string) -> string {
+  return G_TMP + "/" + name;
+}
+
+fn is_name(s: string) -> bool {
+  if len(s) == 0 { return false; }
+  let b = byte_at(s, 0);
+  if b < 97 || b > 122 { return false; }
+  let i = 1;
+  while i < len(s) {
+    b = byte_at(s, i);
+    if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn is_token(s: string) -> bool {
+  if len(s) == 0 { return false; }
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) ||
+             (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 45;
+    if !ok { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn is_version(s: string) -> bool {
+  let parts = split_char(s, 46);
+  if len(parts) != 3 { return false; }
+  let i = 0;
+  while i < 3 {
+    let p = get(ref parts, i);
+    if len(p) == 0 { return false; }
+    let j = 0;
+    while j < len(p) {
+      let b = byte_at(p, j);
+      if b < 48 || b > 57 { return false; }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn jesc(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 34 {
+      out = out + "\\\"";
+    } else if b == 92 {
+      out = out + "\\\\";
+    } else if b == 10 {
+      out = out + "\\n";
+    } else if b == 13 {
+      out = out + "\\r";
+    } else if b == 9 {
+      out = out + "\\t";
+    } else {
+      out = out + s[i .. i + 1];
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn set_toml(sec: string, key: string, value: string) {
+  let k = sec + "|" + key;
+  if has(ref G_TOML, k) {
+    set(ref G_TOML_VAL, get(ref G_TOML, k), value);
+  } else {
+    push(ref G_TOML_VAL, value);
+    set(ref G_TOML, k, len(G_TOML_VAL) - 1);
+  }
+}
+
+fn get_toml(sec: string, key: string) -> string {
+  return toml_get_lists(ref G_TD_KEYS, ref G_TD_VALS, sec, key);
+}
+
+fn parse_toml(path: string) -> int {
+  let err = toml_parse_lists(ref G_TD_KEYS, ref G_TD_VALS, read_file(path));
+  if len(err) > 0 { refuse(err); }
+  return 0;
+}
+
+fn toml_section_keys(sec: string) -> List[string] {
+  return toml_keys_lists(ref G_TD_KEYS, sec);
+}
+fn check_path(v: string) -> string {
+  if starts(v, "/") { refuse("absolute path is not allowed: " + v); }
+  if v == "~" || starts(v, "~/") { refuse("absolute path is not allowed: " + v); }
+  let parts = split_char(v, 47);
+  let kept = List[string]();
+  let i = 0;
+  while i < len(parts) {
+    let p = get(ref parts, i);
+    if p == ".." { refuse("path with '..' is not allowed: " + v); }
+    if len(p) > 0 && p != "." { push(ref kept, p); }
+    i = i + 1;
+  }
+  if len(kept) == 0 { return "."; }
+  return join_list(ref kept, "/");
+}
+
+fn no_symlink_chain(base: string, rel: string) {
+  let parts = split_char(rel, 47);
+  let prefix = "";
+  let i = 0;
+  while i < len(parts) {
+    let p = get(ref parts, i);
+    if len(p) > 0 && p != "." {
+      if len(prefix) == 0 { prefix = p; } else { prefix = prefix + "/" + p; }
+      let a = List[string]();
+      push(ref a, "test");
+      push(ref a, "-L");
+      push(ref a, base + "/" + prefix);
+      if status_of(a) == 0 {
+        refuse("symlink in dependency path: " + rel + " (at " + prefix + ")");
+      }
+    }
+    i = i + 1;
+  }
+}
+
+fn depth_of(rel: string) -> int {
+  let parts = split_char(rel, 47);
+  let n = 0;
+  let i = 0;
+  while i < len(parts) {
+    if len(get(ref parts, i)) > 0 { n = n + 1; }
+    i = i + 1;
+  }
+  return n;
+}
+
+fn sha_file(path: string) -> string {
+  let a = List[string]();
+  push(ref a, "sha256sum");
+  push(ref a, path);
+  let text = trim(cap(a));
+  let sp = index_of(text, " ", 0);
+  if sp >= 0 { return text[0 .. sp]; }
+  return text;
+}
+
+fn file_size(path: string) -> int {
+  let a = List[string]();
+  push(ref a, "stat");
+  push(ref a, "-c%s");
+  push(ref a, path);
+  return int(trim(cap(a)));
+}
+
+fn dep_scan(root: string, all: int) {
+  G_DS = Map[string, int]();
+  G_TOTAL = 0;
+  let a = List[string]();
+  push(ref a, "test");
+  push(ref a, "-d");
+  push(ref a, root);
+  if status_of(a) != 0 { refuse("symlink or invalid path in dependency " + root); }
+  let b = List[string]();
+  push(ref b, "test");
+  push(ref b, "-L");
+  push(ref b, root);
+  if status_of(b) == 0 { refuse("symlink or invalid path in dependency " + root); }
+  let f = List[string]();
+  push(ref f, "find");
+  push(ref f, root);
+  push(ref f, "-mindepth");
+  push(ref f, "0");
+  push(ref f, "-printf");
+  push(ref f, "%y %P\n");
+  let ls = lines(cap(f));
+  let entries = 0;
+  let count = 0;
+  let i = 0;
+  while i < len(ls) {
+    let line = get(ref ls, i);
+    if len(line) >= 2 {
+      let type = line[0 .. 1];
+      let rel = "";
+      if len(line) > 2 { rel = line[2 .. len(line)]; }
+      if len(rel) > 0 {
+        entries = entries + 1;
+        if type == "l" { refuse("symlink in dependency: " + rel); }
+        if type == "d" {
+          if depth_of(rel) >= 64 { refuse("dependency exceeds depth 64"); }
+        } else if type == "f" {
+          if all == 1 || ends(rel, ".sd") {
+            count = count + 1;
+            if count > 64 { refuse("dependency with more than 64 files"); }
+            G_TOTAL = G_TOTAL + file_size(root + "/" + rel);
+            if G_TOTAL > 262144 { refuse("dependency with more than 262144 bytes"); }
+            push(ref G_HASHES, sha_file(root + "/" + rel));
+            set(ref G_DS, rel, len(G_HASHES) - 1);
+          }
+        } else {
+          if all == 1 || ends(rel, ".sd") {
+            refuse("source is not a regular file: " + rel);
+          }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  if entries > 4096 { refuse("dependency with more than 4096 entries"); }
+}
+
+fn files_from_scan() -> string {
+  let out = "";
+  let i = 0;
+  while i < len(G_DS) {
+    let rel = key_at(ref G_DS, i);
+    out = out + rel + "\t" + get(ref G_HASHES, get(ref G_DS, rel)) + "\n";
+    i = i + 1;
+  }
+  return out;
+}
+
+fn json_files(blob: string) -> string {
+  let ls = lines(blob);
+  let entries = List[string]();
+  let i = 0;
+  while i < len(ls) {
+    let e = get(ref ls, i);
+    if len(e) > 0 { push(ref entries, e); }
+    i = i + 1;
+  }
+  entries = sort_list(ref entries);
+  let out = "{";
+  i = 0;
+  while i < len(entries) {
+    let e = get(ref entries, i);
+    let tab = index_of(e, "\t", 0);
+    if i > 0 { out = out + ","; }
+    out = out + "\"" + jesc(e[0 .. tab]) + "\":\"" + e[tab + 1 .. len(e)] + "\"";
+    i = i + 1;
+  }
+  return out + "}";
+}
+
+struct Dep {
+  name: string;
+  path: string;
+  version: string;
+  files: string;
+}
+
+fn dep_json(d: Dep) -> string {
+  return "{\"files\":" + json_files(d.files) + ",\"path\":\"" + jesc(d.path) +
+         "\",\"version\":\"" + jesc(d.version) + "\"}";
+}
+fn lock_json(name: string, version: string, ref deps: List[Dep]) -> string {
+  let out = "{\"dependencies\":{";
+  let i = 0;
+  while i < len(deps) {
+    let d = get(ref deps, i);
+    if i > 0 { out = out + ","; }
+    out = out + "\"" + jesc(d.name) + "\":" + dep_json(d);
+    i = i + 1;
+  }
+  out = out + "},\"package\":{\"name\":\"" + jesc(name) + "\",\"version\":\"" +
+        jesc(version) + "\"}}";
+  return out;
+}
+
+fn build_lock(project: string) -> string {
+  let toml = project + "/seed.toml";
+  if !file_exists(toml) { refuse("no seed.toml in " + project); }
+  parse_toml(toml);
+  let name = get_toml("package", "name");
+  let version = get_toml("package", "version");
+  if !is_name(name) { refuse("invalid package name: " + name); }
+  if !is_version(version) { refuse("invalid version: " + version); }
+  let names = toml_section_keys("dependencies");
+  let paths = List[string]();
+  let i = 0;
+  while i < len(names) {
+    push(ref paths, get_toml("dependencies", get(ref names, i)));
+    i = i + 1;
+  }
+  let deps = List[Dep]();
+  i = 0;
+  while i < len(names) {
+    let dn = get(ref names, i);
+    if !is_name(dn) { refuse("invalid dependency name: " + dn); }
+    let rel = check_path(get(ref paths, i));
+    no_symlink_chain(project, rel);
+    dep_scan(project + "/" + rel, 0);
+    let files = files_from_scan();
+    let dv = "";
+    let dtoml = project + "/" + rel + "/seed.toml";
+    if file_exists(dtoml) {
+      parse_toml(dtoml);
+      dv = get_toml("package", "version");
+      if len(dv) > 0 && !is_version(dv) {
+        refuse("invalid dependency version for " + dn + ": " + dv);
+      }
+    }
+    push(ref deps, Dep { name: dn, path: rel, version: dv, files: files });
+    i = i + 1;
+  }
+  // sort dependencies by name
+  let sorted = List[Dep]();
+  i = 0;
+  while i < len(deps) {
+    let d = get(ref deps, i);
+    let j = 0;
+    while j < len(sorted) {
+      if get(ref sorted, j).name > d.name { break; }
+      j = j + 1;
+    }
+    let next = List[Dep]();
+    let k = 0;
+    while k < j {
+      push(ref next, get(ref sorted, k));
+      k = k + 1;
+    }
+    push(ref next, d);
+    while k < len(sorted) {
+      push(ref next, get(ref sorted, k));
+      k = k + 1;
+    }
+    sorted = next;
+    i = i + 1;
+  }
+  return lock_json(name, version, ref sorted);
+}
+
+fn jq_canon(path: string) -> string {
+  return store_canonical_lock(read_file(path));
+}
+
+fn write_canonical(text: string, path: string) {
+  let out = store_canonical_lock(text);
+  if len(out) == 0 { refuse("invalid lock JSON"); }
+  let tmp = tmp_path("lock.formatted");
+  write_file(tmp, out);
+  let m = List[string]();
+  push(ref m, "mv");
+  push(ref m, "-f");
+  push(ref m, tmp);
+  push(ref m, path);
+  if run(m) != 0 { die2("cannot write " + path); }
+}
+fn dep_count(ref deps: List[Dep]) -> int {
+  return len(deps);
+}
+
+fn source_count(ref deps: List[Dep]) -> int {
+  let n = 0;
+  let i = 0;
+  while i < len(deps) {
+    n = n + len(blob_entries(get(ref deps, i).files));
+    i = i + 1;
+  }
+  return n;
+}
+
+fn count_sources_in_lock(lock: string) -> int {
+  let a = List[string]();
+  push(ref a, "jq");
+  push(ref a, "[.dependencies[].files | length] | add // 0");
+  push(ref a, lock);
+  return int(trim(cap(a)));
+}
+
+fn cmd_resolve(project: string) {
+  let text = build_lock(project);
+  let lock = project + "/seed.lock";
+  write_canonical(text, lock);
+  let da = List[string]();
+  push(ref da, "jq");
+  push(ref da, "-r");
+  push(ref da, ".dependencies | length");
+  push(ref da, lock);
+  let deps = cap(da);
+  let srcs = count_sources_in_lock(lock);
+  let digest = sha_file(lock);
+  out("seed deps: " + trim(deps) + " dependency(s), " + str(srcs) +
+      " source(s), lock " + digest[0 .. 16]);
+}
+
+fn files_from_lock(lock: string, name: string) -> string {
+  let a = List[string]();
+  push(ref a, "jq");
+  push(ref a, "-r");
+  push(ref a, "--arg");
+  push(ref a, "n");
+  push(ref a, name);
+  push(ref a, ".dependencies[$n].files | to_entries[] | [.key,.value] | @tsv");
+  push(ref a, lock);
+  return cap(a);
+}
+fn path_from_lock(lock: string, name: string) -> string {
+  let a = List[string]();
+  push(ref a, "jq");
+  push(ref a, "-r");
+  push(ref a, "--arg");
+  push(ref a, "n");
+  push(ref a, name);
+  push(ref a, ".dependencies[$n].path");
+  push(ref a, lock);
+  return trim(cap(a));
+}
+
+fn lock_names(lock: string) -> List[string] {
+  let a = List[string]();
+  push(ref a, "jq");
+  push(ref a, "-r");
+  push(ref a, ".dependencies | keys[]");
+  push(ref a, lock);
+  let ls = lines(cap(a));
+  let out = List[string]();
+  let i = 0;
+  while i < len(ls) {
+    if len(get(ref ls, i)) > 0 { push(ref out, get(ref ls, i)); }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn tree_hash12(d: Dep) -> string {
+  let s = dep_json(Dep { name: d.name, path: d.path, version: "", files: d.files });
+  let h = List[string]();
+  push(ref h, "sha256sum");
+  // sha256sum needs a file; use a temp so the newline is identical to <<<.
+  let tmp = tmp_path("tree.hash");
+  write_file(tmp, s + "\n");
+  push(ref h, tmp);
+  let digest = trim(cap(h));
+  let sp = index_of(digest, " ", 0);
+  if sp >= 0 { digest = digest[0 .. sp]; }
+  return digest[0 .. 12];
+}
+
+fn blob_entries(b: string) -> List[string] {
+  let out = List[string]();
+  let ls = lines(b);
+  let i = 0;
+  while i < len(ls) {
+    if len(get(ref ls, i)) > 0 { push(ref out, get(ref ls, i)); }
+    i = i + 1;
+  }
+  return sort_list(ref out);
+}
+
+fn files_equal(a: string, b: string) -> bool {
+  return store_files_equal(a, b);
+}
+fn verify_store(store: string, entry: string, want: string) {
+  dep_scan(store + "/" + entry, 1);
+  if !files_equal(files_from_scan(), want) { refuse("extra or missing file in store: " + entry); }
+}
+
+fn install_one(project: string, store: string, name: string, lock: string) {
+  let rel = path_from_lock(lock, name);
+  no_symlink_chain(project, rel);
+  dep_scan(project + "/" + rel, 0);
+  let files = files_from_scan();
+  let want = files_from_lock(lock, name);
+  if !files_equal(files, want) {
+    refuse("content changed during installation: " + name);
+  }
+  let d = Dep { name: name, path: rel, version: "", files: files };
+  let digest = tree_hash12(d);
+  let target = store + "/" + store_entry(name, digest);
+  let mk = List[string]();
+  push(ref mk, "mkdir");
+  push(ref mk, "-p");
+  push(ref mk, target);
+  if run(mk) != 0 { die2("cannot create " + target); }
+  let i = 0;
+  let entries = blob_entries(files);
+  while i < len(entries) {
+    let line = get(ref entries, i);
+    let tab = index_of(line, "\t", 0);
+    let frel = line[0 .. tab];
+    let slash = len(frel) - 1;
+    while slash >= 0 && byte_at(frel, slash) != 47 { slash = slash - 1; }
+    if slash > 0 {
+      let dir = target + "/" + frel[0 .. slash];
+      let md = List[string]();
+      push(ref md, "mkdir");
+      push(ref md, "-p");
+      push(ref md, dir);
+      if run(md) != 0 { die2("cannot create " + dir); }
+    }
+    let cp = List[string]();
+    push(ref cp, "cp");
+    push(ref cp, project + "/" + rel + "/" + frel);
+    push(ref cp, target + "/" + frel);
+    if run(cp) != 0 { die2("cannot copy " + frel); }
+    i = i + 1;
+  }
+  verify_store(store, store_entry(name, digest), want);
+  out("seed deps: store " + target);
+}
+
+fn cmd_install(project: string) {
+  let lock = project + "/seed.lock";
+  if !file_exists(lock) { refuse("no seed.lock in " + project + "; run resolve"); }
+  let current = build_lock(project);
+  let tmp = tmp_path("current.lock");
+  write_file(tmp, current);
+  if jq_canon(lock) != jq_canon(tmp) {
+    refuse("manifest or dependencies differ from seed.lock; run resolve");
+  }
+  let mk = List[string]();
+  push(ref mk, "mkdir");
+  push(ref mk, "-p");
+  push(ref mk, G_STORE);
+  if run(mk) != 0 { refuse("cannot create store"); }
+  let names = lock_names(lock);
+  let i = 0;
+  while i < len(names) {
+    install_one(project, G_STORE, get(ref names, i), lock);
+    i = i + 1;
+  }
+}
+
+fn cmd_verify(project: string) {
+  let lock = project + "/seed.lock";
+  if !file_exists(lock) { refuse("no seed.lock in " + project); }
+  let current = build_lock(project);
+  let tmp = tmp_path("current.lock");
+  write_file(tmp, current);
+  if jq_canon(lock) != jq_canon(tmp) {
+    refuse("manifest or dependencies differ from seed.lock; run resolve");
+  }
+  let names = lock_names(lock);
+  let problems = List[string]();
+  let i = 0;
+  while i < len(names) {
+    let name = get(ref names, i);
+    let rel = path_from_lock(lock, name);
+    let want = files_from_lock(lock, name);
+    let d = Dep { name: name, path: rel, version: "", files: want };
+    let digest = tree_hash12(d);
+    let entry = store_entry(name, digest);
+    let path = G_STORE + "/" + entry;
+    let a = List[string]();
+    push(ref a, "test");
+    push(ref a, "-d");
+    push(ref a, path);
+    if status_of(a) != 0 {
+      push(ref problems, name + ": store entry missing");
+    } else {
+      dep_scan(path, 1);
+      if !files_equal(files_from_scan(), want) {
+        push(ref problems, name + ": store entry differs");
+      }
+    }
+    i = i + 1;
+  }
+  if len(problems) > 0 {
+    out("seed deps: inconsistent store -- " + join_list(ref problems, "; "));
+    exit(1);
+  }
+  out("seed deps: store matches the lock (" + str(len(names)) + " dependency(ies))");
+}
+
+fn cmd_install_bin(project: string, binary: string) {
+  let toml = project + "/seed.toml";
+  if !file_exists(toml) { refuse("no seed.toml in " + project); }
+  parse_toml(toml);
+  let name = get_toml("package", "name");
+  let version = get_toml("package", "version");
+  if !is_name(name) || !is_version(version) {
+    refuse("invalid manifest to install binary");
+  }
+  if !is_token(G_TARGET) || !is_token(G_ABI) {
+    refuse("invalid target or abi for install-bin");
+  }
+  let a = List[string]();
+  push(ref a, "test");
+  push(ref a, "-f");
+  push(ref a, binary);
+  if status_of(a) != 0 { refuse("invalid binary: " + binary); }
+  let b = List[string]();
+  push(ref b, "test");
+  push(ref b, "-L");
+  push(ref b, binary);
+  if status_of(b) == 0 { refuse("invalid binary: " + binary); }
+  let sha = sha_file(binary);
+  let digest = sha[0 .. 12];
+  let bindir = G_STORE + "/bin";
+  let mk = List[string]();
+  push(ref mk, "mkdir");
+  push(ref mk, "-p");
+  push(ref mk, bindir);
+  if run(mk) != 0 { refuse("cannot create bin store"); }
+  let base = name + "-" + version + "-" + G_TARGET + "-" + G_ABI + "-" + digest;
+  let target = bindir + "/" + base;
+  let cp = List[string]();
+  push(ref cp, "cp");
+  push(ref cp, binary);
+  push(ref cp, target);
+  if run(cp) != 0 { die2("cannot copy binary"); }
+  let ch = List[string]();
+  push(ref ch, "chmod");
+  push(ref ch, "755");
+  push(ref ch, target);
+  run(ch);
+  let lock = project + "/seed.lock";
+  if file_exists(lock) {
+    let j = List[string]();
+    push(ref j, "jq");
+    push(ref j, "-S");
+    push(ref j, "--indent");
+    push(ref j, "2");
+    push(ref j, "--arg");
+    push(ref j, "b");
+    push(ref j, base);
+    push(ref j, "--arg");
+    push(ref j, "h");
+    push(ref j, sha);
+    push(ref j, ".binaries = (.binaries // {}) | .binaries[$b] = $h");
+    push(ref j, lock);
+    let text = cap(j);
+    if len(text) == 0 { refuse("lock update failed"); }
+    write_file(tmp_path("lock.bin"), text);
+    let mv = List[string]();
+    push(ref mv, "mv");
+    push(ref mv, "-f");
+    push(ref mv, tmp_path("lock.bin"));
+    push(ref mv, lock);
+    if run(mv) != 0 { die2("cannot update lock"); }
+  }
+  out("seed deps: store " + target);
+}
+
+fn default_store(user: int) -> string {
+  let a = List[string]();
+  push(ref a, "id");
+  push(ref a, "-u");
+  let uid = int(trim(cap(a)));
+  return store_default(user == 1, uid);
+}
+fn usage() {
+  die2("usage: seeddeps resolve|install|install-bin|verify ...");
+}
+
+pub fn store_main() {
+  let mt = List[string]();
+  push(ref mt, "mktemp");
+  push(ref mt, "-d");
+  G_TMP = trim(cap(mt));
+  if len(G_TMP) == 0 { die2("cannot create a temporary directory"); }
+  let a = args();
+  if len(a) == 0 { usage(); }
+  let cmd = get(ref a, 0);
+  if cmd == "--print-store" {
+    let user = 0;
+    let i = 1;
+    while i < len(a) {
+      if get(ref a, i) == "--user" { user = 1; }
+      i = i + 1;
+    }
+    out(default_store(user));
+    return;
+  }
+  let positionals = List[string]();
+  let i = 1;
+  while i < len(a) {
+    let x = get(ref a, i);
+    if x == "--store" && i + 1 < len(a) {
+      G_STORE = get(ref a, i + 1);
+      i = i + 2;
+    } else if starts(x, "--store=") {
+      G_STORE = x[8 .. len(x)];
+      i = i + 1;
+    } else if x == "--target" && i + 1 < len(a) {
+      G_TARGET = get(ref a, i + 1);
+      i = i + 2;
+    } else if starts(x, "--target=") {
+      G_TARGET = x[9 .. len(x)];
+      i = i + 1;
+    } else if x == "--abi" && i + 1 < len(a) {
+      G_ABI = get(ref a, i + 1);
+      i = i + 2;
+    } else if starts(x, "--abi=") {
+      G_ABI = x[6 .. len(x)];
+      i = i + 1;
+    } else if starts(x, "--") {
+      i = i + 1;
+    } else {
+      push(ref positionals, x);
+      i = i + 1;
+    }
+  }
+  if len(G_STORE) == 0 { G_STORE = default_store(0); }
+  if cmd == "resolve" && len(positionals) == 1 {
+    cmd_resolve(get(ref positionals, 0));
+    return;
+  }
+  if cmd == "install" && len(positionals) == 1 {
+    cmd_install(get(ref positionals, 0));
+    return;
+  }
+  if cmd == "verify" && len(positionals) == 1 {
+    cmd_verify(get(ref positionals, 0));
+    return;
+  }
+  if cmd == "install-bin" && len(positionals) == 2 {
+    cmd_install_bin(get(ref positionals, 0), get(ref positionals, 1));
+    return;
+  }
+  usage();
 }

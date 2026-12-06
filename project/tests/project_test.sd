@@ -1,0 +1,28 @@
+import "../src/project.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { print(msg); die("project test failed"); }
+}
+
+fn main() {
+  let base = env("TMPDIR");
+  if len(base) == 0 { base = "/tmp"; }
+  let dir = base + "/seed-project-test-" + str(clock_epoch_ms());
+  mkdir(dir);
+  mkdir(dir + "/src");
+  write_file(dir + "/seed.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nkind = \"bin\"\n");
+  write_file(dir + "/src/main.sd", "fn main() { print(1); }\n");
+  check(project_name(dir) == "demo", "name");
+  check(project_version(dir) == "0.1.0", "version");
+  check(project_kind(dir) == "bin", "kind");
+  check(project_valid_name("demo_2"), "valid name");
+  check(!project_valid_name("Demo"), "invalid name");
+  check(project_entry(dir) == dir + "/src/main.sd", "entry");
+  check(project_find(dir) == dir, "find");
+  check(!project_has_lock(dir), "no lock");
+  remove(dir + "/src/main.sd");
+  remove(dir + "/src");
+  remove(dir + "/seed.toml");
+  remove(dir);
+  print("ok");
+}

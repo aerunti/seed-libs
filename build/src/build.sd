@@ -1,0 +1,30 @@
+// build.sd - compiler invocation helpers for Seed projects.
+import "../../process/src/process.sd";
+
+pub fn build_check(seedc: string, source: string) -> int {
+  let a = List[string]();
+  push(ref a, seedc);
+  push(ref a, "--check");
+  push(ref a, source);
+  return proc_run_shell(a);
+}
+
+pub fn build_compile(seedc: string, source: string, out: string, mode: string) -> int {
+  let a = List[string]();
+  push(ref a, seedc);
+  push(ref a, source);
+  push(ref a, out);
+  if len(mode) > 0 { push(ref a, mode); }
+  return proc_run_shell(a);
+}
+
+pub fn build_run(binary: string, ref args: List[string]) -> int {
+  let a = List[string]();
+  push(ref a, binary);
+  let i = 0;
+  while i < len(args) {
+    push(ref a, args[i]);
+    i = i + 1;
+  }
+  return proc_run_shell(a);
+}
