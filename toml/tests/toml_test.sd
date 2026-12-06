@@ -1,0 +1,27 @@
+import "../src/toml.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("toml test failed");
+  }
+}
+
+fn main() {
+  let d = toml_new();
+  let text = "# comment\n[package]\nname = \"proj\" # trailing\nversion = \"0.1.0\"\n\n[dependencies]\nzeta = \"z\"\nalpha = \"a\"\n";
+  check(toml_parse_into(ref d, text) == "", "parse");
+  check(toml_get(ref d, "package", "name") == "proj", "name");
+  check(toml_get(ref d, "package", "version") == "0.1.0", "version");
+  check(toml_get(ref d, "dependencies", "alpha") == "a", "alpha");
+  let keys = toml_keys(ref d, "dependencies");
+  check(len(keys) == 2, "keys count");
+  check(keys[0] == "alpha" && keys[1] == "zeta", "keys sorted");
+  check(toml_has(ref d, "package", "name"), "has");
+  check(!toml_has(ref d, "package", "missing"), "missing");
+
+  let bad = toml_new();
+  check(toml_parse_into(ref bad, "not a line\n") == "invalid line in manifest: not a line", "invalid line");
+  check(toml_parse_into(ref bad, "k = bare\n") == "value must be a string: k", "bare value");
+  print("ok");
+}

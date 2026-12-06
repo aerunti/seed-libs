@@ -1,0 +1,83 @@
+// process.sd - argv process helpers over the Seed runtime.
+//
+// The direct functions use execve-style argv and therefore need an absolute or
+// PATH-less program name. The *_shell functions join the argv through
+// /bin/sh -c, which is the shape the POSIX toolchain already depended on.
+let G_LAST = 0;
+
+pub fn proc_status() -> int {
+  return G_LAST;
+}
+
+fn quote(arg: string) -> string {
+  let out = "'";
+  let i = 0;
+  while i < len(arg) {
+    if byte_at(arg, i) == 39 {
+      out = out + "'\\''";
+    } else {
+      out = out + arg[i .. i + 1];
+    }
+    i = i + 1;
+  }
+  return out + "'";
+}
+
+fn shell_line(args: List[string]) -> string {
+  let line = "";
+  let i = 0;
+  while i < len(args) {
+    line = line + quote(args[i]) + " ";
+    i = i + 1;
+  }
+  return line;
+}
+
+fn shell_argv(args: List[string]) -> List[string] {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, shell_line(args));
+  return a;
+}
+
+pub fn proc_run(args: List[string]) -> int {
+  G_LAST = process_run(args);
+  return G_LAST;
+}
+
+pub fn proc_capture(args: List[string]) -> string {
+  let out = process_capture(args);
+  G_LAST = process_status();
+  return out;
+}
+
+pub fn proc_run_shell(args: List[string]) -> int {
+  G_LAST = process_run(shell_argv(args));
+  return G_LAST;
+}
+
+pub fn proc_capture_shell(args: List[string]) -> string {
+  let out = process_capture(shell_argv(args));
+  G_LAST = process_status();
+  return out;
+}
+
+pub fn proc_status_shell(args: List[string]) -> int {
+  let _ = process_capture(shell_argv(args));
+  G_LAST = process_status();
+  return G_LAST;
+}
+
+pub fn proc_run_redirect(args: List[string], fd: int) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  if fd == 2 {
+    push(ref a, shell_line(args) + " >&2");
+  } else {
+    push(ref a, shell_line(args));
+  }
+  G_LAST = process_run(a);
+  return G_LAST;
+}

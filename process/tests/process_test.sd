@@ -1,0 +1,33 @@
+import "../src/process.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("process test failed");
+  }
+}
+
+fn main() {
+  let a = List[string]();
+  push(ref a, "printf");
+  push(ref a, "%s-%s");
+  push(ref a, "a");
+  push(ref a, "b");
+  let out = proc_capture_shell(a);
+  check(out == "a-b", "capture shell");
+  check(proc_status() == 0, "status");
+
+  let b = List[string]();
+  push(ref b, "/bin/sh");
+  push(ref b, "-c");
+  push(ref b, "exit 7");
+  check(proc_run(b) == 7, "run direct");
+  check(proc_status() == 7, "run status");
+
+  let c = List[string]();
+  push(ref c, "printf");
+  push(ref c, "to-stderr");
+  proc_run_redirect(c, 2);
+  check(proc_status() == 0, "redirect");
+  print("ok");
+}

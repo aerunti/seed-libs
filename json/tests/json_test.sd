@@ -49,5 +49,8 @@ fn main() {
   check(json_int(ref d, json_object_get(ref d, 0, "n")) == -42, "local source number");
   check(json_string(ref d, json_object_get(ref d, 0, "a\nb")) == "x\ty", "local source escapes");
   check(json_serialize(ref d) == "{\"\":\"\",\"n\":-42,\"a\\nb\":\"x\\ty\"}", "reparse round trip");
-  print("ok");
+  let canon = json_new();
+  json_parse_into(ref canon, "{\"b\":1,\"a\":{\"z\":2,\"y\":3}}");
+  check(json_canonical(ref canon) == "{\"a\":{\"y\":3,\"z\":2},\"b\":1}", "canonical compact");
+  check(json_canonical_pretty(ref canon) == "{\n  \"a\": {\n    \"y\": 3,\n    \"z\": 2\n  },\n  \"b\": 1\n}", "canonical pretty");  print("ok");
 }

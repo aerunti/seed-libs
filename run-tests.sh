@@ -21,8 +21,9 @@ fi
 trap 'if [ "${KEEP_SEEDLIB_TMP:-0}" = 1 ]; then echo "seed-libs: preserved $TMP"; else rm -rf "$TMP"; fi' EXIT
 
 echo "seed-libs: building seedc from $CORE"
-if ! bash "$CORE/tools/seedbuild.sh" build "$CORE/compiler/seedc.sd" \
-     --out "$TMP/seedc" --cache "$TMP/cache" >"$TMP/build.out" 2>"$TMP/build.err"; then
+if ! "$CORE/bootstrap/seed0" "$CORE/tools/seed/seedbuild.sd" -- build \
+     "$CORE/compiler/seedc.sd" --out "$TMP/seedc" --cache "$TMP/cache" \
+     >"$TMP/build.out" 2>"$TMP/build.err"; then
   echo "seed-libs: compiler build failed" >&2
   cat "$TMP/build.err" >&2
   exit 1
@@ -33,7 +34,10 @@ chmod +x "$TMP/seedc"
 # the three declared local dependencies under src/ so source imports and
 # seed.toml dependency paths resolve inside the project boundary.
 echo "seed-libs: installed project consumer — sortfield (text + cli + fs)"
-if ! bash "$CORE/tools/seed_install.sh" "$TMP/prefix" --cache "$TMP/cache" \
+if ! [ -x "$CORE/bootstrap/seed0" ]; then
+  make -C "$CORE/bootstrap" seed0 >/dev/null 2>&1 || { echo "seed-libs: seed0 build failed" >&2; exit 1; }
+fi
+if ! "$CORE/bootstrap/seed0" "$CORE/tools/seed/seed_install.sd" -- "$TMP/prefix" --cache "$TMP/cache" \
      >"$TMP/install.out" 2>"$TMP/install.err"; then
   echo "FAIL installed toolchain (install)"
   cat "$TMP/install.err" >&2
@@ -259,15 +263,15 @@ fi
 # miss and the second a hit. It is also exercised through installed `seed`
 # above, with local path dependencies and forwarded argv.
 echo "seed-libs: packaging path — sortfield through seedbuild"
-sf_first="$(bash "$CORE/tools/seedbuild.sh" build "$ROOT/sortfield.sd" \
-             --out "$TMP/sf_pkg" --cache "$TMP/cache" 2>&1)"
+sf_first="$("$CORE/bootstrap/seed0" "$CORE/tools/seed/seedbuild.sd" -- build \
+             "$ROOT/sortfield.sd" --out "$TMP/sf_pkg" --cache "$TMP/cache" 2>&1)"
 case "$sf_first" in
   *"miss"*) pass=$((pass + 1)) ;;
   *) echo "FAIL sortfield packaging: first build was not a miss: $sf_first"
      fail=$((fail + 1)) ;;
 esac
-sf_second="$(bash "$CORE/tools/seedbuild.sh" build "$ROOT/sortfield.sd" \
-              --out "$TMP/sf_pkg" --cache "$TMP/cache" 2>&1)"
+sf_second="$("$CORE/bootstrap/seed0" "$CORE/tools/seed/seedbuild.sd" -- build \
+              "$ROOT/sortfield.sd" --out "$TMP/sf_pkg" --cache "$TMP/cache" 2>&1)"
 case "$sf_second" in
   *"hit"*) pass=$((pass + 1)) ;;
   *) echo "FAIL sortfield packaging: second build was not a hit: $sf_second"

@@ -56,7 +56,11 @@ seed-libs/
   sort/src/sort.sd     stable int/string sorts and count/key row ordering
   group/src/group.sd   count equal strings and keep top N without the Map cap
   test/src/test.sd     named assertions with got/want diagnostics
-  json/src/json.sd     flat JSON DOM (arena), parser and serializer
+  json/src/json.sd     flat JSON DOM (arena), parser, serializer and canonical form
+  toml/src/toml.sd     minimal manifest TOML ([section] + key = "value")
+  process/src/process.sd argv/shell process helpers over the runtime builtins
+  cache/src/cache.sd   content-addressed artifact cache with atomic publish
+  store/src/store.sd   canonical lock, store entry and file-set helpers
   net/src/net.sd       IPv4/IPv6 parsing and bounded DNS A/AAAA lookup
   guard/src/guard.sd   host:port dial targets and public-address (SSRF) policy
   log/src/log.sd       append-only UTC-stamped log with a size cap

@@ -1,0 +1,71 @@
+// store.sd - project lock/store helpers shared by the dependency and project
+// tools.
+//
+// A store entry is named <name>-<digest12>. A lock is canonical JSON with
+// sorted keys and two-space indentation. File sets travel as newline-separated
+// "relative<TAB>sha256" records, which keeps them copyable in the subset.
+import "../../json/src/json.sd";
+import "../../text/src/text.sd";
+
+pub fn store_canonical_lock(text: string) -> string {
+  let d = json_new();
+  json_parse_into(ref d, text);
+  return json_canonical_pretty(ref d);
+}
+
+pub fn store_entry(name: string, digest12: string) -> string {
+  return name + "-" + digest12;
+}
+
+fn store_blob_entries(blob: string) -> List[string] {
+  let out = List[string]();
+  let ls = text_lines(blob);
+  let i = 0;
+  while i < len(ls) {
+    if len(ls[i]) > 0 { push(ref out, ls[i]); }
+    i = i + 1;
+  }
+  // deterministic comparison
+  let sorted = List[string]();
+  i = 0;
+  while i < len(out) {
+    let v = out[i];
+    let j = 0;
+    while j < len(sorted) && sorted[j] < v { j = j + 1; }
+    let next = List[string]();
+    let k = 0;
+    while k < j { push(ref next, sorted[k]); k = k + 1; }
+    push(ref next, v);
+    while k < len(sorted) { push(ref next, sorted[k]); k = k + 1; }
+    sorted = next;
+    i = i + 1;
+  }
+  return sorted;
+}
+
+pub fn store_files_equal(a: string, b: string) -> bool {
+  let ea = store_blob_entries(a);
+  let eb = store_blob_entries(b);
+  if len(ea) != len(eb) { return false; }
+  let i = 0;
+  while i < len(ea) {
+    if ea[i] != eb[i] { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn store_default(user: bool, uid: int) -> string {
+  let as_user = user;
+  if !as_user {
+    let e = env("SEED_STORE_AS_USER");
+    if len(e) > 0 { as_user = e != "0"; }
+    else { as_user = uid != 0; }
+  }
+  if as_user {
+    let x = env("XDG_DATA_HOME");
+    if len(x) > 0 { return x + "/seed"; }
+    return env("HOME") + "/.local/share/seed";
+  }
+  return "/usr/local/lib/seed";
+}
