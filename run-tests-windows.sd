@@ -1,0 +1,523 @@
+#!/usr/bin/env seed
+// run-tests-windows.sd — Windows test runner for seed-libs (port of
+// run-tests.ps1). It compiles the portable package tests from
+// tests/units.txt with the native seedc, runs each one and checks that it
+// prints exactly "ok", then builds and checks sortfield and the
+// net-hostname tool. Shell integration suites are counted and reported as
+// skipped (their Windows coverage lives in seed-lang/tests/windows_corpus).
+//
+// The default set excludes the Linux-only packages (io, sync, channel,
+// task, mem) and the opt-in Windows gaps (tls, rsa, ecdsa, log) unless
+// --include-linux-only or --package selects them.
+//
+//   run-tests-windows.exe [--seedc PATH] [--lang DIR] [--root DIR]
+//       [--package NAME[,NAME...]] [--include-linux-only]
+//       [--skip-sortfield] [--timeout N] [--keep-temp]
+//
+// Env: SEED_ROOT (libs root, default "."), SEED_LANG (compiler root,
+// default <root>/../seed-lang), SEEDC (seedc.exe, default
+// <lang>/build/seedc.exe), KEEP_SEEDLIB_TMP=1.
+
+let G_ROOT = ".";
+let G_LANG = "";
+let G_SEEDC = "";
+let G_TMP = "";
+let G_PASS = 0;
+let G_FAIL = 0;
+let G_SKIP = 0;
+let G_KEEP = 0;
+let G_SKIP_SORTFIELD = 0;
+let G_INCLUDE_LINUX = 0;
+let G_TIMEOUT = 60;
+let G_SELECTED = List[string]();
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn contains(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn starts(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn ends_with(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  return s[len(s) - len(p) .. len(s)] == p;
+}
+
+fn index_of(s: string, sub: string, from: int) -> int {
+  if len(sub) == 0 { return from; }
+  let i = from;
+  while i + len(sub) <= len(s) {
+    let j = 0;
+    while j < len(sub) && byte_at(s, i + j) == byte_at(sub, j) { j = j + 1; }
+    if j == len(sub) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn replace_all(s: string, old: string, new_s: string) -> string {
+  let out = "";
+  let pos = 0;
+  while pos < len(s) {
+    let at = index_of(s, old, pos);
+    if at < 0 {
+      out = out + s[pos .. len(s)];
+      pos = len(s);
+    } else {
+      out = out + s[pos .. at] + new_s;
+      pos = at + len(old);
+    }
+  }
+  return out;
+}
+
+fn lines_of(s: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 {
+      let line = s[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      push(ref out, line);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(s) {
+    let line = s[start .. len(s)];
+    if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+      line = line[0 .. len(line) - 1];
+    }
+    push(ref out, line);
+  }
+  return out;
+}
+
+fn split_commas(s: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i <= len(s) {
+    if i == len(s) || byte_at(s, i) == 44 {
+      let part = trim(s[start .. i]);
+      if len(part) > 0 { push(ref out, part); }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn dirname(p: string) -> string {
+  let i = len(p) - 1;
+  while i >= 0 {
+    let c = byte_at(p, i);
+    if c == 47 || c == 92 {
+      if i == 0 { return p[0 .. 1]; }
+      return p[0 .. i];
+    }
+    i = i - 1;
+  }
+  return ".";
+}
+
+fn has_drive(p: string) -> bool {
+  return len(p) >= 2 && byte_at(p, 1) == 58;
+}
+
+fn abs_path(p: string) -> string {
+  if len(p) == 0 { return cwd(); }
+  if has_drive(p) { return p; }
+  let c0 = byte_at(p, 0);
+  if c0 == 92 || c0 == 47 { return p; }
+  return cwd() + "\\" + p;
+}
+
+fn win_path(p: string) -> string {
+  return replace_all(p, "/", "\\");
+}
+
+fn norm_lines(s: string) -> string {
+  return replace_all(s, "\r\n", "\n");
+}
+
+fn is_linux_only(name: string) -> bool {
+  return name == "io" || name == "sync" || name == "channel" ||
+         name == "task" || name == "mem";
+}
+
+fn is_experimental(name: string) -> bool {
+  return name == "tls" || name == "rsa" || name == "ecdsa" || name == "log";
+}
+
+fn has_item(ref xs: List[string], v: string) -> bool {
+  let i = 0;
+  while i < len(xs) {
+    if get(ref xs, i) == v { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn rmdir_cmd(path: string) {
+  let a = List[string]();
+  push(ref a, "cmd");
+  push(ref a, "/c");
+  push(ref a, "rmdir");
+  push(ref a, "/s");
+  push(ref a, "/q");
+  push(ref a, win_path(path));
+  let rc = process_run(a);
+  let ignored = rc;
+}
+
+fn cleanup() {
+  if G_KEEP == 1 {
+    print("seed-libs: preserved " + G_TMP);
+  } else if len(G_TMP) > 0 {
+    rmdir_cmd(G_TMP);
+  }
+}
+
+fn die(msg: string) {
+  print(msg);
+  cleanup();
+  exit(1);
+}
+
+fn default_packages() -> List[string] {
+  let list = List[string]();
+  push(ref list, "text");
+  push(ref list, "cli");
+  push(ref list, "fs");
+  push(ref list, "scan");
+  push(ref list, "json");
+  push(ref list, "net");
+  push(ref list, "guard");
+  push(ref list, "log");
+  push(ref list, "http");
+  push(ref list, "web");
+  push(ref list, "markdown");
+  push(ref list, "template");
+  push(ref list, "i18n");
+  push(ref list, "crypto");
+  push(ref list, "sync");
+  push(ref list, "channel");
+  push(ref list, "task");
+  push(ref list, "mem");
+  push(ref list, "asn1");
+  push(ref list, "x509");
+  push(ref list, "bignum");
+  push(ref list, "rsa");
+  push(ref list, "ecdsa");
+  push(ref list, "tls");
+  return list;
+}
+
+fn read_packages() -> List[string] {
+  let path = G_ROOT + "/tests/units.txt";
+  if !file_exists(path) { return default_packages(); }
+  let raw = lines_of(read_file(path));
+  let out = List[string]();
+  let i = 0;
+  while i < len(raw) {
+    let line = trim(get(ref raw, i));
+    if len(line) > 0 && !starts(line, "#") { push(ref out, line); }
+    i = i + 1;
+  }
+  if len(out) == 0 { return default_packages(); }
+  return out;
+}
+
+fn count_sh(dir: string) -> int {
+  match read_dir(dir) {
+    Result.Ok(text) => {
+      let n = 0;
+      let rows = lines_of(text);
+      let i = 0;
+      while i < len(rows) {
+        let row = get(ref rows, i);
+        let t1 = index_of(row, "\t", 0);
+        if t1 > 0 {
+          let name = row[0 .. t1];
+          let rest = row[t1 + 1 .. len(row)];
+          let t2 = index_of(rest, "\t", 0);
+          let kind = "";
+          if t2 >= 0 && t2 + 1 <= len(rest) { kind = rest[t2 + 1 .. len(rest)]; }
+          if kind == "d" {
+            n = n + count_sh(dir + "/" + name);
+          } else if ends_with(name, ".sh") {
+            n = n + 1;
+          }
+        }
+        i = i + 1;
+      }
+      return n;
+    }
+    Result.Err(e) => {
+      return 0;
+    }
+  }
+}
+
+fn compile_ok(src: string, exe: string, work: string) -> int {
+  let a = List[string]();
+  push(ref a, G_SEEDC);
+  push(ref a, src);
+  push(ref a, exe);
+  push(ref a, "windows");
+  let before = cwd();
+  let rc = chdir(work);
+  if rc != 0 { return -1; }
+  let code = process_run(a);
+  let back = chdir(before);
+  return code;
+}
+
+fn parse_args() {
+  let all = args();
+  let i = 0;
+  while i < len(all) {
+    let a = get(ref all, i);
+    if a == "--include-linux-only" {
+      G_INCLUDE_LINUX = 1;
+    } else if a == "--skip-sortfield" {
+      G_SKIP_SORTFIELD = 1;
+    } else if a == "--keep-temp" {
+      G_KEEP = 1;
+    } else if a == "--timeout" {
+      i = i + 1;
+      if i < len(all) { G_TIMEOUT = int(get(ref all, i)); }
+    } else if a == "--package" {
+      i = i + 1;
+      if i < len(all) {
+        let parts = split_commas(get(ref all, i));
+        let j = 0;
+        while j < len(parts) {
+          push(ref G_SELECTED, get(ref parts, j));
+          j = j + 1;
+        }
+      }
+    } else if a == "--root" {
+      i = i + 1;
+      if i < len(all) { G_ROOT = get(ref all, i); }
+    } else if a == "--lang" {
+      i = i + 1;
+      if i < len(all) { G_LANG = get(ref all, i); }
+    } else if a == "--seedc" {
+      i = i + 1;
+      if i < len(all) { G_SEEDC = get(ref all, i); }
+    }
+    i = i + 1;
+  }
+}
+
+fn main() {
+  if env("OS") != "Windows_NT" {
+    print("seed-libs: run-tests-windows is for the Windows target");
+    exit(2);
+  }
+  parse_args();
+  if len(G_ROOT) == 0 || G_ROOT == "." {
+    let env_root = env("SEED_ROOT");
+    if len(env_root) > 0 { G_ROOT = env_root; } else { G_ROOT = "."; }
+  }
+  G_ROOT = abs_path(G_ROOT);
+  if len(G_LANG) == 0 {
+    let env_lang = env("SEED_LANG");
+    if len(env_lang) > 0 { G_LANG = env_lang; } else { G_LANG = G_ROOT + "/../seed-lang"; }
+  }
+  G_LANG = abs_path(G_LANG);
+  if len(G_SEEDC) == 0 {
+    let env_seedc = env("SEEDC");
+    if len(env_seedc) > 0 { G_SEEDC = env_seedc; } else { G_SEEDC = G_LANG + "/build/seedc.exe"; }
+  }
+  G_SEEDC = abs_path(G_SEEDC);
+  if !file_exists(G_SEEDC) {
+    die("seed-libs: seedc not found: " + G_SEEDC +
+        " (build the toolchain first or pass --seedc)");
+  }
+  if env("KEEP_SEEDLIB_TMP") == "1" { G_KEEP = 1; }
+
+  let base = env("TEMP");
+  if len(base) == 0 { base = env("TMP"); }
+  if len(base) == 0 { base = cwd(); }
+  G_TMP = base + "\\seed-libs-run-" + str(clock_monotonic_ms());
+  let rc = mkdir(G_TMP);
+  let attempt = 0;
+  while rc != 0 && attempt < 20 {
+    G_TMP = base + "\\seed-libs-run-" + str(clock_monotonic_ms()) + "-" + str(attempt);
+    rc = mkdir(G_TMP);
+    attempt = attempt + 1;
+  }
+  if rc != 0 { print("seed-libs: cannot create a temporary directory"); exit(1); }
+
+  let all = read_packages();
+  let selected = List[string]();
+  if len(G_SELECTED) > 0 {
+    let si = 0;
+    while si < len(G_SELECTED) {
+      push(ref selected, get(ref G_SELECTED, si));
+      si = si + 1;
+    }
+  } else {
+    let i = 0;
+    while i < len(all) {
+      let name = get(ref all, i);
+      let take = 1;
+      if G_INCLUDE_LINUX == 0 {
+        if is_linux_only(name) { take = 0; }
+        if is_experimental(name) { take = 0; }
+      }
+      if take == 1 { push(ref selected, name); }
+      i = i + 1;
+    }
+  }
+
+  let i = 0;
+  while i < len(selected) {
+    let name = get(ref selected, i);
+    let src = G_ROOT + "/" + name + "/tests/" + name + "_test.sd";
+    if !file_exists(src) {
+      print("skip " + name + " (no " + name + "_test.sd)");
+      G_SKIP = G_SKIP + 1;
+    } else if is_linux_only(name) && G_INCLUDE_LINUX == 0 {
+      print("skip " + name + " (Linux-only; pass --include-linux-only to try)");
+      G_SKIP = G_SKIP + 1;
+    } else {
+      let exe = G_TMP + "\\" + name + "-test.exe";
+      let build = compile_ok(src, exe, dirname(src));
+      if build != 0 {
+        print("FAIL " + name + " (compile)");
+        G_FAIL = G_FAIL + 1;
+      } else {
+        let a = List[string]();
+        push(ref a, exe);
+        let before = cwd();
+        let cr = chdir(G_TMP);
+        let out = "";
+        let run_rc = -1;
+        if cr == 0 {
+          out = process_capture(a);
+          run_rc = process_status();
+        }
+        let back = chdir(before);
+              if cr != 0 || run_rc != 0 {
+          print("FAIL " + name + " (run): exit " + str(run_rc));
+          G_FAIL = G_FAIL + 1;
+        } else if trim(out) != "ok" {
+          print("FAIL " + name + " (output): " + trim(out));
+          G_FAIL = G_FAIL + 1;
+        } else {
+          print("ok " + name);
+          G_PASS = G_PASS + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+
+  // The installed-project consumer, built directly from its source tree.
+  let sortfield = G_ROOT + "/sortfield.sd";
+  if G_SKIP_SORTFIELD == 0 && file_exists(sortfield) {
+    let exe = G_TMP + "\\sortfield.exe";
+    let build = compile_ok(sortfield, exe, G_ROOT);
+    if build != 0 {
+      print("FAIL sortfield (compile)");
+      G_FAIL = G_FAIL + 1;
+    } else {
+      write_file(G_TMP + "\\sortfield_in.txt", "b 2\na 9\nc 1\n");
+      let a = List[string]();
+      push(ref a, exe);
+      push(ref a, "--field");
+      push(ref a, "1");
+      push(ref a, "sortfield_in.txt");
+      let before = cwd();
+      let cr = chdir(G_TMP);
+      let out = "";
+      if cr == 0 { out = process_capture(a); }
+      let run_rc = process_status();
+      let back = chdir(before);
+          let got = norm_lines(trim(out));
+      let want = "c 1\nb 2\na 9";
+      if cr != 0 || run_rc != 0 || got != want {
+        print("FAIL sortfield (run): exit " + str(run_rc) + ", output [" + got + "]");
+        G_FAIL = G_FAIL + 1;
+      } else {
+        print("ok sortfield");
+        G_PASS = G_PASS + 1;
+      }
+    }
+  }
+
+  let hostname_tool = G_ROOT + "/net/tests/run_net_hostname.sd";
+  if file_exists(hostname_tool) {
+    let exe = G_TMP + "\\run_net_hostname.exe";
+    let build = compile_ok(hostname_tool, exe, G_ROOT);
+    if build != 0 {
+      print("FAIL net-hostname tool (compile)");
+      G_FAIL = G_FAIL + 1;
+    } else {
+      let a = List[string]();
+      push(ref a, exe);
+      push(ref a, G_SEEDC);
+      let before = cwd();
+      let cr = chdir(G_ROOT);
+      let out = "";
+      if cr == 0 { out = process_capture(a); }
+      let run_rc = process_status();
+      let back = chdir(before);
+          if cr != 0 || run_rc != 0 || !contains(out, "net-hostname: ok") {
+        print("FAIL net-hostname: " + trim(out));
+        G_FAIL = G_FAIL + 1;
+      } else {
+        print("ok net-hostname");
+        G_PASS = G_PASS + 1;
+      }
+    }
+  }
+
+  let shs = count_sh(G_ROOT + "/tests");
+  if shs > 0 {
+    print("skip " + str(shs) +
+          " shell integration suites (Linux-only; Windows coverage is in seed-lang/tests/windows_corpus.ps1)");
+    G_SKIP = G_SKIP + shs;
+  }
+
+  print("seed-libs: pass=" + str(G_PASS) + " fail=" + str(G_FAIL) + " skip=" + str(G_SKIP));
+  cleanup();
+  if G_FAIL != 0 { exit(1); }
+  exit(0);
+}

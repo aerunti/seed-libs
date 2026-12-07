@@ -64,22 +64,25 @@ Linux and macOS (compile the Seed runner once, then run it):
 ./run-tests
 ```
 
-Windows (PowerShell 7 only):
+Windows (compile the Seed runner once with the native compiler, then run it):
 
 ```powershell
-pwsh -NoProfile -File .\run-tests.ps1
+..\seed-lang\build\seedc.exe run-tests-windows.sd run-tests-windows.exe windows
+.\run-tests-windows.exe
 ```
 
 Useful options:
 
 ```powershell
-pwsh -NoProfile -File .\run-tests.ps1 -Package text,cli,fs
-pwsh -NoProfile -File .\run-tests.ps1 -Seedc ..\seed-lang\.build\seedc.exe
+.\run-tests-windows.exe --package text,cli,fs
+.\run-tests-windows.exe --seedc ..\seed-lang\build\seedc.exe
 ```
 
 The Windows runner skips Linux-only packages (`io`, `sync`, `channel`, `task`,
-`mem`) and the opt-in gaps (`tls`, `rsa`, `ecdsa`, `log`). Those gaps are
-tracked in the README and must be closed with evidence, not hidden by a skip.
+`mem`) and the opt-in gaps (`tls`, `rsa`, `ecdsa`, `log`). The current
+portable run reports pass=39 fail=3: `fs`, `process` and `build` still expose
+Windows runtime gaps. Those gaps are tracked in the README and must be closed
+with evidence, not hidden by a skip.
 
 ## Making a change
 
