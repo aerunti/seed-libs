@@ -500,12 +500,17 @@ fn main() {
     suite("controlled HTTP shutdown",
           "bash " + q(G_ROOT + "/http/tests/http_shutdown.sh") + " " +
           q(seedc));
-    suite("HTTP SIGTERM shutdown",
-          "bash " + q(G_ROOT + "/http/tests/http_signal_shutdown.sh") + " " +
-          q(seedc));
-    suite("HTTP SIGINT shutdown",
-          "bash " + q(G_ROOT + "/http/tests/http_signal_shutdown.sh") + " " +
-          q(seedc) + " SIGINT");
+    let sig_bin = G_TMP + "/run_http_signal_shutdown";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_signal_shutdown.sd") +
+          " " + q(sig_bin) + " 2>" + q(G_TMP + "/sig.build")) != 0 {
+      print("FAIL HTTP signal shutdown (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/sig.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(sig_bin));
+      suite("HTTP SIGTERM shutdown", q(sig_bin) + " " + q(seedc));
+      suite("HTTP SIGINT shutdown", q(sig_bin) + " " + q(seedc) + " SIGINT");
+    }
     let acc_bin = G_TMP + "/run_http_accept_failure";
     if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_accept_failure.sd") +
           " " + q(acc_bin) + " 2>" + q(G_TMP + "/acc.build")) != 0 {

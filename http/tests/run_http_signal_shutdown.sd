@@ -1,0 +1,259 @@
+#!/usr/bin/env seed
+// run_http_signal_shutdown.sd — a SIGTERM/SIGINT shutdown drains an
+// in-flight request (port of http/tests/http_signal_shutdown.sh).
+//
+//   run_http_signal_shutdown /path/to/seedc [SIGTERM|SIGINT]
+//
+// The Python client sent half a request, signalled the server, sent the
+// rest and checked the drained 200 response. Seed sockets and `kill`
+// cover the same sequence.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+
+let G_ROOT = ".";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn ends_with(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let off = len(s) - len(p);
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, off + i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn contains(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_http_signal_shutdown /path/to/seedc [SIGTERM|SIGINT]");
+    exit(2);
+  }
+  let signal_name = "SIGTERM";
+  if len(all) > 1 { signal_name = get(ref all, 1); }
+  let signal_short = "";
+  if signal_name == "SIGTERM" {
+    signal_short = "TERM";
+  } else if signal_name == "SIGINT" {
+    signal_short = "INT";
+  } else {
+    errln("unsupported signal: " + signal_name);
+    exit(2);
+  }
+
+  let tmp = trim(cap("mktemp -d"));
+  if len(tmp) == 0 {
+    errln("http-signal-shutdown: cannot create a temporary directory");
+    exit(1);
+  }
+  let prog = tmp + "/server";
+  let src = G_ROOT + "/http/tests/http_signal_shutdown_test.sd";
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, prog);
+  if process_run(ca) != 0 || !file_exists(prog) {
+    sh("rm -rf " + q(tmp));
+    errln("http-signal-shutdown: compile failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(prog));
+
+  // High port from the clock: the original asked the kernel for an
+  // ephemeral one, which the net builtins cannot query.
+  let port = 20000 + (clock_monotonic_ms() % 30000);
+  if port < 20000 { port = 20000; }
+  let log = tmp + "/server.log";
+  let run_line = "( " + q(prog) + " " + str(port) + " >" + q(log) +
+                 " 2>&1 ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    sh("rm -rf " + q(tmp));
+    errln("http-signal-shutdown: cannot start the test program");
+    exit(1);
+  }
+
+  sleep_ms(700);
+  let address = loopback();
+  match net_connect(address, port) {
+    Result.Ok(client) => {
+      let ignored = net_set_timeout(client, 5000);
+      let first = "GET /health HTTP/1.1\r\nHost: ";
+      let second = "localhost\r\nConnection: close\r\n\r\n";
+      let first_sent = 0;
+      let w1 = 0;
+      while w1 < 5 {
+        match net_try_write(client, first) {
+          Result.Ok(count) => {
+            first_sent = first_sent + count;
+            if first_sent >= len(first) { break; }
+          }
+          Result.Err(e1) => {
+            let why1 = e1;
+            if len(why1) == 0 { }
+          }
+        }
+        w1 = w1 + 1;
+      }
+      sleep_ms(100);
+      sh("kill -" + signal_short + " " + pid + " 2>/dev/null");
+      sleep_ms(100);
+      let second_sent = 0;
+      let w2 = 0;
+      while w2 < 5 {
+        match net_try_write(client, second) {
+          Result.Ok(count) => {
+            second_sent = second_sent + count;
+            if second_sent >= len(second) { break; }
+          }
+          Result.Err(e2) => {
+            let why2 = e2;
+            if len(why2) == 0 { }
+          }
+        }
+        w2 = w2 + 1;
+      }
+
+      let response = "";
+      let rounds = 0;
+      while rounds < 256 {
+        match net_try_read(client, 4096) {
+          Result.Ok(part) => {
+            if len(part) == 0 {
+              rounds = 256;
+            } else {
+              response = response + part;
+              rounds = rounds + 1;
+            }
+          }
+          Result.Err(e3) => {
+            let why3 = e3;
+            if len(why3) == 0 { }
+            rounds = 256;
+          }
+        }
+      }
+      close(client);
+
+      let waited = 0;
+      while waited < 500 && pid_alive(pid) {
+        sleep_ms(10);
+        waited = waited + 1;
+      }
+      sh("kill " + q(pid) + " 2>/dev/null");
+      let server_out = trim(file_text(log));
+      if !contains(response, "HTTP/1.1 200 OK") ||
+         !ends_with(trim(response), "ready") {
+        sh("rm -rf " + q(tmp));
+        errln("http-signal-shutdown: " + signal_name +
+              " shutdown failed to drain request: [" + trim(response) + "]");
+        exit(1);
+      }
+      if server_out != "ready\nok" {
+        sh("rm -rf " + q(tmp));
+        errln("http-signal-shutdown: server output [" + server_out + "]");
+        exit(1);
+      }
+      sh("rm -rf " + q(tmp));
+      print("ok HTTP " + signal_name + " shutdown drains in-flight workers");
+    }
+    Result.Err(ce) => {
+      sh("kill " + q(pid) + " 2>/dev/null");
+      let why4 = ce;
+      sh("rm -rf " + q(tmp));
+      errln("http-signal-shutdown: client connect failed: " + why4);
+      exit(1);
+    }
+  }
+}
