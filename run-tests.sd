@@ -526,9 +526,16 @@ fn main() {
       sh("chmod +x " + q(dup_bin));
       suite("HTTP listener duplication failure", q(dup_bin) + " " + q(seedc));
     }
-    suite("HTTP total write deadline",
-          "bash " + q(G_ROOT + "/http/tests/http_write_deadline.sh") + " " +
-          q(seedc));
+    let wd_bin = G_TMP + "/run_http_write_deadline";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_write_deadline.sd") +
+          " " + q(wd_bin) + " 2>" + q(G_TMP + "/wd.build")) != 0 {
+      print("FAIL HTTP total write deadline (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/wd.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(wd_bin));
+      suite("HTTP total write deadline", q(wd_bin) + " " + q(seedc));
+    }
     suite("static HTTP root confinement",
           "bash " + q(G_ROOT + "/http/tests/http_static_security.sh") + " " +
           q(seedc));
