@@ -1,0 +1,247 @@
+#!/usr/bin/env seed
+// run_http_accept_failure.sd — the HTTP supervisor reports an invalid
+// listener without hanging (port of http/tests/http_accept_failure.sh).
+//
+//   run_http_accept_failure /path/to/seedc
+//
+// The shell original used Python to pick two free ports and to accept
+// and wake the program's connected-but-not-listening socket. Here the
+// harness listens itself: the program connects, then the harness waits
+// for the connection to become readable, accepts it, sends a byte and
+// closes. The supervisor's accept on the connected socket then fails
+// cleanly instead of blocking.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+
+let G_ROOT = ".";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn run_harness(listener: file, address: bytes, peer_port: int,
+               prog: string, tmp: string) {
+  let shutdown_port = peer_port + 1;
+  let shutdown_ok = 0;
+  match net_listen(address, shutdown_port) {
+    Result.Ok(probe) => {
+      close(probe);
+      shutdown_ok = 1;
+    }
+    Result.Err(e2) => {
+      let why2 = e2;
+      if len(why2) == 0 { }
+    }
+  }
+  if shutdown_ok == 0 {
+    sh("rm -rf " + q(tmp));
+    errln("http-accept-failure: cannot reserve the shutdown port");
+    exit(1);
+  }
+
+  let out_path = tmp + "/out";
+  let err_path = tmp + "/err";
+  let rc_path = tmp + "/rc";
+  // The whole background group is detached from the capture pipe, or
+  // cap() would wait for the program to exit before returning.
+  let run_line = "( " + q(prog) + " " + str(peer_port) + " " +
+                 str(shutdown_port) + " >" + q(out_path) + " 2>" +
+                 q(err_path) + "; echo $? >" + q(rc_path) +
+                 " ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    sh("rm -rf " + q(tmp));
+    errln("http-accept-failure: cannot start the test program");
+    exit(1);
+  }
+
+  // Bound the wait for the program's connect: poll, so a dead program
+  // cannot hang the harness.
+  let ready = 0;
+  let rr = 0;
+  match net_wait_readable(listener, listener, 5000) {
+    Result.Ok(bits) => {
+      rr = bits;
+      if (bits & 1) == 1 { ready = 1; }
+    }
+    Result.Err(e3) => {
+      let why3 = e3;
+      if len(why3) == 0 { }
+    }
+  }
+  if ready == 0 {
+    sh("kill " + q(pid) + " 2>/dev/null");
+    sh("rm -rf " + q(tmp));
+    errln("http-accept-failure: the test program did not connect (poll " +
+          str(rr) + ")");
+    exit(1);
+  }
+
+  let accepted = 0;
+  match net_accept(listener) {
+    Result.Ok(connection) => {
+      accepted = 1;
+      let message = "wake accept on a connected, non-listening socket";
+      let w = 0;
+      let sent = 0;
+      while w < 5 {
+        match net_try_write(connection, message) {
+          Result.Ok(count) => {
+            sent = sent + count;
+            if sent >= len(message) { break; }
+          }
+          Result.Err(we) => {
+            let whyw = we;
+            if len(whyw) == 0 { }
+          }
+        }
+        w = w + 1;
+      }
+      close(connection);
+    }
+    Result.Err(ae) => {
+      sh("kill " + q(pid) + " 2>/dev/null");
+      sh("rm -rf " + q(tmp));
+      errln("http-accept-failure: peer accept failed: " + ae);
+      exit(1);
+    }
+  }
+  close(listener);
+
+  let waited = 0;
+  while waited < 500 && !file_exists(rc_path) {
+    if !pid_alive(pid) { break; }
+    sleep_ms(10);
+    waited = waited + 1;
+  }
+  let rc = trim(file_text(rc_path));
+  let out = trim(file_text(out_path));
+  let err = trim(file_text(err_path));
+  if accepted != 1 || rc != "0" || out != "ok" {
+    sh("kill " + q(pid) + " 2>/dev/null");
+    sh("rm -rf " + q(tmp));
+    errln("http-accept-failure: accept failure was not reported cleanly: [" +
+          out + "] [" + err + "] (status " + rc + ")");
+    exit(1);
+  }
+  sh("rm -rf " + q(tmp));
+  print("http-accept-failure: invalid listener is reported without hanging");
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_http_accept_failure /path/to/seedc");
+    exit(2);
+  }
+
+  let tmp = trim(cap("mktemp -d"));
+  if len(tmp) == 0 {
+    errln("http-accept-failure: cannot create a temporary directory");
+    exit(1);
+  }
+  let prog = tmp + "/http_accept_failure";
+  let src = G_ROOT + "/http/tests/http_accept_failure_test.sd";
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, prog);
+  if process_run(ca) != 0 || !file_exists(prog) {
+    sh("rm -rf " + q(tmp));
+    errln("http-accept-failure: compile failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(prog));
+
+  // A high port derived from the clock: the original asked the kernel for
+  // an ephemeral one, which Seed's net builtins cannot query. SO_REUSEADDR
+  // (set by net_listen) keeps reruns safe.
+  let address = loopback();
+  let seed_port = 20000 + (clock_monotonic_ms() % 30000);
+  if seed_port < 20000 { seed_port = 20000; }
+  match net_listen(address, seed_port) {
+    Result.Ok(listener) => {
+      run_harness(listener, address, seed_port, prog, tmp);
+    }
+    Result.Err(e) => {
+      sh("rm -rf " + q(tmp));
+      errln("http-accept-failure: cannot reserve the peer port: " + e);
+      exit(1);
+    }
+  }
+}
