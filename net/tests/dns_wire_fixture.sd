@@ -1,0 +1,279 @@
+// dns_wire_fixture.sd — crafted DNS responder plus the IPv6 HTTP peer for
+// the DNS wire test. Builds responses into a Buf so binary payloads (raw
+// length bytes, 2001:db8::7) pass send_to as bytes, not UTF-8 strings.
+//
+// The HTTP request is read with a single net_try_read: in this runtime a
+// second try_read that hits EAGAIN appears to close the handle, so the
+// following write would go nowhere. The client sends the request in one
+// segment over loopback, so one read is complete in practice.
+//
+//   dns_wire_fixture UDP_PORT HTTP_PORT
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    append_u8(ref out, byte_at(s, i));
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn lower_byte(c: int) -> int {
+  if c >= 65 && c <= 90 { return c + 32; }
+  return c;
+}
+
+fn wire_name(ref out: Buf, name: string) {
+  let start = 0;
+  let i = 0;
+  while i <= len(name) {
+    if i == len(name) || byte_at(name, i) == 46 {
+      append_u8(ref out, i - start);
+      let j = start;
+      while j < i {
+        append_u8(ref out, byte_at(name, j));
+        j = j + 1;
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 0);
+}
+
+fn build_answer(ref out: Buf, name: string, hi: int, lo: int) {
+  let atype = 0;
+  let data = Buf();
+  if name == "alias.example" || name == "loop.example" {
+    let target = "alpha.example";
+    if name == "loop.example" { target = name; }
+    wire_name(ref data, target);
+    atype = 5;
+  } else if hi == 0 && lo == 1 {
+    append_u8(ref data, 203);
+    append_u8(ref data, 0);
+    append_u8(ref data, 113);
+    append_u8(ref data, 7);
+    atype = 1;
+  } else if hi == 0 && lo == 28 {
+    if name == "web.example" {
+      let z = 0;
+      while z < 15 {
+        append_u8(ref data, 0);
+        z = z + 1;
+      }
+      append_u8(ref data, 1);
+    } else {
+      append_u8(ref data, 32);
+      append_u8(ref data, 1);
+      append_u8(ref data, 13);
+      append_u8(ref data, 184);
+      let z2 = 0;
+      while z2 < 11 {
+        append_u8(ref data, 0);
+        z2 = z2 + 1;
+      }
+      append_u8(ref data, 7);
+    }
+    atype = 28;
+  } else {
+    return;
+  }
+  let d = bytes(data);
+  append_u8(ref out, 192);
+  append_u8(ref out, 12);
+  append_u8(ref out, atype / 256);
+  append_u8(ref out, atype % 256);
+  append_u8(ref out, 0);
+  append_u8(ref out, 1);
+  append_u8(ref out, 0);
+  append_u8(ref out, 0);
+  append_u8(ref out, 0);
+  append_u8(ref out, 60);
+  append_u8(ref out, len(d) / 256);
+  append_u8(ref out, len(d) % 256);
+  let i = 0;
+  while i < len(d) {
+    append_u8(ref out, d[i]);
+    i = i + 1;
+  }
+}
+
+fn build_response(ref out: Buf, query: bytes) {
+  let end = 12;
+  let labels = List[string]();
+  while end < len(query) && query[end] != 0 {
+    let size = query[end];
+    let lb = Buf();
+    let i = 0;
+    while i < size {
+      append_u8(ref lb, lower_byte(query[end + 1 + i]));
+      i = i + 1;
+    }
+    push(ref labels, str(bytes(lb)));
+    end = end + size + 1;
+  }
+  end = end + 5;
+  let name = "";
+  let li = 0;
+  while li < len(labels) {
+    if li > 0 { name = name + "."; }
+    name = name + get(ref labels, li);
+    li = li + 1;
+  }
+  let qlen = end - 12;
+  let qbuf = buffer(qlen);
+  let qi = 0;
+  while qi < qlen {
+    qbuf[qi] = query[12 + qi];
+    qi = qi + 1;
+  }
+  if name == "mismatch.example" {
+    qbuf[1] = 120;
+  } else if name == "badptr.example" {
+    qbuf[0] = 192;
+    qbuf[1] = 12;
+  } else if name == "badlabel.example" {
+    qbuf[0] = 64;
+  }
+  let bad_qr = name == "badqr.example";
+  let ab = Buf();
+  if !bad_qr { build_answer(ref ab, name, query[end - 4], query[end - 3]); }
+  append_u8(ref out, query[0]);
+  append_u8(ref out, query[1]);
+  if bad_qr {
+    append_u8(ref out, 1);
+    append_u8(ref out, 128);
+  } else {
+    append_u8(ref out, 129);
+    append_u8(ref out, 128);
+  }
+  append_u8(ref out, 0);
+  append_u8(ref out, 1);
+  if len(bytes(ab)) > 0 {
+    append_u8(ref out, 0);
+    append_u8(ref out, 1);
+  } else {
+    append_u8(ref out, 0);
+    append_u8(ref out, 0);
+  }
+  append_u8(ref out, 0);
+  append_u8(ref out, 0);
+  append_u8(ref out, 0);
+  append_u8(ref out, 0);
+  let i2 = 0;
+  while i2 < len(qbuf) {
+    append_u8(ref out, qbuf[i2]);
+    i2 = i2 + 1;
+  }
+  let av = bytes(ab);
+  let j = 0;
+  while j < len(av) {
+    append_u8(ref out, av[j]);
+    j = j + 1;
+  }
+}
+
+fn main() {
+  let a = args();
+  if len(a) != 2 { errln("usage: dns_wire_fixture UDP_PORT HTTP_PORT"); exit(2); }
+  let udp_port = int(get(ref a, 0));
+  let http_port = int(get(ref a, 1));
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  let address6 = buffer(16);
+  address6[15] = 1;
+  match net_udp_bind(address, udp_port) {
+    Result.Ok(udp) => {
+      match net_listen6(address6, http_port) {
+        Result.Ok(listener) => {
+          print("ready");
+          let ignored = net_set_timeout(udp, 50);
+          let rounds = 0;
+          while rounds < 400 {
+            match net_udp_recv_from(udp, 4096) {
+              Result.Ok(packet) => {
+                let peer = buffer(4);
+                peer[0] = byte_at(packet, 0);
+                peer[1] = byte_at(packet, 1);
+                peer[2] = byte_at(packet, 2);
+                peer[3] = byte_at(packet, 3);
+                let peer_port = byte_at(packet, 4) * 256 + byte_at(packet, 5);
+                let qb = Buf();
+                let k = 6;
+                while k < len(packet) {
+                  append_u8(ref qb, byte_at(packet, k));
+                  k = k + 1;
+                }
+                let query = bytes(qb);
+                let rb = Buf();
+                build_response(ref rb, query);
+                let response = bytes(rb);
+                match net_udp_send_to(udp, response, peer, peer_port) {
+                  Result.Ok(n) => {
+                    if n <= 0 { die("fixture: short DNS send"); }
+                  }
+                  Result.Err(e) => { die("fixture: DNS send failed: " + e); }
+                }
+              }
+              Result.Err(e3) => {
+                let why = e3;
+                if len(why) == 0 { }
+              }
+            }
+            match net_wait_readable(listener, listener, 0) {
+              Result.Ok(bits) => {
+                if (bits & 1) == 1 {
+                  match net_accept(listener) {
+                    Result.Ok(conn) => {
+                      let req = "";
+                      match net_try_read(conn, 4096) {
+                        Result.Ok(part) => { req = part; }
+                        Result.Err(e4) => {
+                          let why2 = e4;
+                          if len(why2) == 0 { }
+                        }
+                      }
+                      let reply = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nipv6-eof";
+                      match net_try_write(conn, reply) {
+                        Result.Ok(n2) => {
+                          if n2 != len(reply) { die("fixture: short HTTP reply"); }
+                        }
+                        Result.Err(e5) => { die("fixture: HTTP write failed: " + e5); }
+                      }
+                      close(conn);
+                      close(listener);
+                      close(udp);
+                      print("ok");
+                      return;
+                    }
+                    Result.Err(e6) => { die("fixture: accept failed: " + e6); }
+                  }
+                }
+              }
+              Result.Err(e7) => {
+                let why3 = e7;
+                if len(why3) == 0 { }
+              }
+            }
+            rounds = rounds + 1;
+          }
+          die("fixture: no HTTP request");
+        }
+        Result.Err(e8) => { die("fixture: listen6 failed: " + e8); }
+      }
+    }
+    Result.Err(e9) => { die("fixture: bind failed: " + e9); }
+  }
+}

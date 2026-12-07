@@ -471,8 +471,16 @@ fn main() {
 
   run_units(ref seedc);
 
-  suite("DNS wire protocol integration",
-        "bash " + q(G_ROOT + "/net/tests/net_dns_wire.sh") + " " + q(seedc));
+  let dns_bin = G_TMP + "/run_net_dns_wire";
+  if sh(q(seedc) + " " + q(G_ROOT + "/net/tests/run_net_dns_wire.sd") + " " +
+        q(dns_bin) + " 2>" + q(G_TMP + "/dns.build")) != 0 {
+    print("FAIL DNS wire protocol integration (compile)");
+    sh("sed 's/^/  /' " + q(G_TMP + "/dns.build"));
+    G_FAIL = G_FAIL + 1;
+  } else {
+    sh("chmod +x " + q(dns_bin));
+    suite("DNS wire protocol integration", q(dns_bin) + " " + q(seedc));
+  }
   let nh_bin = G_TMP + "/run_net_hostname";
   if sh(q(seedc) + " " + q(G_ROOT + "/net/tests/run_net_hostname.sd") + " " +
         q(nh_bin) + " 2>" + q(G_TMP + "/nh.build")) != 0 {
