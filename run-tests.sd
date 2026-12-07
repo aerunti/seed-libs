@@ -548,8 +548,16 @@ fn main() {
     print("skip static HTTP security integration (python3 is optional test dependency)");
   }
 
-  suite("HTTP chunked streaming",
-        "bash " + q(G_ROOT + "/http/tests/http_stream.sh") + " " + q(seedc));
+  let stream_bin = G_TMP + "/run_http_stream";
+  if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_stream.sd") + " " +
+        q(stream_bin) + " 2>" + q(G_TMP + "/stream.build")) != 0 {
+    print("FAIL HTTP chunked streaming (compile)");
+    sh("sed 's/^/  /' " + q(G_TMP + "/stream.build"));
+    G_FAIL = G_FAIL + 1;
+  } else {
+    sh("chmod +x " + q(stream_bin));
+    suite("HTTP chunked streaming", q(stream_bin) + " " + q(seedc));
+  }
 
   let openssl3 = which("openssl") && which("python3") &&
                  contains(cap("openssl version 2>/dev/null"), "OpenSSL 3.");

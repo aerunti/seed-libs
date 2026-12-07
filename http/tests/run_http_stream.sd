@@ -1,0 +1,270 @@
+#!/usr/bin/env seed
+// run_http_stream.sd — chunked streaming above 10 MiB, the per-route body
+// limit and the client response cap (port of http/tests/http_stream.sh).
+//
+//   run_http_stream /path/to/seedc
+//
+// Three servers on the same fixed ports as the script: a 10 MiB response
+// read with a 32 MiB cap, a route limit of 1 MiB that must abort the
+// write, and the same 10 MiB response read with a 1 MiB client cap.
+//
+// Env: SEED_ROOT (this repo root, default "."), KEEP_HTTP_STREAM_TMP=1
+// keeps the scratch tree.
+//
+// The server exit status is captured through a file because it runs
+// detached; `timeout` bounds the client in the refused-stream case.
+
+let G_ROOT = ".";
+let G_TMP = "";
+let G_BASE = 18710;
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn contains_line(text: string, want: string) -> bool {
+  let start = 0;
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 10 {
+      let line = text[start .. i];
+      if i > start && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      if line == want { return true; }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn contains(text: string, want: string) -> bool {
+  if len(want) == 0 { return true; }
+  let i = 0;
+  while i + len(want) <= len(text) {
+    let j = 0;
+    while j < len(want) && byte_at(text, i + j) == byte_at(want, j) { j = j + 1; }
+    if j == len(want) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn cleanup() {
+  if env("KEEP_HTTP_STREAM_TMP") == "1" {
+    print("http-stream: preserved " + G_TMP);
+  } else {
+    sh("rm -rf " + q(G_TMP));
+  }
+}
+
+fn start_server(prog: string, port: int, limit: int, log: string,
+                rc_path: string) -> string {
+  let run_line = "( " + q(prog) + " server " + str(port) + " " + str(limit) +
+                 " >" + q(log) + " 2>&1; echo $? >" + q(rc_path) +
+                 " ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    errln("http-stream: cannot start the server");
+    cleanup();
+    exit(1);
+  }
+  let tries = 0;
+  while tries < 100 {
+    if contains_line(file_text(log), "ready") { return pid; }
+    if !pid_alive(pid) { break; }
+    sleep_ms(20);
+    tries = tries + 1;
+  }
+  errln("http-stream: server did not start");
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "cat " + q(log) + " >&2");
+  process_run(a);
+  cleanup();
+  exit(1);
+  return "";
+}
+
+fn wait_rc(pid: string, rc_path: string) -> string {
+  let waited = 0;
+  while waited < 1500 && !file_exists(rc_path) {
+    if !pid_alive(pid) { break; }
+    sleep_ms(10);
+    waited = waited + 1;
+  }
+  return trim(file_text(rc_path));
+}
+
+fn client(prog: string, port: int, cap_bytes: int) -> string {
+  return trim(cap(q(prog) + " client " + str(port) + " " + str(cap_bytes)));
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_http_stream /path/to/seedc");
+    exit(2);
+  }
+  // Optional base port (the script fixed 18710..18712); an override keeps
+  // immediate reruns out of TIME_WAIT, like the other ported suites.
+  let base_env = trim(env("HTTP_STREAM_PORT_BASE"));
+  if len(base_env) > 0 {
+    let v = 0;
+    let di = 0;
+    let digits_ok = len(base_env) > 0;
+    while di < len(base_env) {
+      let c = byte_at(base_env, di);
+      if c < 48 || c > 57 { digits_ok = false; }
+      v = v * 10 + (c - 48);
+      di = di + 1;
+    }
+    if digits_ok && v >= 1024 && v < 65533 { G_BASE = v; }
+  }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("http-stream: cannot create a temporary directory");
+    exit(1);
+  }
+
+  let prog = G_TMP + "/http_stream";
+  let src = G_ROOT + "/http/tests/http_stream_test.sd";
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, prog);
+  if process_run(ca) != 0 || !file_exists(prog) {
+    cleanup();
+    errln("http-stream: compile failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(prog));
+
+  // 1. A chunked response above 10 MiB with a 32 MiB reader limit.
+  let log1 = G_TMP + "/server1.log";
+  let pid1 = start_server(prog, G_BASE, 16777216, log1, G_TMP + "/rc1");
+  let out1 = client(prog, G_BASE, 33554432);
+  if out1 != "ok" {
+    cleanup();
+    errln("http-stream: large response failed: " + out1);
+    exit(1);
+  }
+  let rc1 = wait_rc(pid1, G_TMP + "/rc1");
+  if rc1 != "0" {
+    let a1 = List[string]();
+    push(ref a1, "/bin/sh");
+    push(ref a1, "-c");
+    push(ref a1, "cat " + q(log1) + " >&2");
+    process_run(a1);
+    cleanup();
+    exit(1);
+  }
+  if !contains_line(file_text(log1), "ok") {
+    let b1 = List[string]();
+    push(ref b1, "/bin/sh");
+    push(ref b1, "-c");
+    push(ref b1, "cat " + q(log1) + " >&2");
+    process_run(b1);
+    cleanup();
+    exit(1);
+  }
+
+  // 2. The route limit refuses to send more than 1 MiB.
+  let log2 = G_TMP + "/server2.log";
+  let pid2 = start_server(prog, G_BASE + 1, 1048576, log2, G_TMP + "/rc2");
+  sh("timeout 5 " + q(prog) + " client " + str(G_BASE + 1) + " 33554432 >/dev/null 2>&1");
+  let rc2 = wait_rc(pid2, G_TMP + "/rc2");
+  if rc2 == "0" || len(rc2) == 0 {
+    cleanup();
+    errln("http-stream: route body limit was not enforced");
+    exit(1);
+  }
+  if !contains(file_text(log2), "HTTP stream body exceeds route limit") {
+    cleanup();
+    errln("http-stream: route limit message missing");
+    exit(1);
+  }
+
+  // 3. The same 10 MiB stream is accepted with a 1 MiB reader cap.
+  let log3 = G_TMP + "/server3.log";
+  let pid3 = start_server(prog, G_BASE + 2, 16777216, log3, G_TMP + "/rc3");
+  let out3 = client(prog, G_BASE + 2, 1048576);
+  if out3 != "ok" {
+    cleanup();
+    errln("http-stream: client cap failed: " + out3);
+    exit(1);
+  }
+  sh("kill " + pid3 + " 2>/dev/null");
+  cleanup();
+  print("http-stream: ok");
+}
