@@ -654,8 +654,17 @@ fn main() {
                   "installed HTTPS consumer",
                   q(inst_bin) + " " + q(G_TMP + "/prefix/bin/seed"));
     }
-    suite("native TLS 1.3 and 1.2 interop — OpenSSL server",
-          "bash " + q(G_ROOT + "/tls/tests/tls_interop.sh") + " " + q(seedc));
+    let tls_bin = G_TMP + "/run_tls_interop";
+    if sh(q(seedc) + " " + q(G_ROOT + "/tls/tests/run_tls_interop.sd") + " " +
+          q(tls_bin) + " 2>" + q(G_TMP + "/tls.build")) != 0 {
+      print("FAIL native TLS interop (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/tls.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(tls_bin));
+      suite("native TLS 1.3 and 1.2 interop - OpenSSL server",
+            q(tls_bin) + " " + q(seedc));
+    }
   } else {
     print("skip HTTPS integration (OpenSSL 3 and python3 are optional test dependencies)");
   }
