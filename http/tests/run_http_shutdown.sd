@@ -1,0 +1,316 @@
+#!/usr/bin/env seed
+// run_http_shutdown.sd — controlled HTTP shutdown drains in-flight
+// workers (port of http/tests/http_shutdown.sh).
+//
+//   run_http_shutdown /path/to/seedc
+//
+// The server takes a serving port and a shutdown port. A partial request
+// is left in flight while a reusable worker answers a normal GET and an
+// oversized POST (400 "HTTP body exceeds limit"); a connect to the
+// shutdown port then starts the drain, and the first request must still
+// complete with 200 ... "ready". The server log must end as "ok".
+//
+// Env: SEED_ROOT (this repo root, default ".").
+
+let G_ROOT = ".";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn contains(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn ends_with(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let off = len(s) - len(p);
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, off + i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn send_all(ref client: file, data: string) {
+  let sent = 0;
+  let w = 0;
+  while w < 8 {
+    match net_try_write(client, data) {
+      Result.Ok(count) => {
+        sent = sent + count;
+        if sent >= len(data) { break; }
+      }
+      Result.Err(we) => {
+        let whyw = we;
+        if len(whyw) == 0 { }
+      }
+    }
+    w = w + 1;
+  }
+}
+
+fn read_all(ref client: file) -> string {
+  let response = "";
+  let rounds = 0;
+  while rounds < 512 {
+    match net_try_read(client, 4096) {
+      Result.Ok(part) => {
+        if len(part) == 0 {
+          rounds = 512;
+        } else {
+          response = response + part;
+          rounds = rounds + 1;
+        }
+      }
+      Result.Err(re) => {
+        let whyr = re;
+        if len(whyr) == 0 { }
+        rounds = 512;
+      }
+    }
+  }
+  return response;
+}
+
+fn exchange(port: int, request: string) -> string {
+  let address = loopback();
+  match net_connect(address, port) {
+    Result.Ok(client) => {
+      let ignored = net_set_timeout(client, 4000);
+      send_all(ref client, request);
+      let response = read_all(ref client);
+      close(client);
+      return response;
+    }
+    Result.Err(ce) => {
+      let why = ce;
+      if len(why) == 0 { }
+      return "";
+    }
+  }
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_http_shutdown /path/to/seedc");
+    exit(2);
+  }
+  let tmp = trim(cap("mktemp -d"));
+  if len(tmp) == 0 {
+    errln("http-shutdown: cannot create a temporary directory");
+    exit(1);
+  }
+  let prog = tmp + "/http_shutdown";
+  let src = G_ROOT + "/http/tests/http_shutdown_test.sd";
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, prog);
+  if process_run(ca) != 0 || !file_exists(prog) {
+    sh("rm -rf " + q(tmp));
+    errln("http-shutdown: compile failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(prog));
+
+  // Two high ports from the clock: the original asked the kernel for two
+  // ephemeral ones, which the net builtins cannot query.
+  let port = 20000 + (clock_monotonic_ms() % 30000);
+  if port < 20000 { port = 20000; }
+  let shutdown_port = port + 1;
+  let address = loopback();
+  let probe_ok = 0;
+  match net_listen(address, shutdown_port) {
+    Result.Ok(probe) => {
+      close(probe);
+      probe_ok = 1;
+    }
+    Result.Err(pe) => {
+      let whyp = pe;
+      if len(whyp) == 0 { }
+    }
+  }
+  if probe_ok == 0 {
+    sh("rm -rf " + q(tmp));
+    errln("http-shutdown: cannot reserve the shutdown port");
+    exit(1);
+  }
+
+  let log = tmp + "/server.log";
+  let run_line = "( " + q(prog) + " " + str(port) + " " + str(shutdown_port) +
+                 " >" + q(log) + " 2>&1 ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    sh("rm -rf " + q(tmp));
+    errln("http-shutdown: cannot start the test program");
+    exit(1);
+  }
+  sleep_ms(700);
+
+  match net_connect(address, port) {
+    Result.Ok(first) => {
+      let ignored = net_set_timeout(first, 4000);
+      send_all(ref first, "GET /health HTTP/1.1\r\nHost: ");
+      sleep_ms(150);
+
+      let reusable = exchange(port,
+          "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      if !contains(reusable, "HTTP/1.1 200 OK") ||
+         !ends_with(reusable, "ready") {
+        sh("kill " + q(pid) + " 2>/dev/null");
+        sh("rm -rf " + q(tmp));
+        errln("http-shutdown: reusable worker failed a completed request: [" +
+              trim(reusable) + "]");
+        exit(1);
+      }
+      let oversized = exchange(port,
+          "POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\nConnection: close\r\n\r\n");
+      if !contains(oversized, "HTTP/1.1 400 Bad Request") ||
+         !contains(oversized, "HTTP body exceeds limit") {
+        sh("kill " + q(pid) + " 2>/dev/null");
+        sh("rm -rf " + q(tmp));
+        errln("http-shutdown: worker ignored the body limit: [" +
+              trim(oversized) + "]");
+        exit(1);
+      }
+
+      let shutdown_ok = 0;
+      match net_connect(address, shutdown_port) {
+        Result.Ok(sd) => {
+          close(sd);
+          shutdown_ok = 1;
+        }
+        Result.Err(se) => {
+          let whys = se;
+          if len(whys) == 0 { }
+        }
+      }
+      if shutdown_ok == 0 {
+        sh("kill " + q(pid) + " 2>/dev/null");
+        sh("rm -rf " + q(tmp));
+        errln("http-shutdown: shutdown connect failed");
+        exit(1);
+      }
+      sleep_ms(150);
+
+      send_all(ref first, "localhost\r\nConnection: close\r\n\r\n");
+      let drained = read_all(ref first);
+      close(first);
+      if !contains(drained, "HTTP/1.1 200 OK") || !ends_with(drained, "ready") {
+        sh("kill " + q(pid) + " 2>/dev/null");
+        sh("rm -rf " + q(tmp));
+        errln("http-shutdown: server failed to drain its in-flight request: [" +
+              trim(drained) + "]");
+        exit(1);
+      }
+
+      let waited = 0;
+      while waited < 500 && pid_alive(pid) {
+        sleep_ms(10);
+        waited = waited + 1;
+      }
+      sh("kill " + q(pid) + " 2>/dev/null");
+      let server_out = trim(file_text(log));
+      if server_out != "ok" {
+        sh("rm -rf " + q(tmp));
+        errln("http-shutdown: server output [" + server_out + "]");
+        exit(1);
+      }
+      sh("rm -rf " + q(tmp));
+      print("ok controlled HTTP shutdown drains in-flight workers");
+    }
+    Result.Err(ce) => {
+      sh("kill " + q(pid) + " 2>/dev/null");
+      let why = ce;
+      sh("rm -rf " + q(tmp));
+      errln("http-shutdown: client connect failed: " + why);
+      exit(1);
+    }
+  }
+}

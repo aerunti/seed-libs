@@ -497,9 +497,16 @@ fn main() {
     } else {
       print("skip IPv6-only HTTP consumer (rootless network namespace unavailable)");
     }
-    suite("controlled HTTP shutdown",
-          "bash " + q(G_ROOT + "/http/tests/http_shutdown.sh") + " " +
-          q(seedc));
+    let shut_bin = G_TMP + "/run_http_shutdown";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_shutdown.sd") + " " +
+          q(shut_bin) + " 2>" + q(G_TMP + "/shut.build")) != 0 {
+      print("FAIL controlled HTTP shutdown (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/shut.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(shut_bin));
+      suite("controlled HTTP shutdown", q(shut_bin) + " " + q(seedc));
+    }
     let sig_bin = G_TMP + "/run_http_signal_shutdown";
     if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_signal_shutdown.sd") +
           " " + q(sig_bin) + " 2>" + q(G_TMP + "/sig.build")) != 0 {
