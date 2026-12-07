@@ -595,12 +595,19 @@ fn main() {
     suite("HTTP chunked streaming", q(stream_bin) + " " + q(seedc));
   }
 
-  let openssl3 = which("openssl") && which("python3") &&
+  let openssl3 = which("openssl") &&
                  contains(cap("openssl version 2>/dev/null"), "OpenSSL 3.");
   if openssl3 {
-    suite_quiet("HTTPS client — OpenSSL 3",
-                "bash " + q(G_ROOT + "/http/tests/http_tls.sh") + " " +
-                q(seedc));
+    let htls_bin = G_TMP + "/run_http_tls";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_tls.sd") + " " +
+          q(htls_bin) + " 2>" + q(G_TMP + "/htls.build")) != 0 {
+      print("FAIL HTTPS client — OpenSSL 3 (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/htls.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(htls_bin));
+      suite_quiet("HTTPS client — OpenSSL 3", q(htls_bin) + " " + q(seedc));
+    }
     let hsht_bin = G_TMP + "/run_https_shutdown";
     if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_shutdown.sd") +
           " " + q(hsht_bin) + " 2>" + q(G_TMP + "/hsht.build")) != 0 {

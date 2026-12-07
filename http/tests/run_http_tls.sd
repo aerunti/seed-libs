@@ -1,0 +1,316 @@
+#!/usr/bin/env seed
+// run_http_tls.sd — HTTPS gate (port of http/tests/http_tls.sh).
+//
+// Two halves, both verified against OpenSSL peers rather than against
+// themselves:
+//   1. the C TLS fixture (http_tls_server.c) drives the Seed clients
+//      http_tls_test.sd and https_generic_test.sd;
+//   2. the C OpenSSL client (http_tls_client.c) drives the Seed servers
+//      http_tls_server_test.sd and https_generic_server_test.sd.
+//
+// Env: SEED_ROOT (repo root, default "."), CC, KEEP_HTTP_TLS_TMP=1.
+let G_ROOT = ".";
+let G_TMP = "";
+let G_CC = "cc";
+let G_PIDS = List[string]();
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    append_u8(ref out, byte_at(s, i));
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  if len(pid) == 0 { return false; }
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn kill_pid(pid: string) {
+  if len(pid) > 0 { sh("kill " + pid + " 2>/dev/null"); }
+}
+
+fn cleanup() {
+  let i = 0;
+  while i < len(G_PIDS) {
+    kill_pid(get(ref G_PIDS, i));
+    i = i + 1;
+  }
+  if env("KEEP_HTTP_TLS_TMP") == "1" {
+    print("http-tls: preserved " + G_TMP);
+  } else if len(G_TMP) > 0 {
+    sh("rm -rf " + q(G_TMP));
+  }
+}
+
+fn fail(msg: string) {
+  errln("http-tls: " + msg);
+  cleanup();
+  exit(1);
+}
+
+fn wait_file(path: string, tries: int) -> bool {
+  let i = 0;
+  while i < tries {
+    if file_exists(path) { return true; }
+    sleep_ms(20);
+    i = i + 1;
+  }
+  return file_exists(path);
+}
+
+fn wait_dead(pid: string, tries: int) -> bool {
+  let i = 0;
+  while i < tries {
+    if !pid_alive(pid) { return true; }
+    sleep_ms(20);
+    i = i + 1;
+  }
+  return !pid_alive(pid);
+}
+
+fn start_bg(script: string, log: string) -> string {
+  let pid = trim(cap(script + " >" + q(log) + " 2>&1 & echo $!"));
+  if len(pid) > 0 { push(ref G_PIDS, pid); }
+  return pid;
+}
+
+fn gen_cert(tag: string, cmd: string) {
+  if sh(cmd + " >" + q(G_TMP + "/" + tag + ".log") + " 2>&1") != 0 {
+    fail("certificate step failed: " + tag + ": " +
+         trim(file_text(G_TMP + "/" + tag + ".log")));
+  }
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let cc_env = env("CC");
+  if len(cc_env) > 0 { G_CC = cc_env; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_http_tls /path/to/seedc");
+    exit(2);
+  }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("http-tls: cannot create a temporary directory");
+    exit(1);
+  }
+
+  // Certificates: same CA, RSA leaf, second CA/key and the expired leaf.
+  write_file(G_TMP + "/server.ext",
+             "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:0:0:0:0:0:0:0:1\n" +
+             "extendedKeyUsage=serverAuth\n" +
+             "keyUsage=digitalSignature,keyEncipherment\n");
+  write_file(G_TMP + "/index.txt", "");
+  write_file(G_TMP + "/expired-serial", "01\n");
+  write_file(G_TMP + "/expired-ca.cnf",
+             "[ ca ]\n" +
+             "default_ca = CA_default\n" +
+             "[ CA_default ]\n" +
+             "database = " + G_TMP + "/index.txt\n" +
+             "new_certs_dir = " + G_TMP + "/newcerts\n" +
+             "certificate = " + G_TMP + "/ca.pem\n" +
+             "private_key = " + G_TMP + "/ca.key\n" +
+             "serial = " + G_TMP + "/expired-serial\n" +
+             "default_md = sha256\n" +
+             "policy = policy_any\n" +
+             "x509_extensions = server_ext\n" +
+             "[ policy_any ]\n" +
+             "commonName = supplied\n" +
+             "[ server_ext ]\n" +
+             "subjectAltName = DNS:localhost,IP:127.0.0.1\n" +
+             "extendedKeyUsage = serverAuth\n" +
+             "keyUsage = digitalSignature,keyEncipherment\n");
+  sh("mkdir -p " + q(G_TMP + "/newcerts"));
+
+  gen_cert("ca",
+    "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + q(G_TMP + "/ca.key") +
+    " -out " + q(G_TMP + "/ca.pem") +
+    " -days 2 -subj '/CN=Seed HTTPS test CA'" +
+    " -addext 'basicConstraints=critical,CA:TRUE'" +
+    " -addext 'keyUsage=critical,keyCertSign,cRLSign'");
+  gen_cert("server-key",
+    "openssl req -newkey rsa:2048 -nodes -keyout " + q(G_TMP + "/server.key") +
+    " -out " + q(G_TMP + "/server.csr") + " -subj '/CN=localhost'");
+  gen_cert("server-cert",
+    "openssl x509 -req -in " + q(G_TMP + "/server.csr") +
+    " -CA " + q(G_TMP + "/ca.pem") + " -CAkey " + q(G_TMP + "/ca.key") +
+    " -CAcreateserial -out " + q(G_TMP + "/server.pem") +
+    " -days 2 -extfile " + q(G_TMP + "/server.ext"));
+  gen_cert("expired",
+    "openssl ca -batch -notext -config " + q(G_TMP + "/expired-ca.cnf") +
+    " -in " + q(G_TMP + "/server.csr") + " -out " + q(G_TMP + "/expired.pem") +
+    " -startdate 20200101000000Z -enddate 20200102000000Z");
+  gen_cert("other-ca",
+    "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + q(G_TMP + "/other.key") +
+    " -out " + q(G_TMP + "/other-ca.pem") +
+    " -days 2 -subj '/CN=Other test CA'" +
+    " -addext 'basicConstraints=critical,CA:TRUE'" +
+    " -addext 'keyUsage=critical,keyCertSign,cRLSign'");
+
+  let ca = G_TMP + "/ca.pem";
+  let other_ca = G_TMP + "/other-ca.pem";
+  let server_pem = G_TMP + "/server.pem";
+  let server_key = G_TMP + "/server.key";
+  let other_key = G_TMP + "/other.key";
+
+  // Build the C peers and the Seed programs.
+  let fixture = G_TMP + "/http_tls_server";
+  if sh(q(G_CC) + " -O2 -o " + q(fixture) + " " +
+        q(G_ROOT + "/http/tests/http_tls_server.c") +
+        " -lssl -lcrypto -lpthread >" + q(G_TMP + "/cc-fixture.log") + " 2>&1") != 0 {
+    fail("fixture build failed: " + trim(file_text(G_TMP + "/cc-fixture.log")));
+  }
+  let cclient = G_TMP + "/http_tls_client";
+  if sh(q(G_CC) + " -O2 -o " + q(cclient) + " " +
+        q(G_ROOT + "/http/tests/http_tls_client.c") +
+        " -lssl -lcrypto -lpthread >" + q(G_TMP + "/cc-client.log") + " 2>&1") != 0 {
+    fail("client build failed: " + trim(file_text(G_TMP + "/cc-client.log")));
+  }
+  let clients = List[string]();
+  push(ref clients, "/http/tests/http_tls_test.sd");
+  push(ref clients, "/http/tests/https_generic_test.sd");
+  push(ref clients, "/http/tests/http_tls_server_test.sd");
+  push(ref clients, "/http/tests/https_generic_server_test.sd");
+  let names = List[string]();
+  push(ref names, "http_tls_test");
+  push(ref names, "https_generic_test");
+  push(ref names, "http_tls_server_test");
+  push(ref names, "https_generic_server_test");
+  let ci = 0;
+  while ci < len(clients) {
+    let out = G_TMP + "/" + get(ref names, ci);
+    if sh(q(seedc) + " " + q(G_ROOT + get(ref clients, ci)) + " " + q(out) +
+          " >" + q(G_TMP + "/" + get(ref names, ci) + ".build") + " 2>&1") != 0 {
+      fail("client compile failed: " + get(ref names, ci) + ": " +
+           trim(file_text(G_TMP + "/" + get(ref names, ci) + ".build")));
+    }
+    ci = ci + 1;
+  }
+  sh("chmod +x " + q(fixture) + " " + q(cclient) + " " + q(G_TMP + "/http_tls_test") +
+     " " + q(G_TMP + "/https_generic_test") + " " + q(G_TMP + "/http_tls_server_test") +
+     " " + q(G_TMP + "/https_generic_server_test"));
+
+  let base = 20000 + (clock_monotonic_ms() % 12000);
+  if base < 20000 { base = 20000; }
+  let p4 = base;
+  let p6 = base + 1;
+  let pexp = base + 2;
+  let seed_port = base + 3;
+  let gen_port = base + 4;
+
+  // ---- half 1: C fixture, Seed clients ----
+  let ready = G_TMP + "/fixture-ready";
+  let flog = G_TMP + "/fixture.log";
+  let fpid = start_bg(q(fixture) + " " + str(p4) + " " + str(p6) + " " + str(pexp) +
+                      " " + q(G_TMP) + " " + q("[::1]:" + str(p6)) + " " + q(ready),
+                      flog);
+  if len(fpid) == 0 { fail("cannot start the TLS fixture"); }
+  if !wait_file(ready, 250) {
+    fail("TLS fixture did not start: " + trim(file_text(flog)));
+  }
+  let out1 = trim(cap(q(G_TMP + "/http_tls_test") + " " + str(p4) + "," +
+                      str(p6) + "," + str(pexp) + " " + q(ca) + " " + q(other_ca)));
+  let rc1 = process_status();
+  if rc1 != 0 || out1 != "ok" {
+    fail("http_tls_test failed (" + str(rc1) + "): " + out1);
+  }
+  let out2 = trim(cap(q(G_TMP + "/https_generic_test") + " " + str(p4) + " " +
+                      q(ca) + " " + q(other_ca)));
+  let rc2 = process_status();
+  if rc2 != 0 || out2 != "ok" {
+    fail("https_generic_test failed (" + str(rc2) + "): " + out2);
+  }
+  kill_pid(fpid);
+
+  // ---- half 2: C client, Seed server ----
+  let slog = G_TMP + "/server.log";
+  let spid = start_bg(q(G_TMP + "/http_tls_server_test") + " " + str(seed_port) +
+                      " " + q(server_pem) + " " + q(server_key) + " " + q(other_key),
+                      slog);
+  if len(spid) == 0 { fail("cannot start the Seed HTTPS server"); }
+  let sline = q(cclient) + " server " + str(seed_port) + " " + q(ca) +
+              " >" + q(G_TMP + "/client-server.log") + " 2>&1";
+  let sclient = sh(sline);
+  let sdied = wait_dead(spid, 400);
+  kill_pid(spid);
+  if sclient != 0 {
+    fail("C client (server) failed: " + trim(file_text(G_TMP + "/client-server.log")));
+  }
+  if !sdied || trim(file_text(slog)) != "ok" {
+    fail("Seed HTTPS server did not finish cleanly: log=" + trim(file_text(slog)));
+  }
+
+  // ---- half 2: C client, Seed generic server ----
+  let glog = G_TMP + "/generic.log";
+  let gpid = start_bg(q(G_TMP + "/https_generic_server_test") + " " + str(gen_port) +
+                      " " + q(server_pem) + " " + q(server_key), glog);
+  if len(gpid) == 0 { fail("cannot start the Seed generic server"); }
+  let gline = q(cclient) + " generic " + str(gen_port) + " " + q(ca) +
+              " >" + q(G_TMP + "/client-generic.log") + " 2>&1";
+  let sgeneric = sh(gline);
+  let gdied = wait_dead(gpid, 400);
+  kill_pid(gpid);
+  if sgeneric != 0 {
+    fail("C client (generic) failed: " + trim(file_text(G_TMP + "/client-generic.log")));
+  }
+  if !gdied || trim(file_text(glog)) != "ok" {
+    fail("Seed generic server did not finish cleanly: log=" + trim(file_text(glog)));
+  }
+
+  sh("rm -rf " + q(G_TMP));
+  print("http-tls: ok");
+}
