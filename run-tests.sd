@@ -486,9 +486,16 @@ fn main() {
   }
 
   if which("python3") {
-    suite("bounded HTTP route server",
-          "bash " + q(G_ROOT + "/http/tests/http_route_server.sh") + " " +
-          q(seedc));
+    let route_bin = G_TMP + "/run_http_route_server";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_route_server.sd") +
+          " " + q(route_bin) + " 2>" + q(G_TMP + "/route.build")) != 0 {
+      print("FAIL bounded HTTP route server (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/route.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(route_bin));
+      suite("bounded HTTP route server", q(route_bin) + " " + q(seedc));
+    }
     if which("unshare") &&
        run_quiet("unshare --user --map-root-user --net --mount --fork /bin/true") == 0 {
       suite("IPv6-only installed HTTP consumer",
