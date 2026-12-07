@@ -541,9 +541,16 @@ fn main() {
       sh("chmod +x " + q(wd_bin));
       suite("HTTP total write deadline", q(wd_bin) + " " + q(seedc));
     }
-    suite("static HTTP root confinement",
-          "bash " + q(G_ROOT + "/http/tests/http_static_security.sh") + " " +
-          q(seedc));
+    let static_bin = G_TMP + "/run_http_static_security";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_static_security.sd") +
+          " " + q(static_bin) + " 2>" + q(G_TMP + "/static.build")) != 0 {
+      print("FAIL static HTTP root confinement (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/static.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(static_bin));
+      suite("static HTTP root confinement", q(static_bin) + " " + q(seedc));
+    }
   } else {
     print("skip static HTTP security integration (python3 is optional test dependency)");
   }
