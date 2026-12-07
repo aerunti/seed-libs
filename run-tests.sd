@@ -589,9 +589,17 @@ fn main() {
       sh("chmod +x " + q(hsht_bin));
       suite("controlled HTTPS shutdown", q(hsht_bin) + " " + q(seedc));
     }
-    suite("HTTPS accept and listener duplication failures",
-          "bash " + q(G_ROOT + "/http/tests/https_supervisor_failure.sh") +
-          " " + q(seedc));
+    let sup_bin = G_TMP + "/run_https_supervisor_failure";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_supervisor_failure.sd") +
+          " " + q(sup_bin) + " 2>" + q(G_TMP + "/sup.build")) != 0 {
+      print("FAIL HTTPS accept and listener duplication failures (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/sup.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(sup_bin));
+      suite("HTTPS accept and listener duplication failures",
+            q(sup_bin) + " " + q(seedc));
+    }
     let hs_bin = G_TMP + "/run_https_signal_shutdown";
     if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_signal_shutdown.sd") +
           " " + q(hs_bin) + " 2>" + q(G_TMP + "/hs.build")) != 0 {
