@@ -473,8 +473,17 @@ fn main() {
 
   suite("DNS wire protocol integration",
         "bash " + q(G_ROOT + "/net/tests/net_dns_wire.sh") + " " + q(seedc));
-  suite("portable local hostname resolution",
-        "bash " + q(G_ROOT + "/net/tests/net_hostname.sh") + " " + q(seedc));
+  let nh_bin = G_TMP + "/run_net_hostname";
+  if sh(q(seedc) + " " + q(G_ROOT + "/net/tests/run_net_hostname.sd") + " " +
+        q(nh_bin) + " 2>" + q(G_TMP + "/nh.build")) != 0 {
+    print("FAIL portable local hostname resolution (compile)");
+    sh("sed 's/^/  /' " + q(G_TMP + "/nh.build"));
+    G_FAIL = G_FAIL + 1;
+  } else {
+    sh("chmod +x " + q(nh_bin));
+    suite("portable local hostname resolution",
+          q(nh_bin) + " " + q(seedc));
+  }
 
   if which("python3") {
     suite("bounded HTTP route server",

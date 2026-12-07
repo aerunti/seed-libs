@@ -1,0 +1,393 @@
+#!/usr/bin/env seed
+// run_net_hostname.sd — portable local hostname resolution test
+// (port of net/tests/net_hostname.sh and net_hostname.ps1).
+//
+// Compiles net_hostname_test.sd, starts its `server` mode, waits for the
+// `ready` line, runs the `client` mode, waits for the server to finish and
+// checks its `ok` line.
+//
+//   run_net_hostname /path/to/seedc
+//
+// Env: SEED_ROOT (this repo root, default "."), TEMP/TMP on Windows.
+
+let G_ROOT = ".";
+let G_TMP = "";
+let G_PID = "";
+let G_PORT = 18731;
+let G_WIN = 0;
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn starts(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn errln(msg: string) {
+  if G_WIN == 1 {
+    let a = List[string]();
+    push(ref a, "cmd");
+    push(ref a, "/c");
+    if len(msg) == 0 {
+      push(ref a, "echo.>&2");
+      process_run(a);
+      return;
+    }
+    let esc = Buf();
+    let i = 0;
+    while i < len(msg) {
+      let c = byte_at(msg, i);
+      if c == 38 || c == 124 || c == 60 || c == 62 || c == 94 || c == 34 ||
+         c == 37 {
+        append_u8(ref esc, 94);
+      }
+      append_u8(ref esc, c);
+      i = i + 1;
+    }
+    push(ref a, "echo " + str(bytes(esc)) + ">&2");
+    process_run(a);
+    return;
+  }
+  let b = List[string]();
+  push(ref b, "/bin/sh");
+  push(ref b, "-c");
+  push(ref b, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(b);
+}
+
+fn replace_all(s: string, old: string, new_s: string) -> string {
+  let out = "";
+  let pos = 0;
+  while pos < len(s) {
+    let at = index_of_sub(s, old, pos);
+    if at < 0 {
+      out = out + s[pos .. len(s)];
+      pos = len(s);
+    } else {
+      out = out + s[pos .. at] + new_s;
+      pos = at + len(old);
+    }
+  }
+  return out;
+}
+
+fn index_of_sub(s: string, sub: string, from: int) -> int {
+  if len(sub) == 0 { return from; }
+  let i = from;
+  while i + len(sub) <= len(s) {
+    let j = 0;
+    while j < len(sub) && byte_at(s, i + j) == byte_at(sub, j) { j = j + 1; }
+    if j == len(sub) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn cat_err(path: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "cat " + q(path) + " >&2");
+  process_run(a);
+}
+
+fn die_with_log(msg: string, log: string, code: int) {
+  if len(msg) > 0 { errln(msg); }
+  if len(log) > 0 && file_exists(log) { cat_err(log); }
+  cleanup();
+  exit(code);
+}
+
+fn cleanup() {
+  if G_WIN == 1 {
+    // No PID: `start` detaches, so stop any image we launched.
+    let a = List[string]();
+    push(ref a, "cmd");
+    push(ref a, "/c");
+    push(ref a, "taskkill /F /IM net_hostname.exe >nul 2>nul");
+    process_run(a);
+    G_PID = "";
+  } else if len(G_PID) > 0 {
+    sh("kill " + G_PID + " 2>/dev/null");
+    G_PID = "";
+  }
+  if len(G_TMP) > 0 {
+    if G_WIN == 1 {
+      let a = List[string]();
+      push(ref a, "cmd");
+      push(ref a, "/c");
+      push(ref a, "rmdir /s /q \"" + G_TMP + "\" >nul 2>nul");
+      process_run(a);
+    } else {
+      sh("rm -rf " + q(G_TMP));
+    }
+  }
+}
+
+fn contains_line(text: string, want: string) -> bool {
+  let start = 0;
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 10 {
+      let line = text[start .. i];
+      if i > start && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      if line == want { return true; }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  if G_WIN == 1 {
+    let a = List[string]();
+    push(ref a, "cmd");
+    push(ref a, "/c");
+    push(ref a, "tasklist /FI \"PID eq " + pid + "\" | findstr " + pid +
+                " >nul 2>nul");
+    return process_run(a) == 0;
+  }
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn main() {
+  if env("OS") == "Windows_NT" { G_WIN = 1; }
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_net_hostname /path/to/seedc");
+    exit(2);
+  }
+  if !file_exists(seedc) {
+    errln("usage: run_net_hostname /path/to/seedc");
+    exit(2);
+  }
+  if G_WIN == 1 {
+    G_PORT = 18732;
+    let base = env("TEMP");
+    if len(base) == 0 { base = "."; }
+    G_TMP = replace_all(base, "\\", "/") + "/net-hostname-" +
+            str(clock_epoch_ms()) + "-" + str(clock_monotonic_ms());
+    mkdir(G_TMP);
+  } else {
+    G_TMP = trim(cap("mktemp -d"));
+    if len(G_TMP) == 0 {
+      errln("net-hostname: cannot create a temporary directory");
+      exit(1);
+    }
+  }
+
+  // Port override lets two runs share a machine (the original .sh and .ps1
+  // pick different defaults for the same reason); the default stays 18731
+  // on POSIX and 18732 on Windows.
+  let port_env = trim(env("NET_HOSTNAME_PORT"));
+  if len(port_env) > 0 {
+    let v = 0;
+    let di = 0;
+    let digits_ok = len(port_env) > 0;
+    while di < len(port_env) {
+      let c = byte_at(port_env, di);
+      if c < 48 || c > 57 { digits_ok = false; }
+      v = v * 10 + (c - 48);
+      di = di + 1;
+    }
+    if digits_ok && v > 0 { G_PORT = v; }
+  }
+
+  let exe = G_TMP + "/net_hostname";
+  let src = G_ROOT + "/net/tests/net_hostname_test.sd";
+  if G_WIN == 1 { exe = exe + ".exe"; }
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, exe);
+  if G_WIN == 1 { push(ref ca, "windows"); }
+  let crc = process_run(ca);
+  if crc != 0 || !file_exists(exe) {
+    if G_WIN == 1 {
+      die_with_log("net-hostname: compile failed", "", 1);
+    } else {
+      die_with_log("", "", 1);
+    }
+  }
+  if G_WIN == 0 {
+    sh("chmod +x " + q(exe));
+  }
+
+  let log = G_TMP + "/server.log";
+  let port = str(G_PORT);
+  if G_WIN == 1 {
+    // `start` detaches; the redirection keeps the server off the caller's
+    // stdout pipe. Its `ready` line stays buffered in the file until the
+    // process exits, so readiness is probed by retrying the client.
+    let kill_stale = List[string]();
+    push(ref kill_stale, "cmd");
+    push(ref kill_stale, "/c");
+    push(ref kill_stale, "taskkill /F /IM net_hostname.exe >nul 2>nul");
+    process_run(kill_stale);
+    let a = List[string]();
+    push(ref a, "cmd");
+    push(ref a, "/c");
+    push(ref a, "start \"\" /b \"" + replace_all(exe, "/", "\\") + "\" server " +
+                port + " >\"" + replace_all(log, "/", "\\") + "\" 2>&1");
+    process_run(a);
+    sleep_ms(200);
+
+    let ok = 0;
+    let attempt = 0;
+    while attempt < 200 {
+      let cc = List[string]();
+      push(ref cc, exe);
+      push(ref cc, "client");
+      push(ref cc, port);
+      let client = process_capture(cc);
+      let rc = process_status();
+      if rc == 0 && trim(client) == "ok" { ok = 1; break; }
+      if !image_alive("net_hostname.exe") { break; }
+      sleep_ms(20);
+      attempt = attempt + 1;
+    }
+    if ok == 0 {
+      die_with_log("net-hostname: client did not succeed", log, 1);
+    }
+    // Mirror the shell's `wait`: let the server exit and flush its log.
+    let w = 0;
+    while w < 250 && image_alive("net_hostname.exe") { sleep_ms(20); w = w + 1; }
+    if !contains_line(file_text(log), "ok") {
+      die_with_log("", log, 1);
+    }
+    cleanup();
+    G_TMP = "";
+    print("net-hostname: ok");
+    return;
+  }
+
+  G_PID = trim(cap(q(exe) + " server " + port + " >" + q(log) +
+                   " 2>&1 & echo $!"));
+  if len(G_PID) == 0 {
+    die_with_log("net-hostname: server did not start", log, 1);
+  }
+
+  let seen_ready = 0;
+  let tries = 0;
+  while tries < 100 {
+    if contains_line(file_text(log), "ready") {
+      seen_ready = 1;
+      break;
+    }
+    if !pid_alive(G_PID) { break; }
+    sleep_ms(20);
+    tries = tries + 1;
+  }
+  if seen_ready == 0 {
+    die_with_log("", log, 1);
+  }
+
+  let cc = List[string]();
+  push(ref cc, exe);
+  push(ref cc, "client");
+  push(ref cc, port);
+  let client = process_capture(cc);
+  let client_rc = process_status();
+  if client_rc != 0 {
+    die_with_log("net-hostname: client failed (exit " + str(client_rc) + ")",
+                 log, 1);
+  }
+  if trim(client) != "ok" {
+    die_with_log("net-hostname: client output: " + trim(client), "", 1);
+  }
+
+  let waited = 0;
+  while waited < 1500 {
+    if contains_line(file_text(log), "ok") { break; }
+    if !pid_alive(G_PID) { break; }
+    sleep_ms(20);
+    waited = waited + 1;
+  }
+  if !contains_line(file_text(log), "ok") {
+    die_with_log("", log, 1);
+  }
+  let w = 0;
+  while w < 250 && pid_alive(G_PID) {
+    sleep_ms(20);
+    w = w + 1;
+  }
+  G_PID = "";
+  cleanup();
+  G_TMP = "";
+  print("net-hostname: ok");
+}
+
+fn image_alive(name: string) -> bool {
+  let a = List[string]();
+  push(ref a, "cmd");
+  push(ref a, "/c");
+  push(ref a, "tasklist /FI \"IMAGENAME eq " + name +
+              "\" | findstr /I \"" + name + "\" >nul 2>nul");
+  return process_run(a) == 0;
+}

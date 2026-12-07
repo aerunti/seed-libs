@@ -215,17 +215,22 @@ try {
         }
     }
 
-    $hostnameScript = Join-Path $Root 'net\tests\net_hostname.ps1'
-    if ($IsWindows -and (Test-Path -LiteralPath $hostnameScript -PathType Leaf)) {
-        $run = Invoke-Process -File 'pwsh' -Arguments @(
-            '-NoProfile', '-File', $hostnameScript, '-Seedc', $Seedc
-        ) -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds
-        if ($run.ExitCode -ne 0 -or $run.Stdout -notmatch 'net-hostname: ok') {
-            Write-Failure "net-hostname: $($run.Stdout.Trim()) $($run.Stderr.Trim())"
+    $hostnameTool = Join-Path $Root 'net\tests\run_net_hostname.sd'
+    if ($IsWindows -and (Test-Path -LiteralPath $hostnameTool -PathType Leaf)) {
+        $hostnameExe = Join-Path $temp 'run_net_hostname.exe'
+        $compile = Invoke-Process -File $Seedc -Arguments @($hostnameTool, $hostnameExe, 'windows') -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds
+        if ($compile.ExitCode -ne 0) {
+            Write-Failure "net-hostname tool (compile): $($compile.Stderr.Trim())"
             $fail++
         } else {
-            Write-Host 'ok net-hostname'
-            $pass++
+            $run = Invoke-Process -File $hostnameExe -Arguments @($Seedc) -WorkingDirectory $Root -TimeoutSeconds $TimeoutSeconds
+            if ($run.ExitCode -ne 0 -or $run.Stdout -notmatch 'net-hostname: ok') {
+                Write-Failure "net-hostname: $($run.Stdout.Trim()) $($run.Stderr.Trim())"
+                $fail++
+            } else {
+                Write-Host 'ok net-hostname'
+                $pass++
+            }
         }
     }
 
