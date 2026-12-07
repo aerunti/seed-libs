@@ -620,10 +620,18 @@ fn main() {
       sh("chmod +x " + q(hwd_bin));
       suite("HTTPS total write deadline", q(hwd_bin) + " " + q(seedc));
     }
-    suite_named("installed HTTPS consumer — client + server",
-                "installed HTTPS consumer",
-          "bash " + q(G_ROOT + "/http/tests/https_installed_consumer.sh") +
-          " " + q(G_TMP + "/prefix/bin/seed"));
+    let inst_bin = G_TMP + "/run_https_installed_consumer";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_installed_consumer.sd") +
+          " " + q(inst_bin) + " 2>" + q(G_TMP + "/inst.build")) != 0 {
+      print("FAIL installed HTTPS consumer (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/inst.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(inst_bin));
+      suite_named("installed HTTPS consumer — client + server",
+                  "installed HTTPS consumer",
+                  q(inst_bin) + " " + q(G_TMP + "/prefix/bin/seed"));
+    }
     suite("native TLS 1.3 and 1.2 interop — OpenSSL server",
           "bash " + q(G_ROOT + "/tls/tests/tls_interop.sh") + " " + q(seedc));
   } else {
