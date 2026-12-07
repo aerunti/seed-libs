@@ -579,9 +579,16 @@ fn main() {
     suite_quiet("HTTPS client — OpenSSL 3",
                 "bash " + q(G_ROOT + "/http/tests/http_tls.sh") + " " +
                 q(seedc));
-    suite("controlled HTTPS shutdown",
-          "bash " + q(G_ROOT + "/http/tests/https_shutdown.sh") + " " +
-          q(seedc));
+    let hsht_bin = G_TMP + "/run_https_shutdown";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_shutdown.sd") +
+          " " + q(hsht_bin) + " 2>" + q(G_TMP + "/hsht.build")) != 0 {
+      print("FAIL controlled HTTPS shutdown (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/hsht.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(hsht_bin));
+      suite("controlled HTTPS shutdown", q(hsht_bin) + " " + q(seedc));
+    }
     suite("HTTPS accept and listener duplication failures",
           "bash " + q(G_ROOT + "/http/tests/https_supervisor_failure.sh") +
           " " + q(seedc));
