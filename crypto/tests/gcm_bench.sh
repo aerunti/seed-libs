@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GCM throughput gate for the TLS record path. differential.sh proves the
+# GCM throughput gate for the TLS record path. run_differential.sd proves the
 # digests match OpenSSL; this proves what a record costs per 16-byte block, and
 # that the AES-NI path is really taken for every key size the library expands.
 #

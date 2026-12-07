@@ -1,0 +1,328 @@
+#!/usr/bin/env seed
+// run_differential.sd — full-output differential test: the same cases
+// through the pure-Seed primitives and through OpenSSL, byte for byte
+// (port of crypto/tests/differential.sh).
+//
+// Needs cc and libcrypto; it is not part of `make tests` because it
+// links OpenSSL, and the protocol path must not.
+//
+//   SEEDC=/path/to/seedc run_differential.sd
+//
+// Env: SEEDC (preferred), SEED_LANG (seed-lang root, default
+// ../seed-lang), SEED_ROOT (this repo root, default "."), CC (default
+// cc), TMPDIR (default /tmp).
+
+let G_ROOT = ".";
+let G_LANG = "";
+let G_TMP = "";
+let G_SEEDC = "";
+let G_CC = "cc";
+
+fn starts(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn die(msg: string) {
+  errln("differential: " + msg);
+  exit(1);
+}
+
+fn shell_line(ref args: List[string]) -> string {
+  let line = "";
+  let i = 0;
+  while i < len(args) {
+    if i > 0 { line = line + " "; }
+    line = line + q(get(ref args, i));
+    i = i + 1;
+  }
+  return line;
+}
+
+// Runs argv quietly (stdout/stderr discarded), like the .sh's `... >/dev/null`.
+fn run_quiet(ref args: List[string]) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, shell_line(ref args) + " >/dev/null 2>&1");
+  return process_run(a);
+}
+
+fn run_stream(ref args: List[string]) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, shell_line(ref args));
+  return process_run(a);
+}
+
+fn capture(ref args: List[string]) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, shell_line(ref args));
+  return process_capture(a);
+}
+
+fn read_or_empty(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn split_char(s: string, ch: int) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == ch {
+      push(ref out, s[start .. i]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  push(ref out, s[start .. len(s)]);
+  return out;
+}
+
+fn mkdir_p(path: string) {
+  let parts = split_char(path, 47);
+  let cum = "";
+  if starts(path, "/") { cum = "/"; }
+  let i = 0;
+  while i < len(parts) {
+    let part = get(ref parts, i);
+    if len(part) > 0 {
+      if len(cum) == 0 {
+        cum = part;
+      } else if cum == "/" {
+        cum = "/" + part;
+      } else {
+        cum = cum + "/" + part;
+      }
+      mkdir(cum);
+    }
+    i = i + 1;
+  }
+}
+
+fn remove_tree(path: string) {
+  if len(path) == 0 { return; }
+  let a = List[string]();
+  push(ref a, "rm");
+  push(ref a, "-rf");
+  push(ref a, path);
+  let b = List[string]();
+  push(ref b, "/bin/sh");
+  push(ref b, "-c");
+  push(ref b, shell_line(ref a));
+  process_run(b);
+}
+
+fn lines_of(s: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 {
+      push(ref out, s[start .. i]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(s) { push(ref out, s[start .. len(s)]); }
+  return out;
+}
+
+fn count_lines(s: string) -> int {
+  let n = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 { n = n + 1; }
+    i = i + 1;
+  }
+  return n;
+}
+
+fn first_at(ref xs: List[string], line: int) -> string {
+  if line <= 0 || line > len(xs) { return ""; }
+  return get(ref xs, line - 1);
+}
+
+fn first_diff_line(ref a: List[string], ref b: List[string]) -> int {
+  let i = 0;
+  while i < len(a) && i < len(b) {
+    if get(ref a, i) != get(ref b, i) { return i + 1; }
+    i = i + 1;
+  }
+  if len(a) != len(b) { return i + 1; }
+  return 0;
+}
+
+fn make_exec(path: string) {
+  let a = List[string]();
+  push(ref a, "chmod");
+  push(ref a, "+x");
+  push(ref a, path);
+  run_quiet(ref a);
+}
+
+fn build_seedc() {
+  // Prefer an existing compiler; otherwise build through the stage-0
+  // interpreter and the Seed build tool (the old seedbuild.sh route).
+  let seedc = env("SEEDC");
+  if len(seedc) > 0 { G_SEEDC = seedc; }
+  if len(G_SEEDC) == 0 { G_SEEDC = G_LANG + "/.build/seedc"; }
+  if file_exists(G_SEEDC) { return; }
+  let seed0 = G_LANG + "/.build/seed0";
+  if !file_exists(seed0) { seed0 = G_LANG + "/bootstrap/seed0"; }
+  if !file_exists(seed0) {
+    die("no Seed compiler (set SEEDC or build seed-lang)");
+  }
+  let out = G_TMP + "/seedc";
+  let a = List[string]();
+  push(ref a, seed0);
+  push(ref a, G_LANG + "/tools/seed/seedbuild.sd");
+  push(ref a, "--");
+  push(ref a, "build");
+  push(ref a, G_LANG + "/compiler/seedc.sd");
+  push(ref a, "--out");
+  push(ref a, out);
+  push(ref a, "--cache");
+  push(ref a, G_TMP + "/cache");
+  if run_quiet(ref a) != 0 { die("seedc build failed"); }
+  G_SEEDC = out;
+}
+
+fn compile(src: string, out: string, mode: string) -> int {
+  let a = List[string]();
+  push(ref a, G_SEEDC);
+  push(ref a, src);
+  push(ref a, out);
+  if len(mode) > 0 { push(ref a, mode); }
+  let rc = run_quiet(ref a);
+  if rc != 0 { return rc; }
+  make_exec(out);
+  return 0;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  let lang_env = env("SEED_LANG");
+  if len(lang_env) > 0 {
+    G_LANG = lang_env;
+  } else {
+    G_LANG = G_ROOT + "/../seed-lang";
+  }
+  let cc_env = env("CC");
+  if len(cc_env) > 0 { G_CC = cc_env; }
+
+  let here = G_ROOT + "/crypto/tests";
+  let base = env("TMPDIR");
+  if len(base) == 0 { base = "/tmp"; }
+  G_TMP = base + "/seed-crypto-diff-" + str(clock_epoch_ms());
+  mkdir_p(G_TMP);
+  build_seedc();
+
+  let openssl = G_TMP + "/openssl";
+  let ca = List[string]();
+  push(ref ca, G_CC);
+  push(ref ca, "-O2");
+  push(ref ca, "-o");
+  push(ref ca, openssl);
+  push(ref ca, here + "/differential.c");
+  push(ref ca, "-lcrypto");
+  if run_quiet(ref ca) != 0 { die("the OpenSSL probe build failed"); }
+
+  let seed = G_TMP + "/seed";
+  let seed_opt = G_TMP + "/seed_opt";
+  if compile(here + "/differential.sd", seed, "") != 0 {
+    die("the Seed differential build failed");
+  }
+  if compile(here + "/differential.sd", seed_opt, "opt") != 0 {
+    die("the Seed differential (opt) build failed");
+  }
+
+  let combined = G_TMP + "/ghash_clmul.sd";
+  write_file(combined, read_file(G_ROOT + "/crypto/src/crypto.sd") +
+                       read_file(here + "/ghash_clmul.sd"));
+  let ghash = G_TMP + "/ghash_clmul";
+  let ghash_opt = G_TMP + "/ghash_clmul_opt";
+  if compile(combined, ghash, "") != 0 { die("the GHASH model build failed"); }
+  if compile(combined, ghash_opt, "opt") != 0 {
+    die("the GHASH model (opt) build failed");
+  }
+
+  let ga = List[string]();
+  push(ref ga, ghash);
+  if run_stream(ref ga) != 0 { die("the GHASH model failed"); }
+  let go = List[string]();
+  push(ref go, ghash_opt);
+  if run_stream(ref go) != 0 { die("the GHASH model (opt) failed"); }
+
+  let osa = List[string]();
+  push(ref osa, openssl);
+  let sda = List[string]();
+  push(ref sda, seed);
+  let sdoa = List[string]();
+  push(ref sdoa, seed_opt);
+  let os_out = capture(ref osa);
+  let sd_out = capture(ref sda);
+  let sdo_out = capture(ref sdoa);
+
+  let ols = lines_of(os_out);
+  let sls = lines_of(sd_out);
+  let optls = lines_of(sdo_out);
+  let d1 = first_diff_line(ref ols, ref sls);
+  let d2 = first_diff_line(ref ols, ref optls);
+  if d1 != 0 || d2 != 0 {
+    if d1 != 0 {
+      errln("--- OpenSSL vs Seed: first difference at line " + str(d1));
+      errln("  openssl: " + first_at(ref ols, d1));
+      errln("  seed:    " + first_at(ref sls, d1));
+    }
+    if d2 != 0 {
+      errln("--- OpenSSL vs Seed (opt): first difference at line " + str(d2));
+      errln("  openssl: " + first_at(ref ols, d2));
+      errln("  seed:    " + first_at(ref optls, d2));
+    }
+    remove_tree(G_TMP);
+    die("MISMATCH");
+  }
+  print("differential: ok (" + str(count_lines(os_out)) +
+        " cases match OpenSSL in default and opt modes)");
+  remove_tree(G_TMP);
+}
