@@ -563,9 +563,16 @@ fn main() {
     suite("HTTPS accept and listener duplication failures",
           "bash " + q(G_ROOT + "/http/tests/https_supervisor_failure.sh") +
           " " + q(seedc));
-    suite("HTTPS SIGTERM shutdown",
-          "bash " + q(G_ROOT + "/http/tests/https_signal_shutdown.sh") + " " +
-          q(seedc));
+    let hs_bin = G_TMP + "/run_https_signal_shutdown";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_signal_shutdown.sd") +
+          " " + q(hs_bin) + " 2>" + q(G_TMP + "/hs.build")) != 0 {
+      print("FAIL HTTPS SIGTERM shutdown (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/hs.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(hs_bin));
+      suite("HTTPS SIGTERM shutdown", q(hs_bin) + " " + q(seedc));
+    }
     let hwd_bin = G_TMP + "/run_https_write_deadline";
     if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_write_deadline.sd") +
           " " + q(hwd_bin) + " 2>" + q(G_TMP + "/hwd.build")) != 0 {
