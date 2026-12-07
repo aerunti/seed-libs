@@ -509,9 +509,16 @@ fn main() {
     suite("HTTP accept failure cleanup",
           "bash " + q(G_ROOT + "/http/tests/http_accept_failure.sh") + " " +
           q(seedc));
-    suite("HTTP listener duplication failure",
-          "bash " + q(G_ROOT + "/http/tests/http_dup_failure.sh") + " " +
-          q(seedc));
+    let dup_bin = G_TMP + "/run_http_dup_failure";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_dup_failure.sd") +
+          " " + q(dup_bin) + " 2>" + q(G_TMP + "/dup.build")) != 0 {
+      print("FAIL HTTP listener duplication failure (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/dup.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(dup_bin));
+      suite("HTTP listener duplication failure", q(dup_bin) + " " + q(seedc));
+    }
     suite("HTTP total write deadline",
           "bash " + q(G_ROOT + "/http/tests/http_write_deadline.sh") + " " +
           q(seedc));
