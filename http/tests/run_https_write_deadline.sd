@@ -1,0 +1,194 @@
+#!/usr/bin/env seed
+// run_https_write_deadline.sd — a slow TLS peer is bounded by one total
+// HTTP write deadline (port of http/tests/https_write_deadline.sh).
+//
+//   run_https_write_deadline /path/to/seedc
+//
+// The server sets a tiny send buffer and serves a 1 MiB body with a
+// 150 ms total write deadline. Python was the slow client and the
+// free-port chooser; here a Seed TLS client performs the handshake,
+// writes the request and never reads, then the socket closes.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+import "../../tls/src/tls.sd";
+
+let G_ROOT = ".";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_https_write_deadline /path/to/seedc");
+    exit(2);
+  }
+
+  let tmp = trim(cap("mktemp -d"));
+  if len(tmp) == 0 {
+    errln("https-write-deadline: cannot create a temporary directory");
+    exit(1);
+  }
+  let cert = tmp + "/cert.pem";
+  let key = tmp + "/key.pem";
+  let mk = "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + q(key) +
+           " -out " + q(cert) + " -days 2 -subj '/CN=localhost'" +
+           " -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1";
+  if sh(mk) != 0 {
+    sh("rm -rf " + q(tmp));
+    errln("https-write-deadline: certificate generation failed");
+    exit(1);
+  }
+
+  let prog = tmp + "/https_write_deadline";
+  let src = G_ROOT + "/http/tests/https_write_deadline_test.sd";
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, prog);
+  if process_run(ca) != 0 || !file_exists(prog) {
+    sh("rm -rf " + q(tmp));
+    errln("https-write-deadline: compile failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(prog));
+
+  // High port from the clock: the original asked the kernel for an
+  // ephemeral one, which the net builtins cannot query.
+  let port = 20000 + (clock_monotonic_ms() % 30000);
+  if port < 20000 { port = 20000; }
+  let log = tmp + "/server.log";
+  let run_line = "( " + q(prog) + " " + str(port) + " " + q(cert) + " " +
+                 q(key) + " >" + q(log) +
+                 " 2>&1 ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    sh("rm -rf " + q(tmp));
+    errln("https-write-deadline: cannot start the test program");
+    exit(1);
+  }
+
+  sleep_ms(700);
+  let address = loopback();
+  match net_connect(address, port) {
+    Result.Ok(socket) => {
+      let s = tls_new();
+      let fd = 0;
+      unsafe { fd = file_fd(socket); }
+      let rc = tls_handshake(ref s, fd, "localhost", buffer(0), 15000);
+      if rc != TLS_OK {
+        tls_close(ref s);
+        sh("kill " + q(pid) + " 2>/dev/null");
+        let why = tls_error(ref s);
+        sh("rm -rf " + q(tmp));
+        errln("https-write-deadline: client handshake failed: " + why);
+        exit(1);
+      }
+      let request = bytes("GET /large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      tls_write(ref s, request, 15000);
+      // Never read: the reduced window and the server's 4 KiB send buffer
+      // force the 1 MiB write into its total deadline.
+      sleep_ms(800);
+      tls_close(ref s);
+      close(socket);
+    }
+    Result.Err(ce) => {
+      sh("kill " + q(pid) + " 2>/dev/null");
+      let why = ce;
+      sh("rm -rf " + q(tmp));
+      errln("https-write-deadline: client connect failed: " + why);
+      exit(1);
+    }
+  }
+
+  let waited = 0;
+  while waited < 500 && pid_alive(pid) {
+    sleep_ms(10);
+    waited = waited + 1;
+  }
+  sh("kill " + q(pid) + " 2>/dev/null");
+  let out = trim(file_text(log));
+  if out != "ok" {
+    sh("rm -rf " + q(tmp));
+    errln("https-write-deadline: server output [" + out + "]");
+    exit(1);
+  }
+  sh("rm -rf " + q(tmp));
+  print("https-write-deadline: slow TLS peer is bounded by one total write deadline");
+}

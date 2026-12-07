@@ -561,9 +561,16 @@ fn main() {
     suite("HTTPS SIGTERM shutdown",
           "bash " + q(G_ROOT + "/http/tests/https_signal_shutdown.sh") + " " +
           q(seedc));
-    suite("HTTPS total write deadline",
-          "bash " + q(G_ROOT + "/http/tests/https_write_deadline.sh") + " " +
-          q(seedc));
+    let hwd_bin = G_TMP + "/run_https_write_deadline";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_write_deadline.sd") +
+          " " + q(hwd_bin) + " 2>" + q(G_TMP + "/hwd.build")) != 0 {
+      print("FAIL HTTPS total write deadline (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/hwd.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(hwd_bin));
+      suite("HTTPS total write deadline", q(hwd_bin) + " " + q(seedc));
+    }
     suite_named("installed HTTPS consumer — client + server",
                 "installed HTTPS consumer",
           "bash " + q(G_ROOT + "/http/tests/https_installed_consumer.sh") +
