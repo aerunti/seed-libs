@@ -57,10 +57,11 @@ The language checkout is expected at `../seed-lang` (or set `SEED_LANG`). The
 compiler and toolchain are documented in
 [`seed-lang/BUILDING.md`](https://github.com/aerunti/seed-lang/blob/main/BUILDING.md).
 
-Linux and macOS:
+Linux and macOS (compile the Seed runner once, then run it):
 
 ```sh
-./run-tests.sh
+../seed-lang/.build/seedc run-tests.sd run-tests
+./run-tests
 ```
 
 Windows (PowerShell 7 only):

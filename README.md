@@ -92,7 +92,7 @@ seed-libs/
   flat_tree/src/flat_tree.sd index-addressed tree arena
   datetime/src/datetime.sd UTC civil dates and times over Unix seconds
   */tests/*.sd         self-checking programs, one `ok` line on success
-  run-tests.sh         Linux/macOS runner; builds the compiler from ../seed-lang
+  run-tests.sd         Linux/macOS runner (Seed); builds the compiler from ../seed-lang
   run-tests.ps1        Windows PowerShell 7 runner; no Bash required
 ```
 
@@ -392,7 +392,7 @@ MD5-only servers. SQLite has no network surface, and MySQL TLS /
 `db`, `sqlite`, `mysql` and native `postgres` are in `tests/units.txt`.
 `postgres_ffi` is opt-in because the dynamic loader needs libpq before `main`
 runs: use `pwsh -File run-tests.ps1 -Package postgres_ffi` on Windows, or
-`RUN_UNITS_EXTRA=postgres_ffi ./run-tests.sh` on Linux/macOS.
+`RUN_UNITS_EXTRA=postgres_ffi ./run-tests` on Linux/macOS.
 
 `postgres/tests/postgres_bench.sd` compares the two drivers on the same
 statements. On the Linux host used for this work, 200 simple selects took
@@ -495,16 +495,18 @@ generated drop closes it (`fs_out_open`/`fs_out_write`). `fs_read_text` and
 
 ## Running
 
-Linux and macOS use the shell runner:
+Linux and macOS use the Seed runner (compile it once with the sibling
+compiler, then run it):
 
 ```sh
-./run-tests.sh
+../seed-lang/.build/seedc run-tests.sd run-tests
+./run-tests
 ```
 
-It builds `seedc` once with `../seed-lang/tools/seedbuild.sh`, then compiles and
-runs every test directly, installs the toolchain into a temporary prefix, and
-builds, checks, tests and runs `sortfield` with `text`, `cli` and `fs` declared
-as local dependencies.
+It builds `seedc` once through `../seed-lang/tools/seed/seedbuild.sd`, then
+compiles and runs every test directly, installs the toolchain into a temporary
+prefix, and builds, checks, tests and runs `sortfield` with `text`, `cli` and
+`fs` declared as local dependencies.
 The artifact cache does cover the transitive import closure --
 `tests/seedbuild.sh` step 5b/5c in seed-lang pins it -- but compiling the
 individual tests directly keeps that part independent of cached entries.
