@@ -1,0 +1,342 @@
+#!/usr/bin/env seed
+// run_gcm_bench.sd — GCM throughput gate for the TLS record path (port of
+// crypto/tests/gcm_bench.sh).
+//
+//   run_gcm_bench
+//
+// run_differential.sd proves the digests match OpenSSL; this proves what a
+// record costs per 16-byte block, and that the AES-NI path is taken for
+// every key size the library expands.
+//
+// Gates: the builtin accepts 176, 208 and 240 byte schedules and agrees
+// with the scalar path byte for byte; the keystream stays within MAX_RATIO
+// of the C CTR row. The authenticated seal is reported against C too --
+// Seed GHASH is still table driven, so a seal further away than MAX_RATIO
+// prints GAP and is counted, but does not fail unless STRICT=1.
+//
+// Env: SEEDC (preferred), SEED_LANG (seed-lang root, default ../seed-lang),
+// SEED_ROOT (this repo root, default "."), CC (default cc), MAX_RATIO
+// (default 2), STRICT (default 0).
+
+let G_ROOT = ".";
+let G_LANG = "";
+let G_TMP = "";
+let G_SEEDC = "";
+let G_CC = "cc";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn starts(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn lines_of(s: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 {
+      let line = s[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      push(ref out, line);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(s) { push(ref out, s[start .. len(s)]); }
+  return out;
+}
+
+fn words_of(line: string) -> List[string] {
+  let out = List[string]();
+  let start = 0 - 1;
+  let i = 0;
+  while i <= len(line) {
+    let at_end = i == len(line);
+    let sep = at_end || byte_at(line, i) == 32 || byte_at(line, i) == 9;
+    if sep {
+      if start >= 0 { push(ref out, line[start .. i]); }
+      start = 0 - 1;
+    } else if start < 0 {
+      start = i;
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// Last line starting with key (the shell used grep | tail -1).
+fn row_last(text: string, key: string) -> string {
+  let lines = lines_of(text);
+  let found = "";
+  let i = 0;
+  while i < len(lines) {
+    let line = get(ref lines, i);
+    if starts(line, key + " ") { found = line; }
+    i = i + 1;
+  }
+  return found;
+}
+
+fn field(line: string, at: int) -> string {
+  let ws = words_of(line);
+  if at <= 0 || at > len(ws) { return ""; }
+  return get(ref ws, at - 1);
+}
+
+fn pad_left(s: string, width: int) -> string {
+  let out = "";
+  let i = len(s);
+  while i < width {
+    out = out + " ";
+    i = i + 1;
+  }
+  return out + s;
+}
+
+fn or_q(s: string) -> string {
+  if len(s) == 0 { return "?"; }
+  return s;
+}
+
+fn build_seedc() {
+  let seedc = env("SEEDC");
+  if len(seedc) > 0 { G_SEEDC = seedc; }
+  if len(G_SEEDC) == 0 { G_SEEDC = G_LANG + "/.build/seedc"; }
+  if file_exists(G_SEEDC) { return; }
+  let seed0 = G_LANG + "/.build/seed0";
+  if !file_exists(seed0) { seed0 = G_LANG + "/bootstrap/seed0"; }
+  if !file_exists(seed0) {
+    errln("gcm bench: no Seed compiler (set SEEDC or build seed-lang)");
+    exit(1);
+  }
+  let out = G_TMP + "/seedc";
+  let line = "cd " + q(G_LANG) + " && SEED_ROOT=" + q(G_LANG) + " " +
+             q(seed0) + " " + q(G_LANG + "/tools/seed/seedbuild.sd") +
+             " -- build " + q(G_LANG + "/compiler/seedc.sd") +
+             " --out " + q(out) + " --cache " + q(G_TMP + "/cache") +
+             " >/dev/null 2>&1";
+  if sh(line) != 0 {
+    errln("gcm bench: seedc build failed");
+    exit(1);
+  }
+  G_SEEDC = out;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let lang_env = env("SEED_LANG");
+  if len(lang_env) > 0 {
+    G_LANG = lang_env;
+  } else {
+    G_LANG = G_ROOT + "/../seed-lang";
+  }
+  let cc_env = env("CC");
+  if len(cc_env) > 0 { G_CC = cc_env; }
+
+  let max_ratio = 2;
+  let ratio_env = trim(env("MAX_RATIO"));
+  if len(ratio_env) > 0 {
+    let okd = 1;
+    let v = 0;
+    let i = 0;
+    while i < len(ratio_env) {
+      let c = byte_at(ratio_env, i);
+      if c < 48 || c > 57 { okd = 0; }
+      v = v * 10 + (c - 48);
+      i = i + 1;
+    }
+    if okd == 1 && v > 0 { max_ratio = v; }
+  }
+  let strict = 0;
+  if trim(env("STRICT")) == "1" { strict = 1; }
+
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("gcm bench: cannot create a temporary directory");
+    exit(1);
+  }
+  let here = G_ROOT + "/crypto/tests";
+  build_seedc();
+
+  let bench_c = G_TMP + "/bench_c";
+  let cc_line = G_CC + " -O2 -o " + q(bench_c) + " " +
+                q(here + "/gcm_bench.c") + " -lcrypto >/dev/null 2>&1";
+  if sh(cc_line) != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("gcm bench: the C probe build failed");
+    exit(1);
+  }
+
+  let bench_sd = G_TMP + "/bench.sd";
+  sh("cat " + q(G_ROOT + "/crypto/src/crypto.sd") + " " +
+     q(here + "/gcm_probe.sd") + " > " + q(bench_sd));
+  let bench = G_TMP + "/bench";
+  if sh(q(G_SEEDC) + " " + q(bench_sd) + " " + q(bench) +
+        " >/dev/null 2>&1") != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("gcm bench: the Seed bench build failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(bench));
+
+  let c_txt = G_TMP + "/c.txt";
+  let seed_txt = G_TMP + "/seed.txt";
+  if sh(q(bench_c) + " > " + q(c_txt) + " 2>&1") != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("gcm bench: the C bench failed");
+    exit(1);
+  }
+  if sh(q(bench) + " > " + q(seed_txt) + " 2>&1") != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("gcm bench: the Seed bench failed");
+    exit(1);
+  }
+  let c_text = read_file(c_txt);
+  let seed_text = read_file(seed_txt);
+
+  let fails = 0;
+  let gaps = 0;
+  print("hardware path (aesni_encrypt_blocks accepted, scalar parity, ns per block)");
+  print("  suite   accepted   parity   ns/block");
+
+  let bits_list = List[int]();
+  push(ref bits_list, 128);
+  push(ref bits_list, 192);
+  push(ref bits_list, 256);
+  let bi = 0;
+  while bi < len(bits_list) {
+    let bits = str(get(ref bits_list, bi));
+    let acc = field(row_last(seed_text, "aesni " + bits), 4);
+    let par = field(row_last(seed_text, "parity " + bits), 4);
+    let ns = field(row_last(seed_text, "aesni " + bits), 5);
+    if acc != "1" || par != "1" {
+      print("  AES-" + bits + "   " + or_q(acc) + "        " + or_q(par) +
+            "       " + ns + "   FAIL");
+      fails = fails + 1;
+    } else {
+      print("  AES-" + bits + "   " + acc + "           " + par +
+            "         " + ns);
+    }
+    bi = bi + 1;
+  }
+
+  print("record cost (ns per 16-byte block, C = OpenSSL AES-128 on this host)");
+  print("  record   blocks   C-ctr   C-gcm   seed-ctr   seed-gcm   ctr/C   gcm/C");
+  let kb_list = List[int]();
+  push(ref kb_list, 1);
+  push(ref kb_list, 4);
+  push(ref kb_list, 16);
+  let ki = 0;
+  while ki < len(kb_list) {
+    let kb = get(ref kb_list, ki);
+    let blocks = kb * 64;
+    let cctr = field(row_last(c_text, "ctr " + str(kb)), 4);
+    let cgcm = field(row_last(c_text, "gcm " + str(kb)), 4);
+    let sctr = field(row_last(seed_text, "stream 128 " + str(blocks)), 5);
+    let sgcm = field(row_last(seed_text, "seal 128 " + str(blocks)), 5);
+    if len(cctr) == 0 || len(sctr) == 0 || len(sgcm) == 0 {
+      print("  FAIL: no joined row for the " + str(kb) + " KiB record");
+      fails = fails + 1;
+      ki = ki + 1;
+      continue;
+    }
+    let pct1 = str(int(sctr) * 100 / int(cctr));
+    let pct2 = str(int(sgcm) * 100 / int(cgcm));
+    print("  " + pad_left(str(kb), 4) + " KiB   " +
+          pad_left(str(blocks), 6) + "   " + pad_left(cctr, 5) + "   " +
+          pad_left(cgcm, 5) + "   " + pad_left(sctr, 8) + "   " +
+          pad_left(sgcm, 8) + "   " + pct1 + "%     " + pct2 + "%");
+    if int(sctr) > int(cctr) * max_ratio {
+      print("  FAIL: the " + str(kb) + " KiB keystream is more than " +
+            str(max_ratio) + "x the C CTR row");
+      fails = fails + 1;
+    }
+    if int(sgcm) > int(cgcm) * max_ratio {
+      print("  GAP: the " + str(kb) + " KiB authenticated seal is more than " +
+            str(max_ratio) + "x the C GCM row");
+      print("       (GHASH is table driven; the fold, not AES-NI, is what is left)");
+      gaps = gaps + 1;
+    }
+    ki = ki + 1;
+  }
+
+  if strict == 1 && gaps != 0 {
+    print("gcm bench: STRICT=1 turns the seal gap into a failure");
+    fails = fails + gaps;
+  }
+  if fails == 0 {
+    print("gcm bench: ok (" + str(gaps) + " gap(s) reported)");
+    sh("rm -rf " + q(G_TMP));
+    exit(0);
+  }
+  errln("gcm bench: " + str(fails) + " failure(s), " + str(gaps) + " gap(s)");
+  sh("rm -rf " + q(G_TMP));
+  exit(1);
+}
