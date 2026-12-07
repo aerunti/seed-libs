@@ -140,6 +140,18 @@ fn mysql_read_exact(ref socket: file, count: int, ref error: string) -> string {
   while left > 0 {
     let want = left;
     if want > 65536 { want = 65536; }
+    match net_wait_readable(socket, socket, 30000) {
+      Result.Ok(bits) => {
+        if bits == 0 {
+          error = "mysql: socket read timed out";
+          return out;
+        }
+      }
+      Result.Err(message) => {
+        error = "mysql: " + message;
+        return out;
+      }
+    }
     match net_try_read(socket, want) {
       Result.Ok(chunk) => {
         if len(chunk) == 0 {

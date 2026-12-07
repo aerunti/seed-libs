@@ -170,6 +170,7 @@ fn send_all(ref s: file, data: string) {
 }
 
 fn recv_try(ref s: file) -> string {
+  let waited = net_wait_readable(s, s, 200);
   match net_try_read(s, 4096) {
     Result.Ok(part) => {
       return part;
@@ -182,11 +183,31 @@ fn recv_try(ref s: file) -> string {
   }
 }
 
+// Wait until a read completes (data or EOF) or the bound elapses. net_try_read
+// is non-blocking, so a bare recv_try cannot tell EAGAIN from EOF.
+fn recv_wait(ref s: file, tries: int) -> string {
+  let i = 0;
+  while i < tries {
+    let waited = net_wait_readable(s, s, 200);
+    match net_try_read(s, 4096) {
+      Result.Ok(part) => {
+        return part;
+      }
+      Result.Err(re) => {
+        let why = re;
+        if len(why) == 0 { }
+      }
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
 fn recv_all(ref s: file) -> string {
   let text = "";
   let guard = 0;
   while guard < 8192 {
-    let part = recv_try(ref s);
+    let part = recv_wait(ref s, 15);
     if len(part) == 0 { break; }
     text = text + part;
     guard = guard + 1;
@@ -202,7 +223,7 @@ fn read_response(ref s: file) -> Resp {
   while guard < 8192 {
     marker = index_of(text, "\r\n\r\n", 0);
     if marker >= 0 { break; }
-    let part = recv_try(ref s);
+    let part = recv_wait(ref s, 15);
     if len(part) == 0 {
       return Resp { ok: 0, head: "", body: "", conn: "" };
     }
@@ -247,7 +268,7 @@ fn read_response(ref s: file) -> Resp {
   }
   let rr = 0;
   while len(rest) < length && rr < 8192 {
-    let part = recv_try(ref s);
+    let part = recv_wait(ref s, 15);
     if len(part) == 0 { break; }
     rest = rest + part;
     rr = rr + 1;

@@ -197,6 +197,7 @@ fn main() {
                 if (bits & 1) == 1 && served == 0 {
                   match net_accept(listener) {
                     Result.Ok(conn) => {
+                      let waited = net_wait_readable(conn, conn, 2000);
                       match net_try_read(conn, 4096) {
                         Result.Ok(part) => {
                           let req = part;

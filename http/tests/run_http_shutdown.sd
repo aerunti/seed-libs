@@ -133,6 +133,7 @@ fn read_all(ref client: file) -> string {
   let response = "";
   let rounds = 0;
   while rounds < 512 {
+    let waited = net_wait_readable(client, client, 200);
     match net_try_read(client, 4096) {
       Result.Ok(part) => {
         if len(part) == 0 {
@@ -231,7 +232,7 @@ fn main() {
     errln("http-shutdown: cannot start the test program");
     exit(1);
   }
-  sleep_ms(700);
+  sleep_ms(1500);
 
   match net_connect(address, port) {
     Result.Ok(first) => {

@@ -43,6 +43,7 @@ fn serve(port: int) {
       match net_accept(listener) {
         Result.Ok(socket) => {
           let ignored = net_set_timeout(socket, 5000);
+          let waited = net_wait_readable(socket, socket, 5000);
           match net_try_read(socket, 16) {
             Result.Ok(request) => {
               check(request == "ping", "server request " + request);
@@ -73,6 +74,7 @@ fn connect_once(port: int) {
         Result.Ok(count) => { check(count == 4, "client write count"); }
         Result.Err(error) => { die("client write failed: " + error); }
       }
+      let waited2 = net_wait_readable(socket, socket, 5000);
       match net_try_read(socket, 16) {
         Result.Ok(reply) => { check(reply == "pong", "client reply " + reply); }
         Result.Err(error) => { die("client read failed: " + error); }
