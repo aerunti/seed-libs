@@ -506,9 +506,16 @@ fn main() {
     }
     if which("unshare") &&
        run_quiet("unshare --user --map-root-user --net --mount --fork /bin/true") == 0 {
-      suite("IPv6-only installed HTTP consumer",
-            "bash " + q(G_ROOT + "/http/tests/http_ipv6_only_consumer.sh") +
-            " " + q(seedc));
+      let v6_bin = G_TMP + "/run_http_ipv6_only_consumer";
+      if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_ipv6_only_consumer.sd") +
+            " " + q(v6_bin) + " 2>" + q(G_TMP + "/v6.build")) != 0 {
+        print("FAIL IPv6-only installed HTTP consumer (compile)");
+        sh("sed 's/^/  /' " + q(G_TMP + "/v6.build"));
+        G_FAIL = G_FAIL + 1;
+      } else {
+        sh("chmod +x " + q(v6_bin));
+        suite("IPv6-only installed HTTP consumer", q(v6_bin) + " " + q(seedc));
+      }
     } else {
       print("skip IPv6-only HTTP consumer (rootless network namespace unavailable)");
     }

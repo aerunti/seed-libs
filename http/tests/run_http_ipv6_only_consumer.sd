@@ -1,0 +1,143 @@
+#!/usr/bin/env seed
+// run_http_ipv6_only_consumer.sd — the installed system resolver falls
+// back from A to AAAA for an IPv6-only endpoint (port of
+// http/tests/http_ipv6_only_consumer.sh).
+//
+// The fixture runs inside `unshare --user --map-root-user --net --mount`
+// with the resolver files bind-mounted and loopback up; it serves DNS on
+// 127.0.0.1:53 (A fails, AAAA ::1), the IPv6 HTTP peer and the compiled
+// client.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+let G_ROOT = ".";
+let G_TMP = "";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    append_u8(ref out, byte_at(s, i));
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn contains(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_http_ipv6_only_consumer /path/to/seedc");
+    exit(2);
+  }
+  if len(trim(cap("command -v unshare"))) == 0 {
+    print("skip IPv6-only consumer (unshare unavailable)");
+    exit(0);
+  }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("ipv6-only: cannot create a temporary directory");
+    exit(1);
+  }
+  let fixture = G_TMP + "/ipv6_only_fixture";
+  let client = G_TMP + "/http_ipv6_only_consumer_test";
+  if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/ipv6_only_fixture.sd") + " " +
+        q(fixture) + " >/dev/null 2>&1") != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("ipv6-only: fixture compile failed");
+    exit(1);
+  }
+  if sh(q(seedc) + " " +
+        q(G_ROOT + "/http/tests/http_ipv6_only_consumer_test.sd") + " " +
+        q(client) + " >/dev/null 2>&1") != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("ipv6-only: client compile failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(fixture) + " " + q(client));
+
+  let resolv = G_TMP + "/resolv.conf";
+  let nss = G_TMP + "/nsswitch.conf";
+  let hosts = G_TMP + "/hosts";
+  write_file(resolv, "nameserver 127.0.0.1\noptions timeout:1 attempts:1 ndots:1\n");
+  write_file(nss, "hosts: files dns\n");
+  write_file(hosts, "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n");
+
+  let port = 20000 + (clock_monotonic_ms() % 20000);
+  if port < 20000 { port = 20000; }
+  let out_path = G_TMP + "/client.out";
+  let rc_path = G_TMP + "/client.rc";
+  let inner = "mount --make-rprivate / ; mount --bind " + q(resolv) +
+              " /etc/resolv.conf ; mount --bind " + q(nss) +
+              " /etc/nsswitch.conf ; mount --bind " + q(hosts) +
+              " /etc/hosts ; /usr/sbin/ip link set lo up >/dev/null 2>&1 ; " +
+              q(fixture) + " " + str(port) + " " + q(client) + " " +
+              q(out_path) + " " + q(rc_path);
+  let line = "unshare --user --map-root-user --net --mount --fork /bin/sh -c " +
+             q(inner) + " 2>&1";
+  let out = cap(line);
+  let rc = process_status();
+  if rc != 0 ||
+     !contains(out, "http-ipv6-only: installed system resolver falls back from A to AAAA") {
+    sh("rm -rf " + q(G_TMP));
+    errln("ipv6-only consumer failed (status " + str(rc) + "): " + trim(out));
+    exit(1);
+  }
+  sh("rm -rf " + q(G_TMP));
+  print("http-ipv6-only: installed system resolver falls back from A to AAAA");
+}

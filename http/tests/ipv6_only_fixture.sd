@@ -1,0 +1,251 @@
+// ipv6_only_fixture.sd — inside the private netns: a DNS responder on
+// 127.0.0.1:53 that fails A and answers AAAA ::1, an IPv6-only HTTP peer,
+// and the compiled client run as a child process.
+//
+//   ipv6_only_fixture HTTP_PORT CLIENT OUT RC
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    append_u8(ref out, byte_at(s, i));
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn loopback() -> bytes {
+  let a = buffer(4);
+  a[0] = 127;
+  a[3] = 1;
+  return a;
+}
+
+fn loopback6() -> bytes {
+  let a = buffer(16);
+  a[15] = 1;
+  return a;
+}
+
+fn dns_reply(ref out: Buf, query: bytes) {
+  // qtype is at end-4..end-2; A gets NXDOMAIN, AAAA gets ::1.
+  let end = 12;
+  while end < len(query) && query[end] != 0 {
+    end = end + query[end] + 1;
+  }
+  let qend = end + 5;
+  let qtype = query[qend - 3];
+  append_u8(ref out, query[0]);
+  append_u8(ref out, query[1]);
+  let aaaa = qtype == 28 && query[qend - 4] == 0;
+  if aaaa {
+    append_u8(ref out, 129);
+    append_u8(ref out, 128);
+  } else {
+    append_u8(ref out, 129);
+    append_u8(ref out, 131);
+  }
+  append_u8(ref out, 0);
+  append_u8(ref out, 1);
+  if aaaa {
+    append_u8(ref out, 0);
+    append_u8(ref out, 1);
+  } else {
+    append_u8(ref out, 0);
+    append_u8(ref out, 0);
+  }
+  append_u8(ref out, 0);
+  append_u8(ref out, 0);
+  append_u8(ref out, 0);
+  append_u8(ref out, 0);
+  let i = 12;
+  while i < qend {
+    append_u8(ref out, query[i]);
+    i = i + 1;
+  }
+  if aaaa {
+    append_u8(ref out, 192);
+    append_u8(ref out, 12);
+    append_u8(ref out, 0);
+    append_u8(ref out, 28);
+    append_u8(ref out, 0);
+    append_u8(ref out, 1);
+    append_u8(ref out, 0);
+    append_u8(ref out, 0);
+    append_u8(ref out, 0);
+    append_u8(ref out, 60);
+    append_u8(ref out, 0);
+    append_u8(ref out, 16);
+    let z = 0;
+    while z < 15 {
+      append_u8(ref out, 0);
+      z = z + 1;
+    }
+    append_u8(ref out, 1);
+  }
+}
+
+fn main() {
+  let a = args();
+  if len(a) != 4 { errln("usage: ipv6_only_fixture PORT CLIENT OUT RC"); exit(2); }
+  let port = int(get(ref a, 0));
+  let client = get(ref a, 1);
+  let out_path = get(ref a, 2);
+  let rc_path = get(ref a, 3);
+  let addr4 = loopback();
+  let addr6 = loopback6();
+  match net_udp_bind(addr4, 53) {
+    Result.Ok(udp) => {
+      match net_listen6(addr6, port) {
+        Result.Ok(listener) => {
+          let ignored = net_set_timeout(udp, 50);
+          let run_line = "( " + q(client) + " " + str(port) + " >" + q(out_path) +
+                         " 2>&1; echo $? >" + q(rc_path) +
+                         " ) >/dev/null 2>&1 & echo $!";
+          let pid = trim(cap(run_line));
+          if len(pid) == 0 { die("fixture: cannot start the client"); }
+          let first_a = 0;
+          let saw_aaaa = 0;
+          let served = 0;
+          let rounds = 0;
+          while rounds < 600 {
+            match net_udp_recv_from(udp, 4096) {
+              Result.Ok(packet) => {
+                let peer = buffer(4);
+                peer[0] = byte_at(packet, 0);
+                peer[1] = byte_at(packet, 1);
+                peer[2] = byte_at(packet, 2);
+                peer[3] = byte_at(packet, 3);
+                let peer_port = byte_at(packet, 4) * 256 + byte_at(packet, 5);
+                let qb = Buf();
+                let k = 6;
+                while k < len(packet) {
+                  append_u8(ref qb, byte_at(packet, k));
+                  k = k + 1;
+                }
+                let query = bytes(qb);
+                let end = 12;
+                while end < len(query) && query[end] != 0 {
+                  end = end + query[end] + 1;
+                }
+                let qend = end + 5;
+                let qt_hi = query[qend - 4];
+                let qt_lo = query[qend - 3];
+                if qt_hi == 0 && qt_lo == 1 && first_a == 0 { first_a = 1; }
+                if qt_hi == 0 && qt_lo == 28 { saw_aaaa = 1; }
+                let rb = Buf();
+                dns_reply(ref rb, query);
+                let reply = bytes(rb);
+                match net_udp_send_to(udp, reply, peer, peer_port) {
+                  Result.Ok(n) => {
+                    if n <= 0 { die("fixture: short DNS send"); }
+                  }
+                  Result.Err(e) => { die("fixture: DNS send failed: " + e); }
+                }
+              }
+              Result.Err(e2) => {
+                let why = e2;
+                if len(why) == 0 { }
+              }
+            }
+            match net_wait_readable(listener, listener, 0) {
+              Result.Ok(bits) => {
+                if (bits & 1) == 1 && served == 0 {
+                  match net_accept(listener) {
+                    Result.Ok(conn) => {
+                      match net_try_read(conn, 4096) {
+                        Result.Ok(part) => {
+                          let req = part;
+                          if len(req) == 0 { }
+                        }
+                        Result.Err(e3) => {
+                          let why2 = e3;
+                          if len(why2) == 0 { }
+                        }
+                      }
+                      let reply = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nipv6-only-ok";
+                      match net_try_write(conn, reply) {
+                        Result.Ok(n2) => {
+                          if n2 != len(reply) { die("fixture: short HTTP reply"); }
+                        }
+                        Result.Err(e4) => { die("fixture: HTTP write failed: " + e4); }
+                      }
+                      close(conn);
+                      served = 1;
+                    }
+                    Result.Err(e5) => { die("fixture: accept failed: " + e5); }
+                  }
+                }
+              }
+              Result.Err(e6) => {
+                let why3 = e6;
+                if len(why3) == 0 { }
+              }
+            }
+            if served == 1 && file_exists(rc_path) { rounds = 600; }
+            else { rounds = rounds + 1; }
+          }
+          close(listener);
+          close(udp);
+          let rc = trim(file_text(rc_path));
+          let out = trim(file_text(out_path));
+          if rc != "0" || out != "ok" {
+            errln("fixture: client failed (status " + rc + "): " + out);
+            exit(1);
+          }
+          if first_a != 1 || saw_aaaa != 1 {
+            errln("fixture: resolver did not try A then AAAA");
+            exit(1);
+          }
+          print("http-ipv6-only: installed system resolver falls back from A to AAAA");
+        }
+        Result.Err(e7) => { die("fixture: listen6 failed: " + e7); }
+      }
+    }
+    Result.Err(e8) => { die("fixture: bind failed: " + e8); }
+  }
+}
