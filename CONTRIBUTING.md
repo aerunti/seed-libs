@@ -79,10 +79,10 @@ Useful options:
 ```
 
 The Windows runner skips Linux-only packages (`io`, `sync`, `channel`, `task`,
-`mem`) and the opt-in gaps (`tls`, `rsa`, `ecdsa`, `log`). The current
-portable run reports pass=39 fail=3: `fs`, `process` and `build` still expose
-Windows runtime gaps. Those gaps are tracked in the README and must be closed
-with evidence, not hidden by a skip.
+`mem`) and the opt-in gaps: `process` and `build` drive `/bin/sh`, and
+`tls`, `rsa`, `ecdsa` and `log` are compiler/runtime gaps. The current
+portable run reports pass=40 fail=0. Those gaps are tracked in the README and
+must be closed with evidence, not hidden by a skip.
 
 ## Making a change
 

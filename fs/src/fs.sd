@@ -91,19 +91,11 @@ pub fn fs_try_read_lines(path: string) -> Result[List[string], string] {
   return Result.Ok(lines);
 }
 
-// Existence probe that does not read the file: open and close. On Linux a
-// directory also opens read-only, so this answers "can it be opened" for files
-// and directories alike.
+// Existence probe that does not read the file. The language builtin uses stat
+// (fstatat on Linux/macOS, GetFileAttributes on Windows), so files and
+// directories both count and a Windows directory is not rejected by open.
 pub fn fs_exists(path: string) -> bool {
-  match try_open(path, "r") {
-    Result.Ok(f) => {
-      close(f);
-      return true;
-    }
-    Result.Err(e) => {
-      return false;
-    }
-  }
+  return file_exists(path);
 }
 
 pub fn fs_write_lines(path: string,

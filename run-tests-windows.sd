@@ -179,7 +179,10 @@ fn is_linux_only(name: string) -> bool {
 }
 
 fn is_experimental(name: string) -> bool {
-  return name == "tls" || name == "rsa" || name == "ecdsa" || name == "log";
+  // tls/rsa/ecdsa/log are Windows compiler/runtime gaps; process and build
+  // wrap commands in /bin/sh with POSIX quoting, so their tests are POSIX-only.
+  return name == "tls" || name == "rsa" || name == "ecdsa" || name == "log" ||
+         name == "process" || name == "build";
 }
 
 fn has_item(ref xs: List[string], v: string) -> bool {
