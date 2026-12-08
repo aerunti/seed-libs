@@ -26,7 +26,7 @@ output:
 - `seed-libs` commit:
 - `seed-lang` commit:
 - Host: Linux x86-64 / Windows x86-64 / macOS arm64 / macOS x86-64
-- Command: `./run-tests.sh` / `run-tests.ps1` / installed `seed`
+- Command: `./run-tests` / `run-tests-windows.exe` / installed `seed`
 - Runtime: glibc/OpenSSL version, or Windows/OpenSSL DLLs, when relevant
 
 ## Package and limit

@@ -1,0 +1,329 @@
+#!/usr/bin/env seed
+// run_https_installed_consumer.sd — installed HTTPS consumer over IPv4 and
+// IPv6 (port of http/tests/https_installed_consumer.sh).
+//
+//   run_https_installed_consumer /path/to/installed/seed
+//
+// Builds the example project from seed-libs/http + net, installs it with
+// the installed toolchain, runs the TLS server and the client, and checks
+// both sides' final lines. Python was only the free-port chooser; IPv6 is
+// skipped when ::1 cannot be bound.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+
+let G_ROOT = ".";
+let G_TMP = "";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn lines_of(s: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 {
+      let line = s[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      push(ref out, line);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(s) { push(ref out, s[start .. len(s)]); }
+  return out;
+}
+
+fn last_line(path: string) -> string {
+  let ls = lines_of(file_text(path));
+  let found = "";
+  let i = 0;
+  while i < len(ls) {
+    let line = get(ref ls, i);
+    if len(trim(line)) > 0 { found = line; }
+    i = i + 1;
+  }
+  return found;
+}
+
+fn cat_err(path: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "cat " + q(path) + " >&2");
+  process_run(a);
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn loopback6() -> bytes {
+  let address = buffer(16);
+  address[15] = 1;
+  return address;
+}
+
+fn run_case(seed_bin: string, project: string, mode: string, url: string,
+            port: int, cert: string, key: string, tag: string) -> bool {
+  let server_log = G_TMP + "/server" + tag + ".log";
+  let client_log = G_TMP + "/client" + tag + ".log";
+  let rc_path = G_TMP + "/server" + tag + ".rc";
+  let envp = "export SEED_STORE=" + q(G_TMP + "/store") +
+             " XDG_CACHE_HOME=" + q(G_TMP + "/cache") + " && cd " +
+             q(project) + " && ";
+  let serve = envp + q(seed_bin) + " run -- " + mode + " " + str(port) + " " +
+              q(cert) + " " + q(key);
+  let run_line = "( " + serve + " >" + q(server_log) + " 2>&1; echo $? >" +
+                 q(rc_path) + " ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    errln("https-consumer: cannot start the server" + tag);
+    return false;
+  }
+  sleep_ms(100);
+  if !pid_alive(pid) {
+    cat_err(server_log);
+    return false;
+  }
+
+  let get = envp + q(seed_bin) + " run -- get " + q(url) + " " + q(cert);
+  let ready = 0;
+  let tries = 0;
+  while tries < 50 {
+    if sh(get + " >" + q(client_log) + " 2>&1") == 0 {
+      ready = 1;
+      break;
+    }
+    if !pid_alive(pid) { break; }
+    sleep_ms(100);
+    tries = tries + 1;
+  }
+  if ready != 1 {
+    cat_err(server_log);
+    cat_err(client_log);
+    return false;
+  }
+  if last_line(client_log) != "https-ready" {
+    cat_err(client_log);
+    return false;
+  }
+
+  let waited = 0;
+  while waited < 1000 && !file_exists(rc_path) {
+    if !pid_alive(pid) { break; }
+    sleep_ms(10);
+    waited = waited + 1;
+  }
+  let rc = trim(file_text(rc_path));
+  if rc != "0" {
+    cat_err(server_log);
+    cat_err(client_log);
+    return false;
+  }
+  if last_line(server_log) != "https-consumer-server-ok" {
+    cat_err(server_log);
+    return false;
+  }
+  return true;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seed_bin = "";
+  if len(all) > 0 { seed_bin = get(ref all, 0); }
+  if len(seed_bin) == 0 {
+    errln("usage: run_https_installed_consumer /path/to/installed/seed");
+    exit(2);
+  }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("https-consumer: cannot create a temporary directory");
+    exit(1);
+  }
+  let project = G_TMP + "/https-consumer";
+  let setup = "mkdir -p " + q(project + "/src/http/src") + " " +
+              q(project + "/src/net/src") + " && cp " +
+              q(G_ROOT + "/examples/https/seed.toml") + " " +
+              q(project + "/seed.toml") + " && cp " +
+              q(G_ROOT + "/examples/https/src/main.sd") + " " +
+              q(project + "/src/main.sd") + " && cp " +
+              q(G_ROOT + "/http/seed.toml") + " " +
+              q(project + "/src/http/seed.toml") + " && cp " +
+              q(G_ROOT + "/http/src/http.sd") + " " +
+              q(project + "/src/http/src/http.sd") + " && cp " +
+              q(G_ROOT + "/http/src/http_tls.sd") + " " +
+              q(project + "/src/http/src/http_tls.sd") + " && cp " +
+              q(G_ROOT + "/net/seed.toml") + " " +
+              q(project + "/src/net/seed.toml") + " && cp " +
+              q(G_ROOT + "/net/src/net.sd") + " " +
+              q(project + "/src/net/src/net.sd");
+  if sh(setup) != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("https-consumer: project setup failed");
+    exit(1);
+  }
+
+  let envp = "export SEED_STORE=" + q(G_TMP + "/store") +
+             " XDG_CACHE_HOME=" + q(G_TMP + "/cache") + " && cd " +
+             q(project) + " && ";
+  let build = "( " + envp + q(seed_bin) +
+              " pkg resolve && " + q(seed_bin) +
+              " pkg install && " + q(seed_bin) +
+              " pkg verify && " + q(seed_bin) +
+              " check && " + q(seed_bin) + " build )";
+  if sh(build + " >" + q(G_TMP + "/build.log") + " 2>&1") != 0 {
+    cat_err(G_TMP + "/build.log");
+    sh("rm -rf " + q(G_TMP));
+    exit(1);
+  }
+
+  let certs = G_TMP + "/certs";
+  let ca = certs + "/ca.pem";
+  let ca_key = certs + "/ca.key";
+  let server_cert = certs + "/server.pem";
+  let server_key = certs + "/server.key";
+  let csr = certs + "/server.csr";
+  let mk_ca = "mkdir -p " + q(certs) + " && openssl req -x509 -newkey rsa:2048" +
+              " -nodes -days 2 -keyout " + q(ca_key) + " -out " + q(ca) +
+              " -subj '/CN=Seed HTTPS Consumer Test CA'" +
+              " -addext 'basicConstraints=critical,CA:TRUE'" +
+              " -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1";
+  if sh(mk_ca) != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("https-consumer: CA generation failed");
+    exit(1);
+  }
+  let mk_csr = "openssl req -newkey rsa:2048 -nodes -keyout " + q(server_key) +
+               " -out " + q(csr) + " -subj '/CN=localhost' >/dev/null 2>&1";
+  if sh(mk_csr) != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("https-consumer: server key generation failed");
+    exit(1);
+  }
+  write_file(certs + "/server.ext",
+             "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:0:0:0:0:0:0:0:1\n" +
+             "extendedKeyUsage=serverAuth\n" +
+             "keyUsage=digitalSignature,keyEncipherment\n");
+  let mk_cert = "openssl x509 -req -in " + q(csr) + " -CA " + q(ca) +
+                " -CAkey " + q(ca_key) + " -CAcreateserial -days 2 -sha256" +
+                " -extfile " + q(certs + "/server.ext") + " -out " +
+                q(server_cert) + " >/dev/null 2>&1";
+  if sh(mk_cert) != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("https-consumer: server certificate signing failed");
+    exit(1);
+  }
+
+  let port = 20000 + (clock_monotonic_ms() % 30000);
+  if port < 20000 { port = 20000; }
+  let url = "https://localhost:" + str(port) + "/health";
+  if !run_case(seed_bin, project, "serve", url, port, server_cert, server_key,
+               "4") {
+    sh("rm -rf " + q(G_TMP));
+    errln("https-consumer: IPv4 consumer failed");
+    exit(1);
+  }
+
+  // IPv6 only when ::1 binds; the script skipped it otherwise.
+  let port6 = port + 1;
+  let address6 = loopback6();
+  let have6 = 0;
+  match net_listen6(address6, port6) {
+    Result.Ok(probe) => {
+      close(probe);
+      have6 = 1;
+    }
+    Result.Err(pe) => {
+      let whyp = pe;
+      if len(whyp) == 0 { }
+    }
+  }
+  if have6 == 0 {
+    print("skip installed HTTPS IPv6 consumer (::1 unavailable)");
+    sh("rm -rf " + q(G_TMP));
+    print("ok installed HTTPS consumer (project install, IPv4 + IPv6 client/server)");
+    exit(0);
+  }
+  let url6 = "https://[::1]:" + str(port6) + "/health";
+  if !run_case(seed_bin, project, "serve6", url6, port6, server_cert, server_key,
+               "6") {
+    sh("rm -rf " + q(G_TMP));
+    errln("https-consumer: IPv6 consumer failed");
+    exit(1);
+  }
+  sh("rm -rf " + q(G_TMP));
+  print("ok installed HTTPS consumer (project install, IPv4 + IPv6 client/server)");
+}

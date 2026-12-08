@@ -20,16 +20,16 @@ fn main() {
 
   let lines = text_lines("um\ndois\ntres\n");
   check(len(lines) == 3, "lines count");
-  check(get(ref lines, 0) == "um", "line 0");
-  check(get(ref lines, 2) == "tres", "line 2");
+  check(lines[0] == "um", "line 0");
+  check(lines[2] == "tres", "line 2");
   check(text_join(lines, "-") == "um-dois-tres", "join");
 
   let parts = text_split_once("key=value", "=");
   check(len(parts) == 2, "split count");
-  check(get(ref parts, 0) == "key", "split key");
-  check(get(ref parts, 1) == "value", "split value");
+  check(parts[0] == "key", "split key");
+  check(parts[1] == "value", "split value");
   let none = text_split_once("key", "=");
-  check(len(none) == 1 && get(ref none, 0) == "key", "split no");
+  check(len(none) == 1 && none[0] == "key", "split no");
 
   match text_to_int(" 42 ") {
     Option.Some(v) => { check(v == 42, "int"); }
@@ -68,8 +68,20 @@ fn main() {
   // text_split_all: consecutive separators give empty pieces.
   let parts = text_split_all("a  b c", " ");
   check(len(parts) == 4, "split_all count");
-  check(get(ref parts, 1) == "", "split_all empty piece");
-  check(get(ref parts, 3) == "c", "split_all last");
+  check(parts[1] == "", "split_all empty piece");
+  check(parts[3] == "c", "split_all last");
+
+  // CRLF: one CR immediately before the LF is removed; a CR at EOF stays.
+  let crlf = text_lines("um\r\ndois\r\n");
+  check(len(crlf) == 2, "crlf count");
+  check(crlf[0] == "um", "crlf 0");
+  check(crlf[1] == "dois", "crlf 1");
+  let eof_cr = text_lines("um\r\ndois\r");
+  check(len(eof_cr) == 2, "crlf eof count");
+  check(eof_cr[1] == "dois\r", "crlf eof keeps cr");
+  let blank = text_lines("\r\n");
+  check(len(blank) == 1, "crlf blank count");
+  check(blank[0] == "", "crlf blank line");
 
   b64_case();
   hex_case();

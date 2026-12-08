@@ -57,28 +57,32 @@ The language checkout is expected at `../seed-lang` (or set `SEED_LANG`). The
 compiler and toolchain are documented in
 [`seed-lang/BUILDING.md`](https://github.com/aerunti/seed-lang/blob/main/BUILDING.md).
 
-Linux and macOS:
+Linux and macOS (compile the Seed runner once, then run it):
 
 ```sh
-./run-tests.sh
+../seed-lang/.build/seedc run-tests.sd run-tests
+./run-tests
 ```
 
-Windows (PowerShell 7 only):
+Windows (compile the Seed runner once with the native compiler, then run it):
 
 ```powershell
-pwsh -NoProfile -File .\run-tests.ps1
+..\seed-lang\build\seedc.exe run-tests-windows.sd run-tests-windows.exe windows
+.\run-tests-windows.exe
 ```
 
 Useful options:
 
 ```powershell
-pwsh -NoProfile -File .\run-tests.ps1 -Package text,cli,fs
-pwsh -NoProfile -File .\run-tests.ps1 -Seedc ..\seed-lang\.build\seedc.exe
+.\run-tests-windows.exe --package text,cli,fs
+.\run-tests-windows.exe --seedc ..\seed-lang\build\seedc.exe
 ```
 
 The Windows runner skips Linux-only packages (`io`, `sync`, `channel`, `task`,
-`mem`) and the opt-in gaps (`tls`, `rsa`, `ecdsa`, `log`). Those gaps are
-tracked in the README and must be closed with evidence, not hidden by a skip.
+`mem`) and the opt-in gaps: `process` and `build` drive `/bin/sh`, and
+`tls`, `rsa`, `ecdsa` and `log` are compiler/runtime gaps. The current
+portable run reports pass=40 fail=0. Those gaps are tracked in the README and
+must be closed with evidence, not hidden by a skip.
 
 ## Making a change
 

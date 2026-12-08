@@ -1,0 +1,641 @@
+#!/usr/bin/env seed
+// run_http_route_server.sd — bounded workers, fragmented bodies, deadlines
+// and idle keep-alive (port of http/tests/http_route_server.sh).
+//
+//   run_http_route_server /path/to/seedc
+//
+// The Python client exercised the route server with raw TCP: concurrency
+// ordering, keep-alive on 1.0 and 1.1, slow headers/body deadlines, the
+// body limit, a fragmented 1 MiB request, an idle keep-alive expiry, a
+// peer reset and the two-worker pool limit. Seed sockets cover the same
+// calls; SO_LINGER for the reset case is a setsockopt syscall.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+
+let G_ROOT = ".";
+let G_TMP = "";
+
+struct Resp {
+  ok: int;
+  head: string;
+  body: string;
+  conn: string;
+}
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn starts(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn contains(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn index_of(s: string, sub: string, from: int) -> int {
+  if len(sub) == 0 { return from; }
+  let i = from;
+  while i + len(sub) <= len(s) {
+    let j = 0;
+    while j < len(sub) && byte_at(s, i + j) == byte_at(sub, j) { j = j + 1; }
+    if j == len(sub) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn lines_of(s: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 {
+      let line = s[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      push(ref out, line);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(s) { push(ref out, s[start .. len(s)]); }
+  return out;
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn send_all(ref s: file, data: string) {
+  let sent = 0;
+  let w = 0;
+  while w < 8192 {
+    match net_try_write(s, data[sent .. len(data)]) {
+      Result.Ok(count) => {
+        sent = sent + count;
+        if sent >= len(data) { break; }
+        if count == 0 { break; }
+      }
+      Result.Err(we) => {
+        let why = we;
+        if len(why) == 0 { }
+        break;
+      }
+    }
+    w = w + 1;
+  }
+}
+
+fn recv_try(ref s: file) -> string {
+  let waited = net_wait_readable(s, s, 200);
+  match net_try_read(s, 4096) {
+    Result.Ok(part) => {
+      return part;
+    }
+    Result.Err(re) => {
+      let why = re;
+      if len(why) == 0 { }
+      return "";
+    }
+  }
+}
+
+// Wait until a read completes (data or EOF) or the bound elapses. net_try_read
+// is non-blocking, so a bare recv_try cannot tell EAGAIN from EOF.
+fn recv_wait(ref s: file, tries: int) -> string {
+  let i = 0;
+  while i < tries {
+    let waited = net_wait_readable(s, s, 200);
+    match net_try_read(s, 4096) {
+      Result.Ok(part) => {
+        return part;
+      }
+      Result.Err(re) => {
+        let why = re;
+        if len(why) == 0 { }
+      }
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn recv_all(ref s: file) -> string {
+  let text = "";
+  let guard = 0;
+  while guard < 8192 {
+    let part = recv_wait(ref s, 15);
+    if len(part) == 0 { break; }
+    text = text + part;
+    guard = guard + 1;
+  }
+  return text;
+}
+
+// Headers then body by Content-Length, like the Python receive_one.
+fn read_response(ref s: file) -> Resp {
+  let text = "";
+  let guard = 0;
+  let marker = 0 - 1;
+  while guard < 8192 {
+    marker = index_of(text, "\r\n\r\n", 0);
+    if marker >= 0 { break; }
+    let part = recv_wait(ref s, 15);
+    if len(part) == 0 {
+      return Resp { ok: 0, head: "", body: "", conn: "" };
+    }
+    text = text + part;
+    guard = guard + 1;
+  }
+  if marker < 0 {
+    return Resp { ok: 0, head: "", body: "", conn: "" };
+  }
+  let head = text[0 .. marker];
+  let rest = text[marker + 4 .. len(text)];
+  let length = 0 - 1;
+  let conn = "";
+  let lines = lines_of(head);
+  let li = 1;
+  while li < len(lines) {
+    let line = get(ref lines, li);
+    let colon = index_of(line, ":", 0);
+    if colon > 0 {
+      let key = trim(line[0 .. colon]);
+      let value = trim(line[colon + 1 .. len(line)]);
+      let lkey = lower(key);
+      if lkey == "content-length" {
+        let v = 0;
+        let di = 0;
+        while di < len(value) {
+          let c = byte_at(value, di);
+          if c < 48 || c > 57 { break; }
+          v = v * 10 + (c - 48);
+          di = di + 1;
+        }
+        length = v;
+      }
+      if lkey == "connection" {
+        conn = lower(value);
+      }
+    }
+    li = li + 1;
+  }
+  if length < 0 {
+    return Resp { ok: 0, head: head, body: rest, conn: conn };
+  }
+  let rr = 0;
+  while len(rest) < length && rr < 8192 {
+    let part = recv_wait(ref s, 15);
+    if len(part) == 0 { break; }
+    rest = rest + part;
+    rr = rr + 1;
+  }
+  let body = rest;
+  if len(body) > length { body = body[0 .. length]; }
+  return Resp { ok: 1, head: head, body: body, conn: conn };
+}
+
+fn lower(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    append_u8(ref out, c);
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn connect_to(port: int) -> Result[file, string] {
+  let address = loopback();
+  return net_connect(address, port);
+}
+
+fn fail(msg: string) {
+  sh("rm -rf " + q(G_TMP));
+  errln("http-route-server: " + msg);
+  exit(1);
+}
+
+fn set_timeout(ref s: file, ms: int) {
+  let ignored = net_set_timeout(s, ms);
+}
+
+fn linger_reset(ref s: file) {
+  let lin = buffer(8);
+  lin[0] = 1;
+  let fd = 0;
+  unsafe {
+    fd = file_fd(s);
+    let r = syscall(54, fd, 1, 13, bytes_ptr(lin), 8, 0);
+    if r < 0 { }
+  }
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_http_route_server /path/to/seedc");
+    exit(2);
+  }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("http-route-server: cannot create a temporary directory");
+    exit(1);
+  }
+  let prog = G_TMP + "/http_route_server";
+  let src = G_ROOT + "/http/tests/http_route_server_test.sd";
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, prog);
+  if process_run(ca) != 0 || !file_exists(prog) {
+    fail("compile failed");
+  }
+  sh("chmod +x " + q(prog));
+
+  // High port from the clock: the original asked the kernel for an
+  // ephemeral one, which the net builtins cannot query.
+  let port = 20000 + (clock_monotonic_ms() % 30000);
+  if port < 20000 { port = 20000; }
+  let log = G_TMP + "/server.log";
+  let rc_path = G_TMP + "/server.rc";
+  let run_line = "( " + q(prog) + " " + str(port) + " >" + q(log) +
+                 " 2>&1; echo $? >" + q(rc_path) +
+                 " ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    fail("cannot start the test program");
+  }
+  sleep_ms(300);
+
+  // Two concurrent workers: the second completes while the first is pending.
+  match connect_to(port) {
+    Result.Ok(first_client) => {
+      set_timeout(ref first_client, 3000);
+      send_all(ref first_client, "GET /first HTTP/1.1\r\nHost: ");
+
+      match connect_to(port) {
+        Result.Ok(second_client) => {
+          set_timeout(ref second_client, 3000);
+          send_all(ref second_client,
+                   "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+          let r2 = read_response(ref second_client);
+          if r2.ok != 1 || !starts(r2.head, "HTTP/1.1 200 ") ||
+             r2.body != "second" || r2.conn != "close" {
+            fail("second concurrent worker response is invalid: [" + r2.head +
+                 "] [" + r2.body + "]");
+          }
+          close(second_client);
+
+          send_all(ref first_client,
+                   "localhost\r\nConnection: close\r\n\r\n");
+          let r1 = read_response(ref first_client);
+          if r1.ok != 1 || !starts(r1.head, "HTTP/1.1 200 ") ||
+             r1.body != "first" || r1.conn != "close" {
+            fail("first concurrent worker response is invalid: [" + r1.head +
+                 "] [" + r1.body + "]");
+          }
+          close(first_client);
+
+          // Keep-alive on HTTP/1.0 then a closing HTTP/1.1 request.
+          match connect_to(port) {
+            Result.Ok(persistent) => {
+              set_timeout(ref persistent, 3000);
+              send_all(ref persistent,
+                       "GET /health HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+              let p1 = read_response(ref persistent);
+              if p1.ok != 1 || !starts(p1.head, "HTTP/1.0 200 ") ||
+                 p1.body != "ready" || p1.conn != "keep-alive" {
+                fail("first persistent response is invalid: [" + p1.head + "]");
+              }
+              send_all(ref persistent,
+                       "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+              let p2 = read_response(ref persistent);
+              if p2.ok != 1 || !contains(p2.head, " 200 ") ||
+                 p2.body != "ready" || p2.conn != "close" {
+                fail("closing persistent response is invalid: [" + p2.head + "]");
+              }
+              close(persistent);
+
+              // Slow headers must hit the request deadline.
+              match connect_to(port) {
+                Result.Ok(slow) => {
+                  set_timeout(ref slow, 3000);
+                  send_all(ref slow, "GET /health HTTP/1.1\r\n");
+                  sleep_ms(200);
+                  send_all(ref slow, "Host: localhost\r\n");
+                  sleep_ms(200);
+                  send_all(ref slow, "X-Slow: one\r\n");
+                  let sr = recv_all(ref slow);
+                  if !contains(sr, "HTTP/1.1 408 Request Timeout") {
+                    fail("slow HTTP headers did not hit their deadline: [" +
+                         trim(sr) + "]");
+                  }
+                  close(slow);
+
+                  // Slow body must hit the body deadline.
+                  match connect_to(port) {
+                    Result.Ok(slow_body) => {
+                      set_timeout(ref slow_body, 3000);
+                      send_all(ref slow_body,
+                               "POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\nConnection: close\r\n\r\n");
+                      sleep_ms(250);
+                      send_all(ref slow_body, "ab");
+                      sleep_ms(250);
+                      send_all(ref slow_body, "cd");
+                      let sb = recv_all(ref slow_body);
+                      if !contains(sb, "HTTP/1.1 408 Request Timeout") {
+                        fail("slow HTTP body did not hit their deadline: [" +
+                             trim(sb) + "]");
+                      }
+                      close(slow_body);
+
+                      // The configured body limit.
+                      match connect_to(port) {
+                        Result.Ok(bounded) => {
+                          set_timeout(ref bounded, 3000);
+                          send_all(ref bounded,
+                                   "POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
+                          let br = recv_all(ref bounded);
+                          if !contains(br, "HTTP/1.1 400 Bad Request") ||
+                             !contains(br, "HTTP body exceeds limit") {
+                            fail("configured HTTP body limit was not enforced: [" +
+                                 trim(br) + "]");
+                          }
+                          close(bounded);
+
+                          // Idle keep-alive: 200 then 408 then EOF.
+                          match connect_to(port) {
+                            Result.Ok(idle) => {
+                              set_timeout(ref idle, 3000);
+                              send_all(ref idle,
+                                       "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+                              let i1 = read_response(ref idle);
+                              if i1.ok != 1 || !contains(i1.head, " 200 ") ||
+                                 i1.body != "ready" || i1.conn != "keep-alive" {
+                                fail("idle HTTP test did not enter keep-alive: [" +
+                                     i1.head + "]");
+                              }
+                              let i2 = read_response(ref idle);
+                              if i2.ok != 1 ||
+                                 !contains(i2.head, " 408 Request Timeout") {
+                                fail("idle HTTP keep-alive did not expire: [" +
+                                     i2.head + "]");
+                              }
+                              let eof = recv_try(ref idle);
+                              if len(eof) != 0 {
+                                fail("idle HTTP connection remained open after 408");
+                              }
+                              close(idle);
+
+                              // A fragmented 1 MiB request must be read whole.
+                              let payload = Buf();
+                              append_bytes(ref payload, "x");
+                              while len(bytes(payload)) < 1048576 {
+                                append_bytes(ref payload, str(bytes(payload)));
+                              }
+                              let big = str(bytes(payload));
+                              match connect_to(port) {
+                                Result.Ok(frag) => {
+                                  set_timeout(ref frag, 4000);
+                                  send_all(ref frag,
+                                           "POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n" +
+                                           big[0 .. 8192]);
+                                  sleep_ms(100);
+                                  send_all(ref frag, big[8192 .. len(big)]);
+                                  let fr = read_response(ref frag);
+                                  if fr.ok != 1 || !contains(fr.head, " 405 ") ||
+                                     fr.body != "method not allowed" ||
+                                     fr.conn != "close" {
+                                    fail("fragmented 1 MiB HTTP request was not read completely: [" +
+                                         fr.head + "] [" + fr.body + "]");
+                                  }
+                                  close(frag);
+
+                                  // A peer reset must not take down the pool.
+                                  match connect_to(port) {
+                                    Result.Ok(dropped) => {
+                                      send_all(ref dropped,
+                                               "GET /health HTTP/1.1\r\nHost: ");
+                                      sleep_ms(100);
+                                      linger_reset(ref dropped);
+                                      close(dropped);
+
+                                      match connect_to(port) {
+                                        Result.Ok(first_pool) => {
+                                          set_timeout(ref first_pool, 3000);
+                                          send_all(ref first_pool,
+                                                   "GET /health HTTP/1.1\r\nHost: ");
+                                          match connect_to(port) {
+                                            Result.Ok(second_pool) => {
+                                              set_timeout(ref second_pool, 3000);
+                                              send_all(ref second_pool,
+                                                       "GET /health HTTP/1.1\r\nHost: ");
+                                              match connect_to(port) {
+                                                Result.Ok(third_pool) => {
+                                                  set_timeout(ref third_pool, 250);
+                                                  let probe = recv_try(ref third_pool);
+                                                  if len(probe) != 0 {
+                                                    fail("third connection bypassed the two-worker limit");
+                                                  }
+                                                  set_timeout(ref third_pool, 3000);
+                                                  send_all(ref first_pool,
+                                                           "localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
+                                                  let fp = read_response(ref first_pool);
+                                                  if fp.ok != 1 ||
+                                                     !contains(fp.head, " 400 ") ||
+                                                     fp.body != "HTTP body exceeds limit" ||
+                                                     fp.conn != "close" {
+                                                    fail("configured pool body limit was not enforced: [" +
+                                                         fp.head + "]");
+                                                  }
+                                                  close(first_pool);
+
+                                                  send_all(ref third_pool,
+                                                           "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+                                                  let t1 = read_response(ref third_pool);
+                                                  if t1.ok != 1 ||
+                                                     !contains(t1.head, " 200 ") ||
+                                                     t1.body != "ready" ||
+                                                     t1.conn != "keep-alive" {
+                                                    fail("pool blocked on the slow newest worker: [" +
+                                                         t1.head + "]");
+                                                  }
+                                                  send_all(ref third_pool,
+                                                           "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+                                                  let t2 = read_response(ref third_pool);
+                                                  if t2.ok != 1 ||
+                                                     !contains(t2.head, " 200 ") ||
+                                                     t2.body != "ready" ||
+                                                     t2.conn != "close" {
+                                                    fail("pool request limit was not enforced: [" +
+                                                         t2.head + "]");
+                                                  }
+                                                  close(third_pool);
+
+                                                  let sp = read_response(ref second_pool);
+                                                  if sp.ok != 1 ||
+                                                     !contains(sp.head, " 408 ") ||
+                                                     sp.conn != "close" {
+                                                    fail("pool request deadline was not enforced: [" +
+                                                         sp.head + "]");
+                                                  }
+                                                  close(second_pool);
+                                                }
+                                                Result.Err(e) => { fail("third pool connect failed: " + e); }
+                                              }
+                                            }
+                                            Result.Err(e) => { fail("second pool connect failed: " + e); }
+                                          }
+                                        }
+                                        Result.Err(e) => { fail("first pool connect failed: " + e); }
+                                      }
+                                    }
+                                    Result.Err(e) => { fail("dropped pool connect failed: " + e); }
+                                  }
+                                }
+                                Result.Err(e) => { fail("fragmented connect failed: " + e); }
+                              }
+                            }
+                            Result.Err(e) => { fail("idle connect failed: " + e); }
+                          }
+                        }
+                        Result.Err(e) => { fail("bounded connect failed: " + e); }
+                      }
+                    }
+                    Result.Err(e) => { fail("slow body connect failed: " + e); }
+                  }
+                }
+                Result.Err(e) => { fail("slow connect failed: " + e); }
+              }
+            }
+            Result.Err(e) => { fail("persistent connect failed: " + e); }
+          }
+        }
+        Result.Err(e) => { fail("second worker connect failed: " + e); }
+      }
+    }
+    Result.Err(e) => { fail("first worker connect failed: " + e); }
+  }
+
+  let waited = 0;
+  while waited < 1000 && !file_exists(rc_path) {
+    if !pid_alive(pid) { break; }
+    sleep_ms(10);
+    waited = waited + 1;
+  }
+  sh("kill " + q(pid) + " 2>/dev/null");
+  let rc = trim(file_text(rc_path));
+  if rc != "0" {
+    let a = List[string]();
+    push(ref a, "/bin/sh");
+    push(ref a, "-c");
+    push(ref a, "cat " + q(log) + " >&2");
+    process_run(a);
+    sh("rm -rf " + q(G_TMP));
+    errln("HTTP route server did not complete cleanly");
+    exit(1);
+  }
+  if trim(file_text(log)) != "ok" {
+    let b = List[string]();
+    push(ref b, "/bin/sh");
+    push(ref b, "-c");
+    push(ref b, "cat " + q(log) + " >&2");
+    process_run(b);
+    sh("rm -rf " + q(G_TMP));
+    errln("HTTP route server did not print ok");
+    exit(1);
+  }
+  sh("rm -rf " + q(G_TMP));
+  print("http-route-server: bounded workers, fragmented bodies, deadlines and idle keep-alive ok");
+}

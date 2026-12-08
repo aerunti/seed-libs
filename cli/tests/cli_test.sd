@@ -23,7 +23,7 @@ fn main() {
   }
   let pos = cli_positionals(a);
   check(len(pos) == 1, "positional count");
-  check(get(ref pos, 0) == "input.txt", "positional value");
+  check(pos[0] == "input.txt", "positional value");
 
   match cli_require(a, "-o", "--out") {
     Result.Ok(v) => { check(v == "file.txt", "require"); }
@@ -48,5 +48,46 @@ fn main() {
   }
   check(cli_usage("prog", "[--out FILE]") == "usage: prog [--out FILE]\n",
         "usage");
+
+  // Duplicate detection and range validation.
+  let dup = List[string]();
+  push(ref dup, "--top");
+  push(ref dup, "1");
+  push(ref dup, "--top");
+  push(ref dup, "2");
+  check(cli_count(dup, "", "--top") == 2, "count twice");
+  match cli_value_once(dup, "", "--top") {
+    Result.Ok(v) => { check(false, "duplicate accepted"); }
+    Result.Err(e) => { check(e == "option given twice: --top", "duplicate error"); }
+  }
+  match cli_int_value_range(dup, "", "--top", 3, 1, 10) {
+    Result.Ok(v) => { check(false, "duplicate range accepted"); }
+    Result.Err(e) => { check(e == "option given twice: --top", "duplicate range"); }
+  }
+  let dflt = List[string]();
+  match cli_int_value_range(dflt, "", "--top", 3, 1, 10) {
+    Result.Ok(v) => { check(v == 3, "range default"); }
+    Result.Err(e) => { check(false, e); }
+  }
+  let zero = List[string]();
+  push(ref zero, "--top=0");
+  match cli_int_value_range(zero, "", "--top", 3, 1, 10) {
+    Result.Ok(v) => { check(false, "range accepted zero"); }
+    Result.Err(e) => { check(e == "value out of range for --top", "range error"); }
+  }
+  let eq = List[string]();
+  push(ref eq, "--top=4");
+  match cli_int_value_range(eq, "", "--top", 3, 1, 10) {
+    Result.Ok(v) => { check(v == 4, "range equals form"); }
+    Result.Err(e) => { check(false, e); }
+  }
+  match cli_value_once(eq, "", "--top") {
+    Result.Ok(v) => { check(v == "4", "value once equals form"); }
+    Result.Err(e) => { check(false, e); }
+  }
+  match cli_value_once(dflt, "", "--top") {
+    Result.Ok(v) => { check(false, "missing accepted"); }
+    Result.Err(e) => { check(e == "missing option --top", "missing once"); }
+  }
   print("ok");
 }

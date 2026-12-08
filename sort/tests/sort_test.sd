@@ -1,0 +1,59 @@
+import "../src/sort.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("sort test failed: " + msg); }
+}
+
+fn main() {
+  let a = List[int]();
+  push(ref a, 3);
+  push(ref a, 1);
+  push(ref a, 2);
+  push(ref a, 1);
+  sort_ints(ref a);
+  check(len(a) == 4, "ints len");
+  check(a[0] == 1, "ints 0");
+  check(a[1] == 1, "ints 1");
+  check(a[2] == 2, "ints 2");
+  check(a[3] == 3, "ints 3");
+
+  sort_ints_desc(ref a);
+  check(a[0] == 3, "desc 0");
+  check(a[1] == 2, "desc 1");
+  check(a[2] == 1, "desc 2");
+  check(a[3] == 1, "desc 3");
+
+  let e = List[int]();
+  sort_ints(ref e);
+  check(len(e) == 0, "empty");
+
+  let s = List[string]();
+  push(ref s, "beta");
+  push(ref s, "alpha");
+  push(ref s, "Alpha");
+  push(ref s, "beta");
+  sort_strings(ref s);
+  check(s[0] == "Alpha", "strings 0");
+  check(s[1] == "alpha", "strings 1");
+  check(s[2] == "beta", "strings 2");
+  check(s[3] == "beta", "strings 3");
+
+  sort_strings_desc(ref s);
+  check(s[0] == "beta", "strings desc 0");
+  check(s[3] == "Alpha", "strings desc 3");
+
+  let keys = List[string]();
+  let counts = List[int]();
+  push(ref keys, "b");
+  push(ref counts, 2);
+  push(ref keys, "a");
+  push(ref counts, 1);
+  push(ref keys, "c");
+  push(ref counts, 2);
+  sort_keys_by_count(ref keys, ref counts);
+  check(keys[0] == "b" && counts[0] == 2, "pair 0");
+  check(keys[1] == "c" && counts[1] == 2, "pair 1");
+  check(keys[2] == "a" && counts[2] == 1, "pair 2");
+
+  print("ok");
+}

@@ -886,3 +886,17 @@ pub fn io_table(slots: int) -> List[int] {
   }
   return t;
 }
+
+// --------------------------------------------------------------- console errors
+pub fn io_eprint(s: string) {
+  let b = bytes(s);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_WRITE, 2, bytes_ptr(b), len(b), 0, 0, 0);
+  }
+  if rc == 0 - 2 { }
+}
+
+pub fn io_eprintln(s: string) {
+  io_eprint(s + "\n");
+}

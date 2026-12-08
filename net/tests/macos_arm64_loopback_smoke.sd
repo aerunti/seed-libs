@@ -10,6 +10,7 @@ fn client(n: int) -> int {
     Result.Ok(f) => {
       match net_try_write(f, "ping") {
         Result.Ok(w) => {
+          let waited = net_wait_readable(f, f, 2000);
           match net_try_read(f, 16) {
             Result.Ok(reply) => { return len(reply); }
             Result.Err(e) => { return 0 - 1; }

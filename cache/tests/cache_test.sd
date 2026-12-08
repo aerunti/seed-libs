@@ -1,0 +1,29 @@
+import "../src/cache.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("cache test failed");
+  }
+}
+
+fn main() {
+  let base = env("TMPDIR");
+  if len(base) == 0 { base = "/tmp"; }
+  let dir = base + "/seed-cache-test-" + str(clock_epoch_ms());
+  let src = dir + ".src";
+  let out = dir + ".out";
+  mkdir(dir);
+  write_file(src, "payload");
+  check(cache_put(dir, "abc123", src), "put");
+  check(cache_has(dir, "abc123"), "has");
+  check(cache_get(dir, "abc123", out), "get");
+  check(read_file(out) == "payload", "content");
+  check(!cache_put(dir, "../escape", src), "reject traversal");
+  check(cache_remove(dir, "abc123"), "remove");
+  check(!cache_has(dir, "abc123"), "gone");
+  remove(out);
+  remove(src);
+  remove(dir);
+  print("ok");
+}

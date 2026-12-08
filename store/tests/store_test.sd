@@ -1,0 +1,17 @@
+import "../src/store.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("store test failed");
+  }
+}
+
+fn main() {
+  check(store_entry("lib", "0123456789ab") == "lib-0123456789ab", "entry");
+  check(store_canonical_lock("{\"b\":1,\"a\":2}") == "{\n  \"a\": 2,\n  \"b\": 1\n}", "canonical lock");
+  check(store_files_equal("b\th2\na\th1\n", "a\th1\nb\th2\n"), "files equal order");
+  check(!store_files_equal("a\th1\n", "a\th2\n"), "files differ");
+  check(store_default(true, 0) == env("HOME") + "/.local/share/seed", "user default");
+  print("ok");
+}

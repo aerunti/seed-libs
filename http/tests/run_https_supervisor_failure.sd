@@ -1,0 +1,239 @@
+#!/usr/bin/env seed
+// run_https_supervisor_failure.sd — HTTPS supervisor failure paths
+// (port of http/tests/https_supervisor_failure.sh).
+//
+//   run_https_supervisor_failure /path/to/seedc
+//
+// Three probes: an invalid listener (connected, non-listening socket)
+// must be reported without hanging; a listener duplication under
+// RLIMIT_NOFILE=6 must be cleaned up; mismatched credentials must be
+// rejected before any client is accepted.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+
+let G_ROOT = ".";
+let G_TMP = "";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn fail_case(msg: string) {
+  sh("rm -rf " + q(G_TMP));
+  errln(msg);
+  exit(1);
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_https_supervisor_failure /path/to/seedc");
+    exit(2);
+  }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("https-supervisor: cannot create a temporary directory");
+    exit(1);
+  }
+  let cert = G_TMP + "/cert.pem";
+  let key = G_TMP + "/key.pem";
+  let bad_key = G_TMP + "/mismatched-key.pem";
+  let mk = "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + q(key) +
+           " -out " + q(cert) + " -days 2 -subj '/CN=localhost'" +
+           " -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1";
+  if sh(mk) != 0 { fail_case("https-supervisor: certificate generation failed"); }
+  let mk2 = "openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out " +
+            q(bad_key) + " >/dev/null 2>&1";
+  if sh(mk2) != 0 { fail_case("https-supervisor: mismatched key generation failed"); }
+
+  let prog = G_TMP + "/https_supervisor_failure";
+  let src = G_ROOT + "/http/tests/https_supervisor_failure_test.sd";
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, prog);
+  if process_run(ca) != 0 || !file_exists(prog) {
+    fail_case("https-supervisor: compile failed");
+  }
+  sh("chmod +x " + q(prog));
+
+  // 1. Invalid listener: the peer accepts and wakes the connected socket.
+  let peer_port = 20000 + (clock_monotonic_ms() % 30000);
+  if peer_port < 20000 { peer_port = 20000; }
+  let address = loopback();
+  match net_listen(address, peer_port) {
+    Result.Ok(listener) => {
+      let out_path = G_TMP + "/accept.out";
+      let err_path = G_TMP + "/accept.err";
+      let rc_path = G_TMP + "/accept.rc";
+      let run_line = "( " + q(prog) + " accept " + str(peer_port) + " " +
+                     q(cert) + " " + q(key) + " >" + q(out_path) + " 2>" +
+                     q(err_path) + "; echo $? >" + q(rc_path) +
+                     " ) >/dev/null 2>&1 & echo $!";
+      let pid = trim(cap(run_line));
+      if len(pid) == 0 { fail_case("https-supervisor: cannot start the accept probe"); }
+
+      let ready = 0;
+      match net_wait_readable(listener, listener, 5000) {
+        Result.Ok(bits) => {
+          if (bits & 1) == 1 { ready = 1; }
+        }
+        Result.Err(we) => {
+          let whyw = we;
+          if len(whyw) == 0 { }
+        }
+      }
+      if ready == 0 {
+        sh("kill " + q(pid) + " 2>/dev/null");
+        fail_case("https-supervisor: the accept probe was not connected");
+      }
+      match net_accept(listener) {
+        Result.Ok(connection) => {
+          let message = "wake accept on a connected, non-listening socket";
+          let w = 0;
+          let sent = 0;
+          while w < 5 {
+            match net_try_write(connection, message) {
+              Result.Ok(count) => {
+                sent = sent + count;
+                if sent >= len(message) { break; }
+              }
+              Result.Err(we2) => {
+                let whyw2 = we2;
+                if len(whyw2) == 0 { }
+              }
+            }
+            w = w + 1;
+          }
+          close(connection);
+        }
+        Result.Err(ae) => {
+          sh("kill " + q(pid) + " 2>/dev/null");
+          fail_case("https-supervisor: peer accept failed: " + ae);
+        }
+      }
+      close(listener);
+
+      let waited = 0;
+      while waited < 500 && !file_exists(rc_path) {
+        if !pid_alive(pid) { break; }
+        sleep_ms(10);
+        waited = waited + 1;
+      }
+      let rc = trim(file_text(rc_path));
+      let out = trim(file_text(out_path));
+      let err = trim(file_text(err_path));
+      if rc != "0" || out != "ok" {
+        sh("kill " + q(pid) + " 2>/dev/null");
+        fail_case("https-supervisor: HTTPS accept failure was not reported cleanly: [" +
+                  out + "] [" + err + "] (status " + rc + ")");
+      }
+    }
+    Result.Err(le) => {
+      fail_case("https-supervisor: cannot reserve the peer port: " + le);
+    }
+  }
+  print("https-supervisor: invalid listener accept error is isolated");
+
+  // 2. Listener duplication under RLIMIT_NOFILE=6.
+  let dup_line = "ulimit -n 6 2>/dev/null; exec " + q(prog) +
+                 " duplicate 0 " + q(cert) + " " + q(key);
+  let dup_out = trim(cap(dup_line));
+  let dup_rc = process_status();
+  if dup_rc != 0 || dup_out != "ok" {
+    fail_case("https-supervisor: HTTPS listener duplication failure was not cleaned up: [" +
+              dup_out + "] (status " + str(dup_rc) + ")");
+  }
+  print("https-supervisor: EMFILE during listener duplication is cleaned up");
+
+  // 3. Mismatched credentials must fail before accepting clients.
+  let cr_prog = List[string]();
+  push(ref cr_prog, prog);
+  push(ref cr_prog, "credentials");
+  push(ref cr_prog, cert);
+  push(ref cr_prog, bad_key);
+  let cr_out = trim(process_capture(cr_prog));
+  let cr_rc = process_status();
+  if cr_rc != 0 || cr_out != "ok" {
+    fail_case("https-supervisor: HTTPS pool did not reject bad credentials before accepting clients: [" +
+              cr_out + "] (status " + str(cr_rc) + ")");
+  }
+  print("https-supervisor: mismatched credentials fail before accept");
+
+  sh("rm -rf " + q(G_TMP));
+}

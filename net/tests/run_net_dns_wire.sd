@@ -1,0 +1,196 @@
+#!/usr/bin/env seed
+// run_net_dns_wire.sd — DNS wire protocol integration (port of
+// net/tests/net_dns_wire.sh): the Seed fixture answers crafted DNS
+// queries and the IPv6 HTTP request; the client is net_dns_wire_test.sd.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+
+let G_ROOT = ".";
+let G_TMP = "";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    append_u8(ref out, byte_at(s, i));
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn contains(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn last_line(path: string) -> string {
+  let text = file_text(path);
+  let start = 0;
+  let found = "";
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 10 {
+      let line = text[start .. i];
+      if len(trim(line)) > 0 { found = trim(line); }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return found;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_net_dns_wire /path/to/seedc");
+    exit(2);
+  }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("net-dns-wire: cannot create a temporary directory");
+    exit(1);
+  }
+  let fixture = G_TMP + "/dns_wire_fixture";
+  let client = G_TMP + "/net_dns_wire_test";
+  if sh(q(seedc) + " " + q(G_ROOT + "/net/tests/dns_wire_fixture.sd") + " " +
+        q(fixture) + " >/dev/null 2>&1") != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("net-dns-wire: fixture compile failed");
+    exit(1);
+  }
+  if sh(q(seedc) + " " + q(G_ROOT + "/net/tests/net_dns_wire_test.sd") + " " +
+        q(client) + " >/dev/null 2>&1") != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("net-dns-wire: client compile failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(fixture) + " " + q(client));
+
+  let udp_port = 20000 + (clock_monotonic_ms() % 30000);
+  if udp_port < 20000 { udp_port = 20000; }
+  let http_port = udp_port + 1;
+  let log = G_TMP + "/fixture.log";
+  let rc_path = G_TMP + "/fixture.rc";
+  let run_line = "( " + q(fixture) + " " + str(udp_port) + " " +
+                 str(http_port) + " >" + q(log) + " 2>&1; echo $? >" +
+                 q(rc_path) + " ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("net-dns-wire: cannot start the fixture");
+    exit(1);
+  }
+  let ready = 0;
+  let tries = 0;
+  while tries < 200 {
+    if contains(file_text(log), "ready") { ready = 1; break; }
+    if !pid_alive(pid) { break; }
+    sleep_ms(20);
+    tries = tries + 1;
+  }
+  if ready == 0 {
+    sh("kill " + q(pid) + " 2>/dev/null");
+    let a = List[string]();
+    push(ref a, "/bin/sh");
+    push(ref a, "-c");
+    push(ref a, "cat " + q(log) + " >&2");
+    process_run(a);
+    sh("rm -rf " + q(G_TMP));
+    errln("DNS fixture did not start");
+    exit(1);
+  }
+
+  let ca = List[string]();
+  push(ref ca, client);
+  push(ref ca, str(udp_port));
+  push(ref ca, str(http_port));
+  let out = trim(process_capture(ca));
+  let rc = process_status();
+  if rc != 0 || out != "ok" {
+    sh("kill " + q(pid) + " 2>/dev/null");
+    sh("rm -rf " + q(G_TMP));
+    errln("DNS wire test returned an unexpected result: [" + out + "]");
+    exit(1);
+  }
+  let waited = 0;
+  while waited < 1000 && !file_exists(rc_path) {
+    if !pid_alive(pid) { break; }
+    sleep_ms(10);
+    waited = waited + 1;
+  }
+  sh("kill " + q(pid) + " 2>/dev/null");
+  let frc = trim(file_text(rc_path));
+  if frc != "0" || last_line(log) != "ok" {
+    let b = List[string]();
+    push(ref b, "/bin/sh");
+    push(ref b, "-c");
+    push(ref b, "cat " + q(log) + " >&2");
+    process_run(b);
+    sh("rm -rf " + q(G_TMP));
+    errln("DNS fixture did not finish cleanly");
+    exit(1);
+  }
+  sh("rm -rf " + q(G_TMP));
+  print("net-dns-wire: A/AAAA, CNAME bounds, malformed packets and IPv6 HTTP ok");
+}

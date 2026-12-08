@@ -70,7 +70,14 @@ pub fn text_lines(s: string) -> List[string] {
   let i = 0;
   while i < len(s) {
     if byte_at(s, i) == 10 {
-      push(ref out, s[start..i]);
+      // Drop one CR immediately before the LF so a Windows file and a Unix
+      // file produce the same lines. A CR at EOF without LF is data, not a
+      // line terminator, and stays in the final line.
+      let end = i;
+      if end > start && byte_at(s, end - 1) == 13 {
+        end = end - 1;
+      }
+      push(ref out, s[start..end]);
       start = i + 1;
     }
     i = i + 1;
@@ -88,7 +95,7 @@ pub fn text_join(lines: List[string], sep: string) -> string {
     if i > 0 {
       out = out + sep;
     }
-    out = out + get(ref lines, i);
+    out = out + lines[i];
     i = i + 1;
   }
   return out;

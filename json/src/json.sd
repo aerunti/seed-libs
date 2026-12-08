@@ -935,3 +935,102 @@ pub fn json_quote_string(value: string) -> string {
   jser_string(ref out, value);
   return str(bytes(out));
 }
+fn jcanon_indent(ref out: Buf, n: int) {
+  let i = 0;
+  while i < n { append_u8(ref out, 32); i = i + 1; }
+}
+
+fn jcanon(ref d: JsonDoc, idx: int, depth: int, pretty: int, ref out: Buf) {
+  let kind = json_kind(ref d, idx);
+  if kind == 0 {
+    let s = "null";
+    let i = 0;
+    while i < len(s) { append_u8(ref out, byte_at(s, i)); i = i + 1; }
+  } else if kind == 1 {
+    let s = "false";
+    let i = 0;
+    while i < len(s) { append_u8(ref out, byte_at(s, i)); i = i + 1; }
+  } else if kind == 2 {
+    let s = "true";
+    let i = 0;
+    while i < len(s) { append_u8(ref out, byte_at(s, i)); i = i + 1; }
+  } else if kind == 3 {
+    let s = json_number_text(ref d, idx);
+    let i = 0;
+    while i < len(s) { append_u8(ref out, byte_at(s, i)); i = i + 1; }
+  } else if kind == 4 {
+    jser_string(ref out, json_string(ref d, idx));
+  } else if kind == 5 {
+    append_u8(ref out, 91);
+    let n = json_array_len(ref d, idx);
+    let i = 0;
+    while i < n {
+      if i > 0 { append_u8(ref out, 44); }
+      if pretty == 1 {
+        append_u8(ref out, 10);
+        jcanon_indent(ref out, (depth + 1) * 2);
+      }
+      jcanon(ref d, json_array_at(ref d, idx, i), depth + 1, pretty, ref out);
+      i = i + 1;
+    }
+    if pretty == 1 && n > 0 {
+      append_u8(ref out, 10);
+      jcanon_indent(ref out, depth * 2);
+    }
+    append_u8(ref out, 93);
+  } else {
+    append_u8(ref out, 123);
+    let n = json_object_len(ref d, idx);
+    let keys = List[string]();
+    let i = 0;
+    while i < n {
+      push(ref keys, json_object_key(ref d, idx, i));
+      i = i + 1;
+    }
+    // deterministic key order
+    let sorted = List[string]();
+    i = 0;
+    while i < len(keys) {
+      let v = keys[i];
+      let j = 0;
+      while j < len(sorted) && sorted[j] < v { j = j + 1; }
+      let next = List[string]();
+      let k = 0;
+      while k < j { push(ref next, sorted[k]); k = k + 1; }
+      push(ref next, v);
+      while k < len(sorted) { push(ref next, sorted[k]); k = k + 1; }
+      sorted = next;
+      i = i + 1;
+    }
+    i = 0;
+    while i < len(sorted) {
+      if i > 0 { append_u8(ref out, 44); }
+      if pretty == 1 {
+        append_u8(ref out, 10);
+        jcanon_indent(ref out, (depth + 1) * 2);
+      }
+      jser_string(ref out, sorted[i]);
+      append_u8(ref out, 58);
+      if pretty == 1 { append_u8(ref out, 32); }
+      jcanon(ref d, json_object_get(ref d, idx, sorted[i]), depth + 1, pretty, ref out);
+      i = i + 1;
+    }
+    if pretty == 1 && len(sorted) > 0 {
+      append_u8(ref out, 10);
+      jcanon_indent(ref out, depth * 2);
+    }
+    append_u8(ref out, 125);
+  }
+}
+
+pub fn json_canonical(ref d: JsonDoc) -> string {
+  let out = Buf();
+  jcanon(ref d, 0, 0, 0, ref out);
+  return str(bytes(out));
+}
+
+pub fn json_canonical_pretty(ref d: JsonDoc) -> string {
+  let out = Buf();
+  jcanon(ref d, 0, 0, 1, ref out);
+  return str(bytes(out));
+}

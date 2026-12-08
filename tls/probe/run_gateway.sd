@@ -1,0 +1,242 @@
+#!/usr/bin/env seed
+// run_gateway.sd — handshake against the certificate the production
+// gateway really serves (port of tls/probe/gateway.sh).
+//
+//   run_gateway HOST [port] [root-pem]
+//
+// HOST is not defaulted: the point of the probe is a name the operator
+// actually serves, and a hardcoded one in a public repo is an address
+// nobody can rotate. GATEWAY_HOST carries it across runs.
+//
+// The anchor is the DER of the pinned root as lowercase hex: taken from
+// the given PEM, or found in /etc/ssl/certs by subject ("Root X2").
+// openssl/od remain external utilities of the probe itself, like the
+// shell version used.
+//
+// Env: SEEDC (default ../seed-lang/.build/seedc-native), SEED_ROOT
+// (this repo root, default "."), GATEWAY_HOST.
+
+let G_ROOT = ".";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn starts(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn ends(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let off = len(s) - len(p);
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, off + i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn contains(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn index_of_sub(s: string, sub: string, from: int) -> int {
+  if len(sub) == 0 { return from; }
+  let i = from;
+  while i + len(sub) <= len(s) {
+    let j = 0;
+    while j < len(sub) && byte_at(s, i + j) == byte_at(sub, j) { j = j + 1; }
+    if j == len(sub) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn lines_of(s: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 {
+      let line = s[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      push(ref out, line);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(s) { push(ref out, s[start .. len(s)]); }
+  return out;
+}
+
+fn anchor_hex(pem: string) -> string {
+  return trim(cap("openssl x509 -in " + q(pem) +
+                   " -outform der | od -An -tx1 -v | tr -d ' \\n'"));
+}
+
+fn system_anchor() -> string {
+  let dir = "/etc/ssl/certs";
+  let names = List[string]();
+  match read_dir(dir) {
+    Result.Ok(text) => {
+      let ls = lines_of(text);
+      let i = 0;
+      while i < len(ls) {
+        let l = get(ref ls, i);
+        let tab = index_of_sub(l, "\t", 0);
+        let name = l;
+        if tab > 0 { name = l[0 .. tab]; }
+        if ends(name, ".pem") { push(ref names, name); }
+        i = i + 1;
+      }
+    }
+    Result.Err(e) => {
+      let why = e;
+      if len(why) == 0 { }
+    }
+  }
+  let anchor = "";
+  let i = 0;
+  while i < len(names) {
+    let path = dir + "/" + get(ref names, i);
+    let subject = cap("openssl x509 -in " + q(path) +
+                      " -noout -subject 2>/dev/null || true");
+    if contains(subject, "Root X2") {
+      anchor = anchor_hex(path);
+    }
+    if len(anchor) > 0 { break; }
+    i = i + 1;
+  }
+  return anchor;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+
+  let seedc = env("SEEDC");
+  if len(seedc) == 0 {
+    seedc = G_ROOT + "/../seed-lang/.build/seedc-native";
+  }
+  if !file_exists(seedc) {
+    errln("gateway: set SEEDC to a seedc build");
+    exit(2);
+  }
+
+  let all = args();
+  let host = env("GATEWAY_HOST");
+  if len(all) > 0 { host = get(ref all, 0); }
+  if len(host) == 0 {
+    errln("gateway: pass a host, or set GATEWAY_HOST");
+    exit(2);
+  }
+  let port = "443";
+  if len(all) > 1 { port = get(ref all, 1); }
+  let pem = "";
+  if len(all) > 2 { pem = get(ref all, 2); }
+
+  let anchor = "";
+  if len(pem) > 0 {
+    anchor = anchor_hex(pem);
+  } else {
+    anchor = system_anchor();
+  }
+  if len(anchor) == 0 {
+    errln("gateway: no ISRG Root X2 found; pass a pem");
+    exit(2);
+  }
+
+  let tmp = trim(cap("mktemp -d"));
+  if len(tmp) == 0 {
+    errln("gateway: cannot create a temporary directory");
+    exit(1);
+  }
+  let prog = tmp + "/gateway";
+  if sh(q(seedc) + " " + q(G_ROOT + "/tls/probe/gateway.sd") + " " +
+        q(prog) + " >/dev/null") != 0 {
+    sh("rm -rf " + q(tmp));
+    exit(1);
+  }
+  sh("chmod +x " + q(prog));
+
+  let run = List[string]();
+  push(ref run, prog);
+  push(ref run, host);
+  push(ref run, port);
+  push(ref run, anchor);
+  let rc = process_run(run);
+  sh("rm -rf " + q(tmp));
+  exit(rc);
+}

@@ -1,0 +1,70 @@
+// project.sd - project discovery and manifest access for Seed projects.
+import "../../toml/src/toml.sd";
+import "../../text/src/text.sd";
+
+fn project_manifest(project: string, ref d: TomlDoc) -> bool {
+  let path = project + "/seed.toml";
+  if !file_exists(path) { return false; }
+  let err = toml_parse_into(ref d, read_file(path));
+  return len(err) == 0;
+}
+
+pub fn project_name(project: string) -> string {
+  let d = toml_new();
+  if !project_manifest(project, ref d) { return ""; }
+  return toml_get(ref d, "package", "name");
+}
+
+pub fn project_version(project: string) -> string {
+  let d = toml_new();
+  if !project_manifest(project, ref d) { return ""; }
+  return toml_get(ref d, "package", "version");
+}
+
+pub fn project_kind(project: string) -> string {
+  let d = toml_new();
+  if !project_manifest(project, ref d) { return "bin"; }
+  let kind = toml_get(ref d, "package", "kind");
+  if kind == "lib" { return "lib"; }
+  return "bin";
+}
+
+pub fn project_valid_name(name: string) -> bool {
+  if len(name) == 0 { return false; }
+  let b = byte_at(name, 0);
+  if b < 97 || b > 122 { return false; }
+  let i = 1;
+  while i < len(name) {
+    b = byte_at(name, i);
+    if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn project_entry(project: string) -> string {
+  let name = project_name(project);
+  if project_kind(project) == "lib" { return project + "/src/" + name + ".sd"; }
+  return project + "/src/main.sd";
+}
+
+fn project_parent(path: string) -> string {
+  let i = len(path) - 1;
+  while i > 0 && byte_at(path, i) != 47 { i = i - 1; }
+  if i == 0 { return "/"; }
+  return path[0 .. i];
+}
+
+pub fn project_find(start: string) -> string {
+  let current = start;
+  while true {
+    if file_exists(current + "/seed.toml") { return current; }
+    if current == "/" || current == "." || len(current) == 0 { break; }
+    current = project_parent(current);
+  }
+  return "";
+}
+
+pub fn project_has_lock(project: string) -> bool {
+  return file_exists(project + "/seed.lock");
+}

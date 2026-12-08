@@ -1,0 +1,732 @@
+#!/usr/bin/env seed
+// run_tests.sd — build the seed-lang compiler and run every seed-libs
+// test (port of run-tests.sh plus tests/lib/units.sh).
+//
+// Tests are compiled directly (not through the artifact cache) to keep
+// the test run independent of any cached entry; the cache key itself
+// does cover the transitive import closure.
+//
+//   SEED_ROOT=. SEED_LANG=../seed-lang run_tests
+//
+// Env: SEED_LANG (seed-lang root, default ../seed-lang), KEEP_SEEDLIB_TMP=1
+// keeps the scratch tree, RUN_UNITS_EXTRA/OVERLAY/SIGN/SEED_UNITS_DISCOVER
+// follow the old units.sh contract.
+
+let G_ROOT = ".";
+let G_CORE = "";
+let G_TMP = "";
+let G_PASS = 1;
+let G_FAIL = 0;
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn status() -> int {
+  return process_status();
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn starts(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn contains(s: string, p: string) -> bool {
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn lines_of(s: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 10 {
+      let line = s[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      push(ref out, line);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(s) { push(ref out, s[start .. len(s)]); }
+  return out;
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn finish(code: int) {
+  if env("KEEP_SEEDLIB_TMP") == "1" {
+    print("seed-libs: preserved " + G_TMP);
+  } else {
+    sh("rm -rf " + q(G_TMP));
+  }
+  exit(code);
+}
+
+fn fail_now(msg: string, errfile: string) {
+  errln(msg);
+  if len(errfile) > 0 && file_exists(errfile) {
+    let a = List[string]();
+    push(ref a, "/bin/sh");
+    push(ref a, "-c");
+    push(ref a, "cat " + q(errfile) + " >&2");
+    process_run(a);
+  }
+  finish(1);
+}
+
+fn run_secs(line: string, outfile: string, errfile: string,
+             secs: int) -> int {
+  let full = line;
+  if len(outfile) > 0 { full = full + " >" + q(outfile); }
+  if len(errfile) > 0 { full = full + " 2>" + q(errfile); }
+  if secs > 0 {
+    full = "timeout " + str(secs) + " /bin/sh -c " + q(full);
+  }
+  return sh(full);
+}
+
+fn run_quiet(line: string) -> int {
+  return sh(line + " >/dev/null 2>&1");
+}
+
+fn which(name: string) -> bool {
+  let out = trim(cap("command -v " + q(name) + " 2>/dev/null"));
+  return len(out) > 0;
+}
+
+fn ok(msg: string) {
+  print(msg);
+  G_PASS = G_PASS + 1;
+}
+
+fn bad(msg: string) {
+  print(msg);
+  G_FAIL = G_FAIL + 1;
+}
+
+fn stable_unique(ref xs: List[string]) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i < len(xs) {
+    let v = get(ref xs, i);
+    if len(v) > 0 {
+      let seen = 0;
+      let j = 0;
+      while j < len(out) {
+        if get(ref out, j) == v { seen = 1; }
+        j = j + 1;
+      }
+      if seen == 0 { push(ref out, v); }
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn words_of(s: string) -> List[string] {
+  let out = List[string]();
+  let start = 0 - 1;
+  let i = 0;
+  while i <= len(s) {
+    let at_end = i == len(s);
+    let sep = at_end || byte_at(s, i) == 32 || byte_at(s, i) == 9 ||
+              byte_at(s, i) == 10 || byte_at(s, i) == 13;
+    if sep {
+      if start >= 0 { push(ref out, s[start .. i]); }
+      start = 0 - 1;
+    } else if start < 0 {
+      start = i;
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn package_list() -> List[string] {
+  let list = List[string]();
+  let units_txt = G_ROOT + "/tests/units.txt";
+  if env("SEED_UNITS_DISCOVER") == "1" || !file_exists(units_txt) {
+    let raw = cap("cd " + q(G_ROOT) + " && for d in */; do pkg=\"${d%/}\"; " +
+                  "if [ -f \"$pkg/tests/${pkg}_test.sd\" ]; then printf '%s\\n' \"$pkg\"; fi; " +
+                  "done | sort -u");
+    list = lines_of(raw);
+  } else {
+    list = lines_of(read_file(units_txt));
+  }
+  let extra = words_of(env("RUN_UNITS_EXTRA"));
+  let i = 0;
+  while i < len(extra) {
+    push(ref list, get(ref extra, i));
+    i = i + 1;
+  }
+  return stable_unique(ref list);
+}
+
+fn run_units(ref seedc: string) {
+  let pkgs = package_list();
+  sh("mkdir -p " + q(G_TMP + "/units"));
+  let overlay = env("RUN_UNITS_OVERLAY");
+  let sign = env("RUN_UNITS_SIGN");
+  let tmo = env("RUN_UNITS_TIMEOUT");
+  let limit = 0;
+  if len(trim(tmo)) > 0 {
+    let digits = trim(tmo);
+    let v = 0;
+    let di = 0;
+    let okdigits = 1;
+    while di < len(digits) {
+      let c = byte_at(digits, di);
+      if c < 48 || c > 57 { okdigits = 0; }
+      v = v * 10 + (c - 48);
+      di = di + 1;
+    }
+    if okdigits == 1 { limit = v; }
+  }
+  let pi = 0;
+  while pi < len(pkgs) {
+    let pkg = get(ref pkgs, pi);
+    pi = pi + 1;
+    if len(pkg) == 0 { continue; }
+    let src = G_ROOT + "/" + pkg + "/tests/" + pkg + "_test.sd";
+    if len(overlay) > 0 {
+      let osrc = overlay + "/" + pkg + "/tests/" + pkg + "_test.sd";
+      if file_exists(osrc) { src = osrc; }
+    }
+    let bin = G_TMP + "/units/" + pkg;
+    let builde = G_TMP + "/" + pkg + ".build";
+    sh("rm -f " + q(bin));
+    let rc = sh(q(seedc) + " " + q(src) + " " + q(bin) + " 2>" + q(builde));
+    if rc != 0 {
+      print("FAIL " + pkg + " (compile)");
+      sh("sed 's/^/  /' " + q(builde));
+      G_FAIL = G_FAIL + 1;
+      continue;
+    }
+    if sh("chmod +x " + q(bin)) != 0 {
+      print("FAIL " + pkg + " (chmod)");
+      G_FAIL = G_FAIL + 1;
+      continue;
+    }
+    if sign == "1" {
+      if run_quiet("codesign --force --sign - " + q(bin)) != 0 {
+        print("FAIL " + pkg + " (codesign)");
+        G_FAIL = G_FAIL + 1;
+        continue;
+      }
+    }
+    let rune = G_TMP + "/" + pkg + ".run.err";
+    let out_file = G_TMP + "/" + pkg + ".run.out";
+    sh("rm -f " + q(out_file));
+    let rrc = 0;
+    if limit > 0 {
+      rrc = sh("cd " + q(G_TMP) + " && perl -e 'alarm " + str(limit) +
+               "; exec @ARGV' \"./units/" + pkg + "\" >" + q(out_file) +
+               " 2>" + q(rune));
+    } else {
+      rrc = sh("cd " + q(G_TMP) + " && \"./units/" + pkg + "\" >" +
+               q(out_file) + " 2>" + q(rune));
+    }
+    if rrc != 0 {
+      print("FAIL " + pkg + " (run rc=" + str(rrc) + ")");
+      sh("sed 's/^/  /' " + q(rune));
+      G_FAIL = G_FAIL + 1;
+      continue;
+    }
+    let out = "";
+    if file_exists(out_file) { out = read_file(out_file); }
+    if trim(out) != "ok" {
+      print("FAIL " + pkg + " (output): " + trim(out));
+      G_FAIL = G_FAIL + 1;
+      continue;
+    }
+    print("ok " + pkg);
+    G_PASS = G_PASS + 1;
+  }
+}
+
+fn suite_named(title: string, fail_name: string, cmd: string) {
+  print("seed-libs: " + title);
+  if sh(cmd + " >" + q(G_TMP + "/suite.out") + " 2>&1") == 0 {
+    let o = read_file(G_TMP + "/suite.out");
+    if len(trim(o)) > 0 { print(trim(o)); }
+    G_PASS = G_PASS + 1;
+  } else {
+    let o = read_file(G_TMP + "/suite.out");
+    if len(trim(o)) > 0 { print(trim(o)); }
+    bad("FAIL " + fail_name);
+  }
+}
+
+fn suite(name: string, cmd: string) {
+  suite_named(name, name, cmd);
+}
+
+fn suite_quiet(name: string, cmd: string) {
+  print("seed-libs: " + name);
+  if sh(cmd + " >" + q(G_TMP + "/suite.out") + " 2>&1") == 0 {
+    let o = read_file(G_TMP + "/suite.out");
+    if len(trim(o)) > 0 { print(trim(o)); }
+    G_PASS = G_PASS + 1;
+  } else {
+    let o = read_file(G_TMP + "/suite.out");
+    if len(trim(o)) > 0 { print(trim(o)); }
+    G_FAIL = G_FAIL + 1;
+  }
+}
+
+fn installed_project(ref seedc: string) -> int {
+  print("seed-libs: installed project consumer — sortfield (text + cli + fs)");
+  if run_quiet("test -x " + q(G_CORE + "/bootstrap/seed0")) != 0 {
+    if run_quiet("make -C " + q(G_CORE + "/bootstrap") + " seed0") != 0 {
+      errln("seed-libs: seed0 build failed");
+      return 1;
+    }
+  }
+  if sh("cd " + q(G_CORE) + " && SEED_ROOT=" + q(G_CORE) + " " +
+        q(G_CORE + "/bootstrap/seed0") + " " +
+        q(G_CORE + "/tools/seed/seed_install.sd") + " -- " +
+        q(G_TMP + "/prefix") + " --cache " + q(G_TMP + "/cache") +
+        " >" + q(G_TMP + "/install.out") + " 2>" + q(G_TMP + "/install.err")) != 0 {
+    print("FAIL installed toolchain (install)");
+    return 1;
+  }
+  let project = G_TMP + "/sortfield-project";
+  if sh(q(G_TMP + "/prefix/bin/seed") + " new sortfield_app " + q(project) +
+        " >" + q(G_TMP + "/new.out") + " 2>" + q(G_TMP + "/new.err")) != 0 {
+    print("FAIL installed seed new");
+    return 1;
+  }
+  if sh("cp -R " + q(G_ROOT + "/cli") + " " + q(project + "/src/cli")) != 0 {
+    return 1;
+  }
+  if sh("cp -R " + q(G_ROOT + "/fs") + " " + q(project + "/src/fs")) != 0 {
+    return 1;
+  }
+  if sh("cp -R " + q(G_ROOT + "/text") + " " + q(project + "/src/text")) != 0 {
+    return 1;
+  }
+  if sh("cp " + q(G_ROOT + "/sortfield.sd") + " " +
+        q(project + "/src/main.sd")) != 0 {
+    return 1;
+  }
+  write_file(project + "/seed.toml",
+    "[package]\nname = \"sortfield_app\"\nversion = \"0.1.0\"\n\n" +
+    "[dependencies]\ncli = \"src/cli\"\nfs = \"src/fs\"\ntext = \"src/text\"\n");
+  write_file(project + "/tests/smoke.sd",
+    "fn main() { print(\"installed library consumer ok\"); }\n");
+  write_file(project + "/input.txt", "b 2\na 9\nc 1\n");
+  let envp = "cd " + q(project) + " && export SEED_STORE=" +
+             q(G_TMP + "/project-store") + " XDG_CACHE_HOME=" +
+             q(G_TMP + "/project-cache") + " && ";
+  let seedbin = q(G_TMP + "/prefix/bin/seed");
+  let flow = envp + seedbin + " pkg resolve && " + seedbin +
+             " pkg install && " + seedbin + " pkg verify && " + seedbin +
+             " check && " + seedbin + " build && " + seedbin + " test >" +
+             q(G_TMP + "/project.out") + " 2>" + q(G_TMP + "/project.err");
+  if sh(flow) != 0 {
+    print("FAIL installed sortfield project workflow");
+    return 1;
+  }
+  let out = cap(envp + seedbin + " run -- --field 1 input.txt 2>" +
+                q(G_TMP + "/project.run.err"));
+  if status() != 0 {
+    print("FAIL installed sortfield run");
+    return 1;
+  }
+  if trim(out) != "c 1\nb 2\na 9" {
+    print("FAIL installed sortfield output: [" + trim(out) + "]");
+    return 1;
+  }
+  if run_quiet("test -x " + q(project + "/build/sortfield_app")) != 0 {
+    errln("FAIL installed sortfield did not publish its project executable");
+    return 1;
+  }
+  print("ok installed sortfield project (new/resolve/install/verify/check/build/test/run)");
+  return 0;
+}
+
+fn sf_case(ref tmp: string, name: string, want_rc: int, want_out: string,
+           cmd: string) {
+  let out = cap("cd " + q(tmp) + " && " + cmd + " 2>&1");
+  let rc = status();
+  if rc != want_rc {
+    bad("FAIL sortfield/" + name + ": exit " + str(rc) + ", want " +
+        str(want_rc));
+    return;
+  }
+  if trim(out) != want_out {
+    bad("FAIL sortfield/" + name + ": output [" + trim(out) + "], want [" +
+        want_out + "]");
+    return;
+  }
+  G_PASS = G_PASS + 1;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let core_env = env("SEED_LANG");
+  if len(core_env) > 0 {
+    G_CORE = core_env;
+  } else {
+    G_CORE = G_ROOT + "/../seed-lang";
+  }
+  if run_quiet("test -d " + q(G_CORE)) != 0 {
+    errln("seed-libs: missing sibling " + G_CORE);
+    exit(1);
+  }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("seed-libs: failed to create a temporary directory");
+    exit(1);
+  }
+
+  print("seed-libs: building seedc from " + G_CORE);
+  let build_rc = sh("cd " + q(G_CORE) + " && SEED_ROOT=" + q(G_CORE) + " " +
+                    q(G_CORE + "/bootstrap/seed0") + " " +
+                    q(G_CORE + "/tools/seed/seedbuild.sd") + " -- build " +
+                    q(G_CORE + "/compiler/seedc.sd") + " --out " +
+                    q(G_TMP + "/seedc") + " --cache " + q(G_TMP + "/cache") +
+                    " >" + q(G_TMP + "/build.out") + " 2>" +
+                    q(G_TMP + "/build.err"));
+  if build_rc != 0 {
+    errln("seed-libs: compiler build failed");
+    sh("cat " + q(G_TMP + "/build.err") + " >&2");
+    finish(1);
+  }
+  sh("chmod +x " + q(G_TMP + "/seedc"));
+  let seedc = G_TMP + "/seedc";
+
+  if installed_project(ref seedc) != 0 {
+    fail_now("", "");
+  }
+
+  run_units(ref seedc);
+
+  let dns_bin = G_TMP + "/run_net_dns_wire";
+  if sh(q(seedc) + " " + q(G_ROOT + "/net/tests/run_net_dns_wire.sd") + " " +
+        q(dns_bin) + " 2>" + q(G_TMP + "/dns.build")) != 0 {
+    print("FAIL DNS wire protocol integration (compile)");
+    sh("sed 's/^/  /' " + q(G_TMP + "/dns.build"));
+    G_FAIL = G_FAIL + 1;
+  } else {
+    sh("chmod +x " + q(dns_bin));
+    suite("DNS wire protocol integration", q(dns_bin) + " " + q(seedc));
+  }
+  let nh_bin = G_TMP + "/run_net_hostname";
+  if sh(q(seedc) + " " + q(G_ROOT + "/net/tests/run_net_hostname.sd") + " " +
+        q(nh_bin) + " 2>" + q(G_TMP + "/nh.build")) != 0 {
+    print("FAIL portable local hostname resolution (compile)");
+    sh("sed 's/^/  /' " + q(G_TMP + "/nh.build"));
+    G_FAIL = G_FAIL + 1;
+  } else {
+    sh("chmod +x " + q(nh_bin));
+    suite("portable local hostname resolution",
+          q(nh_bin) + " " + q(seedc));
+  }
+
+  if which("python3") {
+    let route_bin = G_TMP + "/run_http_route_server";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_route_server.sd") +
+          " " + q(route_bin) + " 2>" + q(G_TMP + "/route.build")) != 0 {
+      print("FAIL bounded HTTP route server (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/route.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(route_bin));
+      suite("bounded HTTP route server", q(route_bin) + " " + q(seedc));
+    }
+    if which("unshare") &&
+       run_quiet("unshare --user --map-root-user --net --mount --fork /bin/true") == 0 {
+      let v6_bin = G_TMP + "/run_http_ipv6_only_consumer";
+      if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_ipv6_only_consumer.sd") +
+            " " + q(v6_bin) + " 2>" + q(G_TMP + "/v6.build")) != 0 {
+        print("FAIL IPv6-only installed HTTP consumer (compile)");
+        sh("sed 's/^/  /' " + q(G_TMP + "/v6.build"));
+        G_FAIL = G_FAIL + 1;
+      } else {
+        sh("chmod +x " + q(v6_bin));
+        suite("IPv6-only installed HTTP consumer", q(v6_bin) + " " + q(seedc));
+      }
+    } else {
+      print("skip IPv6-only HTTP consumer (rootless network namespace unavailable)");
+    }
+    let shut_bin = G_TMP + "/run_http_shutdown";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_shutdown.sd") + " " +
+          q(shut_bin) + " 2>" + q(G_TMP + "/shut.build")) != 0 {
+      print("FAIL controlled HTTP shutdown (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/shut.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(shut_bin));
+      suite("controlled HTTP shutdown", q(shut_bin) + " " + q(seedc));
+    }
+    let sig_bin = G_TMP + "/run_http_signal_shutdown";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_signal_shutdown.sd") +
+          " " + q(sig_bin) + " 2>" + q(G_TMP + "/sig.build")) != 0 {
+      print("FAIL HTTP signal shutdown (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/sig.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(sig_bin));
+      suite("HTTP SIGTERM shutdown", q(sig_bin) + " " + q(seedc));
+      suite("HTTP SIGINT shutdown", q(sig_bin) + " " + q(seedc) + " SIGINT");
+    }
+    let acc_bin = G_TMP + "/run_http_accept_failure";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_accept_failure.sd") +
+          " " + q(acc_bin) + " 2>" + q(G_TMP + "/acc.build")) != 0 {
+      print("FAIL HTTP accept failure cleanup (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/acc.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(acc_bin));
+      suite("HTTP accept failure cleanup", q(acc_bin) + " " + q(seedc));
+    }
+    let dup_bin = G_TMP + "/run_http_dup_failure";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_dup_failure.sd") +
+          " " + q(dup_bin) + " 2>" + q(G_TMP + "/dup.build")) != 0 {
+      print("FAIL HTTP listener duplication failure (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/dup.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(dup_bin));
+      suite("HTTP listener duplication failure", q(dup_bin) + " " + q(seedc));
+    }
+    let wd_bin = G_TMP + "/run_http_write_deadline";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_write_deadline.sd") +
+          " " + q(wd_bin) + " 2>" + q(G_TMP + "/wd.build")) != 0 {
+      print("FAIL HTTP total write deadline (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/wd.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(wd_bin));
+      suite("HTTP total write deadline", q(wd_bin) + " " + q(seedc));
+    }
+    let static_bin = G_TMP + "/run_http_static_security";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_static_security.sd") +
+          " " + q(static_bin) + " 2>" + q(G_TMP + "/static.build")) != 0 {
+      print("FAIL static HTTP root confinement (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/static.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(static_bin));
+      suite("static HTTP root confinement", q(static_bin) + " " + q(seedc));
+    }
+  } else {
+    print("skip static HTTP security integration (python3 is optional test dependency)");
+  }
+
+  let stream_bin = G_TMP + "/run_http_stream";
+  if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_stream.sd") + " " +
+        q(stream_bin) + " 2>" + q(G_TMP + "/stream.build")) != 0 {
+    print("FAIL HTTP chunked streaming (compile)");
+    sh("sed 's/^/  /' " + q(G_TMP + "/stream.build"));
+    G_FAIL = G_FAIL + 1;
+  } else {
+    sh("chmod +x " + q(stream_bin));
+    suite("HTTP chunked streaming", q(stream_bin) + " " + q(seedc));
+  }
+
+  let openssl3 = which("openssl") &&
+                 contains(cap("openssl version 2>/dev/null"), "OpenSSL 3.");
+  if openssl3 {
+    let htls_bin = G_TMP + "/run_http_tls";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_http_tls.sd") + " " +
+          q(htls_bin) + " 2>" + q(G_TMP + "/htls.build")) != 0 {
+      print("FAIL HTTPS client — OpenSSL 3 (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/htls.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(htls_bin));
+      suite_quiet("HTTPS client — OpenSSL 3", q(htls_bin) + " " + q(seedc));
+    }
+    let hsht_bin = G_TMP + "/run_https_shutdown";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_shutdown.sd") +
+          " " + q(hsht_bin) + " 2>" + q(G_TMP + "/hsht.build")) != 0 {
+      print("FAIL controlled HTTPS shutdown (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/hsht.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(hsht_bin));
+      suite("controlled HTTPS shutdown", q(hsht_bin) + " " + q(seedc));
+    }
+    let sup_bin = G_TMP + "/run_https_supervisor_failure";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_supervisor_failure.sd") +
+          " " + q(sup_bin) + " 2>" + q(G_TMP + "/sup.build")) != 0 {
+      print("FAIL HTTPS accept and listener duplication failures (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/sup.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(sup_bin));
+      suite("HTTPS accept and listener duplication failures",
+            q(sup_bin) + " " + q(seedc));
+    }
+    let hs_bin = G_TMP + "/run_https_signal_shutdown";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_signal_shutdown.sd") +
+          " " + q(hs_bin) + " 2>" + q(G_TMP + "/hs.build")) != 0 {
+      print("FAIL HTTPS SIGTERM shutdown (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/hs.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(hs_bin));
+      suite("HTTPS SIGTERM shutdown", q(hs_bin) + " " + q(seedc));
+    }
+    let hwd_bin = G_TMP + "/run_https_write_deadline";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_write_deadline.sd") +
+          " " + q(hwd_bin) + " 2>" + q(G_TMP + "/hwd.build")) != 0 {
+      print("FAIL HTTPS total write deadline (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/hwd.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(hwd_bin));
+      suite("HTTPS total write deadline", q(hwd_bin) + " " + q(seedc));
+    }
+    let inst_bin = G_TMP + "/run_https_installed_consumer";
+    if sh(q(seedc) + " " + q(G_ROOT + "/http/tests/run_https_installed_consumer.sd") +
+          " " + q(inst_bin) + " 2>" + q(G_TMP + "/inst.build")) != 0 {
+      print("FAIL installed HTTPS consumer (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/inst.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(inst_bin));
+      suite_named("installed HTTPS consumer — client + server",
+                  "installed HTTPS consumer",
+                  q(inst_bin) + " " + q(G_TMP + "/prefix/bin/seed"));
+    }
+    let tls_bin = G_TMP + "/run_tls_interop";
+    if sh(q(seedc) + " " + q(G_ROOT + "/tls/tests/run_tls_interop.sd") + " " +
+          q(tls_bin) + " 2>" + q(G_TMP + "/tls.build")) != 0 {
+      print("FAIL native TLS interop (compile)");
+      sh("sed 's/^/  /' " + q(G_TMP + "/tls.build"));
+      G_FAIL = G_FAIL + 1;
+    } else {
+      sh("chmod +x " + q(tls_bin));
+      suite("native TLS 1.3 and 1.2 interop - OpenSSL server",
+            q(tls_bin) + " " + q(seedc));
+    }
+  } else {
+    print("skip HTTPS integration (OpenSSL 3 and python3 are optional test dependencies)");
+  }
+
+  print("seed-libs: packaging path — sortfield through seedbuild");
+  let sf_first = trim(cap("cd " + q(G_CORE) + " && SEED_ROOT=" + q(G_CORE) + " " +
+                          q(G_CORE + "/bootstrap/seed0") + " " +
+                          q(G_CORE + "/tools/seed/seedbuild.sd") + " -- build " +
+                          q(G_ROOT + "/sortfield.sd") + " --out " +
+                          q(G_TMP + "/sf_pkg") + " --cache " +
+                          q(G_TMP + "/cache") + " 2>&1"));
+  if contains(sf_first, "miss") {
+    G_PASS = G_PASS + 1;
+  } else {
+    bad("FAIL sortfield packaging: first build was not a miss: " + sf_first);
+  }
+  let sf_second = trim(cap("cd " + q(G_CORE) + " && SEED_ROOT=" + q(G_CORE) + " " +
+                           q(G_CORE + "/bootstrap/seed0") + " " +
+                           q(G_CORE + "/tools/seed/seedbuild.sd") + " -- build " +
+                           q(G_ROOT + "/sortfield.sd") + " --out " +
+                           q(G_TMP + "/sf_pkg") + " --cache " +
+                           q(G_TMP + "/cache") + " 2>&1"));
+  if contains(sf_second, "hit") {
+    G_PASS = G_PASS + 1;
+  } else {
+    bad("FAIL sortfield packaging: second build was not a hit: " + sf_second);
+  }
+
+  print("seed-libs: building sortfield (the file/text tool)");
+  if sh(q(seedc) + " " + q(G_ROOT + "/sortfield.sd") + " " +
+        q(G_TMP + "/sortfield") + " 2>" + q(G_TMP + "/sf.err")) != 0 {
+    print("FAIL sortfield (compile)");
+    sh("sed 's/^/  /' " + q(G_TMP + "/sf.err"));
+    G_FAIL = G_FAIL + 1;
+  } else {
+    sh("chmod +x " + q(G_TMP + "/sortfield"));
+    write_file(G_TMP + "/sf_in.txt", "b 2\na 9\nc 1\n");
+    sf_case(ref G_TMP, "field0", 0, "a 9\nb 2\nc 1", "./sortfield sf_in.txt");
+    sf_case(ref G_TMP, "field1", 0, "c 1\nb 2\na 9",
+            "./sortfield --field 1 sf_in.txt");
+    sf_case(ref G_TMP, "missing", 3, "sortfield: /nope: not found",
+            "./sortfield /nope");
+    sf_case(ref G_TMP, "no-args", 2, "sortfield: expected exactly one FILE",
+            "./sortfield");
+    sf_case(ref G_TMP, "bad-field", 2, "sortfield: --field needs a number",
+            "./sortfield --field x sf_in.txt");
+    sf_case(ref G_TMP, "help", 0, "usage: sortfield [--field N] [--count] FILE",
+            "./sortfield -h");
+    write_file(G_TMP + "/sf_c.txt", "a 1\nb 2\na 3\n");
+    sf_case(ref G_TMP, "count", 0, "2 a\n1 b",
+            "./sortfield --count --field 0 sf_c.txt");
+    print("ok sortfield");
+  }
+
+  print("seed-libs: pass=" + str(G_PASS) + " fail=" + str(G_FAIL));
+  if G_FAIL != 0 { finish(1); }
+  finish(0);
+}

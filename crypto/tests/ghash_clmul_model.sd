@@ -1,0 +1,271 @@
+#!/usr/bin/env seed
+// ghash_clmul_model.sd — validate the GHASH carryless-multiply
+// representation before lowering (port of ghash_clmul_model.py).
+//
+// The input and output use the bit order of GCM. A 128-bit value is a
+// pair of u64 lanes with the least-significant lane in `lo`, modelling
+// x86 XMM registers. This checks the H twist, three-product Karatsuba
+// assembly and two-stage reduction separately from code emission or
+// CPU feature detection.
+//
+// Deterministic cases: every pair of polynomial basis elements (all
+// 128x128 single-bit products), edge cases, and pseudo-random pairs
+// from a fixed splitmix64 stream (the .py used Python's MT19937; the
+// invariant checked is value-independent, and the generator is fixed
+// so reruns are stable).
+
+struct P128 {
+  hi: u64;
+  lo: u64;
+}
+
+fn splitmix_next(ref state: u64) -> u64 {
+  state = state + 0x9E3779B97F4A7C15;
+  let z: u64 = state;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+  return z ^ (z >> 31);
+}
+
+fn rand128(ref state: u64) -> P128 {
+  let hi = splitmix_next(ref state);
+  let lo = splitmix_next(ref state);
+  return P128 { hi: hi, lo: lo };
+}
+
+fn p_xor(a: P128, b: P128) -> P128 {
+  return P128 { hi: a.hi ^ b.hi, lo: a.lo ^ b.lo };
+}
+
+fn p_eq(a: P128, b: P128) -> bool {
+  return a.hi == b.hi && a.lo == b.lo;
+}
+
+// Carry-less multiply of two 64-bit words -> 128-bit product.
+fn clmul(a: u64, b: u64) -> P128 {
+  let hi: u64 = 0;
+  let lo: u64 = 0;
+  let bit: u64 = 0;
+  while bit < 64 {
+    if ((b >> bit) & 1) == 1 {
+      if bit == 0 {
+        lo = lo ^ a;
+      } else {
+        lo = lo ^ (a << bit);
+        hi = hi ^ (a >> (64 - bit));
+      }
+    }
+    bit = bit + 1;
+  }
+  return P128 { hi: hi, lo: lo };
+}
+
+// Each qword shift is lane-local.
+fn lane_shl(x: P128, count: u64) -> P128 {
+  return P128 { hi: x.hi << count, lo: x.lo << count };
+}
+
+fn lane_shr(x: P128, count: u64) -> P128 {
+  return P128 { hi: x.hi >> count, lo: x.lo >> count };
+}
+
+// Bit-serial GCM GHASH multiply (the reference).
+fn ghash_reference(x: P128, h0: P128) -> P128 {
+  let result = P128 { hi: 0, lo: 0 };
+  let h = h0;
+  let bit: u64 = 0;
+  while bit < 128 {
+    let idx = 127 - bit;
+    let set: u64 = 0;
+    if idx >= 64 {
+      set = (x.hi >> (idx - 64)) & 1;
+    } else {
+      set = (x.lo >> idx) & 1;
+    }
+    if set == 1 {
+      result = p_xor(result, h);
+    }
+    let carry = h.lo & 1;
+    let nhi = h.hi >> 1;
+    let nlo = (h.lo >> 1) | ((h.hi & 1) << 63);
+    if carry == 1 {
+      nhi = nhi ^ (u64(0xE1) << 56);
+    }
+    h = P128 { hi: nhi, lo: nlo };
+    bit = bit + 1;
+  }
+  return result;
+}
+
+fn ghash_clmul_model(x: P128, h: P128) -> P128 {
+  // OpenSSL's key setup multiplies the reflected H by x. x and h are
+  // network-order integer values, already equivalent to the shuffled XMMs.
+  let carry = (h.hi >> 63) & 1;
+  let thi = (h.hi << 1) | (h.lo >> 63);
+  let tlo = h.lo << 1;
+  if carry == 1 {
+    thi = thi ^ (u64(0xC2) << 56);
+    tlo = tlo ^ 1;
+  }
+  let xlo = x.lo;
+  let xhi = x.hi;
+  let hlo = tlo;
+  let hhi = thi;
+  let low = clmul(xlo, hlo);
+  let high = clmul(xhi, hhi);
+  let middle = p_xor(clmul(xlo ^ xhi, hlo ^ hhi), p_xor(low, high));
+  let lo = p_xor(low, P128 { hi: middle.lo, lo: 0 });
+  let hi = p_xor(high, P128 { hi: 0, lo: middle.hi });
+
+  let t2 = lo;
+  let t1 = lo;
+  lo = lane_shl(lo, 5);
+  t1 = p_xor(t1, lo);
+  lo = p_xor(lane_shl(lo, 1), t1);
+  lo = lane_shl(lo, 57);
+  t1 = P128 { hi: 0, lo: lo.hi };
+  lo = p_xor(P128 { hi: lo.lo, lo: 0 }, t2);
+  hi = p_xor(hi, t1);
+  t2 = lo;
+  lo = lane_shr(lo, 1);
+  hi = p_xor(hi, t2);
+  t2 = p_xor(t2, lo);
+  lo = p_xor(lane_shr(lo, 5), t2);
+  return p_xor(lane_shr(lo, 1), hi);
+}
+
+fn bit_pair(bit: u64) -> P128 {
+  if bit >= 64 {
+    return P128 { hi: (u64(1) << (bit - 64)), lo: 0 };
+  }
+  return P128 { hi: 0, lo: (u64(1) << bit) };
+}
+
+fn hex_nib(v: u64) -> string {
+  if v == 0 { return "0"; }
+  if v == 1 { return "1"; }
+  if v == 2 { return "2"; }
+  if v == 3 { return "3"; }
+  if v == 4 { return "4"; }
+  if v == 5 { return "5"; }
+  if v == 6 { return "6"; }
+  if v == 7 { return "7"; }
+  if v == 8 { return "8"; }
+  if v == 9 { return "9"; }
+  if v == 10 { return "a"; }
+  if v == 11 { return "b"; }
+  if v == 12 { return "c"; }
+  if v == 13 { return "d"; }
+  if v == 14 { return "e"; }
+  return "f";
+}
+
+fn hex_word(v: u64) -> string {
+  let out = "";
+  let shifts = List[u64]();
+  push(ref shifts, 60);
+  push(ref shifts, 56);
+  push(ref shifts, 52);
+  push(ref shifts, 48);
+  push(ref shifts, 44);
+  push(ref shifts, 40);
+  push(ref shifts, 36);
+  push(ref shifts, 32);
+  push(ref shifts, 28);
+  push(ref shifts, 24);
+  push(ref shifts, 20);
+  push(ref shifts, 16);
+  push(ref shifts, 12);
+  push(ref shifts, 8);
+  push(ref shifts, 4);
+  push(ref shifts, 0);
+  let i = 0;
+  while i < 16 {
+    out = out + hex_nib((v >> get(ref shifts, i)) & 15);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn hex32(v: P128) -> string {
+  return hex_word(v.hi) + hex_word(v.lo);
+}
+
+fn check_case(x: P128, h: P128, ref failures: int) {
+  let actual = ghash_clmul_model(x, h);
+  let expected = ghash_reference(x, h);
+  if !p_eq(actual, expected) {
+    failures = failures + 1;
+    if failures <= 5 {
+      print("x=" + hex32(x) + " h=" + hex32(h) + " got=" + hex32(actual) +
+            " expected=" + hex32(expected));
+    }
+  }
+}
+
+fn main() {
+  let failures = 0;
+  let cases = 0;
+
+  // All pairs of polynomial basis elements exercise every product bit,
+  // including reduction and both halves of the Karatsuba cross term.
+  let a: u64 = 0;
+  while a < 128 {
+    let x = bit_pair(a);
+    let b: u64 = 0;
+    while b < 128 {
+      check_case(x, bit_pair(b), ref failures);
+      cases = cases + 1;
+      b = b + 1;
+    }
+    a = a + 1;
+  }
+
+  let state: u64 = 0x4748415348;
+  let k = 0;
+  while k < 4096 {
+    let x = rand128(ref state);
+    let h = rand128(ref state);
+    check_case(x, h, ref failures);
+    cases = cases + 1;
+    k = k + 1;
+  }
+
+  let mask = P128 { hi: 0xFFFFFFFFFFFFFFFF, lo: 0xFFFFFFFFFFFFFFFF };
+  let top = P128 { hi: 0x8000000000000000, lo: 0 };
+  let zero = P128 { hi: 0, lo: 0 };
+  check_case(zero, zero, ref failures);
+  cases = cases + 1;
+  check_case(mask, mask, ref failures);
+  cases = cases + 1;
+  check_case(top, mask, ref failures);
+  cases = cases + 1;
+
+  if failures > 0 {
+    print("FAIL GHASH carryless model: " + str(failures) + " mismatches");
+    exit(1);
+  }
+
+  // Multi-block chaining (the GHASH update loop).
+  let rounds = 0;
+  while rounds < 128 {
+    let h = rand128(ref state);
+    let actual = P128 { hi: 0, lo: 0 };
+    let expected = P128 { hi: 0, lo: 0 };
+    let block_i = 0;
+    while block_i < 16 {
+      let block = rand128(ref state);
+      actual = ghash_clmul_model(p_xor(actual, block), h);
+      expected = ghash_reference(p_xor(expected, block), h);
+      if !p_eq(actual, expected) {
+        print("FAIL multi-block GHASH mismatch");
+        exit(1);
+      }
+      block_i = block_i + 1;
+    }
+    rounds = rounds + 1;
+  }
+
+  print("GHASH carryless model: " + str(cases) +
+        " cases match the bit-serial reference");
+}

@@ -1,0 +1,285 @@
+// sort.sd — stable in-place sorts for the concrete List types the subset has.
+//
+// The language has no user generics, so the API is one function per element
+// type instead of `sort_by`. Every sort is a bottom-up merge sort: stable,
+// O(n log n), no hidden allocation beyond two scratch lists, and byte order for
+// strings (the same rule `text_cmp` and `sortfield` use).
+//
+// The pair sort (`sort_keys_by_count`) is the aggregation primitive: it orders
+// parallel key/count lists by count descending and then key ascending, which is
+// the deterministic "top N" shape a report needs.
+
+pub fn sort_ints(ref values: List[int]) {
+  let n = len(values);
+  if n < 2 { return; }
+  let src = List[int]();
+  let i = 0;
+  while i < n {
+    push(ref src, values[i]);
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        if src[a] <= src[b] {
+          values[k] = src[a];
+          a = a + 1;
+        } else {
+          values[k] = src[b];
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        values[k] = src[a];
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        values[k] = src[b];
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      src[i] = values[i];
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}
+
+pub fn sort_ints_desc(ref values: List[int]) {
+  let n = len(values);
+  if n < 2 { return; }
+  let src = List[int]();
+  let i = 0;
+  while i < n {
+    push(ref src, values[i]);
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        if src[a] >= src[b] {
+          values[k] = src[a];
+          a = a + 1;
+        } else {
+          values[k] = src[b];
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        values[k] = src[a];
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        values[k] = src[b];
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      src[i] = values[i];
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}
+
+pub fn sort_strings(ref values: List[string]) {
+  let n = len(values);
+  if n < 2 { return; }
+  let src = List[string]();
+  let i = 0;
+  while i < n {
+    push(ref src, values[i]);
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        // `!(x > y)` is x <= y without relying on a separate operator.
+        if !(src[a] > src[b]) {
+          values[k] = src[a];
+          a = a + 1;
+        } else {
+          values[k] = src[b];
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        values[k] = src[a];
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        values[k] = src[b];
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      src[i] = values[i];
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}
+
+pub fn sort_strings_desc(ref values: List[string]) {
+  let n = len(values);
+  if n < 2 { return; }
+  let src = List[string]();
+  let i = 0;
+  while i < n {
+    push(ref src, values[i]);
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        if !(src[a] < src[b]) {
+          values[k] = src[a];
+          a = a + 1;
+        } else {
+          values[k] = src[b];
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        values[k] = src[a];
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        values[k] = src[b];
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      src[i] = values[i];
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}
+
+// Orders parallel key/count lists by count descending, then key ascending.
+// This is the deterministic report order: count wins, byte order breaks ties.
+pub fn sort_keys_by_count(ref keys: List[string], ref counts: List[int]) {
+  let n = len(keys);
+  if n < 2 { return; }
+  let sk = List[string]();
+  let sc = List[int]();
+  let i = 0;
+  while i < n {
+    push(ref sk, keys[i]);
+    push(ref sc, counts[i]);
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        let ca = sc[a];
+        let cb = sc[b];
+        let take_a = false;
+        if ca > cb {
+          take_a = true;
+        } else if ca < cb {
+          take_a = false;
+        } else {
+          take_a = !(sk[a] > sk[b]);
+        }
+        if take_a {
+          keys[k] = sk[a];
+          counts[k] = sc[a];
+          a = a + 1;
+        } else {
+          keys[k] = sk[b];
+          counts[k] = sc[b];
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        keys[k] = sk[a];
+        counts[k] = sc[a];
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        keys[k] = sk[b];
+        counts[k] = sc[b];
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      sk[i] = keys[i];
+      sc[i] = counts[i];
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}

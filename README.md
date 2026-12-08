@@ -53,7 +53,14 @@ seed-libs/
   text/src/text.sd     string helpers (lines, trim, join, split, parse int, b64, hex)
   cli/src/cli.sd       argv scanning (flags, options, positionals)
   fs/src/fs.sd         recoverable text read/write/append, fatal wrappers, lines
-  json/src/json.sd     flat JSON DOM (arena), bounded safe validator/parser and serializer
+  sort/src/sort.sd     stable int/string sorts and count/key row ordering
+  group/src/group.sd   count equal strings and keep top N without the Map cap
+  test/src/test.sd     named assertions with got/want diagnostics
+  json/src/json.sd     flat JSON DOM (arena), bounded safe validator/parser, serializer and canonical form
+  toml/src/toml.sd     minimal manifest TOML ([section] + key = "value")
+  process/src/process.sd argv/shell process helpers over the runtime builtins
+  cache/src/cache.sd   content-addressed artifact cache with atomic publish
+  store/src/store.sd   canonical lock, store entry and file-set helpers
   net/src/net.sd       IPv4/IPv6 parsing and bounded DNS A/AAAA lookup
   guard/src/guard.sd   host:port dial targets and public-address (SSRF) policy
   log/src/log.sd       append-only UTC-stamped log with a size cap
@@ -98,8 +105,8 @@ seed-libs/
   flat_tree/src/flat_tree.sd index-addressed tree arena
   datetime/src/datetime.sd UTC civil dates and times over Unix seconds
   */tests/*.sd         self-checking programs, one `ok` line on success
-  run-tests.sh         Linux/macOS runner; builds the compiler from ../seed-lang
-  run-tests.ps1        Windows PowerShell 7 runner; no Bash required
+  run-tests.sd         Linux/macOS runner (Seed); builds the compiler from ../seed-lang
+  run-tests-windows.sd Windows runner (Seed); drives the native seedc
 ```
 
 Each library is a single self-contained file so a program can import any
@@ -397,8 +404,8 @@ MD5-only servers. SQLite has no network surface, and MySQL TLS /
 
 `db`, `sqlite`, `mysql` and native `postgres` are in `tests/units.txt`.
 `postgres_ffi` is opt-in because the dynamic loader needs libpq before `main`
-runs: use `pwsh -File run-tests.ps1 -Package postgres_ffi` on Windows, or
-`RUN_UNITS_EXTRA=postgres_ffi ./run-tests.sh` on Linux/macOS.
+runs: use `run-tests-windows.exe --package postgres_ffi` on Windows, or
+`RUN_UNITS_EXTRA=postgres_ffi ./run-tests` on Linux/macOS.
 
 `postgres/tests/postgres_bench.sd` compares the two drivers on the same
 statements. On the Linux host used for this work, 200 simple selects took
@@ -452,8 +459,8 @@ distributions, kernel versions and operating systems are not yet validated.
 | Feature | Runtime requirement and limit |
 |---|---|
 | Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. macOS arm64 uses the BSD syscall bridge in `../seed-lang/compiler/macos_arm64.sd`, and ad-hoc signing is a separate `codesign` step. |
-| macOS arm64 | The gate runs packages in `tests/units.txt` plus `io` from the overlay, including `db`, `sqlite`, `mysql` and native `postgres` (the Linux-only `password` and `web_auth` packages are skipped): text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io, db, sqlite, mysql and postgres. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. `postgres_ffi` is opt-in there because Homebrew's `libpq` is keg-only. |
-| Windows library runner | PowerShell 7 and `../seed-lang/tools/seedbuild.ps1`; 20 package tests plus `sortfield` pass in the recorded run, including `db`, `sqlite`, `mysql` and native `postgres`. `io`, `sync`, `channel`, `task`, `mem`, `password` and `web_auth` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in because of current Windows compiler/runtime gaps, and `postgres_ffi` is opt-in because it needs `libpq.dll` on `PATH`. Shell integration suites are not run. |
+| macOS arm64 | The gate runs every package in `tests/units.txt` plus `io` from the overlay, including `db`, `sqlite`, `mysql` and native `postgres`: text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io, db, sqlite, mysql and postgres. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. `postgres_ffi` is opt-in there because Homebrew's `libpq` is keg-only. |
+| Windows library runner | Seed (`run-tests-windows.sd`) driven by the native `build/seedc.exe`; it compiles and runs the portable package tests plus `sortfield` and the net-hostname tool. The current run reports pass=40 fail=0. `io`, `sync`, `channel`, `task` and `mem` are Linux-only; `process` and `build` are opt-in because they wrap commands in `/bin/sh`, `tls`, `rsa`, `ecdsa` and `log` are opt-in, and `postgres_ffi` is opt-in because it needs `libpq.dll` on `PATH`. Shell integration suites are not run. |
 | Shared words (`sync`, `channel`, `task`) | The runtime maps the peek/poke window pinned at `0x1000`, so a binary that names `peek64`/`poke64` needs `vm.mmap_min_addr` at or below that address. Measured on the Debian 13 host (`65536`): `sync/tests/sync_test.sd` compiles, runs as root and dies at startup as an unprivileged user with `seedc: mmio window unavailable`. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |
@@ -503,38 +510,40 @@ generated drop closes it (`fs_out_open`/`fs_out_write`). `fs_read_text` and
 
 ## Running
 
-Linux and macOS use the shell runner:
+Linux and macOS use the Seed runner (compile it once with the sibling
+compiler, then run it):
 
 ```sh
-./run-tests.sh
+../seed-lang/.build/seedc run-tests.sd run-tests
+./run-tests
 ```
 
-It builds `seedc` once with `../seed-lang/tools/seedbuild.sh`, then compiles and
-runs every test directly, installs the toolchain into a temporary prefix, and
-builds, checks, tests and runs `sortfield` with `text`, `cli` and `fs` declared
-as local dependencies.
+It builds `seedc` once through `../seed-lang/tools/seed/seedbuild.sd`, then
+compiles and runs every test directly, installs the toolchain into a temporary
+prefix, and builds, checks, tests and runs `sortfield` with `text`, `cli` and
+`fs` declared as local dependencies.
 The artifact cache does cover the transitive import closure --
 `tests/seedbuild.sh` step 5b/5c in seed-lang pins it -- but compiling the
 individual tests directly keeps that part independent of cached entries.
 
-Windows uses PowerShell 7 only:
+Windows uses the Seed runner, compiled once with the native compiler:
 
 ```powershell
-pwsh -NoProfile -File .\run-tests.ps1
+..\seed-lang\build\seedc.exe run-tests-windows.sd run-tests-windows.exe windows
+.\run-tests-windows.exe
 ```
 
-It builds `seedc.exe` with `../seed-lang/tools/seedbuild.ps1`, compiles the
-portable package tests and runs `sortfield`. The recorded Windows run is
-**pass=21 fail=0 skip=19**, meaning twenty package tests plus `sortfield`
-(`text`, `cli`, `fs`, `scan`, `json`, `net`, `guard`,
-`http`, `web`, `markdown`, `template`, `i18n`, `crypto`, `asn1`, `x509`,
-`bignum`, `db`, `sqlite`, `mysql`, `postgres` and `sortfield`). The Linux-only
-`io`, `sync`, `channel`, `task`, `mem`, `password` and `web_auth` packages are skipped; `tls`, `rsa`,
-`ecdsa` and `log` are opt-in because of current Windows compiler/runtime gaps,
-and `postgres_ffi` is opt-in because running it needs `libpq.dll` on `PATH`. The shell
-integration suites are reported as skipped. `-Package NAME,...` selects a
-subset and `-Seedc PATH` reuses an existing compiler. Set `SEED_LANG` to point
-at a non-sibling language checkout.
+It compiles the portable package tests and runs each one, then builds and
+checks `sortfield` and the net-hostname tool. `--package text,cli,fs` selects
+a subset, `--seedc PATH` reuses an existing compiler, `--lang DIR` points at a
+non-sibling language checkout, and `--include-linux-only` opts into the
+Linux-only packages. On the current runtime the portable set reports
+**pass=40 fail=0**. The Linux-only `io`, `sync`, `channel`, `task` and `mem`
+packages are skipped; `process` and `build` are opt-in because they wrap
+commands in `/bin/sh` with POSIX quoting, `tls`, `rsa`, `ecdsa` and `log` are
+opt-in because of current Windows compiler/runtime gaps, and `postgres_ffi`
+is opt-in because running it needs `libpq.dll` on `PATH`. The shell
+integration suites are reported as skipped.
 
 ## Using a library
 

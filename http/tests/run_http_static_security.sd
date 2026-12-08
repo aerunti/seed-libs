@@ -1,0 +1,284 @@
+#!/usr/bin/env seed
+// run_http_static_security.sd — static root confinement and the 1 MiB
+// limit (port of http/tests/http_static_security.sh).
+//
+//   run_http_static_security /path/to/seedc
+//
+// Fixtures: a safe file, a dotted filename, a symlink escaping the root,
+// a FIFO and a file just over 1 MiB. Five GETs must yield 404 (symlink,
+// FIFO), 200 (safe, dotted) and 413 (oversized). Python was only the
+// free-port chooser and the HTTP client; Seed sockets do both.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+
+let G_ROOT = ".";
+let G_TMP = "";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn contains(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn ends_with(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let off = len(s) - len(p);
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, off + i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn get_once(port: int, path: string) -> string {
+  let address = loopback();
+  match net_connect(address, port) {
+    Result.Ok(client) => {
+      let ignored = net_set_timeout(client, 2000);
+      let request = "GET " + path +
+                    " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+      let sent = 0;
+      let w = 0;
+      while w < 5 {
+        match net_try_write(client, request) {
+          Result.Ok(count) => {
+            sent = sent + count;
+            if sent >= len(request) { break; }
+          }
+          Result.Err(we) => {
+            let whyw = we;
+            if len(whyw) == 0 { }
+          }
+        }
+        w = w + 1;
+      }
+      let response = "";
+      let rounds = 0;
+      while rounds < 256 {
+        let waited = net_wait_readable(client, client, 200);
+        match net_try_read(client, 4096) {
+          Result.Ok(part) => {
+            if len(part) == 0 {
+              rounds = 256;
+            } else {
+              response = response + part;
+              rounds = rounds + 1;
+            }
+          }
+          Result.Err(re) => {
+            let whyr = re;
+            if len(whyr) == 0 { }
+            rounds = 256;
+          }
+        }
+      }
+      close(client);
+      return response;
+    }
+    Result.Err(ce) => {
+      let why = ce;
+      if len(why) == 0 { }
+      return "";
+    }
+  }
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_http_static_security /path/to/seedc");
+    exit(2);
+  }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("http-static: cannot create a temporary directory");
+    exit(1);
+  }
+  let root = G_TMP + "/root";
+  let outside = G_TMP + "/outside";
+
+  let setup = "mkdir -p " + q(root + "/sub") + " " + q(outside) +
+              " && mkfifo " + q(root + "/fifo") +
+              " && printf 'safe body\\n' > " + q(root + "/sub/public.txt") +
+              " && printf 'double-dot name\\n' > " + q(root + "/sub/version..txt") +
+              " && printf 'secret body\\n' > " + q(outside + "/secret.txt") +
+              " && ln -s " + q(outside + "/secret.txt") + " " +
+              q(root + "/sub/escape.txt") +
+              " && dd if=/dev/zero of=" + q(root + "/large.txt") +
+              " bs=1048577 count=1 status=none";
+  if sh(setup) != 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("http-static: fixture setup failed");
+    exit(1);
+  }
+
+  let prog = G_TMP + "/static-server";
+  let src = G_ROOT + "/http/tests/http_static_server_test.sd";
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, prog);
+  if process_run(ca) != 0 || !file_exists(prog) {
+    sh("rm -rf " + q(G_TMP));
+    errln("http-static: compile failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(prog));
+
+  // High port from the clock: the original asked the kernel for an
+  // ephemeral one, which the net builtins cannot query.
+  let port = 20000 + (clock_monotonic_ms() % 30000);
+  if port < 20000 { port = 20000; }
+  let log = G_TMP + "/server.log";
+  let run_line = "( " + q(prog) + " " + str(port) + " " + q(root) + " >" +
+                 q(log) + " 2>&1 ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    sh("rm -rf " + q(G_TMP));
+    errln("http-static: cannot start the test program");
+    exit(1);
+  }
+
+  sleep_ms(700);
+  let blocked = get_once(port, "/sub/escape.txt");
+  if !contains(blocked, "HTTP/1.1 404 Not Found") ||
+     contains(blocked, "secret body") {
+    sh("kill " + q(pid) + " 2>/dev/null");
+    sh("rm -rf " + q(G_TMP));
+    errln("http-static: symlink escape was not denied: [" + trim(blocked) + "]");
+    exit(1);
+  }
+  let safe = get_once(port, "/sub/public.txt");
+  if !contains(safe, "HTTP/1.1 200 OK") || !ends_with(safe, "safe body\n") {
+    sh("kill " + q(pid) + " 2>/dev/null");
+    sh("rm -rf " + q(G_TMP));
+    errln("http-static: safe static file failed: [" + trim(safe) + "]");
+    exit(1);
+  }
+  let double_dot = get_once(port, "/sub/version..txt");
+  if !contains(double_dot, "HTTP/1.1 200 OK") ||
+     !ends_with(double_dot, "double-dot name\n") {
+    sh("kill " + q(pid) + " 2>/dev/null");
+    sh("rm -rf " + q(G_TMP));
+    errln("http-static: valid dotted filename was rejected: [" +
+          trim(double_dot) + "]");
+    exit(1);
+  }
+  let large = get_once(port, "/large.txt");
+  let special = get_once(port, "/fifo");
+  if !contains(special, "HTTP/1.1 404 Not Found") {
+    sh("kill " + q(pid) + " 2>/dev/null");
+    sh("rm -rf " + q(G_TMP));
+    errln("http-static: non-regular file was not rejected: [" +
+          trim(special) + "]");
+    exit(1);
+  }
+  if !contains(large, "HTTP/1.1 413 Payload Too Large") {
+    sh("kill " + q(pid) + " 2>/dev/null");
+    sh("rm -rf " + q(G_TMP));
+    errln("http-static: oversized static file was not bounded: [" +
+          trim(large) + "]");
+    exit(1);
+  }
+
+  let waited = 0;
+  while waited < 500 && pid_alive(pid) {
+    sleep_ms(10);
+    waited = waited + 1;
+  }
+  sh("kill " + q(pid) + " 2>/dev/null");
+  let server_out = trim(file_text(log));
+  if server_out != "ok" {
+    sh("rm -rf " + q(G_TMP));
+    errln("http-static: server output [" + server_out + "]");
+    exit(1);
+  }
+  sh("rm -rf " + q(G_TMP));
+  print("http-static: root confinement and 1 MiB limit ok");
+}

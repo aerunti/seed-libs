@@ -9,8 +9,8 @@ justified. New language/target names do not belong here. -->
 
 ## Tests run
 
-- [ ] Linux/macOS: `./run-tests.sh`
-- [ ] Windows: `pwsh -NoProfile -File .\run-tests.ps1`
+- [ ] Linux/macOS: `./run-tests` (compiled from `run-tests.sd`)
+- [ ] Windows: `.\run-tests-windows.exe` (compiled from `run-tests-windows.sd`)
 - [ ] `-Package <name>` run for the touched package
 - [ ] Integration test added/updated for a socket, file, TLS or process surface
 - [ ] `seed-lang` `make surface-audit` when target ABI names changed

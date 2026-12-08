@@ -1,0 +1,48 @@
+import "../src/group.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("group test failed: " + msg); }
+}
+
+fn main() {
+  let items = List[string]();
+  push(ref items, "b");
+  push(ref items, "a");
+  push(ref items, "b");
+  push(ref items, "c");
+  push(ref items, "b");
+  push(ref items, "a");
+
+  let keys = List[string]();
+  let counts = List[int]();
+  group_count_strings(items, ref keys, ref counts);
+  check(len(keys) == 3, "count len");
+  check(keys[0] == "a" && counts[0] == 2, "count a");
+  check(keys[1] == "b" && counts[1] == 3, "count b");
+  check(keys[2] == "c" && counts[2] == 1, "count c");
+
+  let top_keys = List[string]();
+  let top_counts = List[int]();
+  group_top_strings(items, ref top_keys, ref top_counts, 2);
+  check(len(top_keys) == 2, "top len");
+  check(top_keys[0] == "b" && top_counts[0] == 3, "top 0");
+  check(top_keys[1] == "a" && top_counts[1] == 2, "top 1");
+
+  let all_keys = List[string]();
+  let all_counts = List[int]();
+  group_top_strings(items, ref all_keys, ref all_counts, 10);
+  check(len(all_keys) == 3, "top over distinct");
+
+  let none_keys = List[string]();
+  let none_counts = List[int]();
+  group_top_strings(items, ref none_keys, ref none_counts, 0);
+  check(len(none_keys) == 0, "top zero");
+
+  let empty = List[string]();
+  let ek = List[string]();
+  let ec = List[int]();
+  group_count_strings(empty, ref ek, ref ec);
+  check(len(ek) == 0 && len(ec) == 0, "empty");
+
+  print("ok");
+}

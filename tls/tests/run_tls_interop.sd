@@ -1,0 +1,206 @@
+#!/usr/bin/env seed
+// run_tls_interop.sd — TLS interop gate: the Seed client against four
+// OpenSSL peers (port of tls/tests/tls_interop.sh). The peers are the C
+// program tls_interop_server.c; the certificates and anchors are the
+// same as the shell script.
+//
+// Env: SEED_ROOT (this repo root, default "."), KEEP_TLS_INTEROP_TMP=1.
+let G_ROOT = ".";
+let G_TMP = "";
+let G_PID = "";
+let G_CC = "cc";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    append_u8(ref out, byte_at(s, i));
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn cleanup() {
+  if len(G_PID) > 0 { sh("kill " + G_PID + " 2>/dev/null"); G_PID = ""; }
+  if env("KEEP_TLS_INTEROP_TMP") == "1" {
+    print("tls-interop: preserved " + G_TMP);
+  } else if len(G_TMP) > 0 {
+    sh("rm -rf " + q(G_TMP));
+  }
+}
+
+fn fail(msg: string) {
+  errln("tls-interop: " + msg);
+  cleanup();
+  exit(1);
+}
+
+fn der_hex(name: string) -> string {
+  return trim(cap("od -An -tx1 -v " + q(G_TMP + "/" + name + ".der") +
+                  " | tr -d ' \\n'"));
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_tls_interop /path/to/seedc");
+    exit(2);
+  }
+  let cc_env = env("CC");
+  if len(cc_env) > 0 { G_CC = cc_env; }
+  G_TMP = trim(cap("mktemp -d"));
+  if len(G_TMP) == 0 {
+    errln("tls-interop: cannot create a temporary directory");
+    exit(1);
+  }
+
+  // CAs, RSA leaf, second CA with the same CSR, EC P-384 leaf and the
+  // three-deep chain (root -> intermediate -> leaf).
+  let cmds = List[string]();
+  push(ref cmds, "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + q(G_TMP + "/ca.key") + " -out " + q(G_TMP + "/ca.pem") + " -days 2 -subj '/CN=Seed TLS test CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'");
+  push(ref cmds, "openssl req -newkey rsa:2048 -nodes -keyout " + q(G_TMP + "/server.key") + " -out " + q(G_TMP + "/server.csr") + " -subj '/CN=localhost'");
+  push(ref cmds, "openssl x509 -req -in " + q(G_TMP + "/server.csr") + " -CA " + q(G_TMP + "/ca.pem") + " -CAkey " + q(G_TMP + "/ca.key") + " -CAcreateserial -out " + q(G_TMP + "/server.pem") + " -days 2 -extfile " + q(G_TMP + "/server.ext"));
+  push(ref cmds, "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + q(G_TMP + "/other.key") + " -out " + q(G_TMP + "/other-ca.pem") + " -days 2 -subj '/CN=Other test CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'");
+  push(ref cmds, "openssl x509 -req -in " + q(G_TMP + "/server.csr") + " -CA " + q(G_TMP + "/other-ca.pem") + " -CAkey " + q(G_TMP + "/other.key") + " -CAcreateserial -out " + q(G_TMP + "/other.pem") + " -days 2 -extfile " + q(G_TMP + "/server.ext"));
+  push(ref cmds, "openssl x509 -outform der -in " + q(G_TMP + "/ca.pem") + " -out " + q(G_TMP + "/ca.der"));
+  push(ref cmds, "openssl x509 -outform der -in " + q(G_TMP + "/other-ca.pem") + " -out " + q(G_TMP + "/other-ca.der"));
+  push(ref cmds, "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -keyout " + q(G_TMP + "/ec-ca.key") + " -out " + q(G_TMP + "/ec-ca.pem") + " -days 2 -sha384 -subj '/CN=Seed TLS test EC CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'");
+  push(ref cmds, "openssl req -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -keyout " + q(G_TMP + "/ec-server.key") + " -out " + q(G_TMP + "/ec-server.csr") + " -subj '/CN=localhost'");
+  push(ref cmds, "openssl x509 -req -in " + q(G_TMP + "/ec-server.csr") + " -CA " + q(G_TMP + "/ec-ca.pem") + " -CAkey " + q(G_TMP + "/ec-ca.key") + " -CAcreateserial -out " + q(G_TMP + "/ec-server.pem") + " -days 2 -sha384 -extfile " + q(G_TMP + "/server.ext"));
+  push(ref cmds, "openssl x509 -outform der -in " + q(G_TMP + "/ec-ca.pem") + " -out " + q(G_TMP + "/ec-ca.der"));
+  push(ref cmds, "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout " + q(G_TMP + "/deep-root.key") + " -out " + q(G_TMP + "/deep-root.pem") + " -days 2 -subj '/CN=Seed TLS deep root' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'");
+  push(ref cmds, "openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout " + q(G_TMP + "/deep-int.key") + " -out " + q(G_TMP + "/deep-int.csr") + " -subj '/CN=Seed TLS deep intermediate'");
+  push(ref cmds, "openssl x509 -req -in " + q(G_TMP + "/deep-int.csr") + " -CA " + q(G_TMP + "/deep-root.pem") + " -CAkey " + q(G_TMP + "/deep-root.key") + " -CAcreateserial -out " + q(G_TMP + "/deep-int.pem") + " -days 2 -sha256 -extfile " + q(G_TMP + "/ca.ext"));
+  push(ref cmds, "openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout " + q(G_TMP + "/deep-server.key") + " -out " + q(G_TMP + "/deep-server.csr") + " -subj '/CN=localhost'");
+  push(ref cmds, "openssl x509 -req -in " + q(G_TMP + "/deep-server.csr") + " -CA " + q(G_TMP + "/deep-int.pem") + " -CAkey " + q(G_TMP + "/deep-int.key") + " -CAcreateserial -out " + q(G_TMP + "/deep-server.pem") + " -days 2 -sha256 -extfile " + q(G_TMP + "/server.ext"));
+  push(ref cmds, "cat " + q(G_TMP + "/deep-server.pem") + " " + q(G_TMP + "/deep-int.pem") + " " + q(G_TMP + "/deep-root.pem") + " > " + q(G_TMP + "/deep-chain.pem"));
+  push(ref cmds, "openssl x509 -outform der -in " + q(G_TMP + "/deep-int.pem") + " -out " + q(G_TMP + "/deep-int.der"));
+  push(ref cmds, "openssl x509 -outform der -in " + q(G_TMP + "/server.pem") + " -out " + q(G_TMP + "/server.der"));
+  write_file(G_TMP + "/server.ext",
+             "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n");
+  write_file(G_TMP + "/ca.ext",
+             "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n");
+  let ci = 0;
+  while ci < len(cmds) {
+    let line = get(ref cmds, ci);
+    let bad = 0;
+    if len(line) > 4 && line[0 .. 4] == "cat " {
+      bad = sh(line);
+    } else {
+      bad = sh(line + " >/dev/null 2>&1");
+    }
+    if bad != 0 {
+      fail("certificate generation failed");
+    }
+    ci = ci + 1;
+  }
+
+  let server_src = G_ROOT + "/tls/tests/tls_interop_server.c";
+  let server = G_TMP + "/tls_interop_server";
+  if sh(q(G_CC) + " -O2 -o " + q(server) + " " + q(server_src) +
+        " -lssl -lcrypto -lpthread >" + q(G_TMP + "/cc.log") + " 2>&1") != 0 {
+    fail("C server build failed: " + trim(file_text(G_TMP + "/cc.log")));
+  }
+  let client = G_TMP + "/tls_interop";
+  if sh(q(seedc) + " " + q(G_ROOT + "/tls/tests/tls_interop.sd") + " " +
+        q(client) + " >/dev/null 2>&1") != 0 {
+    fail("client build failed");
+  }
+  sh("chmod +x " + q(server) + " " + q(client));
+
+  let p1 = 20000 + (clock_monotonic_ms() % 12000);
+  if p1 < 20000 { p1 = 20000; }
+  let p2 = p1 + 1;
+  let p3 = p1 + 2;
+  let p4 = p1 + 3;
+  let log = G_TMP + "/server.log";
+  let rc_path = G_TMP + "/server.rc";
+  let ready = G_TMP + "/ready";
+  let run_line = "( " + q(server) + " " + str(p1) + " " + str(p2) + " " +
+                 str(p3) + " " + str(p4) + " " + q(G_TMP) + " " + q(ready) +
+                 " >" + q(log) + " 2>&1; echo $? >" + q(rc_path) +
+                 " ) >/dev/null 2>&1 & echo $!";
+  G_PID = trim(cap(run_line));
+  if len(G_PID) == 0 { fail("cannot start the C server"); }
+  let tries = 0;
+  while tries < 250 && !file_exists(ready) {
+    if !pid_alive(G_PID) {
+      fail("server did not start: " + trim(file_text(log)));
+    }
+    sleep_ms(20);
+    tries = tries + 1;
+  }
+  if !file_exists(ready) { fail("server did not become ready"); }
+
+  let anchors = der_hex("ca") + "," + der_hex("other-ca") + "," +
+                der_hex("ec-ca") + "," + der_hex("deep-int") + "," +
+                der_hex("server");
+  let ports = str(p1) + "," + str(p2) + "," + str(p3) + "," + str(p4);
+  let ca = List[string]();
+  push(ref ca, client);
+  push(ref ca, ports);
+  push(ref ca, anchors);
+  let out = trim(process_capture(ca));
+  let rc = process_status();
+  if rc != 0 || out != "ok" {
+    fail("client exit " + str(rc) + ", said: " + out);
+  }
+  sh("kill " + G_PID + " 2>/dev/null");
+  G_PID = "";
+  sh("rm -rf " + q(G_TMP));
+  print("tls-interop: ok");
+}

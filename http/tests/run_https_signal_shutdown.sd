@@ -1,0 +1,237 @@
+#!/usr/bin/env seed
+// run_https_signal_shutdown.sd — a SIGTERM shutdown drains an in-flight
+// TLS request (port of http/tests/https_signal_shutdown.sh).
+//
+//   run_https_signal_shutdown /path/to/seedc
+//
+// The Python client handshook, sent half a request, signalled the
+// server, sent the rest and checked the drained 200 response. The Seed
+// TLS client and `kill` cover the same sequence.
+//
+// Env: SEED_ROOT (this repo root, default ".").
+import "../../tls/src/tls.sd";
+
+let G_ROOT = ".";
+
+fn q(s: string) -> string {
+  let out = Buf();
+  append_u8(ref out, 39);
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 39 {
+      append_u8(ref out, 39);
+      append_u8(ref out, 92);
+      append_u8(ref out, 39);
+      append_u8(ref out, 39);
+    } else {
+      append_u8(ref out, b);
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 39);
+  return str(bytes(out));
+}
+
+fn sh(line: string) -> int {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_run(a);
+}
+
+fn cap(line: string) -> string {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, line);
+  return process_capture(a);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn errln(msg: string) {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, "printf '%s\\n' " + q(msg) + " >&2");
+  process_run(a);
+}
+
+fn file_text(path: string) -> string {
+  if !file_exists(path) { return ""; }
+  return read_file(path);
+}
+
+fn pid_alive(pid: string) -> bool {
+  return sh("kill -0 " + pid + " 2>/dev/null") == 0;
+}
+
+fn ends_with(s: string, p: string) -> bool {
+  if len(p) > len(s) { return false; }
+  let off = len(s) - len(p);
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, off + i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn contains(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn main() {
+  let root_env = env("SEED_ROOT");
+  if len(root_env) > 0 { G_ROOT = root_env; }
+  if len(G_ROOT) == 0 { G_ROOT = "."; }
+  let all = args();
+  let seedc = "";
+  if len(all) > 0 { seedc = get(ref all, 0); }
+  if len(seedc) == 0 {
+    errln("usage: run_https_signal_shutdown /path/to/seedc");
+    exit(2);
+  }
+
+  let tmp = trim(cap("mktemp -d"));
+  if len(tmp) == 0 {
+    errln("https-signal-shutdown: cannot create a temporary directory");
+    exit(1);
+  }
+  let cert = tmp + "/cert.pem";
+  let key = tmp + "/key.pem";
+  let mk = "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + q(key) +
+           " -out " + q(cert) + " -days 2 -subj '/CN=localhost'" +
+           " -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1";
+  if sh(mk) != 0 {
+    sh("rm -rf " + q(tmp));
+    errln("https-signal-shutdown: certificate generation failed");
+    exit(1);
+  }
+
+  let prog = tmp + "/server";
+  let src = G_ROOT + "/http/tests/https_signal_shutdown_test.sd";
+  let ca = List[string]();
+  push(ref ca, seedc);
+  push(ref ca, src);
+  push(ref ca, prog);
+  if process_run(ca) != 0 || !file_exists(prog) {
+    sh("rm -rf " + q(tmp));
+    errln("https-signal-shutdown: compile failed");
+    exit(1);
+  }
+  sh("chmod +x " + q(prog));
+
+  // High port from the clock: the original asked the kernel for an
+  // ephemeral one, which the net builtins cannot query.
+  let port = 20000 + (clock_monotonic_ms() % 30000);
+  if port < 20000 { port = 20000; }
+  let log = tmp + "/server.log";
+  let run_line = "( " + q(prog) + " " + str(port) + " " + q(cert) + " " +
+                 q(key) + " >" + q(log) +
+                 " 2>&1 ) >/dev/null 2>&1 & echo $!";
+  let pid = trim(cap(run_line));
+  if len(pid) == 0 {
+    sh("rm -rf " + q(tmp));
+    errln("https-signal-shutdown: cannot start the test program");
+    exit(1);
+  }
+
+  sleep_ms(700);
+  let address = loopback();
+  match net_connect(address, port) {
+    Result.Ok(socket) => {
+      let s = tls_new();
+      let fd = 0;
+      unsafe { fd = file_fd(socket); }
+      let rc = tls_handshake(ref s, fd, "localhost", buffer(0), 15000);
+      if rc != TLS_OK {
+        tls_close(ref s);
+        sh("kill " + q(pid) + " 2>/dev/null");
+        let why = tls_error(ref s);
+        sh("rm -rf " + q(tmp));
+        errln("https-signal-shutdown: client handshake failed: " + why);
+        exit(1);
+      }
+      let first = "GET /health HTTP/1.1\r\nHost: ";
+      let second = "localhost\r\nConnection: close\r\n\r\n";
+      tls_write(ref s, bytes(first), 15000);
+      sleep_ms(100);
+      sh("kill -TERM " + pid + " 2>/dev/null");
+      sleep_ms(100);
+      tls_write(ref s, bytes(second), 15000);
+
+      let response = "";
+      let rounds = 0;
+      while rounds < 256 {
+        let part = tls_read(ref s, 15000);
+        if len(part) == 0 {
+          rounds = 256;
+        } else {
+          response = response + str(part);
+          rounds = rounds + 1;
+        }
+      }
+      tls_close(ref s);
+      close(socket);
+
+      let waited = 0;
+      while waited < 500 && pid_alive(pid) {
+        sleep_ms(10);
+        waited = waited + 1;
+      }
+      sh("kill " + q(pid) + " 2>/dev/null");
+      let server_out = trim(file_text(log));
+      if !contains(response, "HTTP/1.1 200 OK") ||
+         !ends_with(trim(response), "ready") {
+        sh("rm -rf " + q(tmp));
+        errln("https-signal-shutdown: SIGTERM shutdown failed to drain TLS request: [" +
+              trim(response) + "]");
+        exit(1);
+      }
+      if server_out != "ready\nok" {
+        sh("rm -rf " + q(tmp));
+        errln("https-signal-shutdown: server output [" + server_out + "]");
+        exit(1);
+      }
+      sh("rm -rf " + q(tmp));
+      print("ok HTTPS SIGTERM shutdown drains in-flight workers");
+    }
+    Result.Err(ce) => {
+      sh("kill " + q(pid) + " 2>/dev/null");
+      let why2 = ce;
+      sh("rm -rf " + q(tmp));
+      errln("https-signal-shutdown: client connect failed: " + why2);
+      exit(1);
+    }
+  }
+}

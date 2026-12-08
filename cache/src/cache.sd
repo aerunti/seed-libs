@@ -1,0 +1,55 @@
+// cache.sd - a small content-addressed artifact cache.
+//
+// The caller supplies a stable content key (for example a SHA-256 over the
+// compiler, source closure and flags). The cache stores one file per key and
+// publishes by rename, so a reader never observes a partial entry.
+import "../../fs/src/fs.sd";
+
+pub fn cache_path(cache: string, key: string) -> string {
+  return cache + "/" + key;
+}
+
+fn cache_key_ok(key: string) -> bool {
+  if len(key) == 0 { return false; }
+  let i = 0;
+  while i < len(key) {
+    let b = byte_at(key, i);
+    if b == 47 || b == 92 || b == 46 {
+      if b == 46 { i = i + 1; continue; }
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn cache_has(cache: string, key: string) -> bool {
+  if !cache_key_ok(key) { return false; }
+  return fs_exists(cache_path(cache, key));
+}
+
+pub fn cache_get(cache: string, key: string, out: string) -> bool {
+  if !cache_has(cache, key) { return false; }
+  let data = read_file(cache_path(cache, key));
+  if len(data) == 0 { return false; }
+  write_file(out, data);
+  return true;
+}
+
+pub fn cache_put(cache: string, key: string, src: string) -> bool {
+  if !cache_key_ok(key) { return false; }
+  if !fs_exists(src) { return false; }
+  if !fs_exists(cache) { mkdir(cache); }
+  let entry = cache_path(cache, key);
+  let tmp = entry + ".tmp";
+  write_file(tmp, read_file(src));
+  rename(tmp, entry);
+  if !fs_exists(entry) { remove(tmp); return false; }
+  return true;
+}
+
+pub fn cache_remove(cache: string, key: string) -> bool {
+  if !cache_has(cache, key) { return false; }
+  remove(cache_path(cache, key));
+  return !fs_exists(cache_path(cache, key));
+}
