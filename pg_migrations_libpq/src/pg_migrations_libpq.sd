@@ -1,0 +1,161 @@
+// Transactional, versioned PostgreSQL migrations over the reusable libpq adapter.
+import "../../postgres_ffi/src/postgres_ffi.sd";
+import "../../crypto/src/crypto.sd";
+
+fn pgf_migrations_key_valid(value: string) -> bool {
+  if len(value) == 0 || len(value) > 120 { return false; }
+  let i = 0;
+  while i < len(value) {
+    let c = byte_at(value, i);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+         (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+fn pgf_migrations_rollback(conn: int) {
+  let ignored = pgf_exec(conn, "ROLLBACK");
+}
+
+fn pgf_migrations_fingerprint(statements: List[string]) -> string {
+  let state = sha256_stream_new();
+  sha256_stream_update_text(ref state, str(len(statements)) + ":");
+  let i = 0;
+  while i < len(statements) {
+    let statement = get(ref statements, i);
+    sha256_stream_update_text(ref state, str(len(statement)) + ":");
+    sha256_stream_update_text(ref state, statement);
+    i = i + 1;
+  }
+  return db_hex_encode(sha256_stream_final(ref state));
+}
+
+/// Applies one gap-free module migration in a locked libpq transaction.
+pub fn pgf_migrations_apply(conn: int, module_key: string, version: int,
+    migration_key: string, statements: List[string], applied_at: int)
+    -> Result[bool, string] {
+  if conn == 0 || !pgf_migrations_key_valid(module_key) ||
+     !pgf_migrations_key_valid(migration_key) || version < 1 ||
+     applied_at < 0 || len(statements) == 0 || len(statements) > 256 {
+    return Result.Err("invalid migration metadata");
+  }
+  let i = 0;
+  while i < len(statements) {
+    let sql = get(ref statements, i);
+    if len(sql) == 0 || len(sql) > 1048576 { return Result.Err("invalid migration statement"); }
+    i = i + 1;
+  }
+  let fingerprint = pgf_migrations_fingerprint(statements);
+  let ledger_exists = pgf_exec(conn, "SELECT to_regclass('seed_migrations')");
+  if !db_result_ok(ref ledger_exists) || db_result_row_count(ref ledger_exists) != 1 {
+    return Result.Err("migration ledger lookup failed");
+  }
+  if db_is_null(db_result_value(ref ledger_exists, 0, 0)) {
+    let setup = pgf_exec(conn, "BEGIN");
+    if !db_result_ok(ref setup) { return Result.Err("could not begin ledger setup"); }
+    let setup_params = List[DbValue]();
+    push(ref setup_params, db_text("seed_migrations_ledger"));
+    let setup_lock = pgf_run(conn,
+        "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", setup_params);
+    if !db_result_ok(ref setup_lock) {
+      pgf_migrations_rollback(conn);
+      return Result.Err("could not lock migration ledger setup");
+    }
+    let quiet = pgf_exec(conn, "SET LOCAL client_min_messages = warning");
+    if !db_result_ok(ref quiet) {
+      pgf_migrations_rollback(conn);
+      return Result.Err("could not configure migration ledger setup");
+    }
+    let ledger = pgf_exec(conn,
+        "CREATE TABLE IF NOT EXISTS seed_migrations (module_key TEXT NOT NULL, version BIGINT NOT NULL, migration_key TEXT NOT NULL, applied_at BIGINT NOT NULL, checksum TEXT NOT NULL DEFAULT '', PRIMARY KEY (module_key, version))");
+    if !db_result_ok(ref ledger) {
+      pgf_migrations_rollback(conn);
+      return Result.Err("migration ledger is unavailable: " + db_result_error(ref ledger));
+    }
+    let setup_commit = pgf_exec(conn, "COMMIT");
+    if !db_result_ok(ref setup_commit) {
+      pgf_migrations_rollback(conn);
+      return Result.Err("could not commit migration ledger setup");
+    }
+  } else {
+    let upgrade = pgf_exec(conn, "BEGIN");
+    if !db_result_ok(ref upgrade) { return Result.Err("could not begin migration ledger upgrade"); }
+    let upgrade_params = List[DbValue]();
+    push(ref upgrade_params, db_text("seed_migrations_ledger"));
+    let upgrade_lock = pgf_run(conn,
+        "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", upgrade_params);
+    if !db_result_ok(ref upgrade_lock) {
+      pgf_migrations_rollback(conn);
+      return Result.Err("could not lock migration ledger upgrade");
+    }
+    let column = pgf_exec(conn,
+        "ALTER TABLE seed_migrations ADD COLUMN IF NOT EXISTS checksum TEXT NOT NULL DEFAULT ''");
+    if !db_result_ok(ref column) {
+      pgf_migrations_rollback(conn);
+      return Result.Err("could not upgrade migration ledger: " + db_result_error(ref column));
+    }
+    let upgrade_commit = pgf_exec(conn, "COMMIT");
+    if !db_result_ok(ref upgrade_commit) {
+      pgf_migrations_rollback(conn);
+      return Result.Err("could not commit migration ledger upgrade");
+    }
+  }
+  let begun = pgf_exec(conn, "BEGIN");
+  if !db_result_ok(ref begun) { return Result.Err("could not begin migration transaction"); }
+  let lock_params = List[DbValue](); push(ref lock_params, db_text(module_key + ":" + str(version)));
+  let locked = pgf_run(conn,
+      "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", lock_params);
+  if !db_result_ok(ref locked) { pgf_migrations_rollback(conn); return Result.Err("could not lock migration version"); }
+  let applied_params = List[DbValue]();
+  push(ref applied_params, db_text(module_key)); push(ref applied_params, db_int(version));
+  let existing = pgf_run(conn,
+      "SELECT migration_key, checksum FROM seed_migrations WHERE module_key = $1 AND version = $2",
+      applied_params);
+  if !db_result_ok(ref existing) { pgf_migrations_rollback(conn); return Result.Err("could not read migration history"); }
+  if db_result_row_count(ref existing) > 0 {
+    let recorded = db_as_text(db_result_value(ref existing, 0, 0));
+    let recorded_checksum = db_as_text(db_result_value(ref existing, 0, 1));
+    let committed = pgf_exec(conn, "COMMIT");
+    if !db_result_ok(ref committed) { pgf_migrations_rollback(conn); return Result.Err("could not finish migration transaction"); }
+    if recorded != migration_key { return Result.Err("migration version is already recorded with another key"); }
+    if recorded_checksum != "" && recorded_checksum != fingerprint {
+      return Result.Err("applied migration SQL checksum does not match source");
+    }
+    return Result.Ok(false);
+  }
+  let latest_params = List[DbValue](); push(ref latest_params, db_text(module_key));
+  let latest = pgf_run(conn,
+      "SELECT COALESCE(MAX(version), 0) FROM seed_migrations WHERE module_key = $1",
+      latest_params);
+  if !db_result_ok(ref latest) || db_result_row_count(ref latest) != 1 {
+    pgf_migrations_rollback(conn); return Result.Err("could not determine latest migration version");
+  }
+  if db_as_int(db_result_value(ref latest, 0, 0)) != version - 1 {
+    pgf_migrations_rollback(conn); return Result.Err("migration versions must be applied sequentially");
+  }
+  i = 0;
+  while i < len(statements) {
+    let result = pgf_exec(conn, get(ref statements, i));
+    if !db_result_ok(ref result) {
+      let error = db_result_error(ref result);
+      pgf_migrations_rollback(conn);
+      return Result.Err("migration statement failed: " + error);
+    }
+    i = i + 1;
+  }
+  let record_params = List[DbValue]();
+  push(ref record_params, db_text(module_key)); push(ref record_params, db_int(version));
+  push(ref record_params, db_text(migration_key)); push(ref record_params, db_int(applied_at));
+  push(ref record_params, db_text(fingerprint));
+  let recorded = pgf_run(conn,
+      "INSERT INTO seed_migrations (module_key, version, migration_key, applied_at, checksum) VALUES ($1, $2, $3, $4, $5) RETURNING version",
+      record_params);
+  if !db_result_ok(ref recorded) || db_result_row_count(ref recorded) != 1 {
+    pgf_migrations_rollback(conn); return Result.Err("could not record migration version");
+  }
+  let committed = pgf_exec(conn, "COMMIT");
+  if !db_result_ok(ref committed) { pgf_migrations_rollback(conn); return Result.Err("could not commit migration"); }
+  return Result.Ok(true);
+}

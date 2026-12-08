@@ -39,7 +39,42 @@ fn jwt_b64url_text(part: string) -> string {
 }
 
 pub fn jwt_b64url_decode(part: string, ref out: bytes, ref n: int) -> bool {
-  return text_b64_decode(jwt_b64url_text(part), ref out, ref n);
+  if len(part) == 0 || len(part) % 4 == 1 { return false; }
+  let i = 0;
+  while i < len(part) {
+    let c = byte_at(part, i);
+    let allowed = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) || c == 45 || c == 95;
+    if !allowed { return false; }
+    i = i + 1;
+  }
+  let decoded = 0;
+  if !text_b64_decode(jwt_b64url_text(part), ref out, ref decoded) {
+    return false;
+  }
+  let exact = buffer(decoded);
+  i = 0;
+  while i < decoded {
+    exact[i] = out[i];
+    i = i + 1;
+  }
+  let canonical = buffer(text_b64_encoded_len(decoded));
+  let canonical_len = 0;
+  if !text_b64_encode(exact, ref canonical, ref canonical_len) {
+    return false;
+  }
+  let url = "";
+  i = 0;
+  while i < canonical_len {
+    let c = canonical[i];
+    if c == 43 { url = url + "-"; }
+    else if c == 47 { url = url + "_"; }
+    else if c != 61 { url = url + str(rune(c)); }
+    i = i + 1;
+  }
+  if url != part { return false; }
+  n = decoded;
+  return true;
 }
 
 pub fn jwt_b64url_bytes(part: string) -> bytes {

@@ -1,0 +1,132 @@
+// Strict OIDC provider configuration shared by Seed web applications.
+import "../../fs/src/fs.sd";
+import "../../text/src/text.sd";
+import "../../web_auth_oidc/src/web_auth_oidc.sd";
+
+pub struct WebAuthOidcConfig {
+  enabled: bool;
+  metadata_url: string;
+  issuer: string;
+  expected_tenant_id: string;
+  client_id: string;
+  client_secret: string;
+  redirect_uri: string;
+  scopes: string;
+  identity_mode: string;
+  provider: WebAuthOidcProvider;
+}
+
+fn web_auth_oidc_config_uuid_valid(value: string) -> bool {
+  if len(value) != 36 { return false; }
+  let i = 0;
+  while i < len(value) {
+    let c = byte_at(value, i);
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != 45 { return false; }
+    } else if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) ||
+                (c >= 97 && c <= 102)) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn web_auth_oidc_config_empty() -> WebAuthOidcConfig {
+  let oidc_provider = WebAuthOidcProvider {
+    issuer: "", authorization_endpoint: "", token_endpoint: "",
+    jwks_uri: "", basic_client_auth_supported: false,
+    post_client_auth_supported: false, public_client_auth_supported: false
+  };
+  return WebAuthOidcConfig {
+    enabled: false, metadata_url: "", issuer: "", expected_tenant_id: "",
+    client_id: "",
+    client_secret: "", redirect_uri: "", scopes: "openid profile email",
+    identity_mode: "tenant_object", provider: oidc_provider
+  };
+}
+
+pub fn web_auth_oidc_config_load(path: string,
+    ref config: WebAuthOidcConfig) -> bool {
+  if path == "" { config = web_auth_oidc_config_empty(); return true; }
+  let raw = "";
+  match fs_try_read_text(path) {
+    Result.Ok(value) => { raw = value; }
+    Result.Err(error) => { print("OIDC config could not be read"); return false; }
+  }
+  if len(raw) == 0 || len(raw) > 8192 { return false; }
+  let keys = List[string](); let values = List[string]();
+  let start = 0; let i = 0;
+  while i <= len(raw) {
+    if i == len(raw) || byte_at(raw, i) == 10 {
+      let line = text_trim(raw[start..i]);
+      if len(line) > 0 && byte_at(line, 0) != 35 {
+        let equal = -1; let j = 0;
+        while j < len(line) {
+          if byte_at(line, j) == 61 { equal = j; break; }
+          j = j + 1;
+        }
+        if equal <= 0 { return false; }
+        let key = text_trim(line[0..equal]);
+        let value = text_trim(line[equal + 1..len(line)]);
+        if key != "metadata_url" && key != "issuer" &&
+           key != "client_id" && key != "client_secret" &&
+           key != "tenant_id" && key != "redirect_uri" && key != "scopes" &&
+           key != "identity_mode" { return false; }
+        j = 0;
+        while j < len(keys) {
+          if get(ref keys, j) == key { return false; }
+          j = j + 1;
+        }
+        push(ref keys, key); push(ref values, value);
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  let metadata_url = ""; let issuer = ""; let expected_tenant_id = "";
+  let client_id = ""; let client_secret = ""; let redirect_uri = ""; let scopes = "";
+  let identity_mode = "tenant_object";
+  let have_metadata = false; let have_issuer = false;
+  let have_client = false; let have_redirect = false;
+  i = 0;
+  while i < len(keys) {
+    let key = get(ref keys, i); let value = get(ref values, i);
+    if key == "metadata_url" { metadata_url = value; have_metadata = true; }
+    else if key == "issuer" { issuer = value; have_issuer = true; }
+    else if key == "client_id" { client_id = value; have_client = true; }
+    else if key == "tenant_id" { expected_tenant_id = value; }
+    else if key == "client_secret" { client_secret = value; }
+    else if key == "redirect_uri" { redirect_uri = value; have_redirect = true; }
+    else if key == "scopes" { scopes = value; }
+    else if key == "identity_mode" { identity_mode = value; }
+    i = i + 1;
+  }
+  if !have_metadata || !have_issuer || !have_client ||
+     !have_redirect || len(metadata_url) == 0 || len(issuer) == 0 ||
+     len(client_id) == 0 || len(redirect_uri) == 0 ||
+     len(metadata_url) > 2048 || len(client_id) > 512 ||
+     len(client_secret) > 2048 || len(issuer) > 2048 ||
+     len(redirect_uri) > 2048 { return false; }
+  if scopes == "" { scopes = "openid profile email"; }
+  if len(scopes) > 1024 ||
+     (identity_mode != "tenant_object" && identity_mode != "issuer_subject") {
+    return false;
+  }
+  if identity_mode == "tenant_object" &&
+     !web_auth_oidc_config_uuid_valid(expected_tenant_id) { return false; }
+  let provider = web_auth_oidc_config_empty().provider;
+  match web_auth_oidc_discover(metadata_url, issuer, ref provider) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { print("OIDC provider discovery failed"); return false; }
+  }
+  if client_secret == "" && !provider.public_client_auth_supported { return false; }
+  if client_secret != "" && !provider.basic_client_auth_supported &&
+     !provider.post_client_auth_supported { return false; }
+  config = WebAuthOidcConfig {
+    enabled: true, metadata_url: metadata_url, issuer: issuer,
+    expected_tenant_id: expected_tenant_id, client_id: client_id, client_secret: client_secret,
+    redirect_uri: redirect_uri, scopes: scopes,
+    identity_mode: identity_mode, provider: provider
+  };
+  return true;
+}
+

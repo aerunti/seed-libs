@@ -1,0 +1,19 @@
+import "../src/web_template.sd";
+
+fn main() {
+  let a = args();
+  if len(a) != 3 {
+    die("usage: render_example TITLE NAME SUMMARY");
+  }
+  let keys = List[string]();
+  let values = List[string]();
+  push(ref keys, "title"); push(ref values, get(ref a, 0));
+  push(ref keys, "name"); push(ref values, get(ref a, 1));
+  push(ref keys, "summary"); push(ref values, get(ref a, 2));
+  let output = "";
+  let trusted_template = "<!doctype html><html lang=\"en\"><body><article><h1>{{title}}</h1><p>By {{name}}</p><p>{{summary}}</p></article></body></html>";
+  if !web_template_render(trusted_template, keys, values, ref output) {
+    die("trusted HTML template could not be rendered");
+  }
+  print(output);
+}

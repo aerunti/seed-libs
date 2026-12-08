@@ -170,6 +170,16 @@ fn main() {
         "cursor=2&limit=10", "target query");
   check(http_query_value("cursor=2&limit=10", "limit") == "10",
         "query value");
+  let unique_query_value = "";
+  check(http_query_value_unique("cursor=2&limit=10", "limit",
+      ref unique_query_value) == 1 && unique_query_value == "10",
+      "unique query value");
+  check(http_query_value_unique("limit=10&%6cimit=20", "limit",
+      ref unique_query_value) == -1, "reject duplicate decoded query keys");
+  check(http_query_value_unique("cursor=2", "limit",
+      ref unique_query_value) == 0, "report missing unique query value");
+  check(http_query_value_unique("x=1", "", ref unique_query_value) == -1,
+      "reject empty unique query key");
   check(http_url_decode("a%20b+c") == "a b c", "url decode");
   let headers = List[string]();
   http_header_add(ref headers, "Cache-Control", "no-store");

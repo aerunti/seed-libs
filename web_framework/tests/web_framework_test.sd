@@ -1,0 +1,250 @@
+import "../src/web_framework.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("web_framework test failed: " + message); }
+}
+
+fn main() {
+  let methods = List[string]();
+  let paths = List[string]();
+  let handlers = List[string]();
+  let permissions = List[string]();
+  check(web_framework_route_add(ref methods, ref paths, ref handlers,
+      ref permissions, "GET", "/", "home", ""), "register public route");
+  check(web_framework_route_add(ref methods, ref paths, ref handlers,
+      ref permissions, "GET", "/demands", "demand.list", "demand.read"),
+      "register protected route");
+  check(!web_framework_route_add(ref methods, ref paths, ref handlers,
+      ref permissions, "GET", "/", "duplicate", ""), "reject duplicate");
+  check(!web_framework_route_add(ref methods, ref paths, ref handlers,
+      ref permissions, "TRACE", "/", "trace", ""), "reject unknown method");
+  check(!web_framework_route_add(ref methods, ref paths, ref handlers,
+      ref permissions, "GET", "/?x=1", "query", ""), "reject query in route");
+  check(!web_framework_route_add(ref methods, ref paths, ref handlers,
+      ref permissions, "GET", "/bad\\path", "backslash", ""),
+      "reject backslash path");
+
+  let guest = List[string]();
+  let reader = List[string]();
+  push(ref reader, "demand.read");
+  check(web_framework_route_resolve(methods, paths, handlers, permissions, "GET", "/",
+      guest) == 0, "public route is accessible");
+  check(web_framework_route_resolve(methods, paths, handlers, permissions, "GET",
+      "/demands?state=open", guest) == -2, "deny missing permission");
+  check(web_framework_route_resolve(methods, paths, handlers, permissions, "GET",
+      "/demands?state=open", reader) == 1, "query is ignored for lookup");
+  check(web_framework_route_resolve(methods, paths, handlers, permissions, "GET",
+      "/missing", reader) == -1, "report missing route");
+  let broken_handlers = List[string]();
+  check(web_framework_route_resolve(methods, paths, broken_handlers, permissions,
+      "GET", "/", guest) == -1, "reject misaligned route metadata");
+  check(web_framework_request_path("/demands?state=open") == "/demands",
+      "extract request path");
+  let locales = List[string]();
+  push(ref locales, "pt-BR");
+  push(ref locales, "en");
+  check(web_framework_select_locale("pt-BR,pt;q=0.9,en;q=0.8", locales,
+      "en") == "pt-BR", "select Portuguese locale");
+  check(web_framework_select_locale("fr-FR", locales, "pt-BR") == "pt-BR",
+      "fallback to configured locale");
+  let messages = "{\"home\": \"Início\"}";
+  check(web_framework_message(messages, "home") == "Início",
+      "lookup localized message");
+
+  let request = HttpRequest { method: "GET", target: "/demands?state=open",
+      version: "HTTP/1.1", headers: "Accept-Language: pt-BR\nHost: localhost\n",
+      body: "" };
+  let context = web_framework_request_context(request, "req-test-1");
+  let available = List[string](); push(ref available, "pt-BR"); push(ref available, "en");
+  web_framework_request_set_locale(ref context, available, "en");
+  check(context.path == "/demands" && context.request_id == "req-test-1" &&
+      context.locale == "pt-BR", "request context carries path, id, and locale");
+  check(web_framework_request_resolve(ref context, methods, paths, handlers,
+      permissions, reader) == 0 && context.handler == "demand.list",
+      "request context resolves a named handler");
+  let middleware = web_framework_middleware_chain();
+  check(web_framework_middleware_add(ref middleware, "request_id"),
+      "register request id middleware");
+  check(web_framework_middleware_add(ref middleware, "locale"),
+      "register locale middleware");
+  check(web_framework_middleware_add(ref middleware, "session.load"),
+      "register session middleware");
+  check(!web_framework_middleware_add(ref middleware, "locale"),
+      "reject duplicate middleware stage");
+  check(!web_framework_middleware_add(ref middleware, "csrf\ncheck"),
+      "reject invalid middleware key");
+  check(web_framework_middleware_next(middleware, ref context) == "request_id" &&
+      web_framework_middleware_next(middleware, ref context) == "locale" &&
+      web_framework_middleware_next(middleware, ref context) == "session.load" &&
+      web_framework_middleware_next(middleware, ref context) == "",
+      "middleware stages execute in registration order");
+  let short_circuit = web_framework_request_context(request, "req-test-deny");
+  check(web_framework_middleware_add(ref middleware, "authn"),
+      "create auth middleware chain");
+  check(web_framework_middleware_next(middleware, ref short_circuit) == "request_id",
+      "first middleware begins on fresh context");
+  check(web_framework_request_reject(ref short_circuit, 401, "login required"),
+      "middleware can reject request");
+  check(web_framework_middleware_next(middleware, ref short_circuit) == "" &&
+      short_circuit.status == 401 && short_circuit.error == "login required",
+      "rejection stops all remaining middleware");
+  check(!web_framework_request_reject(ref short_circuit, 403, "second rejection"),
+      "terminal request outcome cannot be replaced");
+  let malformed_chain = web_framework_middleware_chain();
+  push(ref malformed_chain.stages, "valid.stage");
+  push(ref malformed_chain.stages, "valid.stage");
+  let malformed_context = web_framework_request_context(request, "req-test-bad-chain");
+  check(web_framework_middleware_next(malformed_chain, ref malformed_context) == "" &&
+      malformed_context.status == 500,
+      "tampered middleware metadata fails closed");
+  check(web_framework_request_set_identity(ref context, 42) &&
+      !web_framework_request_set_identity(ref context, 43) && context.user_id == 42,
+      "request context records one authenticated internal identity");
+  let denied = web_framework_request_context(request, "req-test-2");
+  check(web_framework_request_resolve(ref denied, methods, paths, handlers,
+      permissions, guest) == 403 && denied.status == 403,
+      "request context maps denied authorization to HTTP 403");
+  let missing_request = HttpRequest { method: "GET", target: "/unknown",
+      version: "HTTP/1.1", headers: "Host: localhost\n", body: "" };
+  let missing = web_framework_request_context(missing_request, "req-test-3");
+  check(web_framework_request_resolve(ref missing, methods, paths, handlers,
+      permissions, reader) == 404 && missing.status == 404,
+      "request context maps unknown routes to HTTP 404");
+  let response = web_framework_response(201, "Created",
+      "application/json; charset=utf-8", "{\"ok\":true}");
+  check(web_framework_response_header(ref response, "Cache-Control", "no-store"),
+      "response accepts safe application headers");
+  check(!web_framework_response_header(ref response, "cache-control", "public"),
+      "response rejects duplicate header names case-insensitively");
+  check(!web_framework_response_header(ref response, "Content-Length", "0"),
+      "response protects framing headers");
+  let encoded = "";
+  match web_framework_response_encode(response) {
+    Result.Ok(value) => { encoded = value; }
+    Result.Err(error) => { die("response encoding failed: " + error); }
+  }
+  check(encoded == "HTTP/1.1 201 Created\r\nCache-Control: no-store\r\nContent-Length: 11\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"ok\":true}",
+      "response serializer controls framing and preserves application headers");
+  let invalid_response = web_framework_response(200, "OK", "text/plain", "");
+  push(ref invalid_response.headers, "Content-Length: 99");
+  match web_framework_response_encode(invalid_response) {
+    Result.Ok(value) => { die("response serializer accepted reserved framing header"); }
+    Result.Err(error) => { check(error == "invalid or reserved response header",
+        "reserved header is a recoverable error"); }
+  }
+
+  let enabled = List[string]();
+  let required = List[string]();
+  push(ref enabled, "identity");
+  push(ref required, "identity");
+  check(web_framework_module_dependencies_satisfied(enabled, required),
+      "satisfied module dependency");
+  check(web_framework_module_enable(ref enabled, "demands", required),
+      "enable module after dependencies");
+  check(!web_framework_module_enable(ref enabled, "demands", required),
+      "reject duplicate module");
+  let missing = List[string]();
+  push(ref missing, "catalog");
+  check(!web_framework_module_enable(ref enabled, "reports", missing),
+      "reject module with missing dependency");
+
+  let permission_owners = List[string]();
+  let permission_keys = List[string]();
+  let permission_labels = List[string]();
+  check(web_framework_module_permission_register(enabled, ref permission_owners,
+      ref permission_keys, ref permission_labels, "demands", "demands.read",
+      "permission.demands.read"), "register module-owned permission");
+  check(!web_framework_module_permission_register(enabled, ref permission_owners,
+      ref permission_keys, ref permission_labels, "identity", "demands.read",
+      "permission.identity.read"), "reject permission owned by another module");
+  check(!web_framework_module_permission_register(enabled, ref permission_owners,
+      ref permission_keys, ref permission_labels, "missing", "missing.read",
+      "permission.missing.read"), "reject permission from disabled module");
+  check(!web_framework_module_permission_register(enabled, ref permission_owners,
+      ref permission_keys, ref permission_labels, "demands", "demands.read",
+      "permission.demands.read"), "reject duplicate permission key");
+  let nav_owners = List[string](); let nav_paths = List[string]();
+  let nav_labels = List[string](); let nav_permissions = List[string]();
+  let nav_positions = List[int]();
+  let module_route_paths = List[string]();
+  let module_route_permissions = List[string]();
+  push(ref module_route_paths, "/module-demands");
+  push(ref module_route_permissions, "demands.read");
+  check(web_framework_module_navigation_register(enabled, permission_owners,
+      permission_keys, ref nav_owners, ref nav_paths, ref nav_labels,
+      ref nav_permissions, ref nav_positions, "demands", "/module-demands",
+      "nav.demands", "demands.read", 20, module_route_paths,
+      module_route_permissions), "register menu entry against owned route permission");
+  check(!web_framework_module_navigation_register(enabled, permission_owners,
+      permission_keys, ref nav_owners, ref nav_paths, ref nav_labels,
+      ref nav_permissions, ref nav_positions, "demands", "/not-a-route",
+      "nav.missing", "demands.read", 30, module_route_paths,
+      module_route_permissions), "reject navigation without registered route");
+  check(!web_framework_module_navigation_register(enabled, permission_owners,
+      permission_keys, ref nav_owners, ref nav_paths, ref nav_labels,
+      ref nav_permissions, ref nav_positions, "demands", "/module-demands",
+      "nav.other", "", 30, module_route_paths,
+      module_route_permissions), "reject navigation permission mismatch");
+  let menu_positions = List[int]();
+  push(ref menu_positions, 20); push(ref menu_positions, 10); push(ref menu_positions, 20);
+  let menu_order = List[int]();
+  check(web_framework_module_navigation_order(menu_positions, ref menu_order) &&
+      len(menu_order) == 3 && get(ref menu_order, 0) == 1 &&
+      get(ref menu_order, 1) == 0 && get(ref menu_order, 2) == 2,
+      "sort menu entries by position stably");
+  let invalid_menu_positions = List[int](); push(ref invalid_menu_positions, -1);
+  let invalid_menu_order = List[int]();
+  check(!web_framework_module_navigation_order(invalid_menu_positions,
+      ref invalid_menu_order), "reject negative navigation position");
+  let no_menu_grants = List[string]();
+  check(!web_framework_module_navigation_authorized(0, nav_permissions,
+      no_menu_grants), "hide menu entry without its permission");
+  let menu_grants = List[string](); push(ref menu_grants, "demands.read");
+  check(web_framework_module_navigation_authorized(0, nav_permissions,
+      menu_grants), "show menu entry with its permission");
+
+  let registry = web_framework_module_registry();
+  let registry_no_deps = List[string]();
+  let registry_identity_dep = List[string](); push(ref registry_identity_dep, "identity");
+  check(web_framework_registry_module_add(ref registry, "demands", registry_identity_dep) &&
+      web_framework_registry_module_add(ref registry, "identity", registry_no_deps),
+      "register unified module graph");
+  check(web_framework_registry_permission_add(ref registry, "demands",
+      "demands.read", "permission.demands.read"),
+      "register permission in unified registry");
+  check(web_framework_registry_route_add(ref registry, "identity", "GET",
+      "/login", "identity.login", "") &&
+      web_framework_registry_route_add(ref registry, "demands", "GET",
+      "/demands", "demands.list", "demands.read"),
+      "register module-owned routes");
+  check(!web_framework_registry_route_add(ref registry, "identity", "GET",
+      "/unauthorized", "identity.invalid", "demands.read"),
+      "reject route permission from a non-dependency module");
+  check(web_framework_registry_navigation_add(ref registry, "identity",
+      "/login", "nav.login", "", 10) &&
+      web_framework_registry_navigation_add(ref registry, "demands",
+      "/demands", "nav.demands", "demands.read", 20),
+      "register module links in unified registry");
+  let registry_request = HttpRequest { method: "GET", target: "/demands?state=open",
+      version: "HTTP/1.1", headers: "Host: localhost\n", body: "" };
+  let registry_reader = List[string](); push(ref registry_reader, "demands.read");
+  let registry_context = web_framework_request_context(registry_request, "req-module-registry");
+  check(web_framework_registry_request_resolve(ref registry_context, registry,
+      registry_reader) == 0 && registry_context.path == "/demands" &&
+      registry_context.handler == "demands.list",
+      "resolve a request to a module-owned named handler");
+  let registry_guest_context = web_framework_request_context(registry_request,
+      "req-module-registry-guest");
+  check(web_framework_registry_request_resolve(ref registry_guest_context,
+      registry, guest) == 403 && registry_guest_context.status == 403,
+      "record permission denial in request context");
+  let registry_order = List[string]();
+  match web_framework_registry_validate(registry, ref registry_order) {
+    Result.Ok(valid) => { check(len(registry_order) == 2 &&
+        get(ref registry_order, 0) == "identity" &&
+        get(ref registry_order, 1) == "demands",
+        "validate registry and produce startup order"); }
+    Result.Err(error) => { die("unified registry validation failed: " + error); }
+  }
+  print("ok");
+}

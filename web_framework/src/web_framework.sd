@@ -1,0 +1,1375 @@
+//! Route registration, module checks, authorization, and locale selection.
+import "../../i18n/src/i18n.sd";
+import "../../http/src/http.sd";
+//!
+//! Route metadata is stored in parallel string lists because Seed Lists do not
+//! support owning structs with string fields. Application code owns handlers
+//! and calls its named function after resolving the route.
+
+/// Matches one media type case-insensitively, allowing surrounding OWS and parameters.
+pub fn web_framework_media_type_is(value: string, expected: string) -> bool {
+  if len(value) > 4096 || len(expected) == 0 || len(expected) > 128 { return false; }
+  let start = 0;
+  while start < len(value) && (byte_at(value, start) == 32 || byte_at(value, start) == 9) { start = start + 1; }
+  let end = start;
+  while end < len(value) && byte_at(value, end) != 59 { end = end + 1; }
+  while end > start && (byte_at(value, end - 1) == 32 || byte_at(value, end - 1) == 9) { end = end - 1; }
+  if end - start != len(expected) { return false; }
+  let i = 0;
+  while i < len(expected) {
+    let actual = byte_at(value, start + i);
+    if actual >= 65 && actual <= 90 { actual = actual + 32; }
+    let wanted = byte_at(expected, i);
+    if wanted >= 65 && wanted <= 90 { wanted = wanted + 32; }
+    if actual != wanted { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Checks a unique Content-Type header and its media type. Missing or repeated
+/// headers fail closed.
+pub fn web_framework_content_type_is(headers: string, expected: string) -> bool {
+  let value = http_header_value(headers, "content-type");
+  if len(value) == 0 { return false; }
+  return web_framework_media_type_is(value, expected);
+}
+
+fn web_framework_route_method_valid(method: string) -> bool {
+  return method == "GET" || method == "POST" || method == "PUT" ||
+      method == "PATCH" || method == "DELETE" || method == "OPTIONS";
+}
+
+fn web_framework_route_segment_count(path: string) -> int {
+  if len(path) == 0 { return 0; }
+  let count = 0;
+  let i = 1;
+  while i <= len(path) {
+    if i == len(path) || byte_at(path, i) == 47 {
+      count = count + 1;
+    }
+    i = i + 1;
+  }
+  return count;
+}
+
+fn web_framework_route_segment(path: string, wanted: int) -> string {
+  if wanted < 0 || len(path) == 0 { return ""; }
+  let start = 1;
+  let index = 0;
+  let i = 1;
+  while i <= len(path) {
+    if i == len(path) || byte_at(path, i) == 47 {
+      if index == wanted { return path[start..i]; }
+      index = index + 1;
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn web_framework_route_parameter_segment(segment: string) -> bool {
+  return len(segment) > 0 && byte_at(segment, 0) == 58;
+}
+
+fn web_framework_request_path_valid(path: string) -> bool {
+  if !http_valid_origin_target(path) { return false; }
+  let i = 0;
+  while i < len(path) {
+    if byte_at(path, i) == 63 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn web_framework_route_path_valid(path: string) -> bool {
+  if !web_framework_request_path_valid(path) { return false; }
+  let segment_count = web_framework_route_segment_count(path);
+  let i = 0;
+  while i < segment_count {
+    let segment = web_framework_route_segment(path, i);
+    if web_framework_route_parameter_segment(segment) {
+      let name = segment[1..len(segment)];
+      if len(name) > 64 || !web_framework_module_symbol_valid(name) {
+        return false;
+      }
+      let j = 0;
+      while j < i {
+        let earlier = web_framework_route_segment(path, j);
+        if web_framework_route_parameter_segment(earlier) &&
+           earlier[1..len(earlier)] == name { return false; }
+        j = j + 1;
+      }
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn web_framework_route_pattern_matches(pattern: string, path: string) -> bool {
+  if !web_framework_route_path_valid(pattern) ||
+     !web_framework_request_path_valid(path) ||
+     web_framework_route_segment_count(pattern) !=
+       web_framework_route_segment_count(path) {
+    return false;
+  }
+  let count = web_framework_route_segment_count(pattern);
+  let i = 0;
+  while i < count {
+    let expected = web_framework_route_segment(pattern, i);
+    let actual = web_framework_route_segment(path, i);
+    if web_framework_route_parameter_segment(expected) {
+      if len(actual) == 0 { return false; }
+    } else if expected != actual {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn web_framework_route_static_score(pattern: string) -> int {
+  let score = 0;
+  let count = web_framework_route_segment_count(pattern);
+  let i = 0;
+  while i < count {
+    if !web_framework_route_parameter_segment(
+        web_framework_route_segment(pattern, i)) {
+      score = score + 1;
+    }
+    i = i + 1;
+  }
+  return score;
+}
+
+fn web_framework_route_patterns_conflict(left: string,
+    right: string) -> bool {
+  if web_framework_route_segment_count(left) !=
+     web_framework_route_segment_count(right) ||
+     web_framework_route_static_score(left) !=
+       web_framework_route_static_score(right) {
+    return false;
+  }
+  let count = web_framework_route_segment_count(left);
+  let i = 0;
+  while i < count {
+    let a = web_framework_route_segment(left, i);
+    let b = web_framework_route_segment(right, i);
+    if !web_framework_route_parameter_segment(a) &&
+       !web_framework_route_parameter_segment(b) && a != b {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Registers a route after checking metadata and pattern conflicts.
+///
+/// # Arguments
+/// - methods: HTTP methods in uppercase.
+/// - paths: Origin-form route patterns without query strings or fragments.
+/// - handlers: Stable handler keys owned by the application.
+/// - permissions: Required permission keys, empty for a public route.
+/// - method: HTTP method in uppercase.
+/// - path: Route pattern; a colon-prefixed segment names one path parameter.
+/// - handler: Stable application handler key.
+/// - permission: Required permission key, or empty for public access.
+///
+/// # Returns
+/// True when the route was added, false for invalid input or a duplicate.
+pub fn web_framework_route_add(ref methods: List[string], ref paths: List[string],
+                     ref handlers: List[string], ref permissions: List[string],
+                     method: string, path: string, handler: string,
+                     permission: string) -> bool {
+  if !web_framework_route_method_valid(method) ||
+     !web_framework_route_path_valid(path) || len(handler) == 0 {
+    return false;
+  }
+  if len(methods) != len(paths) || len(paths) != len(handlers) ||
+     len(handlers) != len(permissions) { return false; }
+
+  let i = 0;
+  while i < len(methods) {
+    if get(ref methods, i) == method &&
+       web_framework_route_patterns_conflict(get(ref paths, i), path) {
+      return false;
+    }
+    i = i + 1;
+  }
+  push(ref methods, method);
+  push(ref paths, path);
+  push(ref handlers, handler);
+  push(ref permissions, permission);
+  return true;
+}
+
+fn web_framework_route_find_exact(methods: List[string],
+    paths: List[string], method: string, path: string) -> int {
+  if len(methods) != len(paths) { return -1; }
+  let i = 0;
+  while i < len(methods) {
+    if get(ref methods, i) == method && get(ref paths, i) == path {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// Finds the most specific route matching a method and request path.
+///
+/// # Arguments
+/// - methods: Registered HTTP methods.
+/// - paths: Registered route patterns, including optional named segments.
+/// - method: HTTP method in uppercase.
+/// - path: Request path without its query string.
+///
+/// # Returns
+/// The zero-based route index, or -1 when no route matches or tables differ in size.
+pub fn web_framework_route_find(methods: List[string], paths: List[string],
+                      method: string, path: string) -> int {
+  if len(methods) != len(paths) { return -1; }
+  let found = -1;
+  let best_score = -1;
+  let tied = false;
+  let i = 0;
+  while i < len(methods) {
+    let pattern = get(ref paths, i);
+    if get(ref methods, i) == method &&
+       web_framework_route_pattern_matches(pattern, path) {
+      let score = web_framework_route_static_score(pattern);
+      if score > best_score {
+        found = i; best_score = score; tied = false;
+      } else if score == best_score {
+        found = -1; tied = true;
+      }
+    }
+    i = i + 1;
+  }
+  if tied { return -1; }
+  return found;
+}
+
+/// Checks whether an identity has a required permission.
+///
+/// # Arguments
+/// - granted: Permission keys assigned to the current identity.
+/// - required: Permission required by a route or operation.
+///
+/// # Returns
+/// True when no permission is required or the exact permission is granted.
+pub fn web_framework_has_permission(granted: List[string], required: string) -> bool {
+  if len(required) == 0 { return true; }
+  let i = 0;
+  while i < len(granted) {
+    if get(ref granted, i) == required { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Checks access to a previously resolved route.
+///
+/// # Arguments
+/// - route_index: Index returned by web_framework_route_find.
+/// - permissions: Required permission keys parallel to the route table.
+/// - granted: Permission keys assigned to the current identity.
+///
+/// # Returns
+/// True when the route index exists and its permission is granted.
+pub fn web_framework_route_authorized(route_index: int, permissions: List[string],
+                            granted: List[string]) -> bool {
+  if route_index < 0 || route_index >= len(permissions) { return false; }
+  return web_framework_has_permission(granted, get(ref permissions, route_index));
+}
+
+/// Checks that every required module appears in the enabled module list.
+///
+/// # Arguments
+/// - enabled: Module names enabled by the application.
+/// - required: Module names required by one module.
+///
+/// # Returns
+/// True when every required module is enabled.
+pub fn web_framework_module_dependencies_satisfied(enabled: List[string],
+                                         required: List[string]) -> bool {
+  let r = 0;
+  while r < len(required) {
+    let found = false;
+    let e = 0;
+    while e < len(enabled) {
+      if get(ref enabled, e) == get(ref required, r) {
+        found = true;
+        break;
+      }
+      e = e + 1;
+    }
+    if !found { return false; }
+    r = r + 1;
+  }
+  return true;
+}
+
+/// Returns the path portion of an origin-form request target.
+///
+/// Query parameters are intentionally left to application code and do not
+/// participate in exact route matching.
+pub fn web_framework_request_path(target: string) -> string {
+  let i = 0;
+  while i < len(target) {
+    if byte_at(target, i) == 63 { return target[0..i]; }
+    i = i + 1;
+  }
+  return target;
+}
+
+/// Resolves a request and applies the route's permission requirement.
+///
+/// # Returns
+/// The route index when allowed, -1 when metadata is malformed or no route
+/// matches, or -2 when the route exists but access is not granted.
+pub fn web_framework_route_resolve(methods: List[string], paths: List[string],
+                         handlers: List[string], permissions: List[string],
+                         method: string, target: string,
+                         granted: List[string]) -> int {
+  if len(methods) != len(paths) || len(paths) != len(handlers) ||
+     len(handlers) != len(permissions) { return -1; }
+  let index = web_framework_route_find(methods, paths, method, web_framework_request_path(target));
+  if index < 0 { return -1; }
+  if !web_framework_route_authorized(index, permissions, granted) { return -2; }
+  return index;
+}
+
+
+/// Selects an application-supported locale from an Accept-Language value.
+///
+/// # Arguments
+/// - accept_language: Raw value of the HTTP Accept-Language header.
+/// - available: Locale tags shipped by the application, such as `pt-BR`.
+/// - fallback: Locale used when the header is empty or unsupported.
+///
+/// # Returns
+/// One of the available locale tags, or the fallback locale.
+pub fn web_framework_select_locale(accept_language: string,
+                                   available: List[string],
+                                   fallback: string) -> string {
+  return i18n_pick(accept_language, available, fallback);
+}
+
+/// Selects a supported account locale before the request Accept-Language value.
+pub fn web_framework_select_locale_preferred(account_locale: string,
+    accept_language: string, available: List[string], fallback: string)
+    -> string {
+  return i18n_pick_preferred(account_locale, accept_language, available,
+      fallback);
+}
+
+/// Looks up one user-facing message in a flat JSON locale catalog.
+///
+/// Missing keys fall back to the key, matching the i18n package contract.
+pub fn web_framework_message(catalog: string, key: string) -> string {
+  return i18n_message(catalog, key);
+}
+
+/// Enables one module after its declared dependencies are already enabled.
+///
+/// Module activation is startup-time and order-sensitive. This makes the
+/// resulting list a topological order and rejects duplicates or missing
+/// prerequisites before the application initializes the module.
+pub fn web_framework_module_enable(ref enabled: List[string], name: string,
+                                   required: List[string]) -> bool {
+  if len(name) == 0 || web_framework_has_value(enabled, name) { return false; }
+  if !web_framework_module_dependencies_satisfied(enabled, required) {
+    return false;
+  }
+  push(ref enabled, name);
+  return true;
+}
+
+fn web_framework_has_value(values: List[string], wanted: string) -> bool {
+  let i = 0;
+  while i < len(values) {
+    if get(ref values, i) == wanted { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn web_framework_module_key_valid(name: string) -> bool {
+  if len(name) == 0 || len(name) > 80 { return false; }
+  let i = 0;
+  while i < len(name) {
+    let c = byte_at(name, i);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+         (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn web_framework_module_index(names: List[string], wanted: string) -> int {
+  let i = 0;
+  while i < len(names) {
+    if get(ref names, i) == wanted { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// Registers a module and its dependencies in parallel metadata lists.
+pub fn web_framework_module_register(ref names: List[string],
+    ref dependency_starts: List[int], ref dependency_counts: List[int],
+    ref dependencies: List[string], name: string,
+    required: List[string]) -> bool {
+  if !web_framework_module_key_valid(name) ||
+     len(names) != len(dependency_starts) ||
+     len(names) != len(dependency_counts) ||
+     web_framework_module_index(names, name) >= 0 { return false; }
+  if len(required) > 256 { return false; }
+  let i = 0;
+  while i < len(required) {
+    let dependency = get(ref required, i);
+    if !web_framework_module_key_valid(dependency) || dependency == name {
+      return false;
+    }
+    let j = 0;
+    while j < i {
+      if get(ref required, j) == dependency { return false; }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  push(ref names, name);
+  push(ref dependency_starts, len(dependencies));
+  push(ref dependency_counts, len(required));
+  i = 0;
+  while i < len(required) {
+    push(ref dependencies, get(ref required, i));
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Resolves the module graph into dependency order.
+///
+/// Output must be empty. Missing dependencies and cycles fail before output.
+pub fn web_framework_module_order(names: List[string],
+    dependency_starts: List[int], dependency_counts: List[int],
+    dependencies: List[string], ref ordered: List[string]) -> bool {
+  if len(ordered) != 0 || len(names) != len(dependency_starts) ||
+     len(names) != len(dependency_counts) { return false; }
+  let i = 0;
+  while i < len(names) {
+    if !web_framework_module_key_valid(get(ref names, i)) { return false; }
+    let j = 0;
+    while j < i {
+      if get(ref names, j) == get(ref names, i) { return false; }
+      j = j + 1;
+    }
+    let start = get(ref dependency_starts, i);
+    let count = get(ref dependency_counts, i);
+    if start < 0 || count < 0 || start + count > len(dependencies) {
+      return false;
+    }
+    j = start;
+    while j < start + count {
+      if web_framework_module_index(names, get(ref dependencies, j)) < 0 {
+        return false;
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  let candidate = List[string]();
+  let passes = 0;
+  while len(candidate) < len(names) && passes < len(names) {
+    let progressed = false;
+    i = 0;
+    while i < len(names) {
+      let name = get(ref names, i);
+      if web_framework_module_index(candidate, name) < 0 {
+        let ready = true;
+        let start = get(ref dependency_starts, i);
+        let stop = start + get(ref dependency_counts, i);
+        let j = start;
+        while j < stop {
+          if web_framework_module_index(candidate,
+              get(ref dependencies, j)) < 0 { ready = false; }
+          j = j + 1;
+        }
+        if ready { push(ref candidate, name); progressed = true; }
+      }
+      i = i + 1;
+    }
+    if !progressed { return false; }
+    passes = passes + 1;
+  }
+  if len(candidate) != len(names) { return false; }
+  i = 0;
+  while i < len(candidate) {
+    push(ref ordered, get(ref candidate, i));
+    i = i + 1;
+  }
+  return true;
+}
+
+
+// Request and response values form the application-facing handler contract.
+// Seed does not expose function values, so applications dispatch the returned
+// stable handler key through an ordinary named function.
+struct WebRequestContext {
+  request: HttpRequest;
+  path: string;
+  request_id: string;
+  locale: string;
+  user_id: int;
+  route_index: int;
+  middleware_index: int;
+  parameter_names: List[string];
+  parameter_values: List[string];
+  handler: string;
+  status: int;
+  error: string;
+}
+
+struct WebResponse {
+  status: int;
+  reason: string;
+  content_type: string;
+  headers: List[string];
+  body: string;
+  keep_alive: bool;
+}
+
+
+/// Builds a JSON request-completion log without URL paths or credential data.
+pub fn web_framework_request_log_json(request_id: string, method: string,
+    route: string, status: int) -> string {
+  return "{\"event\":\"http_request\",\"request_id\":" +
+      json_quote_string(request_id) + ",\"method\":" +
+      json_quote_string(method) + ",\"route\":" +
+      json_quote_string(route) + ",\"status\":" + str(status) + "}";
+}
+
+/// Creates request-scoped state before application middleware runs.
+pub fn web_framework_request_context(request: HttpRequest,
+    request_id: string) -> WebRequestContext {
+  let context = WebRequestContext { request: request,
+      path: web_framework_request_path(request.target), request_id: request_id,
+      locale: "", user_id: 0, route_index: -1, middleware_index: 0,
+      parameter_names: List[string](), parameter_values: List[string](),
+      handler: "", status: 0,
+      error: "" };
+  if !http_request_ok(request) {
+    context.status = 400;
+    context.error = request.target;
+  }
+  return context;
+}
+
+/// Selects the supported locale from this request's Accept-Language header.
+pub fn web_framework_request_set_locale(ref context: WebRequestContext,
+    available: List[string], fallback: string) {
+  context.locale = web_framework_select_locale(
+      http_header_value(context.request.headers, "accept-language"),
+      available, fallback);
+}
+
+/// Sets the request locale from an account preference, HTTP header, and fallback.
+pub fn web_framework_request_set_locale_preferred(
+    ref context: WebRequestContext, account_locale: string,
+    available: List[string], fallback: string) {
+  context.locale = web_framework_select_locale_preferred(account_locale,
+      http_header_value(context.request.headers, "accept-language"),
+      available, fallback);
+}
+
+fn web_framework_route_capture(pattern: string, path: string,
+    ref names: List[string], ref values: List[string]) -> bool {
+  if len(names) != 0 || len(values) != 0 ||
+     !web_framework_route_pattern_matches(pattern, path) {
+    return false;
+  }
+  let count = web_framework_route_segment_count(pattern);
+  let i = 0;
+  while i < count {
+    let segment = web_framework_route_segment(pattern, i);
+    if web_framework_route_parameter_segment(segment) {
+      push(ref names, segment[1..len(segment)]);
+      push(ref values, web_framework_route_segment(path, i));
+    }
+    i = i + 1;
+  }
+  return len(names) == len(values);
+}
+
+/// Returns one matched path parameter in its original percent-encoded form.
+pub fn web_framework_request_parameter(context: WebRequestContext,
+    name: string) -> string {
+  if len(context.parameter_names) != len(context.parameter_values) {
+    return "";
+  }
+  let i = 0;
+  while i < len(context.parameter_names) {
+    if get(ref context.parameter_names, i) == name {
+      return get(ref context.parameter_values, i);
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+/// Reads one unique query parameter from the request target.
+///
+/// Returns 1 when found, 0 when absent, or -1 for duplicates or invalid input.
+/// The returned value follows application/x-www-form-urlencoded decoding,
+/// where plus becomes a space. Prefer this over first-match query helpers for
+/// security-sensitive parameters.
+pub fn web_framework_request_query_parameter(context: WebRequestContext,
+    name: string, ref value: string) -> int {
+  return http_query_value_unique(
+      http_target_query(context.request.target), name, ref value);
+}
+
+/// Parses a strictly positive decimal integer without overflow.
+pub fn web_framework_parse_positive_integer(raw: string,
+    ref value: int) -> bool {
+  if len(raw) == 0 || len(raw) > 64 { return false; }
+  let parsed = 0;
+  let i = 0;
+  while i < len(raw) {
+    let c = byte_at(raw, i);
+    if c < 48 || c > 57 { return false; }
+    let digit = c - 48;
+    if parsed > 922337203685477580 ||
+       (parsed == 922337203685477580 && digit > 7) {
+      return false;
+    }
+    parsed = parsed * 10 + digit;
+    i = i + 1;
+  }
+  if parsed == 0 { return false; }
+  value = parsed;
+  return true;
+}
+
+/// Validates a required path parameter as a positive signed 64-bit integer.
+pub fn web_framework_request_parameter_positive_integer(
+    context: WebRequestContext, name: string, ref value: int) -> bool {
+  return web_framework_parse_positive_integer(
+      web_framework_request_parameter(context, name), ref value);
+}
+
+/// Reads and validates one unique positive integer query parameter.
+///
+/// Returns 1 when found and valid, 0 when absent, or -1 for duplicates,
+/// malformed values, or invalid input.
+pub fn web_framework_request_query_positive_integer(
+    context: WebRequestContext, name: string, ref value: int) -> int {
+  let raw = "";
+  let found = web_framework_request_query_parameter(context, name, ref raw);
+  if found != 1 { return found; }
+  if !web_framework_parse_positive_integer(raw, ref value) { return -1; }
+  return 1;
+}
+
+/// Resolves an exact route and stores its named handler or an HTTP error status.
+/// The application runs authentication middleware first and passes its grants.
+pub fn web_framework_request_resolve(ref context: WebRequestContext,
+    methods: List[string], paths: List[string], handlers: List[string],
+    permissions: List[string], granted: List[string]) -> int {
+  if context.status != 0 { return context.status; }
+  let index = web_framework_route_resolve(methods, paths, handlers,
+      permissions, context.request.method, context.request.target, granted);
+  context.route_index = index;
+  if index == -1 {
+    context.status = 404;
+    context.error = "route not found";
+  } else if index == -2 {
+    context.status = 403;
+    context.error = "permission denied";
+  } else {
+    let parameter_names = context.parameter_names;
+    let parameter_values = context.parameter_values;
+    if !web_framework_route_capture(get(ref paths, index), context.path,
+        ref parameter_names, ref parameter_values) {
+      context.status = 500;
+      context.error = "route parameter capture failed";
+      return context.status;
+    }
+    context.parameter_names = parameter_names;
+    context.parameter_values = parameter_values;
+    context.handler = get(ref handlers, index);
+  }
+  return context.status;
+}
+
+/// Associates an authenticated internal identity with this request.
+pub fn web_framework_request_set_identity(ref context: WebRequestContext,
+    user_id: int) -> bool {
+  if user_id <= 0 || context.user_id != 0 { return false; }
+  context.user_id = user_id;
+  return true;
+}
+
+
+// A middleware chain stores stable keys rather than function values. The app's
+// named dispatcher calls one ordinary function for each key in order.
+struct WebMiddlewareChain {
+  stages: List[string];
+}
+
+/// Creates an empty middleware chain.
+pub fn web_framework_middleware_chain() -> WebMiddlewareChain {
+  return WebMiddlewareChain { stages: List[string]() };
+}
+
+fn web_framework_middleware_key_valid(key: string) -> bool {
+  if len(key) == 0 || len(key) > 100 { return false; }
+  let i = 0;
+  while i < len(key) {
+    let c = byte_at(key, i);
+    if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+         c == 45 || c == 46 || c == 95) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Appends one uniquely named middleware stage to the execution order.
+pub fn web_framework_middleware_add(ref chain: WebMiddlewareChain,
+    key: string) -> bool {
+  if len(chain.stages) >= 64 || !web_framework_middleware_key_valid(key) {
+    return false;
+  }
+  let i = 0;
+  while i < len(chain.stages) {
+    if get(ref chain.stages, i) == key { return false; }
+    i = i + 1;
+  }
+  push(ref chain.stages, key);
+  return true;
+}
+
+/// Rejects a request and stops remaining middleware stages.
+pub fn web_framework_request_reject(ref context: WebRequestContext,
+    status: int, message: string) -> bool {
+  if context.status != 0 || status < 400 || status > 599 ||
+     len(message) == 0 || len(message) > 1024 { return false; }
+  context.status = status;
+  context.error = message;
+  context.route_index = -1;
+  context.handler = "";
+  return true;
+}
+
+/// Returns the next named stage, or an empty string when complete or rejected.
+/// A malformed chain fails closed with status 500 on the request context.
+pub fn web_framework_middleware_next(chain: WebMiddlewareChain,
+    ref context: WebRequestContext) -> string {
+  if context.status != 0 { return ""; }
+  if len(chain.stages) > 64 {
+    web_framework_request_reject(ref context, 500, "invalid middleware chain");
+    return "";
+  }
+  let i = 0;
+  while i < len(chain.stages) {
+    if !web_framework_middleware_key_valid(get(ref chain.stages, i)) {
+      web_framework_request_reject(ref context, 500,
+          "invalid middleware chain");
+      return "";
+    }
+    let j = 0;
+    while j < i {
+      if get(ref chain.stages, j) == get(ref chain.stages, i) {
+        web_framework_request_reject(ref context, 500,
+            "invalid middleware chain");
+        return "";
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  if context.middleware_index >= len(chain.stages) { return ""; }
+  let next = get(ref chain.stages, context.middleware_index);
+  context.middleware_index = context.middleware_index + 1;
+  return next;
+}
+
+/// Starts an explicit response value with safe defaults.
+pub fn web_framework_response(status: int, reason: string,
+    content_type: string, body: string) -> WebResponse {
+  return WebResponse { status: status, reason: reason,
+      content_type: content_type, headers: List[string](), body: body,
+      keep_alive: false };
+}
+
+fn web_framework_header_lower(name: string) -> string {
+  let lower = "";
+  let i = 0;
+  while i < len(name) {
+    let c = byte_at(name, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    lower = lower + str(rune(c));
+    i = i + 1;
+  }
+  return lower;
+}
+
+fn web_framework_response_reserved_header(name: string) -> bool {
+  let lower = "";
+  let i = 0;
+  while i < len(name) {
+    let c = byte_at(name, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    lower = lower + str(rune(c));
+    i = i + 1;
+  }
+  return lower == "content-length" || lower == "connection" ||
+      lower == "content-type" || lower == "transfer-encoding";
+}
+
+/// Adds a validated response header; framing headers belong to the serializer.
+pub fn web_framework_response_header(ref response: WebResponse,
+    name: string, value: string) -> bool {
+  let line = name + ": " + value;
+  if !http_header_line_valid(line) ||
+     web_framework_response_reserved_header(name) || len(response.headers) >= 64 {
+    return false;
+  }
+  let wanted = web_framework_header_lower(name);
+  if wanted != "set-cookie" {
+    let i = 0;
+    while i < len(response.headers) {
+      if web_framework_header_lower(http_header_line_name(
+          get(ref response.headers, i))) == wanted {
+        return false;
+      }
+      i = i + 1;
+    }
+  }
+  push(ref response.headers, line);
+  return true;
+}
+
+/// Serializes a bounded response, returning validation failures as Result errors.
+pub fn web_framework_response_encode(response: WebResponse) -> Result[string, string] {
+  if response.status < 200 || response.status > 599 ||
+     len(response.reason) > 128 || len(response.content_type) > 256 ||
+     len(response.body) > 1048576 || len(response.headers) > 64 {
+    return Result.Err("web response is outside configured limits");
+  }
+  if (response.status == 204 || response.status == 205 ||
+      response.status == 304) && len(response.body) > 0 {
+    return Result.Err("web response status does not allow a body");
+  }
+  let i = 0;
+  while i < len(response.reason) {
+    let c = byte_at(response.reason, i);
+    if c == 127 || c == 13 || c == 10 || (c < 32 && c != 9) {
+      return Result.Err("invalid response reason phrase");
+    }
+    i = i + 1;
+  }
+  if !http_header_line_valid("Content-Type: " + response.content_type) {
+    return Result.Err("invalid response content type");
+  }
+  i = 0;
+  while i < len(response.headers) {
+    let line = get(ref response.headers, i);
+    let name = http_header_line_name(line);
+    let lower = web_framework_header_lower(name);
+    if !http_header_line_valid(line) ||
+       web_framework_response_reserved_header(name) {
+      return Result.Err("invalid or reserved response header");
+    }
+    if lower != "set-cookie" {
+      let j = 0;
+      while j < i {
+        if web_framework_header_lower(http_header_line_name(
+            get(ref response.headers, j))) == lower {
+          return Result.Err("duplicate response header");
+        }
+        j = j + 1;
+      }
+    }
+    i = i + 1;
+  }
+  return Result.Ok(http_response_headers(response.status, response.reason,
+      response.content_type, response.headers, response.body,
+      response.keep_alive));
+}
+
+fn web_framework_module_symbol_valid(value: string) -> bool {
+  if len(value) == 0 || len(value) > 120 { return false; }
+  let i = 0;
+  while i < len(value) {
+    let c = byte_at(value, i);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+         (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Registers a permission key owned by one enabled module.
+///
+/// Permission keys must be namespaced with the owning module name and a dot,
+/// for example `demands.read`. The label key is an application i18n catalog key.
+pub fn web_framework_module_permission_register(enabled_modules: List[string],
+    ref owners: List[string], ref keys: List[string],
+    ref label_keys: List[string], module_name: string,
+    permission_key: string, label_key: string) -> bool {
+  if len(owners) != len(keys) || len(keys) != len(label_keys) ||
+     len(keys) >= 2048 || !web_framework_has_value(enabled_modules, module_name) ||
+     !web_framework_module_key_valid(module_name) ||
+     !web_framework_module_symbol_valid(permission_key) ||
+     !web_framework_module_symbol_valid(label_key) ||
+     len(permission_key) <= len(module_name) ||
+     permission_key[0..len(module_name)] != module_name ||
+     byte_at(permission_key, len(module_name)) != 46 {
+    return false;
+  }
+  let i = 0;
+  while i < len(keys) {
+    if get(ref keys, i) == permission_key { return false; }
+    i = i + 1;
+  }
+  push(ref owners, module_name);
+  push(ref keys, permission_key);
+  push(ref label_keys, label_key);
+  return true;
+}
+
+/// Registers one module-owned navigation link for a matching registered route.
+///
+/// The route's declared permission must equal the menu permission. Empty
+/// permission keys create public navigation entries. The `position` value is
+/// stable ordering metadata; applications render entries in ascending order.
+pub fn web_framework_module_navigation_register(enabled_modules: List[string],
+    permission_owners: List[string], permission_keys: List[string],
+    ref owners: List[string], ref paths: List[string],
+    ref label_keys: List[string], ref required_permissions: List[string],
+    ref positions: List[int], module_name: string, path: string,
+    label_key: string, permission_key: string, position: int,
+    route_paths: List[string], route_permissions: List[string]) -> bool {
+  if len(owners) != len(paths) || len(paths) != len(label_keys) ||
+     len(label_keys) != len(required_permissions) ||
+     len(required_permissions) != len(positions) || len(owners) >= 512 ||
+     len(permission_owners) != len(permission_keys) ||
+     !web_framework_has_value(enabled_modules, module_name) ||
+     !web_framework_module_key_valid(module_name) ||
+     !web_framework_module_symbol_valid(label_key) || position < 0 ||
+     len(route_paths) != len(route_permissions) ||
+     (len(permission_key) > 0 &&
+       web_framework_module_index(permission_keys, permission_key) < 0) {
+    return false;
+  }
+  let route = -1;
+  let i = 0;
+  while i < len(route_paths) {
+    if get(ref route_paths, i) == path { route = i; break; }
+    i = i + 1;
+  }
+  if route < 0 || get(ref route_permissions, route) != permission_key {
+    return false;
+  }
+  i = 0;
+  while i < len(paths) {
+    if get(ref owners, i) == module_name && get(ref paths, i) == path {
+      return false;
+    }
+    i = i + 1;
+  }
+  push(ref owners, module_name);
+  push(ref paths, path);
+  push(ref label_keys, label_key);
+  push(ref required_permissions, permission_key);
+  push(ref positions, position);
+  return true;
+}
+
+/// Returns stable navigation indices ordered by ascending configured position.
+/// Equal positions keep their original registration order. Output must be empty.
+pub fn web_framework_module_navigation_order(positions: List[int],
+    ref ordered_indices: List[int]) -> bool {
+  if len(ordered_indices) != 0 || len(positions) > 512 { return false; }
+  let i = 0;
+  while i < len(positions) {
+    if get(ref positions, i) < 0 { return false; }
+    i = i + 1;
+  }
+  let candidate = List[int]();
+  i = 0;
+  while i < len(positions) {
+    let at = len(candidate);
+    let j = 0;
+    while j < len(candidate) {
+      let existing = get(ref candidate, j);
+      if get(ref positions, i) < get(ref positions, existing) {
+        at = j;
+        break;
+      }
+      j = j + 1;
+    }
+    let rebuilt = List[int]();
+    j = 0;
+    while j < at { push(ref rebuilt, get(ref candidate, j)); j = j + 1; }
+    push(ref rebuilt, i);
+    while j < len(candidate) { push(ref rebuilt, get(ref candidate, j)); j = j + 1; }
+    candidate = rebuilt;
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(candidate) { push(ref ordered_indices, get(ref candidate, i)); i = i + 1; }
+  return true;
+}
+
+/// Checks whether a registered navigation entry is visible to the caller.
+pub fn web_framework_module_navigation_authorized(index: int,
+    required_permissions: List[string], granted: List[string]) -> bool {
+  if index < 0 || index >= len(required_permissions) { return false; }
+  return web_framework_has_permission(granted,
+      get(ref required_permissions, index));
+}
+
+/// A single startup registry for module dependencies, permissions, routes, and navigation.
+/// Database migrations remain registered with `web_modules_postgres` using the
+/// same module names and the resolved startup order returned by validate.
+struct WebModuleRegistry {
+  module_names: List[string];
+  dependency_starts: List[int];
+  dependency_counts: List[int];
+  dependencies: List[string];
+  permission_owners: List[string];
+  permission_keys: List[string];
+  permission_labels: List[string];
+  route_owners: List[string];
+  route_methods: List[string];
+  route_paths: List[string];
+  route_handlers: List[string];
+  route_permissions: List[string];
+  navigation_owners: List[string];
+  navigation_paths: List[string];
+  navigation_labels: List[string];
+  navigation_permissions: List[string];
+  navigation_positions: List[int];
+}
+
+/// Creates an empty application module registry.
+pub fn web_framework_module_registry() -> WebModuleRegistry {
+  return WebModuleRegistry {
+    module_names: List[string](), dependency_starts: List[int](),
+    dependency_counts: List[int](), dependencies: List[string](),
+    permission_owners: List[string](), permission_keys: List[string](),
+    permission_labels: List[string](), route_owners: List[string](),
+    route_methods: List[string](), route_paths: List[string](),
+    route_handlers: List[string](), route_permissions: List[string](),
+    navigation_owners: List[string](), navigation_paths: List[string](),
+    navigation_labels: List[string](), navigation_permissions: List[string](),
+    navigation_positions: List[int]()
+  };
+}
+
+fn web_framework_registry_module_index(registry: WebModuleRegistry,
+    wanted: string) -> int {
+  return web_framework_module_index(registry.module_names, wanted);
+}
+
+/// Registers a module and the modules it directly depends on.
+pub fn web_framework_registry_module_add(ref registry: WebModuleRegistry,
+    name: string, required: List[string]) -> bool {
+  let names = registry.module_names;
+  let starts = registry.dependency_starts;
+  let counts = registry.dependency_counts;
+  let dependencies = registry.dependencies;
+  if !web_framework_module_register(ref names, ref starts, ref counts,
+      ref dependencies, name, required) { return false; }
+  registry.module_names = names; registry.dependency_starts = starts;
+  registry.dependency_counts = counts; registry.dependencies = dependencies;
+  return true;
+}
+
+/// Registers an i18n-labelled permission owned by a registered module.
+pub fn web_framework_registry_permission_add(ref registry: WebModuleRegistry,
+    module_name: string, permission_key: string, label_key: string) -> bool {
+  let owners = registry.permission_owners;
+  let keys = registry.permission_keys;
+  let labels = registry.permission_labels;
+  if !web_framework_module_permission_register(registry.module_names,
+      ref owners, ref keys, ref labels, module_name, permission_key, label_key) {
+    return false;
+  }
+  registry.permission_owners = owners; registry.permission_keys = keys;
+  registry.permission_labels = labels;
+  return true;
+}
+
+fn web_framework_registry_permission_owner(registry: WebModuleRegistry,
+    permission_key: string) -> string {
+  let i = 0;
+  while i < len(registry.permission_keys) {
+    if get(ref registry.permission_keys, i) == permission_key {
+      return get(ref registry.permission_owners, i);
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn web_framework_registry_module_depends_on(registry: WebModuleRegistry,
+    module_name: string, dependency_name: string) -> bool {
+  let index = web_framework_registry_module_index(registry, module_name);
+  if index < 0 { return false; }
+  let start = get(ref registry.dependency_starts, index);
+  let stop = start + get(ref registry.dependency_counts, index);
+  let i = start;
+  while i < stop {
+    if get(ref registry.dependencies, i) == dependency_name { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Registers a named route owned by a module. A route can require a permission
+/// owned by itself or one of its declared direct dependencies.
+pub fn web_framework_registry_route_add(ref registry: WebModuleRegistry,
+    module_name: string, method: string, path: string, handler: string,
+    permission_key: string) -> bool {
+  if web_framework_registry_module_index(registry, module_name) < 0 ||
+     len(registry.route_owners) != len(registry.route_methods) ||
+     len(registry.route_methods) != len(registry.route_paths) ||
+     len(registry.route_paths) != len(registry.route_handlers) ||
+     len(registry.route_handlers) != len(registry.route_permissions) {
+    return false;
+  }
+  if len(permission_key) > 0 {
+    let permission_owner = web_framework_registry_permission_owner(registry,
+        permission_key);
+    if permission_owner == "" ||
+       (permission_owner != module_name &&
+        !web_framework_registry_module_depends_on(registry, module_name,
+            permission_owner)) {
+      return false;
+    }
+  }
+  let methods = registry.route_methods; let paths = registry.route_paths;
+  let handlers = registry.route_handlers; let permissions = registry.route_permissions;
+  let owners = registry.route_owners;
+  if !web_framework_route_add(ref methods, ref paths, ref handlers,
+      ref permissions, method, path, handler, permission_key) { return false; }
+  push(ref owners, module_name);
+  registry.route_methods = methods; registry.route_paths = paths;
+  registry.route_handlers = handlers; registry.route_permissions = permissions;
+  registry.route_owners = owners;
+  return true;
+}
+
+/// Registers a module-owned menu item for one of that module's GET routes.
+pub fn web_framework_registry_navigation_add(ref registry: WebModuleRegistry,
+    module_name: string, path: string, label_key: string,
+    permission_key: string, position: int) -> bool {
+  if len(registry.route_owners) != len(registry.route_methods) ||
+     len(registry.route_methods) != len(registry.route_paths) ||
+     len(registry.route_paths) != len(registry.route_permissions) {
+    return false;
+  }
+  let route = web_framework_route_find_exact(registry.route_methods,
+      registry.route_paths, "GET", path);
+  if route < 0 || get(ref registry.route_owners, route) != module_name {
+    return false;
+  }
+  let owners = registry.navigation_owners; let paths = registry.navigation_paths;
+  let labels = registry.navigation_labels;
+  let permissions = registry.navigation_permissions;
+  let positions = registry.navigation_positions;
+  if !web_framework_module_navigation_register(registry.module_names,
+      registry.permission_owners, registry.permission_keys,
+      ref owners, ref paths, ref labels, ref permissions, ref positions,
+      module_name, path, label_key, permission_key, position,
+      registry.route_paths, registry.route_permissions) { return false; }
+  registry.navigation_owners = owners; registry.navigation_paths = paths;
+  registry.navigation_labels = labels; registry.navigation_permissions = permissions;
+  registry.navigation_positions = positions;
+  return true;
+}
+
+/// Resolves a request against routes registered in the module registry.
+pub fn web_framework_registry_route_resolve(registry: WebModuleRegistry,
+    method: string, target: string, granted: List[string]) -> int {
+  return web_framework_route_resolve(registry.route_methods,
+      registry.route_paths, registry.route_handlers,
+      registry.route_permissions, method, target, granted);
+}
+
+/// Returns menu entry indices in configured position order.
+pub fn web_framework_registry_navigation_order(registry: WebModuleRegistry,
+    ref ordered_indices: List[int]) -> bool {
+  return web_framework_module_navigation_order(registry.navigation_positions,
+      ref ordered_indices);
+}
+
+/// Checks menu visibility using the registry's permission declaration.
+pub fn web_framework_registry_navigation_authorized(registry: WebModuleRegistry,
+    index: int, granted: List[string]) -> bool {
+  return web_framework_module_navigation_authorized(index,
+      registry.navigation_permissions, granted);
+}
+
+/// Returns a menu entry's route path, or empty string for an invalid index.
+pub fn web_framework_registry_navigation_path(registry: WebModuleRegistry,
+    index: int) -> string {
+  if index < 0 || index >= len(registry.navigation_paths) { return ""; }
+  return get(ref registry.navigation_paths, index);
+}
+
+/// Returns a menu entry's i18n label key, or empty string for an invalid index.
+pub fn web_framework_registry_navigation_label(registry: WebModuleRegistry,
+    index: int) -> string {
+  if index < 0 || index >= len(registry.navigation_labels) { return ""; }
+  return get(ref registry.navigation_labels, index);
+}
+
+/// Resolves a request into its named handler and records HTTP errors in context.
+pub fn web_framework_registry_request_resolve(ref context: WebRequestContext,
+    registry: WebModuleRegistry, granted: List[string]) -> int {
+  if context.status != 0 { return context.status; }
+  let index = web_framework_registry_route_resolve(registry,
+      context.request.method, context.request.target, granted);
+  context.route_index = index;
+  if index == -1 {
+    context.status = 404; context.error = "route not found";
+  } else if index == -2 {
+    context.status = 403; context.error = "permission denied";
+  } else {
+    let parameter_names = context.parameter_names;
+    let parameter_values = context.parameter_values;
+    if !web_framework_route_capture(get(ref registry.route_paths, index),
+        context.path, ref parameter_names, ref parameter_values) {
+      context.status = 500;
+      context.error = "route parameter capture failed";
+      return context.status;
+    }
+    context.parameter_names = parameter_names;
+    context.parameter_values = parameter_values;
+    context.handler = get(ref registry.route_handlers, index);
+  }
+  return context.status;
+}
+
+/// Validates the whole module registry and returns startup order on success.
+pub fn web_framework_registry_validate(registry: WebModuleRegistry,
+    ref startup_order: List[string]) -> Result[bool, string] {
+  if len(startup_order) != 0 ||
+     len(registry.route_owners) != len(registry.route_methods) ||
+     len(registry.route_methods) != len(registry.route_paths) ||
+     len(registry.route_paths) != len(registry.route_handlers) ||
+     len(registry.route_handlers) != len(registry.route_permissions) ||
+     len(registry.permission_owners) != len(registry.permission_keys) ||
+     len(registry.permission_keys) != len(registry.permission_labels) ||
+     len(registry.navigation_owners) != len(registry.navigation_paths) ||
+     len(registry.navigation_paths) != len(registry.navigation_labels) ||
+     len(registry.navigation_labels) != len(registry.navigation_permissions) ||
+     len(registry.navigation_permissions) != len(registry.navigation_positions) {
+    return Result.Err("module registry metadata is misaligned");
+  }
+  let order = List[string]();
+  if !web_framework_module_order(registry.module_names,
+      registry.dependency_starts, registry.dependency_counts,
+      registry.dependencies, ref order) {
+    return Result.Err("module dependency graph is invalid");
+  }
+  let i = 0;
+  while i < len(registry.permission_keys) {
+    let owner = get(ref registry.permission_owners, i);
+    let key = get(ref registry.permission_keys, i);
+    if web_framework_registry_module_index(registry, owner) < 0 ||
+       !web_framework_module_symbol_valid(key) ||
+       !web_framework_module_symbol_valid(get(ref registry.permission_labels, i)) ||
+       len(key) <= len(owner) || key[0..len(owner)] != owner ||
+       byte_at(key, len(owner)) != 46 {
+      return Result.Err("module permission metadata or ownership is invalid");
+    }
+    let j = 0;
+    while j < i {
+      if get(ref registry.permission_keys, j) == key {
+        return Result.Err("duplicate module permission key");
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(registry.route_paths) {
+    let owner = get(ref registry.route_owners, i);
+    let method = get(ref registry.route_methods, i);
+    let path = get(ref registry.route_paths, i);
+    let handler = get(ref registry.route_handlers, i);
+    if !web_framework_route_method_valid(method) ||
+       !web_framework_route_path_valid(path) || len(handler) == 0 {
+      return Result.Err("route metadata is invalid");
+    }
+    let j = 0;
+    while j < i {
+      if get(ref registry.route_methods, j) == method &&
+         web_framework_route_patterns_conflict(
+             get(ref registry.route_paths, j), path) {
+        return Result.Err("conflicting module route patterns");
+      }
+      j = j + 1;
+    }
+    if web_framework_registry_module_index(registry, owner) < 0 {
+      return Result.Err("route owner module is not registered");
+    }
+    let required = get(ref registry.route_permissions, i);
+    if len(required) > 0 {
+      let permission_owner = web_framework_registry_permission_owner(registry,
+          required);
+      if permission_owner == "" ||
+         (permission_owner != owner &&
+          !web_framework_registry_module_depends_on(registry, owner,
+              permission_owner)) {
+        return Result.Err("route permission is not owned by its module or dependency");
+      }
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(registry.navigation_paths) {
+    let owner = get(ref registry.navigation_owners, i);
+    let path = get(ref registry.navigation_paths, i);
+    let permission = get(ref registry.navigation_permissions, i);
+    if web_framework_registry_module_index(registry, owner) < 0 ||
+       !web_framework_module_symbol_valid(get(ref registry.navigation_labels, i)) ||
+       get(ref registry.navigation_positions, i) < 0 {
+      return Result.Err("navigation metadata is invalid");
+    }
+    let route = web_framework_route_find_exact(registry.route_methods,
+        registry.route_paths, "GET", path);
+    if route < 0 || get(ref registry.route_permissions, route) != permission {
+      return Result.Err("navigation entry does not match a GET route");
+    }
+    if get(ref registry.route_owners, route) != owner {
+      return Result.Err("navigation entry is not owned by its route module");
+    }
+    let j = 0;
+    while j < i {
+      if get(ref registry.navigation_owners, j) == owner &&
+         get(ref registry.navigation_paths, j) == path {
+        return Result.Err("duplicate module navigation entry");
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(order) { push(ref startup_order, get(ref order, i)); i = i + 1; }
+  return Result.Ok(true);
+}
+

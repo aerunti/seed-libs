@@ -1,0 +1,38 @@
+import "../../postgres_ffi/src/postgres_ffi.sd";
+import "../../time/src/time.sd";
+import "../src/web_auth_oidc_postgres_libpq.sd";
+
+fn main() {
+  let a = args();
+  if len(a) != 3 {
+    die("usage: jwks_cache_example PG_CONNINFO ISSUER JWKS_URI; configure libpq .pgpass; pipe an ID token on stdin");
+  }
+  let input = buffer(65536);
+  let count = 0;
+  unsafe { count = syscall(0, 0, bytes_ptr(input), 65536, 0, 0, 0); }
+  if count <= 0 || count > 65536 { die("could not read ID token from stdin"); }
+  if input[count - 1] == 10 { count = count - 1; }
+  if count > 0 && input[count - 1] == 13 { count = count - 1; }
+  if count == 0 { die("ID token must not be empty"); }
+  let token = string_from_bytes(input, count);
+
+  let db = pgf_open(get(ref a, 0));
+  if db == 0 { die("database connection failed: " + pgf_open_error()); }
+  let now = time_now_seconds();
+  match web_auth_postgres_libpq_migrate(db, now) {
+    Result.Ok(changed) => { }
+    Result.Err(error) => { pgf_close(db); die("auth schema migration failed: " + error); }
+  }
+  let provider = WebAuthOidcProvider {
+    issuer: get(ref a, 1), authorization_endpoint: "", token_endpoint: "",
+    jwks_uri: get(ref a, 2), basic_client_auth_supported: false,
+    post_client_auth_supported: false, public_client_auth_supported: false
+  };
+  let jwks = "";
+  let status = web_auth_oidc_postgres_libpq_jwks_cached(db, provider,
+      token, now, 900, 60, ref jwks);
+  pgf_close(db);
+  if status < 0 { die("ID token has a malformed or unsupported signing header"); }
+  if status == 0 { die("JWKS cache/provider unavailable or expired entry could not refresh"); }
+  print("JWKS available; this example does not authenticate the token. The application must still verify its signature and claims.");
+}

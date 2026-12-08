@@ -59,9 +59,6 @@ const pgf_FLOAT4 = 700;
 const pgf_FLOAT8 = 701;
 const pgf_NUMERIC = 1700;
 
-// The last pgf_open failure, since a failed connection has no handle to query.
-let pgf_last_open_error = "";
-
 fn pgf_cbytes(value: string) -> bytes {
   let out = buffer(len(value) + 1);
   let i = 0;
@@ -263,29 +260,36 @@ fn pgf_collect(result: int) -> DbResult {
 }
 
 // ------------------------------------------------------------------- public
-// pgf_open takes a libpq conninfo string, for example
-//   "host=127.0.0.1 port=5432 user=seed dbname=seed"
-// It returns 0 on failure; pgf_open_error() then holds the message.
-pub fn pgf_open(conninfo: string) -> int {
+// pgf_open takes a libpq conninfo string. The error-output form keeps
+// diagnostics in caller-owned state so concurrent requests do not share a
+// last-error global.
+pub fn pgf_open_with_error(conninfo: string, ref error: string) -> int {
   let info = pgf_cbytes(conninfo);
+  error = "";
   unsafe {
     let conn = PQconnectdb(bytes_ptr(info));
     if conn == 0 {
-      pgf_last_open_error = "libpq: could not allocate a connection";
+      error = "libpq: could not allocate a connection";
       return 0;
     }
     if PQstatus(conn) != CONNECTION_OK {
-      pgf_last_open_error = pgf_cstr(PQerrorMessage(conn));
+      error = pgf_cstr(PQerrorMessage(conn));
       PQfinish(conn);
       return 0;
     }
-    pgf_last_open_error = "";
     return conn;
   }
 }
 
+pub fn pgf_open(conninfo: string) -> int {
+  let ignored = "";
+  return pgf_open_with_error(conninfo, ref ignored);
+}
+
+// Backwards-compatible generic diagnostic. Use pgf_open_with_error when the
+// connection failure needs request-local detail.
 pub fn pgf_open_error() -> string {
-  return pgf_last_open_error;
+  return "libpq connection failed";
 }
 
 // pgf_connect builds a conninfo string from the usual fields. Pass 5432 when
@@ -307,7 +311,7 @@ pub fn pgf_close(conn: int) {
 }
 
 pub fn pgf_error(conn: int) -> string {
-  if conn == 0 { return pgf_last_open_error; }
+  if conn == 0 { return "postgres: connection is closed"; }
   unsafe { return pgf_cstr(PQerrorMessage(conn)); }
 }
 

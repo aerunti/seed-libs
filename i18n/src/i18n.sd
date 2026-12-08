@@ -55,35 +55,125 @@ fn i18n_base(loc: string) -> string {
   return loc[0 .. d];
 }
 
-// Choose which shipped locale to serve. `header` is the raw Accept-Language
-// value (may be empty); `available` lists the locale tags the site ships (e.g.
-// "en", "pt-BR"); `fallback` is used when nothing matches. Matching is on the
-// primary subtag only and takes the best-ranked candidate the client accepts:
-// we walk the header left to right (browsers order it by quality) and return
-// the first available locale whose base appears in a token.
+// Choose a shipped locale from Accept-Language. `available` contains the
+// exact locale tags the application ships and `fallback` is used if none match.
+// Exact tags are preferred, then primary-language fallback is applied. Higher
+// q values win; header order breaks ties, and q=0 ranges are excluded.
+fn i18n_trim(s: string) -> string {
+  let start = 0;
+  while start < len(s) && (byte_at(s, start) == 32 || byte_at(s, start) == 9) {
+    start = start + 1;
+  }
+  let stop = len(s);
+  while stop > start && (byte_at(s, stop - 1) == 32 || byte_at(s, stop - 1) == 9) {
+    stop = stop - 1;
+  }
+  return s[start..stop];
+}
+
+fn i18n_quality(params: string) -> int {
+  let q = i18n_find(params, "q=", 0);
+  if q < 0 { return 1000; }
+  let stop = i18n_find(params, ";", q + 2);
+  if stop < 0 { stop = len(params); }
+  let value = i18n_trim(params[q + 2..stop]);
+  if len(value) == 0 { return -1; }
+  if byte_at(value, 0) == 49 {
+    if len(value) == 1 { return 1000; }
+    if byte_at(value, 1) != 46 || len(value) > 5 { return -1; }
+    let i = 2;
+    while i < len(value) {
+      if byte_at(value, i) != 48 { return -1; }
+      i = i + 1;
+    }
+    return 1000;
+  }
+  if byte_at(value, 0) != 48 { return -1; }
+  if len(value) == 1 { return 0; }
+  if byte_at(value, 1) != 46 || len(value) > 5 { return -1; }
+  let quality = 0;
+  let scale = 100;
+  let i = 2;
+  while i < len(value) {
+    let c = byte_at(value, i);
+    if c < 48 || c > 57 { return -1; }
+    quality = quality + (c - 48) * scale;
+    scale = scale / 10;
+    i = i + 1;
+  }
+  return quality;
+}
+
+// Choose a shipped locale using Accept-Language quality values. Exact tags win
+// before primary-language fallback; header order breaks equal-quality ties.
 pub fn i18n_pick(header: string, available: List[string], fallback: string) -> string {
-  if len(header) == 0 { return fallback; }
+  if len(header) == 0 || len(available) == 0 { return fallback; }
   let h = i18n_ascii_lower(header);
-  // Walk header tokens (comma-separated), honoring client order.
+  let best_locale = "";
+  let best_quality = 0;
   let t = 0;
   while t < len(h) {
     let comma = i18n_find(h, ",", t);
     let stop = len(h);
     if comma >= 0 { stop = comma; }
-    let token = h[t .. stop];
+    let token = i18n_trim(h[t..stop]);
+    t = stop + 1;
     let semi = i18n_find(token, ";", 0);
-    if semi >= 0 { token = token[0 .. semi]; }
+    let range = token;
+    let quality = 1000;
+    if semi >= 0 {
+      range = i18n_trim(token[0..semi]);
+      quality = i18n_quality(token[semi + 1..len(token)]);
+    }
+    if quality > 0 && quality > best_quality && len(range) > 0 {
+      let candidate = "";
+      if range == "*" { candidate = get(ref available, 0); }
+      else {
+        let exact = 0;
+        while exact < len(available) {
+          if i18n_ascii_lower(get(ref available, exact)) == range {
+            candidate = get(ref available, exact);
+            exact = len(available);
+          } else { exact = exact + 1; }
+        }
+        if len(candidate) == 0 {
+          let requested_base = i18n_base(range);
+          let i = 0;
+          while i < len(available) {
+            if i18n_base(i18n_ascii_lower(get(ref available, i))) == requested_base {
+              candidate = get(ref available, i);
+              i = len(available);
+            } else { i = i + 1; }
+          }
+        }
+      }
+      if len(candidate) > 0 {
+        best_locale = candidate;
+        best_quality = quality;
+      }
+    }
+  }
+  if len(best_locale) > 0 { return best_locale; }
+  return fallback;
+}
+
+/// Selects a supported account locale before considering Accept-Language.
+///
+/// A stored preference is honored only when it matches a locale shipped by the
+/// application, case-insensitively. Missing or unsupported preferences fall
+/// back to normal Accept-Language negotiation and then the app fallback.
+pub fn i18n_pick_preferred(preferred: string, accept_language: string,
+    available: List[string], fallback: string) -> string {
+  if len(preferred) > 0 {
+    let wanted = i18n_ascii_lower(i18n_trim(preferred));
     let i = 0;
     while i < len(available) {
-      let base = i18n_base(i18n_ascii_lower(get(ref available, i)));
-      if len(base) > 0 && i18n_find(token, base, 0) >= 0 {
-        return get(ref available, i);
-      }
+      let candidate = get(ref available, i);
+      if i18n_ascii_lower(candidate) == wanted { return candidate; }
       i = i + 1;
     }
-    t = stop + 1;
   }
-  return fallback;
+  return i18n_pick(accept_language, available, fallback);
 }
 
 // Look up `key` in a flat JSON string catalog. Returns the message, or `key`

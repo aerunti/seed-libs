@@ -53,18 +53,31 @@ seed-libs/
   text/src/text.sd     string helpers (lines, trim, join, split, parse int, b64, hex)
   cli/src/cli.sd       argv scanning (flags, options, positionals)
   fs/src/fs.sd         recoverable text read/write/append, fatal wrappers, lines
-  json/src/json.sd     flat JSON DOM (arena), parser and serializer
+  json/src/json.sd     flat JSON DOM (arena), bounded safe validator/parser and serializer
   net/src/net.sd       IPv4/IPv6 parsing and bounded DNS A/AAAA lookup
   guard/src/guard.sd   host:port dial targets and public-address (SSRF) policy
   log/src/log.sd       append-only UTC-stamped log with a size cap
   http/src/http.sd     bounded HTTP/1.x client, server and response builder
   web/src/web.sd       bounded same-host crawler for origin-relative links
+  web_framework/src/web_framework.sd request context, named route parameters, duplicate-aware query parsing, middleware and module permissions
+  web_auth/src/web_auth.sd session tokens, strict Bearer extraction, secure cookies and local-auth helpers
+  web_auth_oidc/src/web_auth_oidc.sd OIDC discovery, PKCE exchange and ID-token verification
+  web_auth_oidc_config/src/web_auth_oidc_config.sd strict provider configuration and identity mapping mode
+  web_auth_oidc_postgres_libpq/src/web_auth_oidc_postgres_libpq.sd reusable PostgreSQL-backed JWKS cache and refresh policy
+  web_auth_postgres/src/web_auth_postgres.sd users, session-revoking account status, and PostgreSQL RBAC persistence
+  web_auth_postgres_libpq/src/web_auth_postgres_libpq.sd libpq users, session-revoking account status, and PostgreSQL RBAC persistence
+  web_modules_postgres/src/web_modules_postgres.sd dependency-ordered module migrations
+  pg_migrations/src/pg_migrations.sd versioned PostgreSQL migrations with SQL fingerprints
+  pg_migrations_libpq/src/pg_migrations_libpq.sd transactional migrations over libpq
+  web_modules_postgres_libpq/src/web_modules_postgres_libpq.sd module migrations over libpq
+  web_template/src/web_template.sd escaped HTML interpolation for trusted templates
   sync/src/sync.sd     shared words, futex waits and blocking locks between tasks
   io/src/io.sd         epoll, eventfd, timerfd and sockets named over one trap
   channel/src/channel.sd bounded message queues between tasks in a shared page
   task/src/task.sd     a worker-slot table over those queues and one answer queue
   mem/src/mem.sd       task arena budget arithmetic and this desk's live/peak
   crypto/src/crypto.sd SHA-256, HMAC, HKDF, MGF1, AES-256-GCM, X25519, SHA-384
+  password/src/password.sd Argon2id password hashing through system libsodium
   asn1/src/asn1.sd     strict DER tag-length-value reader
   bignum/src/bignum.sd Montgomery modular arithmetic
   rsa/src/rsa.sd       RSA public key reader, PKCS#1 v1.5 and PSS verifiers
@@ -310,7 +323,7 @@ automation are not implemented yet.
 | `cli` | argv flags, option values, positionals and usage text | starter; schema-free |
 | `fs` | recoverable text I/O, lines and scope-owned output files | starter |
 | `scan` | allocation-free scans over borrowed byte views | specialized |
-| `json` | flat JSON DOM and serializer | experimental; malformed input is fatal |
+| `json` | flat JSON DOM, serializer, bounded syntax validation and safe parse wrapper | experimental; direct `json_parse_into` remains fatal on malformed input |
 | `net` | IPv4/IPv6 parsing, TCP/UDP sockets and bounded DNS A/AAAA lookup | experimental; callers choose address family explicitly |
 | `guard` | `host:port` dial-target splitting and a publicly-routable policy over v4 and v6 octets, v4-mapped included | starter; it decides, it never dials — resolve the name with `net` first, or a public name pointing at 127.0.0.1 walks past the check |
 | `log` | one append-only file per caller: UTC millisecond stamps, a 1 MiB cap and a tail-rewriting rotation | starter; the cap is a `const`, a failure is dropped rather than fatal, and it reads the clock with byte reads so it starts as an unprivileged user where `sync` and `channel` cannot |
@@ -439,8 +452,8 @@ distributions, kernel versions and operating systems are not yet validated.
 | Feature | Runtime requirement and limit |
 |---|---|
 | Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. macOS arm64 uses the BSD syscall bridge in `../seed-lang/compiler/macos_arm64.sd`, and ad-hoc signing is a separate `codesign` step. |
-| macOS arm64 | The gate runs every package in `tests/units.txt` plus `io` from the overlay, including `db`, `sqlite`, `mysql` and native `postgres`: text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io, db, sqlite, mysql and postgres. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. `postgres_ffi` is opt-in there because Homebrew's `libpq` is keg-only. |
-| Windows library runner | PowerShell 7 and `../seed-lang/tools/seedbuild.ps1`; 20 package tests plus `sortfield` pass in the recorded run, including `db`, `sqlite`, `mysql` and native `postgres`. `io`, `sync`, `channel`, `task` and `mem` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in because of current Windows compiler/runtime gaps, and `postgres_ffi` is opt-in because it needs `libpq.dll` on `PATH`. Shell integration suites are not run. |
+| macOS arm64 | The gate runs packages in `tests/units.txt` plus `io` from the overlay, including `db`, `sqlite`, `mysql` and native `postgres` (the Linux-only `password` and `web_auth` packages are skipped): text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io, db, sqlite, mysql and postgres. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. `postgres_ffi` is opt-in there because Homebrew's `libpq` is keg-only. |
+| Windows library runner | PowerShell 7 and `../seed-lang/tools/seedbuild.ps1`; 20 package tests plus `sortfield` pass in the recorded run, including `db`, `sqlite`, `mysql` and native `postgres`. `io`, `sync`, `channel`, `task`, `mem`, `password` and `web_auth` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in because of current Windows compiler/runtime gaps, and `postgres_ffi` is opt-in because it needs `libpq.dll` on `PATH`. Shell integration suites are not run. |
 | Shared words (`sync`, `channel`, `task`) | The runtime maps the peek/poke window pinned at `0x1000`, so a binary that names `peek64`/`poke64` needs `vm.mmap_min_addr` at or below that address. Measured on the Debian 13 host (`65536`): `sync/tests/sync_test.sd` compiles, runs as root and dies at startup as an unprivileged user with `seedc: mmio window unavailable`. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |
@@ -477,8 +490,10 @@ would interleave with its parent.
 
 The JSON DOM is flat (`List[JsonNode]` plus string/member arrays, `ref` readers)
 because a recursive value enum would copy the subtree at every pass; see the
-comment at the top of `json/src/json.sd`. `json_parse_into` is the API; malformed
-input dies for now, and a `Result` form is a later slice.
+comment at the top of `json/src/json.sd`. `json_try_parse` validates byte and
+nesting limits and reports malformed input through `Result` before calling the
+legacy `json_parse_into`. Direct calls to `json_parse_into` still fail fatally on
+malformed input; external data should use `json_try_parse`.
 
 They also drove `try_read_file`, List payloads and user resources:
 `fs_try_read_text` is the recoverable read, `fs_try_read_lines` returns
@@ -514,7 +529,7 @@ portable package tests and runs `sortfield`. The recorded Windows run is
 (`text`, `cli`, `fs`, `scan`, `json`, `net`, `guard`,
 `http`, `web`, `markdown`, `template`, `i18n`, `crypto`, `asn1`, `x509`,
 `bignum`, `db`, `sqlite`, `mysql`, `postgres` and `sortfield`). The Linux-only
-`io`, `sync`, `channel`, `task` and `mem` packages are skipped; `tls`, `rsa`,
+`io`, `sync`, `channel`, `task`, `mem`, `password` and `web_auth` packages are skipped; `tls`, `rsa`,
 `ecdsa` and `log` are opt-in because of current Windows compiler/runtime gaps,
 and `postgres_ffi` is opt-in because running it needs `libpq.dll` on `PATH`. The shell
 integration suites are reported as skipped. `-Package NAME,...` selects a

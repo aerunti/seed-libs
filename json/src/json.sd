@@ -711,6 +711,15 @@ fn jser_string(ref out: Buf, s: string) {
       append_bytes(ref out, "\\r");
     } else if c == 9 {
       append_bytes(ref out, "\\t");
+    } else if c == 8 {
+      append_bytes(ref out, "\\b");
+    } else if c == 12 {
+      append_bytes(ref out, "\\f");
+    } else if c < 32 {
+      let hex = "0123456789abcdef";
+      append_bytes(ref out, "\\u00");
+      append_u8(ref out, byte_at(hex, c >> 4));
+      append_u8(ref out, byte_at(hex, c & 15));
     } else {
       append_u8(ref out, c);
     }
@@ -761,5 +770,168 @@ fn jser(ref d: JsonDoc, idx: int, ref out: Buf) {
 pub fn json_serialize(ref d: JsonDoc) -> string {
   let out = Buf();
   jser(ref d, 0, ref out);
+  return str(bytes(out));
+}
+
+
+// Side-effect-free JSON syntax scanner used before callers invoke the DOM
+// parser, whose legacy contract reports malformed input with `die`.
+fn jv_space(s: string, at: int) -> int {
+  while at < len(s) {
+    let c = byte_at(s, at);
+    if c == 32 || c == 9 || c == 10 || c == 13 { at = at + 1; }
+    else { break; }
+  }
+  return at;
+}
+
+fn jv_hex(c: int) -> bool {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) ||
+      (c >= 97 && c <= 102);
+}
+
+// Returns the byte after a complete JSON string or -1 for invalid input.
+fn jv_string(s: string, at: int) -> int {
+  if at >= len(s) || byte_at(s, at) != 34 { return -1; }
+  at = at + 1;
+  while at < len(s) {
+    let c = byte_at(s, at);
+    if c == 34 { return at + 1; }
+    if c < 32 { return -1; }
+    if c == 92 {
+      at = at + 1;
+      if at >= len(s) { return -1; }
+      let escaped = byte_at(s, at);
+      if escaped == 34 || escaped == 92 || escaped == 47 ||
+         escaped == 98 || escaped == 102 || escaped == 110 ||
+         escaped == 114 || escaped == 116 {
+        at = at + 1;
+      } else if escaped == 117 {
+        let j = 0;
+        while j < 4 {
+          at = at + 1;
+          if at >= len(s) || !jv_hex(byte_at(s, at)) { return -1; }
+          j = j + 1;
+        }
+        at = at + 1;
+      } else { return -1; }
+    } else { at = at + 1; }
+  }
+  return -1;
+}
+
+fn jv_number(s: string, at: int) -> int {
+  let i = at;
+  if i < len(s) && byte_at(s, i) == 45 { i = i + 1; }
+  if i >= len(s) { return -1; }
+  let c = byte_at(s, i);
+  if c == 48 {
+    i = i + 1;
+    if i < len(s) && byte_at(s, i) >= 48 && byte_at(s, i) <= 57 {
+      return -1;
+    }
+  } else if c >= 49 && c <= 57 {
+    i = i + 1;
+    while i < len(s) && byte_at(s, i) >= 48 && byte_at(s, i) <= 57 {
+      i = i + 1;
+    }
+  } else { return -1; }
+  if i < len(s) && byte_at(s, i) == 46 {
+    i = i + 1;
+    let start = i;
+    while i < len(s) && byte_at(s, i) >= 48 && byte_at(s, i) <= 57 {
+      i = i + 1;
+    }
+    if i == start { return -1; }
+  }
+  if i < len(s) && (byte_at(s, i) == 101 || byte_at(s, i) == 69) {
+    i = i + 1;
+    if i < len(s) && (byte_at(s, i) == 43 || byte_at(s, i) == 45) {
+      i = i + 1;
+    }
+    let start = i;
+    while i < len(s) && byte_at(s, i) >= 48 && byte_at(s, i) <= 57 {
+      i = i + 1;
+    }
+    if i == start { return -1; }
+  }
+  return i;
+}
+
+fn jv_value(s: string, at: int, depth: int, max_depth: int) -> int {
+  if depth > max_depth { return -1; }
+  let i = jv_space(s, at);
+  if i >= len(s) { return -1; }
+  let c = byte_at(s, i);
+  if c == 34 { return jv_string(s, i); }
+  if c == 123 {
+    if depth >= max_depth { return -1; }
+    i = jv_space(s, i + 1);
+    if i < len(s) && byte_at(s, i) == 125 { return i + 1; }
+    while true {
+      i = jv_string(s, i);
+      if i < 0 { return -1; }
+      i = jv_space(s, i);
+      if i >= len(s) || byte_at(s, i) != 58 { return -1; }
+      i = jv_value(s, i + 1, depth + 1, max_depth);
+      if i < 0 { return -1; }
+      i = jv_space(s, i);
+      if i >= len(s) { return -1; }
+      if byte_at(s, i) == 125 { return i + 1; }
+      if byte_at(s, i) != 44 { return -1; }
+      i = jv_space(s, i + 1);
+    }
+  }
+  if c == 91 {
+    if depth >= max_depth { return -1; }
+    i = jv_space(s, i + 1);
+    if i < len(s) && byte_at(s, i) == 93 { return i + 1; }
+    while true {
+      i = jv_value(s, i, depth + 1, max_depth);
+      if i < 0 { return -1; }
+      i = jv_space(s, i);
+      if i >= len(s) { return -1; }
+      if byte_at(s, i) == 93 { return i + 1; }
+      if byte_at(s, i) != 44 { return -1; }
+      i = jv_space(s, i + 1);
+    }
+  }
+  if c == 116 && i + 4 <= len(s) && s[i..i + 4] == "true" { return i + 4; }
+  if c == 102 && i + 5 <= len(s) && s[i..i + 5] == "false" { return i + 5; }
+  if c == 110 && i + 4 <= len(s) && s[i..i + 4] == "null" { return i + 4; }
+  return jv_number(s, i);
+}
+
+/// Validates JSON syntax and resource bounds without raising a fatal parser error.
+pub fn json_validate(text: string, max_bytes: int,
+    max_depth: int) -> Result[bool, string] {
+  if max_bytes < 1 || max_depth < 1 || max_depth > 256 {
+    return Result.Err("invalid JSON validation limits");
+  }
+  if len(text) == 0 { return Result.Err("JSON document is empty"); }
+  if len(text) > max_bytes { return Result.Err("JSON document exceeds limit"); }
+  let end = jv_value(text, 0, 0, max_depth);
+  if end < 0 { return Result.Err("malformed JSON document"); }
+  end = jv_space(text, end);
+  if end != len(text) { return Result.Err("trailing data after JSON value"); }
+  return Result.Ok(true);
+}
+
+/// Safely validates bounded input before invoking the legacy DOM parser.
+pub fn json_try_parse(ref doc: JsonDoc, text: string, max_bytes: int,
+    max_depth: int) -> Result[bool, string] {
+  match json_validate(text, max_bytes, max_depth) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  json_parse_into(ref doc, text);
+  return Result.Ok(true);
+}
+
+
+/// Returns one correctly escaped JSON string literal.
+pub fn json_quote_string(value: string) -> string {
+  let out = Buf();
+  jser_string(ref out, value);
   return str(bytes(out));
 }

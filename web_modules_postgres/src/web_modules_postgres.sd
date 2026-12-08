@@ -1,0 +1,152 @@
+// PostgreSQL migration lifecycle for dependency-ordered SeedWeb modules.
+import "../../pg_migrations/src/pg_migrations.sd";
+
+fn web_modules_key_valid(value: string) -> bool {
+  if len(value) == 0 || len(value) > 120 { return false; }
+  let i = 0;
+  while i < len(value) {
+    let c = byte_at(value, i);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+         (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn web_modules_find(names: List[string], name: string) -> int {
+  let i = 0;
+  while i < len(names) {
+    if get(ref names, i) == name { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// Registers one trusted SQL migration in module-local, sequential order.
+/// Metadata and SQL use flat lists with offsets to avoid owning-struct limits.
+pub fn web_modules_postgres_migration_register(ref module_names: List[string],
+    ref versions: List[int], ref migration_keys: List[string],
+    ref statement_starts: List[int], ref statement_counts: List[int],
+    ref statements: List[string], module_name: string, version: int,
+    migration_key: string, sql_statements: List[string]) -> bool {
+  let registered = len(module_names);
+  if !web_modules_key_valid(module_name) ||
+     !web_modules_key_valid(migration_key) || version < 1 ||
+     registered >= 512 || len(statements) > 16384 ||
+     len(sql_statements) == 0 || len(sql_statements) > 256 ||
+     len(versions) != registered || len(migration_keys) != registered ||
+     len(statement_starts) != registered || len(statement_counts) != registered {
+    return false;
+  }
+  let latest = 0;
+  let i = 0;
+  while i < registered {
+    if get(ref module_names, i) == module_name {
+      if get(ref versions, i) > latest { latest = get(ref versions, i); }
+      if get(ref versions, i) == version { return false; }
+    }
+    i = i + 1;
+  }
+  if version != latest + 1 { return false; }
+  i = 0;
+  while i < len(sql_statements) {
+    let statement = get(ref sql_statements, i);
+    if len(statement) == 0 || len(statement) > 1048576 ||
+       len(statements) + len(sql_statements) > 16384 { return false; }
+    i = i + 1;
+  }
+  push(ref module_names, module_name);
+  push(ref versions, version);
+  push(ref migration_keys, migration_key);
+  push(ref statement_starts, len(statements));
+  push(ref statement_counts, len(sql_statements));
+  i = 0;
+  while i < len(sql_statements) {
+    push(ref statements, get(ref sql_statements, i));
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Applies registered migrations in the supplied dependency order.
+/// Modules without registered migrations are allowed. The module order must
+/// contain unique valid names; a database error stops startup immediately.
+pub fn web_modules_postgres_migrate(ref db: file,
+    module_order: List[string], module_names: List[string],
+    versions: List[int], migration_keys: List[string],
+    statement_starts: List[int], statement_counts: List[int],
+    statements: List[string], now: int) -> Result[bool, string] {
+  let total = len(module_names);
+  if now < 0 || total > 512 || len(module_order) > 512 ||
+     len(statements) > 16384 || len(versions) != total || len(migration_keys) != total ||
+     len(statement_starts) != total || len(statement_counts) != total {
+    return Result.Err("invalid module migration metadata");
+  }
+  let i = 0;
+  while i < len(module_order) {
+    let name = get(ref module_order, i);
+    if !web_modules_key_valid(name) { return Result.Err("invalid module order"); }
+    let j = 0;
+    while j < i {
+      if get(ref module_order, j) == name {
+        return Result.Err("duplicate module in startup order");
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < total {
+    let name = get(ref module_names, i);
+    let start = get(ref statement_starts, i);
+    let count = get(ref statement_counts, i);
+    if !web_modules_key_valid(name) ||
+       !web_modules_key_valid(get(ref migration_keys, i)) ||
+       get(ref versions, i) < 1 || start < 0 || count < 1 ||
+       start + count > len(statements) ||
+       web_modules_find(module_order, name) < 0 {
+      return Result.Err("invalid or unenabled module migration");
+    }
+    let j = 0;
+    while j < i {
+      if get(ref module_names, j) == name &&
+         get(ref versions, j) >= get(ref versions, i) {
+        return Result.Err("module migrations are not registered sequentially");
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  let changed = false;
+  let order_index = 0;
+  while order_index < len(module_order) {
+    let module_name = get(ref module_order, order_index);
+    let migration_index = 0;
+    while migration_index < total {
+      if get(ref module_names, migration_index) == module_name {
+        let migration_statements = List[string]();
+        let start = get(ref statement_starts, migration_index);
+        let stop = start + get(ref statement_counts, migration_index);
+        let j = start;
+        while j < stop {
+          push(ref migration_statements, get(ref statements, j));
+          j = j + 1;
+        }
+        let applied = pg_migrations_apply(ref db, module_name,
+            get(ref versions, migration_index),
+            get(ref migration_keys, migration_index), migration_statements, now);
+        match applied {
+          Result.Ok(did_apply) => { if did_apply { changed = true; } }
+          Result.Err(error) => {
+            return Result.Err("module " + module_name + ": " + error);
+          }
+        }
+      }
+      migration_index = migration_index + 1;
+    }
+    order_index = order_index + 1;
+  }
+  return Result.Ok(changed);
+}

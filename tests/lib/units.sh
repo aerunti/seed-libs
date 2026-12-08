@@ -20,6 +20,11 @@ run_units() {
   local list pkg src bin rc out
   list="$(cat "$root/tests/units.txt") ${RUN_UNITS_EXTRA:-}"
   for pkg in $list; do
+    if { [ "$pkg" = "password" ] || [ "$pkg" = "web_auth" ]; } &&
+       [ "$(uname -s)" != "Linux" ]; then
+      echo "skip $pkg (requires Linux libsodium.so.23)"
+      continue
+    fi
     src="$root/$pkg/tests/${pkg}_test.sd"
     if [ -n "${RUN_UNITS_OVERLAY:-}" ] &&
        [ -f "$RUN_UNITS_OVERLAY/$pkg/tests/${pkg}_test.sd" ]; then

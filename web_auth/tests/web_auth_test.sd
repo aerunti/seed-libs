@@ -1,0 +1,65 @@
+import "../src/web_auth.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("web_auth test failed: " + message); }
+}
+
+fn main() {
+  let issued = web_auth_token_new();
+  let token = "";
+  match issued {
+    Result.Ok(value) => { token = value; }
+    Result.Err(error) => { die("token generation failed: " + error); }
+  }
+  check(len(token) == 64, "token is 256 bits encoded as hex");
+  let hashed = web_auth_token_hash(token);
+  let digest = "";
+  match hashed {
+    Result.Ok(value) => { digest = value; }
+    Result.Err(error) => { die("token hashing failed: " + error); }
+  }
+  check(web_auth_token_matches(token, digest), "match raw token to digest");
+  let bearer = "";
+  check(web_auth_bearer_token("Host: localhost\r\nAuthorization: Bearer " +
+      token + "\r\n", ref bearer) && bearer == token,
+      "extract bearer credential from parsed headers");
+  check(web_auth_bearer_token("authorization: bEaReR  " + token + "\r\n",
+      ref bearer), "accept case-insensitive scheme and header name");
+  check(!web_auth_bearer_token("Authorization: Bearer " + token +
+      "\r\nAuthorization: Bearer " + token + "\r\n", ref bearer),
+      "reject duplicate authorization headers");
+  check(!web_auth_bearer_token("Authorization: Basic " + token + "\r\n",
+      ref bearer), "reject non-bearer scheme");
+  check(!web_auth_bearer_token("Authorization: Bearer " + token + " extra\r\n",
+      ref bearer), "reject credential suffix");
+  check(!web_auth_token_matches("not-a-token", digest), "reject malformed token");
+  check(!web_auth_token_matches(token, "bad-hash"), "reject malformed digest");
+  let cookie = web_auth_session_cookie(token, 3600, true);
+  match cookie {
+    Result.Ok(value) => {
+      check(value == "seedweb_session=" + token + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600; Secure",
+          "secure session cookie attributes");
+    }
+    Result.Err(error) => { die("cookie build failed: " + error); }
+  }
+  match web_auth_session_cookie(token, 2592001, true) {
+    Result.Ok(value) => { die("unbounded session age accepted"); }
+    Result.Err(error) => { }
+  }
+  check(web_auth_clear_session_cookie(true) ==
+      "seedweb_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure",
+      "clear session cookie");
+  match web_auth_csrf_token() {
+    Result.Ok(value) => { check(len(value) == 64, "create CSRF token"); }
+    Result.Err(error) => { die("CSRF token generation failed: " + error); }
+  }
+  let hashed_password = password_hash("correct horse battery staple");
+  let encoded = "";
+  match hashed_password {
+    Result.Ok(value) => { encoded = value; }
+    Result.Err(error) => { die("password hash failed: " + error); }
+  }
+  check(password_verify(encoded, "correct horse battery staple"),
+      "local password verification");
+  print("ok");
+}

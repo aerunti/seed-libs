@@ -1,0 +1,40 @@
+import "../src/web_auth_oidc.sd";
+
+fn main() {
+  let transaction = WebAuthOidcLoginTransaction {
+    state_hash: "", nonce: "", code_verifier: "", expires_at: 0,
+    consumed: false
+  };
+  let state = "";
+  match web_auth_oidc_transaction_new(clock_epoch_ms() / 1000, 300,
+      ref state, ref transaction) {
+    Result.Ok(created) => { }
+    Result.Err(error) => { die("OIDC transaction creation failed: " + error); }
+  }
+
+  let authorization_url = "";
+  match web_auth_oidc_authorization_url(
+      "https://login.example.test/authorize", "seedweb-example",
+      "https://app.example.test/oidc/callback", "openid profile email",
+      state, transaction.nonce, transaction.code_verifier) {
+    Result.Ok(value) => { authorization_url = value; }
+    Result.Err(error) => { die("authorization URL creation failed: " + error); }
+  }
+  if len(authorization_url) < 100 {
+    die("authorization URL was unexpectedly short");
+  }
+
+  let challenge = "";
+  match web_auth_oidc_pkce_challenge(transaction.code_verifier) {
+    Result.Ok(value) => { challenge = value; }
+    Result.Err(error) => { die("PKCE challenge creation failed: " + error); }
+  }
+  if len(challenge) != 43 || len(transaction.state_hash) != 64 {
+    die("OIDC state or PKCE material has an invalid encoding");
+  }
+
+  print("OIDC authorization URL built with state, nonce, and PKCE S256");
+  print("URL and transaction secrets were not printed");
+  print("Persist state_hash, nonce, code_verifier, redirect URI, and expiry");
+  print("atomically consume the stored state before code exchange");
+}

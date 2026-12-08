@@ -1,0 +1,22 @@
+import "../src/web_auth_oidc_config.sd";
+
+fn main() {
+  let arguments = args();
+  if len(arguments) > 1 {
+    die("usage: load_oidc_config [CONFIG_PATH]");
+  }
+  let path = "";
+  if len(arguments) == 1 { path = get(ref arguments, 0); }
+
+  let config = web_auth_oidc_config_empty();
+  if !web_auth_oidc_config_load(path, ref config) {
+    die("OIDC configuration validation failed");
+  }
+  if !config.enabled {
+    print("optional OIDC login is disabled");
+    return;
+  }
+  print("OIDC configuration validated and provider discovery succeeded");
+  print("identity mode: " + config.identity_mode);
+  print("client credentials and provider URLs were not printed");
+}

@@ -1,0 +1,101 @@
+//! Small server-side HTML templates with escaped interpolation by default.
+
+fn web_template_key_valid(key: string) -> bool {
+  if len(key) == 0 || len(key) > 120 { return false; }
+  let i = 0;
+  while i < len(key) {
+    let c = byte_at(key, i);
+    let valid = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95;
+    if !valid { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn web_template_append(ref output: string, fragment: string) -> bool {
+  if len(fragment) > 1048576 - len(output) { return false; }
+  output = output + fragment;
+  return true;
+}
+
+fn web_template_escape_append(ref output: string, value: string) -> bool {
+  let segment = 0; let i = 0;
+  while i < len(value) {
+    let c = byte_at(value, i);
+    let replacement = "";
+    if c == 38 { replacement = "&amp;"; }
+    else if c == 60 { replacement = "&lt;"; }
+    else if c == 62 { replacement = "&gt;"; }
+    else if c == 34 { replacement = "&quot;"; }
+    else if c == 39 { replacement = "&#39;"; }
+    if replacement != "" {
+      if !web_template_append(ref output, value[segment..i]) ||
+         !web_template_append(ref output, replacement) { return false; }
+      i = i + 1; segment = i;
+    } else { i = i + 1; }
+  }
+  return web_template_append(ref output, value[segment..len(value)]);
+}
+
+fn web_template_context_index(keys: List[string], key: string) -> int {
+  let i = 0;
+  while i < len(keys) {
+    if get(ref keys, i) == key { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// Renders `{{key}}` placeholders with HTML-escaped context values.
+/// Templates are trusted application source; all dynamic values are escaped.
+/// Unknown/duplicate keys, malformed placeholders, or size limits fail without
+/// assigning a partial result to `output`.
+pub fn web_template_render(template: string, keys: List[string],
+    values: List[string], ref output: string) -> bool {
+  if len(template) > 262144 || len(keys) != len(values) ||
+     len(keys) > 256 { return false; }
+  let k = 0;
+  while k < len(keys) {
+    let key = get(ref keys, k);
+    if !web_template_key_valid(key) { return false; }
+    let j = 0;
+    while j < k {
+      if get(ref keys, j) == key { return false; }
+      j = j + 1;
+    }
+    k = k + 1;
+  }
+  let rendered = "";
+  let cursor = 0;
+  while cursor < len(template) {
+    if byte_at(template, cursor) == 123 && cursor + 1 < len(template) &&
+       byte_at(template, cursor + 1) == 123 {
+      let end = cursor + 2;
+      while end + 1 < len(template) &&
+          !(byte_at(template, end) == 125 && byte_at(template, end + 1) == 125) {
+        end = end + 1;
+      }
+      if end + 1 >= len(template) { return false; }
+      let key = template[cursor + 2..end];
+      if !web_template_key_valid(key) { return false; }
+      let index = web_template_context_index(keys, key);
+      if index < 0 || !web_template_escape_append(ref rendered,
+          get(ref values, index)) { return false; }
+      cursor = end + 2;
+    } else {
+      let start = cursor;
+      cursor = cursor + 1;
+      while cursor < len(template) &&
+          !(byte_at(template, cursor) == 123 && cursor + 1 < len(template) &&
+            byte_at(template, cursor + 1) == 123) {
+        cursor = cursor + 1;
+      }
+      if !web_template_append(ref rendered, template[start..cursor]) {
+        return false;
+      }
+    }
+  }
+  output = rendered;
+  return true;
+}

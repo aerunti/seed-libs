@@ -1,0 +1,69 @@
+import "../../postgres_ffi/src/postgres_ffi.sd";
+import "../src/web_modules_postgres_libpq.sd";
+
+fn main() {
+  let arguments = args();
+  if len(arguments) != 1 {
+    die("usage: migrate_modules PG_CONNINFO; configure database credentials with .pgpass");
+  }
+  let conn = pgf_open(get(ref arguments, 0));
+  if conn == 0 { die("PostgreSQL connection failed"); }
+
+  let module_names = List[string]();
+  let versions = List[int]();
+  let migration_keys = List[string]();
+  let statement_starts = List[int]();
+  let statement_counts = List[int]();
+  let statements = List[string]();
+
+  let account_sql = List[string]();
+  push(ref account_sql,
+      "CREATE TABLE IF NOT EXISTS seedweb_example_accounts (id BIGINT PRIMARY KEY)");
+  if !web_modules_postgres_libpq_migration_register(ref module_names,
+      ref versions, ref migration_keys, ref statement_starts,
+      ref statement_counts, ref statements, "accounts", 1,
+      "create_accounts", account_sql) {
+    pgf_close(conn);
+    die("could not register accounts migration");
+  }
+
+  let systems_sql = List[string]();
+  push(ref systems_sql,
+      "CREATE TABLE IF NOT EXISTS seedweb_example_systems (id BIGINT PRIMARY KEY, owner_id BIGINT NOT NULL REFERENCES seedweb_example_accounts(id))");
+  if !web_modules_postgres_libpq_migration_register(ref module_names,
+      ref versions, ref migration_keys, ref statement_starts,
+      ref statement_counts, ref statements, "systems", 1,
+      "create_systems", systems_sql) {
+    pgf_close(conn);
+    die("could not register systems migration");
+  }
+
+  let demands_sql = List[string]();
+  push(ref demands_sql,
+      "CREATE TABLE IF NOT EXISTS seedweb_example_demands (id BIGINT PRIMARY KEY, system_id BIGINT NOT NULL REFERENCES seedweb_example_systems(id))");
+  if !web_modules_postgres_libpq_migration_register(ref module_names,
+      ref versions, ref migration_keys, ref statement_starts,
+      ref statement_counts, ref statements, "demands", 1,
+      "create_demands", demands_sql) {
+    pgf_close(conn);
+    die("could not register demands migration");
+  }
+
+  let module_order = List[string]();
+  push(ref module_order, "accounts");
+  push(ref module_order, "systems");
+  push(ref module_order, "demands");
+  match web_modules_postgres_libpq_migrate(conn, module_order,
+      module_names, versions, migration_keys, statement_starts,
+      statement_counts, statements, clock_epoch_ms() / 1000) {
+    Result.Ok(changed) => {
+      pgf_close(conn);
+      if changed { print("module schemas were upgraded"); }
+      else { print("module schemas are already current"); }
+    }
+    Result.Err(error) => {
+      pgf_close(conn);
+      die("module migration failed: " + error);
+    }
+  }
+}

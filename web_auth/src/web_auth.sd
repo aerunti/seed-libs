@@ -1,0 +1,195 @@
+// Local authentication helpers for Seed web applications.
+import "../../password/src/password.sd";
+import "../../crypto/src/crypto.sd";
+import "../../text/src/text.sd";
+import "../../secure_random/src/secure_random.sd";
+
+const WEB_AUTH_TOKEN_BYTES = 32;
+const WEB_AUTH_MAX_SESSION_SECONDS = 2592000;
+
+fn web_auth_string_bytes(value: string) -> bytes {
+  let out = buffer(len(value));
+  let i = 0;
+  while i < len(value) {
+    out[i] = byte_at(value, i);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn web_auth_token_decode(token: string, ref raw: bytes) -> bool {
+  if len(token) != WEB_AUTH_TOKEN_BYTES * 2 { return false; }
+  let decoded = buffer(WEB_AUTH_TOKEN_BYTES);
+  let count = 0;
+  if !text_hex_decode(token, ref decoded, ref count) ||
+     count != WEB_AUTH_TOKEN_BYTES { return false; }
+  let i = 0;
+  while i < WEB_AUTH_TOKEN_BYTES { raw[i] = decoded[i]; i = i + 1; }
+  return true;
+}
+
+/// Generates a 256-bit opaque token encoded as lowercase hexadecimal.
+///
+/// Return the token to the browser once and store only its SHA-256 digest in
+/// the application database. The raw token is never suitable for persistence.
+pub fn web_auth_token_new() -> Result[string, string] {
+  return secure_random_hex(WEB_AUTH_TOKEN_BYTES);
+}
+
+/// Returns the SHA-256 digest of a generated token as lowercase hexadecimal.
+pub fn web_auth_token_hash(token: string) -> Result[string, string] {
+  let raw = buffer(WEB_AUTH_TOKEN_BYTES);
+  if !web_auth_token_decode(token, ref raw) {
+    return Result.Err("session token must be 64 hexadecimal characters");
+  }
+  return Result.Ok(text_hex_encode_string(sha256(raw)));
+}
+
+/// Constant-time comparison between a raw token and a stored token digest.
+pub fn web_auth_token_matches(token: string, stored_hash: string) -> bool {
+  let raw = buffer(WEB_AUTH_TOKEN_BYTES);
+  if !web_auth_token_decode(token, ref raw) || len(stored_hash) != 64 {
+    return false;
+  }
+  let stored = buffer(WEB_AUTH_TOKEN_BYTES);
+  let count = 0;
+  if !text_hex_decode(stored_hash, ref stored, ref count) ||
+     count != WEB_AUTH_TOKEN_BYTES { return false; }
+  return const_eq(sha256(raw), stored);
+}
+
+/// Extracts exactly one opaque token cookie from an HTTP Cookie header.
+/// Duplicate cookie names, malformed pairs, and non-token values are rejected.
+pub fn web_auth_cookie_token(cookie_header: string, cookie_name: string,
+                              ref token: string) -> bool {
+  if len(cookie_name) == 0 || len(cookie_name) > 64 ||
+     len(cookie_header) > 8192 { return false; }
+  let i = 0;
+  while i < len(cookie_name) {
+    let c = byte_at(cookie_name, i);
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+         (c >= 48 && c <= 57) || c == 45 || c == 95) { return false; }
+    i = i + 1;
+  }
+  let cursor = 0;
+  let found = false;
+  let candidate = "";
+  while cursor <= len(cookie_header) {
+    let stop = cursor;
+    while stop < len(cookie_header) && byte_at(cookie_header, stop) != 59 {
+      stop = stop + 1;
+    }
+    let start = cursor;
+    while start < stop && (byte_at(cookie_header, start) == 32 ||
+           byte_at(cookie_header, start) == 9) { start = start + 1; }
+    let finish = stop;
+    while finish > start && (byte_at(cookie_header, finish - 1) == 32 ||
+           byte_at(cookie_header, finish - 1) == 9) { finish = finish - 1; }
+    let equal = -1;
+    let j = start;
+    while j < finish {
+      if byte_at(cookie_header, j) == 61 { equal = j; break; }
+      j = j + 1;
+    }
+    if equal <= start || equal + 1 >= finish { return false; }
+    if cookie_header[start..equal] == cookie_name {
+      if found { return false; }
+      candidate = cookie_header[equal + 1..finish];
+      found = true;
+    }
+    if stop == len(cookie_header) { cursor = len(cookie_header) + 1; }
+    else { cursor = stop + 1; }
+  }
+  let raw = buffer(WEB_AUTH_TOKEN_BYTES);
+  if !found || !web_auth_token_decode(candidate, ref raw) { return false; }
+  token = candidate;
+  return true;
+}
+
+/// Builds a session cookie value with HttpOnly, SameSite=Lax and bounded age.
+///
+/// Set `secure` to true for every HTTPS deployment. Applications should store
+/// only the token digest, user id, expiry, and revocation state server-side.
+pub fn web_auth_session_cookie(token: string, max_age_seconds: int,
+                                secure: bool) -> Result[string, string] {
+  let raw = buffer(WEB_AUTH_TOKEN_BYTES);
+  if !web_auth_token_decode(token, ref raw) {
+    return Result.Err("invalid session token");
+  }
+  if max_age_seconds < 1 || max_age_seconds > WEB_AUTH_MAX_SESSION_SECONDS {
+    return Result.Err("session age must be 1..2592000 seconds");
+  }
+  let cookie = "seedweb_session=" + token +
+      "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + str(max_age_seconds);
+  if secure { cookie = cookie + "; Secure"; }
+  return Result.Ok(cookie);
+}
+
+/// Returns a cookie that expires the SeedWeb session in the browser.
+pub fn web_auth_clear_session_cookie(secure: bool) -> string {
+  let cookie = "seedweb_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0";
+  if secure { cookie = cookie + "; Secure"; }
+  return cookie;
+}
+
+/// Generates a one-time CSRF token using the same opaque token format.
+pub fn web_auth_csrf_token() -> Result[string, string] {
+  return web_auth_token_new();
+}
+
+
+fn web_auth_header_name_is(headers: string, start: int, end: int,
+    wanted: string) -> bool {
+  if end - start != len(wanted) { return false; }
+  let i = 0;
+  while i < len(wanted) {
+    let c = byte_at(headers, start + i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    if c != byte_at(wanted, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Extracts one RFC-style Bearer token from a parsed HTTP header block.
+/// Duplicate Authorization headers and malformed or non-opaque credentials fail closed.
+pub fn web_auth_bearer_token(headers: string, ref token: string) -> bool {
+  if len(headers) > 65536 { return false; }
+  let cursor = 0;
+  let found = false;
+  let credential = "";
+  while cursor < len(headers) {
+    let stop = cursor;
+    while stop < len(headers) && byte_at(headers, stop) != 10 { stop = stop + 1; }
+    let end = stop;
+    while end > cursor && (byte_at(headers, end - 1) == 13 ||
+        byte_at(headers, end - 1) == 32 || byte_at(headers, end - 1) == 9) {
+      end = end - 1;
+    }
+    let colon = cursor;
+    while colon < end && byte_at(headers, colon) != 58 { colon = colon + 1; }
+    if colon < end && web_auth_header_name_is(headers, cursor, colon,
+        "authorization") {
+      if found { return false; }
+      found = true;
+      let start = colon + 1;
+      while start < end && (byte_at(headers, start) == 32 ||
+          byte_at(headers, start) == 9) { start = start + 1; }
+      if end - start < 8 { return false; }
+      if !web_auth_header_name_is(headers, start, start + 6, "bearer") {
+        return false;
+      }
+      if byte_at(headers, start + 6) != 32 { return false; }
+      start = start + 7;
+      while start < end && byte_at(headers, start) == 32 { start = start + 1; }
+      if start >= end { return false; }
+      credential = headers[start..end];
+    }
+    if stop == len(headers) { cursor = len(headers); }
+    else { cursor = stop + 1; }
+  }
+  let raw = buffer(WEB_AUTH_TOKEN_BYTES);
+  if !found || !web_auth_token_decode(credential, ref raw) { return false; }
+  token = credential;
+  return true;
+}

@@ -1,0 +1,104 @@
+import "../../postgres_ffi/src/postgres_ffi.sd";
+import "../src/web_auth_postgres_libpq.sd";
+import "../../time/src/time.sd";
+
+fn fail(db: int, message: string) { pgf_close(db); die(message); }
+
+fn main() {
+  let a = args();
+  if len(a) != 2 {
+    die("usage: auth_library_example PG_CONNINFO EMAIL; configure libpq .pgpass; account password is read from stdin");
+  }
+  let input = buffer(4096);
+  let count = 0;
+  unsafe { count = syscall(0, 0, bytes_ptr(input), 4096, 0, 0, 0); }
+  if count <= 0 { die("could not read account password from stdin"); }
+  if input[count - 1] == 10 { count = count - 1; }
+  if count > 0 && input[count - 1] == 13 { count = count - 1; }
+  if count == 0 { die("account password must not be empty"); }
+  let password = string_from_bytes(input, count);
+
+  let db = pgf_open(get(ref a, 0));
+  if db == 0 { die("database connection failed: " + pgf_open_error()); }
+  match web_auth_postgres_libpq_migrate(db, time_now_seconds()) {
+    Result.Ok(done) => { }
+    Result.Err(error) => { fail(db, "auth schema migration failed: " + error); }
+  }
+  let user_id = 0;
+  match web_auth_postgres_libpq_user_create(db, get(ref a, 1),
+      "Standalone library example", password, time_now_seconds()) {
+    Result.Ok(id) => { user_id = id; }
+    Result.Err(error) => { fail(db, "user creation failed: " + error); }
+  }
+  match web_auth_postgres_libpq_role_create(db, "example", "Example reader") {
+    Result.Ok(created) => { }
+    Result.Err(error) => { fail(db, "role creation failed: " + error); }
+  }
+  match web_auth_postgres_libpq_role_grant(db, "example", "example.read",
+      time_now_seconds()) {
+    Result.Ok(granted) => { }
+    Result.Err(error) => { fail(db, "permission grant failed: " + error); }
+  }
+  match web_auth_postgres_libpq_user_assign_role(db, user_id, "example",
+      time_now_seconds()) {
+    Result.Ok(assigned) => { }
+    Result.Err(error) => { fail(db, "role assignment failed: " + error); }
+  }
+
+  let authenticated_id = 0;
+  let stored_email = "";
+  let display_name = "";
+  match web_auth_postgres_libpq_authenticate(db, get(ref a, 1), password,
+      ref authenticated_id, ref stored_email, ref display_name) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { fail(db, "authentication failed"); }
+  }
+  let session_token = "";
+  let csrf_token = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { session_token = value; }
+    Result.Err(error) => { fail(db, "session token generation failed"); }
+  }
+  match web_auth_token_new() {
+    Result.Ok(value) => { csrf_token = value; }
+    Result.Err(error) => { fail(db, "CSRF token generation failed"); }
+  }
+  let now = time_now_seconds();
+  match web_auth_postgres_libpq_session_create(db, authenticated_id,
+      session_token, csrf_token, now, 3600) {
+    Result.Ok(expiry) => { }
+    Result.Err(error) => { fail(db, "session creation failed: " + error); }
+  }
+  let session_user_id = 0;
+  let csrf_hash = "";
+  let expires_at = 0;
+  match web_auth_postgres_libpq_session_lookup(db, session_token, now,
+      ref session_user_id, ref csrf_hash, ref expires_at) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { fail(db, "session lookup failed: " + error); }
+  }
+  if session_user_id != authenticated_id ||
+     !web_auth_postgres_libpq_csrf_valid(csrf_hash, csrf_token) {
+    fail(db, "session or CSRF validation failed");
+  }
+  let permissions = List[string]();
+  match web_auth_postgres_libpq_user_permissions(db, session_user_id,
+      ref permissions) {
+    Result.Ok(loaded) => { }
+    Result.Err(error) => { fail(db, "permission lookup failed: " + error); }
+  }
+  let has_permission = false;
+  let i = 0;
+  while i < len(permissions) {
+    if get(ref permissions, i) == "example.read" { has_permission = true; }
+    i = i + 1;
+  }
+  if !has_permission { fail(db, "expected permission was not loaded"); }
+  match web_auth_postgres_libpq_session_revoke(db, session_token,
+      time_now_seconds()) {
+    Result.Ok(revoked) => { if !revoked { fail(db, "session was not revoked"); } }
+    Result.Err(error) => { fail(db, "session revocation failed: " + error); }
+  }
+  pgf_close(db);
+  print("Standalone auth library flow completed; no session or CSRF secret was printed.");
+}

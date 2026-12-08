@@ -1,0 +1,28 @@
+import "../src/web_template.sd";
+fn check(ok: bool, message: string) {
+  if !ok { die("web_template test failed: " + message); }
+}
+fn main() {
+  let keys = List[string](); let values = List[string]();
+  push(ref keys, "title"); push(ref values, "<script>alert('x') & \"y\"</script>");
+  let output = "unchanged";
+  check(web_template_render("<h1>{{title}}</h1>", keys, values, ref output),
+      "render escaped value");
+  check(output == "<h1>&lt;script&gt;alert(&#39;x&#39;) &amp; &quot;y&quot;&lt;/script&gt;</h1>",
+      "escape HTML text and attribute metacharacters");
+  let before = output;
+  check(!web_template_render("{{missing}}", keys, values, ref output),
+      "reject unknown placeholder");
+  check(output == before, "failed rendering does not expose partial output");
+  check(!web_template_render("{{title", keys, values, ref output),
+      "reject unterminated placeholder");
+  let duplicate = List[string]();
+  push(ref duplicate, "x"); push(ref duplicate, "x");
+  let duplicate_values = List[string]();
+  push(ref duplicate_values, "one"); push(ref duplicate_values, "two");
+  check(!web_template_render("{{x}}", duplicate, duplicate_values, ref output),
+      "reject ambiguous context");
+  check(!web_template_render("{{{title}}}", keys, values, ref output),
+      "reject raw interpolation syntax");
+  print("ok");
+}

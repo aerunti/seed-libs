@@ -41,6 +41,11 @@ fn main() {
   check(json_array_len(ref d, json_object_get(ref d, 0, "f")) == 0, "empty array");
   check(json_string(ref d, json_object_get(ref d, 0, "key")) == "plain", "escaped key and borrowed string");
 
+  let json_quote_input = "quote\" slash\\ line\n tab\t back" +
+      str(rune(8)) + " form" + str(rune(12)) + " control" + str(rune(1));
+  check(json_quote_string(json_quote_input) ==
+      "\"quote\\\" slash\\\\ line\\n tab\\t back\\b form\\f control\\u0001\"",
+      "JSON string quoting escapes every control byte");
   let out = json_serialize(ref d);
   check(out == "{\"a\":1.25e+2,\"b\":[true,false,null,\"x\\n\"],\"c\":{\"n\":-2},\"e\":{},\"f\":[],\"key\":\"plain\"}", "round trip");
   parse_local(ref d);
@@ -49,5 +54,30 @@ fn main() {
   check(json_int(ref d, json_object_get(ref d, 0, "n")) == -42, "local source number");
   check(json_string(ref d, json_object_get(ref d, 0, "a\nb")) == "x\ty", "local source escapes");
   check(json_serialize(ref d) == "{\"\":\"\",\"n\":-42,\"a\\nb\":\"x\\ty\"}", "reparse round trip");
+  let safe_doc = json_new();
+  match json_try_parse(ref safe_doc, "{\"title\":\"Fix\\nqueue\",\"n\":2}", 1024, 16) {
+    Result.Ok(ok) => { check(ok && json_string(ref safe_doc,
+        json_object_get(ref safe_doc, 0, "title")) == "Fix\nqueue",
+        "bounded safe JSON parse"); }
+    Result.Err(error) => { die("valid JSON rejected: " + error); }
+  }
+  let invalid_json = List[string]();
+  push(ref invalid_json, ""); push(ref invalid_json, "{");
+  push(ref invalid_json, "[1,]"); push(ref invalid_json, "\"bad\\x\"");
+  push(ref invalid_json, "01"); push(ref invalid_json, "1.");
+  push(ref invalid_json, "true trailing"); push(ref invalid_json, "\"\\u12x4\"");
+  let invalid_i = 0;
+  while invalid_i < len(invalid_json) {
+    match json_validate(get(ref invalid_json, invalid_i), 1024, 16) {
+      Result.Ok(ok) => { die("malformed JSON was accepted by safe validator"); }
+      Result.Err(error) => { }
+    }
+    invalid_i = invalid_i + 1;
+  }
+  match json_validate("{}", 1, 16) {
+    Result.Ok(ok) => { die("JSON byte limit was ignored"); }
+    Result.Err(error) => { check(error == "JSON document exceeds limit",
+        "safe parser enforces body size limit"); }
+  }
   print("ok");
 }

@@ -1,0 +1,58 @@
+// Reusable PostgreSQL-backed OIDC signing-key cache orchestration.
+import "../../web_auth_oidc/src/web_auth_oidc.sd";
+import "../../web_auth_postgres_libpq/src/web_auth_postgres_libpq.sd";
+
+/// Loads a fresh signing-key set or refreshes it under a shared PostgreSQL claim.
+/// Return values: 1 = JWKS available for mandatory verification, 0 = cache/provider
+/// unavailable, -1 = malformed or unsupported JWT signing header.
+/// `now` is Unix seconds. TTL must be 60..86400; cooldown must be 30..600 seconds.
+pub fn web_auth_oidc_postgres_libpq_jwks_cached(conn: int,
+    provider: WebAuthOidcProvider, token: string, now: int,
+    ttl_seconds: int, cooldown_seconds: int,
+    ref jwks_json: string) -> int {
+  if now <= 0 || ttl_seconds < 60 || ttl_seconds > 86400 ||
+     cooldown_seconds < 30 || cooldown_seconds > 600 {
+    return 0;
+  }
+  let kid = "";
+  match web_auth_oidc_id_token_kid(token) {
+    Result.Ok(value) => { kid = value; }
+    Result.Err(error) => { return 0 - 1; }
+  }
+  let cached = "";
+  let cache_fresh = false;
+  match web_auth_postgres_libpq_oidc_jwks_get(conn, provider.issuer,
+      provider.jwks_uri, now, ref cached) {
+    Result.Ok(fresh) => { cache_fresh = fresh; }
+    Result.Err(error) => { return 0; }
+  }
+  if cache_fresh && web_auth_oidc_jwks_has_kid(cached, kid) {
+    jwks_json = cached;
+    return 1;
+  }
+  let claimed = false;
+  match web_auth_postgres_libpq_oidc_jwks_refresh_claim(conn,
+      provider.issuer, provider.jwks_uri, now, cooldown_seconds) {
+    Result.Ok(value) => { claimed = value; }
+    Result.Err(error) => { return 0; }
+  }
+  if !claimed {
+    if cache_fresh { jwks_json = cached; return 1; }
+    return 0;
+  }
+  let fetched = "";
+  match web_auth_oidc_jwks_fetch(provider) {
+    Result.Ok(value) => { fetched = value; }
+    Result.Err(error) => {
+      if cache_fresh { jwks_json = cached; return 1; }
+      return 0;
+    }
+  }
+  match web_auth_postgres_libpq_oidc_jwks_store(conn, provider.issuer,
+      provider.jwks_uri, fetched, now, now, ttl_seconds) {
+    Result.Ok(stored) => { }
+    Result.Err(error) => { return 0; }
+  }
+  jwks_json = fetched;
+  return 1;
+}

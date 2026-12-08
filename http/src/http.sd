@@ -454,6 +454,7 @@ pub fn http_target_query(target: string) -> string {
   return "";
 }
 
+// Legacy best-effort form decoder. Use http_url_decode_strict for untrusted input.
 pub fn http_url_decode(text: string) -> string {
   let out = buffer(len(text));
   let n = 0;
@@ -480,7 +481,8 @@ pub fn http_url_decode(text: string) -> string {
   return string_from_bytes(out, n);
 }
 
-// One query parameter, URL-decoded. The first match wins; an absent key is "".
+/// Returns the first decoded query value. This convenience helper does not
+/// reject duplicates; use http_query_value_unique for untrusted input.
 pub fn http_query_value(query: string, name: string) -> string {
   let start = 0;
   let i = 0;
@@ -504,6 +506,94 @@ pub fn http_query_value(query: string, name: string) -> string {
     i = i + 1;
   }
   return "";
+}
+
+/// Decodes application/x-www-form-urlencoded bytes and rejects malformed escapes.
+pub fn http_url_decode_strict(text: string, ref decoded: string) -> bool {
+  let out = buffer(len(text));
+  let n = 0;
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c == 43 {
+      out[n] = 32;
+      n = n + 1;
+      i = i + 1;
+    } else if c == 37 {
+      if i + 2 >= len(text) { return false; }
+      let hi = http_hex(byte_at(text, i + 1));
+      let lo = http_hex(byte_at(text, i + 2));
+      if hi < 0 || lo < 0 { return false; }
+      out[n] = hi * 16 + lo;
+      n = n + 1;
+      i = i + 3;
+    } else {
+      out[n] = c;
+      n = n + 1;
+      i = i + 1;
+    }
+  }
+  decoded = string_from_bytes(out, n);
+  return true;
+}
+
+fn http_encoded_value_unique(input: string, name: string, max_bytes: int,
+    ref value: string) -> int {
+  if len(input) > max_bytes || len(name) == 0 || len(name) > 256 { return -1; }
+  let found = false;
+  let candidate = "";
+  let start = 0;
+  let i = 0;
+  while i <= len(input) {
+    if i == len(input) || byte_at(input, i) == 38 {
+      let part = input[start..i];
+      let equal = -1;
+      let j = 0;
+      while j < len(part) {
+        if byte_at(part, j) == 61 { equal = j; break; }
+        j = j + 1;
+      }
+      if equal < 0 {
+        let key = "";
+        if !http_url_decode_strict(part, ref key) { return -1; }
+        if key == name {
+          if found { return -1; }
+          candidate = "";
+          found = true;
+        }
+      } else {
+        let key = "";
+        let decoded_value = "";
+        if !http_url_decode_strict(part[0..equal], ref key) ||
+           !http_url_decode_strict(part[equal + 1..len(part)],
+               ref decoded_value) { return -1; }
+        if key == name {
+          if found { return -1; }
+          candidate = decoded_value;
+          found = true;
+        }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if !found { return 0; }
+  value = candidate;
+  return 1;
+}
+
+/// Returns 1 for one strictly decoded match, 0 when absent, and -1 for
+/// duplicates, malformed percent escapes, or invalid arguments.
+pub fn http_query_value_unique(query: string, name: string,
+    ref value: string) -> int {
+  return http_encoded_value_unique(query, name, 8192, ref value);
+}
+
+/// Reads one unique, strictly decoded application/x-www-form-urlencoded field.
+/// Returns 1 when present, 0 when absent, or -1 for malformed or duplicate input.
+pub fn http_form_value_unique(form: string, name: string,
+    ref value: string) -> int {
+  return http_encoded_value_unique(form, name, 65536, ref value);
 }
 
 pub fn http_error(message: string) -> HttpRequest {
@@ -2198,6 +2288,7 @@ pub fn http_header_value(headers: string, wanted: string) -> string {
   return found;
 }
 
+
 fn http_header_has_token(headers: string, wanted: string,
                          token: string) -> bool {
   let cursor = 0;
@@ -2689,7 +2780,10 @@ pub fn http_get_url(url: string, max_redirects: int) -> HttpResponse {
 
 fn http_response_mode(status: int, reason: string, body: string,
                       keep_alive: bool) -> string {
-  if status < 100 || status > 599 { die("HTTP status out of range"); }
+  if status < 200 || status > 599 { die("HTTP final response status out of range"); }
+  if status < 200 || status == 204 || status == 205 || status == 304 {
+    die("HTTP status does not allow a streamed response body");
+  }
   if len(reason) > 128 { die("HTTP reason phrase exceeds 128 bytes"); }
   let i = 0;
   while i < len(reason) {
@@ -2720,15 +2814,13 @@ pub fn http_header_add(ref headers: List[string], name: string,
   let i = 0;
   while i < len(name) {
     let c = byte_at(name, i);
-    if c <= 32 || c >= 127 || c == 58 {
-      die("HTTP header name is not a token");
-    }
+    if !http_header_token(c) { die("HTTP header name is not a token"); }
     i = i + 1;
   }
   i = 0;
   while i < len(value) {
     let c = byte_at(value, i);
-    if c == 13 || c == 10 || c == 0 {
+    if c == 127 || (c < 32 && c != 9) {
       die("HTTP header value contains a control byte");
     }
     i = i + 1;
@@ -2747,14 +2839,13 @@ pub fn http_header_line_valid(line: string) -> bool {
   if colon <= 0 { return false; }
   i = 0;
   while i < colon {
-    let c = byte_at(line, i);
-    if c <= 32 || c >= 127 { return false; }
+    if !http_header_token(byte_at(line, i)) { return false; }
     i = i + 1;
   }
   i = colon + 1;
   while i < len(line) {
     let c = byte_at(line, i);
-    if c == 13 || c == 10 || c == 0 { return false; }
+    if c == 127 || (c < 32 && c != 9) { return false; }
     i = i + 1;
   }
   return true;
@@ -2782,9 +2873,7 @@ fn http_header_name_reserved(name: string) -> bool {
          lower == "content-type" || lower == "transfer-encoding";
 }
 
-// A response with caller-provided headers. `headers` contains complete lines
-// such as "Cache-Control: no-store"; Content-Length, Connection,
-// Content-Type and Transfer-Encoding are reserved for the builder.
+// Caller headers are complete lines; framing and Content-Type are builder-owned.
 pub fn http_response_headers(status: int, reason: string,
                              content_type: string,
                              headers: List[string], body: string,
@@ -2792,6 +2881,9 @@ pub fn http_response_headers(status: int, reason: string,
   if status < 100 || status > 599 { die("HTTP status out of range"); }
   if len(reason) > 128 { die("HTTP reason phrase exceeds 128 bytes"); }
   if len(body) > HTTP_MAX_BODY { die("HTTP response body exceeds limit"); }
+  if (status == 204 || status == 205 || status == 304) && len(body) > 0 {
+    die("HTTP status does not allow a response body");
+  }
   let i = 0;
   while i < len(reason) {
     let c = byte_at(reason, i);
@@ -2817,19 +2909,17 @@ pub fn http_response_headers(status: int, reason: string,
   if keep_alive { connection = "keep-alive"; }
   let type_line = "";
   if len(content_type) > 0 {
-    let j = 0;
-    while j < len(content_type) {
-      let c = byte_at(content_type, j);
-      if c == 13 || c == 10 || c == 0 {
-        die("HTTP content type contains a control byte");
-      }
-      j = j + 1;
+    if !http_header_line_valid("Content-Type: " + content_type) {
+      die("HTTP content type contains an invalid header value");
     }
     type_line = "Content-Type: " + content_type + crlf;
   }
+  let length_line = "Content-Length: " + str(len(body)) + crlf;
+  if status == 204 || status == 304 {
+    length_line = "";
+  }
   return "HTTP/1.1 " + str(status) + " " + reason + crlf + extra +
-    "Content-Length: " + str(len(body)) + crlf + "Connection: " +
-    connection + crlf + type_line + crlf + body;
+    length_line + "Connection: " + connection + crlf + type_line + crlf + body;
 }
 
 pub fn http_response_json(status: int, reason: string, json: string,
@@ -2851,14 +2941,15 @@ fn http_chunk_hex(value: int) -> string {
   return out;
 }
 
-// A header block for an HTTP/1.1 chunked response. No Content-Length is sent;
-// the caller writes chunks with http_stream_write and terminates with
-// http_stream_end. A route-level limit is enforced by http_stream_write_limited.
+// Starts a chunked response; the caller writes bounded chunks and terminates it.
 pub fn http_stream_response_headers(status: int, reason: string,
                                     content_type: string,
                                     headers: List[string],
                                     keep_alive: bool) -> string {
-  if status < 100 || status > 599 { die("HTTP status out of range"); }
+  if status < 200 || status > 599 { die("HTTP final response status out of range"); }
+  if status == 204 || status == 205 || status == 304 {
+    die("HTTP status does not allow a streamed response body");
+  }
   if len(reason) > 128 { die("HTTP reason phrase exceeds 128 bytes"); }
   let i = 0;
   while i < len(reason) {
@@ -2885,13 +2976,8 @@ pub fn http_stream_response_headers(status: int, reason: string,
   if keep_alive { connection = "keep-alive"; }
   let type_line = "";
   if len(content_type) > 0 {
-    let j = 0;
-    while j < len(content_type) {
-      let c = byte_at(content_type, j);
-      if c == 13 || c == 10 || c == 0 {
-        die("HTTP content type contains a control byte");
-      }
-      j = j + 1;
+    if !http_header_line_valid("Content-Type: " + content_type) {
+      die("HTTP content type contains an invalid header value");
     }
     type_line = "Content-Type: " + content_type + crlf;
   }

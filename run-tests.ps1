@@ -7,7 +7,7 @@
 #
 # The package list is tests/units.txt, shared with the Linux/macOS runners.
 # The default set is the portable package tests. `io`, `sync`, `channel`,
-# `task` and `mem` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in
+# `task`, `mem`, `password` and `web_auth` are Linux-only; `tls`, `rsa`, `ecdsa` and `log` are opt-in
 # on Windows because of the current compiler/runtime gaps. They are skipped
 # unless -IncludeLinuxOnly is passed (-Package selects an explicit subset).
 # Integration suites written as shell scripts are reported as skipped: the
@@ -37,7 +37,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 }
 
 $Root = $PSScriptRoot
-$linuxOnly = @('io', 'sync', 'channel', 'task', 'mem')
+$linuxOnly = @('io', 'sync', 'channel', 'task', 'mem', 'password', 'web_auth')
 # log needs clock_gettime on the current Windows runtime; rsa/ecdsa tests
 # import a module and its dependencies, which the current Windows compiler
 # does not deduplicate. They are opt-in until those gaps close.

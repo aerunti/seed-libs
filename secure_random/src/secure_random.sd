@@ -1,0 +1,33 @@
+// Cryptographically secure random bytes backed by Linux libsodium.
+extern fn sodium_init() -> int from "libsodium.so.23";
+extern fn randombytes_buf(output: ptr u8, size: int) from "libsodium.so.23";
+
+/// Initializes libsodium before cryptographic operations.
+pub fn secure_random_init() -> bool {
+  let initialized = -1;
+  unsafe { initialized = sodium_init(); }
+  return initialized >= 0;
+}
+
+/// Returns byte_count cryptographically secure random bytes as lowercase hex.
+/// The result contains exactly 2 * byte_count characters.
+pub fn secure_random_hex(byte_count: int) -> Result[string, string] {
+  if byte_count < 1 || byte_count > 1024 {
+    return Result.Err("random byte count must be 1..1024");
+  }
+  if !secure_random_init() {
+    return Result.Err("libsodium initialization failed");
+  }
+  let raw = buffer(byte_count);
+  unsafe { randombytes_buf(bytes_ptr(raw), byte_count); }
+  let digits = "0123456789abcdef";
+  let encoded = "";
+  let i = 0;
+  while i < byte_count {
+    let value = raw[i];
+    encoded = encoded + str(rune(byte_at(digits, value / 16)));
+    encoded = encoded + str(rune(byte_at(digits, value % 16)));
+    i = i + 1;
+  }
+  return Result.Ok(encoded);
+}

@@ -1,0 +1,913 @@
+import "../../jwt/src/jwt.sd";
+import "../../json/src/json.sd";
+import "../../web_auth/src/web_auth.sd";
+import "../../crypto/src/crypto.sd";
+import "../../text/src/text.sd";
+import "../../http/src/http_tls.sd";
+import "../../net/src/net.sd";
+
+const WEB_AUTH_OIDC_MAX_TOKEN_BYTES = 65536;
+const WEB_AUTH_OIDC_MAX_JWKS_BYTES = 262144;
+const WEB_AUTH_OIDC_MAX_KEYS = 256;
+const WEB_AUTH_OIDC_CLOCK_SKEW = 300;
+const WEB_AUTH_OIDC_MAX_EPOCH = 253402300799;
+
+pub struct WebAuthOidcIdentity {
+  issuer: string;
+  subject: string;
+  email: string;
+  email_verified: bool;
+  display_name: string;
+  tenant_id: string;
+  object_id: string;
+}
+
+fn web_auth_oidc_member(ref doc: JsonDoc, object: int, name: string,
+    ref value: int) -> bool {
+  if object < 0 || json_kind(ref doc, object) != 6 { return false; }
+  let matches = 0;
+  let found = -1;
+  let i = 0;
+  while i < json_object_len(ref doc, object) {
+    if json_object_key(ref doc, object, i) == name {
+      matches = matches + 1;
+      found = json_object_at(ref doc, object, i);
+    }
+    i = i + 1;
+  }
+  if matches != 1 { return false; }
+  value = found;
+  return true;
+}
+
+fn web_auth_oidc_optional_string(ref doc: JsonDoc, object: int, name: string,
+    max_bytes: int, ref value: string, ref present: bool) -> bool {
+  if object < 0 || json_kind(ref doc, object) != 6 { return false; }
+  let found = -1;
+  let matches = 0;
+  let i = 0;
+  while i < json_object_len(ref doc, object) {
+    if json_object_key(ref doc, object, i) == name {
+      matches = matches + 1;
+      found = json_object_at(ref doc, object, i);
+    }
+    i = i + 1;
+  }
+  if matches > 1 { return false; }
+  if matches == 0 { present = false; value = ""; return true; }
+  if json_kind(ref doc, found) != 4 { return false; }
+  value = json_string(ref doc, found);
+  if len(value) == 0 || len(value) > max_bytes { return false; }
+  present = true;
+  return true;
+}
+
+fn web_auth_oidc_required_string(ref doc: JsonDoc, object: int, name: string,
+    max_bytes: int, ref value: string) -> bool {
+  let present = false;
+  if !web_auth_oidc_optional_string(ref doc, object, name, max_bytes,
+      ref value, ref present) { return false; }
+  return present;
+}
+
+fn web_auth_oidc_epoch(ref doc: JsonDoc, object: int, name: string,
+    required: bool, ref value: int, ref present: bool) -> bool {
+  let found = -1;
+  let matches = 0;
+  let i = 0;
+  while i < json_object_len(ref doc, object) {
+    if json_object_key(ref doc, object, i) == name {
+      matches = matches + 1;
+      found = json_object_at(ref doc, object, i);
+    }
+    i = i + 1;
+  }
+  if matches > 1 { return false; }
+  if matches == 0 {
+    present = false;
+    return !required;
+  }
+  if json_kind(ref doc, found) != 3 { return false; }
+  let raw = json_number_text(ref doc, found);
+  if len(raw) == 0 || len(raw) > 12 { return false; }
+  let parsed = 0;
+  i = 0;
+  while i < len(raw) {
+    let c = byte_at(raw, i);
+    if c < 48 || c > 57 { return false; }
+    let digit = c - 48;
+    if parsed > (WEB_AUTH_OIDC_MAX_EPOCH - digit) / 10 { return false; }
+    parsed = parsed * 10 + digit;
+    i = i + 1;
+  }
+  value = parsed;
+  present = true;
+  return true;
+}
+
+fn web_auth_oidc_audience(ref doc: JsonDoc, claims: int,
+    client_id: string) -> bool {
+  let audience = -1;
+  if !web_auth_oidc_member(ref doc, claims, "aud", ref audience) {
+    return false;
+  }
+  if json_kind(ref doc, audience) == 4 {
+    return json_string(ref doc, audience) == client_id;
+  }
+  if json_kind(ref doc, audience) != 5 ||
+     json_array_len(ref doc, audience) != 1 { return false; }
+  let only = json_array_at(ref doc, audience, 0);
+  return json_kind(ref doc, only) == 4 &&
+      json_string(ref doc, only) == client_id;
+}
+
+fn web_auth_oidc_key_der(ref jwks: JsonDoc, wanted_kid: string) -> bytes {
+  let empty = buffer(0);
+  if json_kind(ref jwks, 0) != 6 { return empty; }
+  let keys = -1;
+  if !web_auth_oidc_member(ref jwks, 0, "keys", ref keys) ||
+     json_kind(ref jwks, keys) != 5 ||
+     json_array_len(ref jwks, keys) > WEB_AUTH_OIDC_MAX_KEYS {
+    return empty;
+  }
+  let selected = -1;
+  let matches = 0;
+  let i = 0;
+  while i < json_array_len(ref jwks, keys) {
+    let key = json_array_at(ref jwks, keys, i);
+    if json_kind(ref jwks, key) == 6 {
+      let kid = "";
+      let present = false;
+      if web_auth_oidc_optional_string(ref jwks, key, "kid", 256,
+          ref kid, ref present) && present && kid == wanted_kid {
+        matches = matches + 1;
+        selected = key;
+      }
+    }
+    i = i + 1;
+  }
+  if matches != 1 { return empty; }
+  let private_fields = List[string]();
+  push(ref private_fields, "d"); push(ref private_fields, "p");
+  push(ref private_fields, "q"); push(ref private_fields, "dp");
+  push(ref private_fields, "dq"); push(ref private_fields, "qi");
+  push(ref private_fields, "oth");
+  let field_index = 0;
+  while field_index < json_object_len(ref jwks, selected) {
+    let field_name = json_object_key(ref jwks, selected, field_index);
+    let private_index = 0;
+    while private_index < len(private_fields) {
+      if field_name == get(ref private_fields, private_index) { return empty; }
+      private_index = private_index + 1;
+    }
+    field_index = field_index + 1;
+  }
+  let key_ops = -1;
+  let key_ops_present = false;
+  let key_ops_matches = 0;
+  field_index = 0;
+  while field_index < json_object_len(ref jwks, selected) {
+    if json_object_key(ref jwks, selected, field_index) == "key_ops" {
+      key_ops_matches = key_ops_matches + 1;
+      key_ops = json_object_at(ref jwks, selected, field_index);
+    }
+    field_index = field_index + 1;
+  }
+  if key_ops_matches > 1 { return empty; }
+  if key_ops_matches == 1 {
+    if json_kind(ref jwks, key_ops) != 5 ||
+       json_array_len(ref jwks, key_ops) != 1 ||
+       json_kind(ref jwks, json_array_at(ref jwks, key_ops, 0)) != 4 ||
+       json_string(ref jwks, json_array_at(ref jwks, key_ops, 0)) != "verify" {
+      return empty;
+    }
+  }
+  let kty = "";
+  if !web_auth_oidc_required_string(ref jwks, selected, "kty", 16,
+      ref kty) || kty != "RSA" { return empty; }
+  let use_value = "";
+  let use_present = false;
+  if !web_auth_oidc_optional_string(ref jwks, selected, "use", 16,
+      ref use_value, ref use_present) { return empty; }
+  if use_present && use_value != "sig" { return empty; }
+  let alg = "";
+  let alg_present = false;
+  if !web_auth_oidc_optional_string(ref jwks, selected, "alg", 16,
+      ref alg, ref alg_present) { return empty; }
+  if alg_present && alg != "RS256" { return empty; }
+  let modulus = "";
+  let exponent = "";
+  if !web_auth_oidc_required_string(ref jwks, selected, "n", 1024,
+      ref modulus) ||
+     !web_auth_oidc_required_string(ref jwks, selected, "e", 16,
+      ref exponent) { return empty; }
+  let modulus_bytes = jwt_b64url_bytes(modulus);
+  let exponent_bytes = jwt_b64url_bytes(exponent);
+  if len(modulus_bytes) < 256 || len(modulus_bytes) > 512 ||
+     len(exponent_bytes) == 0 || len(exponent_bytes) > 4 { return empty; }
+  return jwt_rsa_public_der_from_jwk(modulus, exponent);
+}
+
+/// Returns the untrusted signing key identifier from a well-formed RS256 header.
+/// The value is only a lookup hint; callers must still verify the ID token.
+pub fn web_auth_oidc_id_token_kid(token: string) -> Result[string, string] {
+  if len(token) == 0 || len(token) > WEB_AUTH_OIDC_MAX_TOKEN_BYTES {
+    return Result.Err("invalid ID token format");
+  }
+  let header_part = ""; let claims_part = ""; let signature_part = "";
+  if !jwt_split(token, ref header_part, ref claims_part, ref signature_part) {
+    return Result.Err("invalid ID token format");
+  }
+  let header = json_new();
+  match json_try_parse(ref header, jwt_decode_text(header_part), 16384, 16) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return Result.Err("invalid ID token header"); }
+  }
+  if json_kind(ref header, 0) != 6 {
+    return Result.Err("ID token header must be a JSON object");
+  }
+  let i = 0;
+  while i < json_object_len(ref header, 0) {
+    let name = json_object_key(ref header, 0, i);
+    if name == "crit" || name == "b64" {
+      return Result.Err("unsupported critical ID token header");
+    }
+    i = i + 1;
+  }
+  let algorithm = ""; let kid = "";
+  if !web_auth_oidc_required_string(ref header, 0, "alg", 16,
+      ref algorithm) || algorithm != "RS256" ||
+     !web_auth_oidc_required_string(ref header, 0, "kid", 256, ref kid) {
+    return Result.Err("unsupported ID token signing header");
+  }
+  return Result.Ok(kid);
+}
+
+/// Reports whether a JWKS contains exactly one usable RSA signing key for kid.
+/// This is a cache-refresh hint only; it does not verify any token signature.
+pub fn web_auth_oidc_jwks_has_kid(jwks_json: string, kid: string) -> bool {
+  if len(jwks_json) == 0 || len(jwks_json) > WEB_AUTH_OIDC_MAX_JWKS_BYTES ||
+     len(kid) == 0 || len(kid) > 256 { return false; }
+  let jwks = json_new();
+  match json_try_parse(ref jwks, jwks_json, WEB_AUTH_OIDC_MAX_JWKS_BYTES, 32) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return false; }
+  }
+  return len(web_auth_oidc_key_der(ref jwks, kid)) > 0;
+}
+
+/// Validates an RS256 ID token against configured OIDC expectations.
+///
+/// jwks_json must come from the configured provider HTTPS JWKS URL.
+/// expected_nonce must be the random nonce stored for this login transaction.
+/// now is Unix seconds. Audience arrays with additional values are refused
+/// because this API has no allowlist for other audiences.
+pub fn web_auth_oidc_id_token_verify(token: string, jwks_json: string,
+    expected_issuer: string, client_id: string, expected_nonce: string,
+    now: int, ref identity: WebAuthOidcIdentity) -> Result[bool, string] {
+  identity = WebAuthOidcIdentity {
+    issuer: "", subject: "", email: "", email_verified: false,
+    display_name: "", tenant_id: "", object_id: ""
+  };
+  if len(token) == 0 || len(token) > WEB_AUTH_OIDC_MAX_TOKEN_BYTES ||
+     len(jwks_json) == 0 || len(jwks_json) > WEB_AUTH_OIDC_MAX_JWKS_BYTES ||
+     !web_auth_oidc_issuer_valid(expected_issuer) ||
+     len(client_id) == 0 || len(client_id) > 512 ||
+     len(expected_nonce) == 0 || len(expected_nonce) > 512 ||
+     now <= 0 { return Result.Err("invalid OIDC verifier input"); }
+
+  let header_part = "";
+  let claims_part = "";
+  let signature_part = "";
+  if !jwt_split(token, ref header_part, ref claims_part, ref signature_part) {
+    return Result.Err("invalid ID token format");
+  }
+  let header_text = jwt_decode_text(header_part);
+  let claims_text = jwt_decode_text(claims_part);
+  let header = json_new();
+  let claims = json_new();
+  match json_try_parse(ref header, header_text, 16384, 16) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return Result.Err("invalid ID token header"); }
+  }
+  match json_try_parse(ref claims, claims_text, 49152, 32) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return Result.Err("invalid ID token claims"); }
+  }
+  if json_kind(ref header, 0) != 6 || json_kind(ref claims, 0) != 6 {
+    return Result.Err("ID token header and claims must be JSON objects");
+  }
+  let has_unsupported_header = false;
+  let header_index = 0;
+  while header_index < json_object_len(ref header, 0) {
+    let header_key = json_object_key(ref header, 0, header_index);
+    if header_key == "crit" || header_key == "b64" {
+      has_unsupported_header = true;
+    }
+    header_index = header_index + 1;
+  }
+  if has_unsupported_header {
+    return Result.Err("unsupported critical ID token header");
+  }
+  let algorithm = "";
+  let kid = "";
+  if !web_auth_oidc_required_string(ref header, 0, "alg", 16,
+      ref algorithm) || algorithm != "RS256" ||
+     !web_auth_oidc_required_string(ref header, 0, "kid", 256, ref kid) {
+    return Result.Err("unsupported ID token signing header");
+  }
+  let jwks = json_new();
+  match json_try_parse(ref jwks, jwks_json, WEB_AUTH_OIDC_MAX_JWKS_BYTES, 32) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return Result.Err("invalid JWKS document"); }
+  }
+  let public_key = web_auth_oidc_key_der(ref jwks, kid);
+  if len(public_key) == 0 || !jwt_verify_rs256(token, public_key) {
+    return Result.Err("ID token signature verification failed");
+  }
+
+  let issuer = "";
+  let subject = "";
+  let nonce = "";
+  if !web_auth_oidc_required_string(ref claims, 0, "iss", 2048, ref issuer) ||
+     issuer != expected_issuer ||
+     !web_auth_oidc_required_string(ref claims, 0, "sub", 512, ref subject) ||
+     !web_auth_oidc_required_string(ref claims, 0, "nonce", 512, ref nonce) ||
+     nonce != expected_nonce ||
+     !web_auth_oidc_audience(ref claims, 0, client_id) {
+    return Result.Err("ID token issuer, subject, nonce, or audience is invalid");
+  }
+  let azp = "";
+  let azp_present = false;
+  if !web_auth_oidc_optional_string(ref claims, 0, "azp", 512,
+      ref azp, ref azp_present) ||
+     (azp_present && azp != client_id) {
+    return Result.Err("ID token authorized party is invalid");
+  }
+  let exp = 0;
+  let exp_present = false;
+  let iat = 0;
+  let iat_present = false;
+  let nbf = 0;
+  let nbf_present = false;
+  if !web_auth_oidc_epoch(ref claims, 0, "exp", true, ref exp,
+      ref exp_present) ||
+     !web_auth_oidc_epoch(ref claims, 0, "iat", true, ref iat,
+      ref iat_present) ||
+     !web_auth_oidc_epoch(ref claims, 0, "nbf", false, ref nbf,
+      ref nbf_present) {
+    return Result.Err("ID token time claims are invalid");
+  }
+  if exp <= iat || exp <= now - WEB_AUTH_OIDC_CLOCK_SKEW ||
+     iat <= 0 || iat > now + WEB_AUTH_OIDC_CLOCK_SKEW ||
+     (nbf_present && nbf > now + WEB_AUTH_OIDC_CLOCK_SKEW) {
+    return Result.Err("ID token is outside its valid time window");
+  }
+  let email = "";
+  let email_present = false;
+  if !web_auth_oidc_optional_string(ref claims, 0, "email", 320,
+      ref email, ref email_present) {
+    return Result.Err("ID token email claim is invalid");
+  }
+  let display_name = "";
+  let name_present = false;
+  if !web_auth_oidc_optional_string(ref claims, 0, "name", 200,
+      ref display_name, ref name_present) {
+    return Result.Err("ID token name claim is invalid");
+  }
+  let tenant_id = "";
+  let tenant_present = false;
+  if !web_auth_oidc_optional_string(ref claims, 0, "tid", 128,
+      ref tenant_id, ref tenant_present) {
+    return Result.Err("ID token tenant claim is invalid");
+  }
+  let object_id = "";
+  let object_id_present = false;
+  if !web_auth_oidc_optional_string(ref claims, 0, "oid", 128,
+      ref object_id, ref object_id_present) {
+    return Result.Err("ID token object identifier claim is invalid");
+  }
+  if tenant_present != object_id_present {
+    return Result.Err("ID token tenant and object identifier claims must appear together");
+  }
+  let email_verified = false;
+  let ev = -1;
+  let ev_present = false;
+  let j = 0;
+  while j < json_object_len(ref claims, 0) {
+    if json_object_key(ref claims, 0, j) == "email_verified" {
+      if ev_present { return Result.Err("duplicate email verification claim"); }
+      ev = json_object_at(ref claims, 0, j);
+      ev_present = true;
+    }
+    j = j + 1;
+  }
+  if ev_present {
+    if json_kind(ref claims, ev) != 2 && json_kind(ref claims, ev) != 1 {
+      return Result.Err("ID token email verification claim is invalid");
+    }
+    email_verified = json_kind(ref claims, ev) == 2;
+  }
+  identity = WebAuthOidcIdentity {
+    issuer: issuer, subject: subject, email: email,
+    email_verified: email_verified, display_name: display_name,
+    tenant_id: tenant_id, object_id: object_id
+  };
+  return Result.Ok(true);
+}
+
+
+pub struct WebAuthOidcLoginTransaction {
+  state_hash: string;
+  nonce: string;
+  code_verifier: string;
+  expires_at: int;
+  consumed: bool;
+}
+
+/// Creates one short-lived OIDC authorization transaction.
+///
+/// Return the raw state once for the authorization URL. Persist only state_hash,
+/// nonce, code_verifier, and expires_at server-side; consume the transaction
+/// atomically before exchanging the authorization code.
+pub fn web_auth_oidc_transaction_new(now: int, ttl_seconds: int,
+    ref state: string, ref transaction: WebAuthOidcLoginTransaction)
+    -> Result[bool, string] {
+  if now <= 0 || now > WEB_AUTH_OIDC_MAX_EPOCH - 900 ||
+     ttl_seconds < 60 || ttl_seconds > 900 {
+    return Result.Err("invalid OIDC transaction lifetime");
+  }
+  let state_token = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { state_token = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let nonce = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { nonce = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let verifier = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { verifier = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let state_digest = "";
+  match web_auth_token_hash(state_token) {
+    Result.Ok(value) => { state_digest = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  state = state_token;
+  transaction = WebAuthOidcLoginTransaction {
+    state_hash: state_digest, nonce: nonce,
+    code_verifier: verifier, expires_at: now + ttl_seconds,
+    consumed: false
+  };
+  return Result.Ok(true);
+}
+
+/// Validates and marks a transaction consumed in this in-memory value.
+///
+/// First atomically consume the stored transaction in the application's database,
+/// then call this helper on the working copy. The mutation here is in-memory
+/// only and cannot protect concurrent workers by itself.
+pub fn web_auth_oidc_transaction_consume(
+    ref transaction: WebAuthOidcLoginTransaction,
+    presented_state: string, now: int) -> bool {
+  if now <= 0 || transaction.consumed ||
+     transaction.expires_at <= now ||
+     !web_auth_token_matches(presented_state, transaction.state_hash) {
+    return false;
+  }
+  transaction.consumed = true;
+  return true;
+}
+
+fn web_auth_oidc_base64url_encode(value: bytes) -> Result[string, string] {
+  let encoded = buffer(text_b64_encoded_len(len(value)));
+  let count = 0;
+  if !text_b64_encode(value, ref encoded, ref count) {
+    return Result.Err("base64 encoding failed");
+  }
+  let out = "";
+  let i = 0;
+  while i < count {
+    let c = encoded[i];
+    if c == 43 { out = out + "-"; }
+    else if c == 47 { out = out + "_"; }
+    else if c != 61 { out = out + str(rune(c)); }
+    i = i + 1;
+  }
+  return Result.Ok(out);
+}
+
+/// Returns the PKCE S256 challenge for a high-entropy ASCII verifier.
+pub fn web_auth_oidc_pkce_challenge(verifier: string) -> Result[string, string] {
+  if len(verifier) < 43 || len(verifier) > 128 {
+    return Result.Err("PKCE verifier must contain 43..128 bytes");
+  }
+  let i = 0;
+  while i < len(verifier) {
+    let c = byte_at(verifier, i);
+    let valid = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126;
+    if !valid { return Result.Err("PKCE verifier contains invalid characters"); }
+    i = i + 1;
+  }
+  return web_auth_oidc_base64url_encode(sha256(bytes(verifier)));
+}
+
+fn web_auth_oidc_url_component(value: string) -> string {
+  let alphabet = "0123456789ABCDEF";
+  let out = "";
+  let i = 0;
+  while i < len(value) {
+    let c = byte_at(value, i);
+    let unreserved = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126;
+    if unreserved {
+      out = out + str(rune(c));
+    } else {
+      out = out + "%" + alphabet[(c >> 4)..(c >> 4) + 1] +
+          alphabet[(c & 15)..(c & 15) + 1];
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn web_auth_oidc_form_component(value: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(value) {
+    if byte_at(value, i) == 32 { out = out + "+"; }
+    else { out = out + web_auth_oidc_url_component(value[i..i + 1]); }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn web_auth_oidc_authorization_endpoint_valid(endpoint: string) -> bool {
+  if len(endpoint) < 12 || len(endpoint) > 2048 ||
+     endpoint[0..8] != "https://" { return false; }
+  let authority_end = 8;
+  while authority_end < len(endpoint) && byte_at(endpoint, authority_end) != 47 {
+    let c = byte_at(endpoint, authority_end);
+    if c <= 32 || c == 127 || c == 63 || c == 35 || c == 64 || c == 92 {
+      return false;
+    }
+    authority_end = authority_end + 1;
+  }
+  if authority_end == 8 { return false; }
+  let i = authority_end;
+  while i < len(endpoint) {
+    let c = byte_at(endpoint, i);
+    if c <= 32 || c == 127 || c == 35 || c == 92 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn web_auth_oidc_scope_has_openid(scopes: string) -> bool {
+  let cursor = 0;
+  while cursor < len(scopes) {
+    while cursor < len(scopes) && byte_at(scopes, cursor) == 32 {
+      cursor = cursor + 1;
+    }
+    let stop = cursor;
+    while stop < len(scopes) && byte_at(scopes, stop) != 32 {
+      stop = stop + 1;
+    }
+    if stop > cursor && scopes[cursor..stop] == "openid" { return true; }
+    cursor = stop + 1;
+  }
+  return false;
+}
+
+/// Builds an authorization-code URL with nonce and PKCE S256.
+///
+/// The endpoint must come from administrator-configured HTTPS provider metadata;
+/// existing query and fragment components are rejected to avoid parameter
+/// ambiguity. Scope must include the OIDC openid scope.
+pub fn web_auth_oidc_authorization_url(endpoint: string, client_id: string,
+    redirect_uri: string, scopes: string, state: string, nonce: string,
+    verifier: string) -> Result[string, string] {
+  if !web_auth_oidc_authorization_endpoint_valid(endpoint) ||
+     len(client_id) == 0 || len(client_id) > 512 ||
+     !web_auth_oidc_authorization_endpoint_valid(redirect_uri) ||
+     len(scopes) == 0 || len(scopes) > 1024 ||
+     !web_auth_oidc_scope_has_openid(scopes) ||
+     len(state) != 64 || len(nonce) != 64 {
+    return Result.Err("invalid OIDC authorization request fields");
+  }
+  let challenge = "";
+  match web_auth_oidc_pkce_challenge(verifier) {
+    Result.Ok(value) => { challenge = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let query = "response_type=code" +
+      "&client_id=" + web_auth_oidc_url_component(client_id) +
+      "&redirect_uri=" + web_auth_oidc_url_component(redirect_uri) +
+      "&scope=" + web_auth_oidc_url_component(scopes) +
+      "&state=" + web_auth_oidc_url_component(state) +
+      "&nonce=" + web_auth_oidc_url_component(nonce) +
+      "&code_challenge=" + challenge +
+      "&code_challenge_method=S256";
+  return Result.Ok(endpoint + "?" + query);
+}
+
+
+pub struct WebAuthOidcProvider {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_uri: string;
+  basic_client_auth_supported: bool;
+  post_client_auth_supported: bool;
+  public_client_auth_supported: bool;
+}
+
+fn web_auth_oidc_json_string_array_has(ref doc: JsonDoc, object: int,
+    name: string, wanted: string, ref present: bool) -> bool {
+  let value = -1;
+  let matches = 0;
+  let i = 0;
+  while i < json_object_len(ref doc, object) {
+    if json_object_key(ref doc, object, i) == name {
+      matches = matches + 1;
+      value = json_object_at(ref doc, object, i);
+    }
+    i = i + 1;
+  }
+  present = matches > 0;
+  if matches > 1 || matches == 0 { return false; }
+  if json_kind(ref doc, value) != 5 { return false; }
+  let found = false;
+  i = 0;
+  while i < json_array_len(ref doc, value) {
+    let entry = json_array_at(ref doc, value, i);
+    if json_kind(ref doc, entry) != 4 { return false; }
+    if json_string(ref doc, entry) == wanted { found = true; }
+    i = i + 1;
+  }
+  return found;
+}
+
+fn web_auth_oidc_https_url_valid(url: string) -> bool {
+  if len(url) > 2048 || len(url) == 0 { return false; }
+  let i = 0;
+  while i < len(url) {
+    if byte_at(url, i) == 35 { return false; }
+    i = i + 1;
+  }
+  let parsed = http_parse_url(url);
+  return parsed.valid && parsed.secure;
+}
+
+fn web_auth_oidc_issuer_valid(issuer: string) -> bool {
+  if len(issuer) < 9 || len(issuer) > 2048 ||
+     issuer[0..8] != "https://" ||
+     !web_auth_oidc_https_url_valid(issuer) { return false; }
+  let i = 8;
+  while i < len(issuer) {
+    let c = byte_at(issuer, i);
+    if c <= 32 || c == 127 || c == 63 || c == 35 || c == 92 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Downloads and validates OIDC Provider Metadata from a configured HTTPS URL.
+///
+/// The redirect policy is same-origin. The discovered issuer must exactly match
+/// expected_issuer, and code, RS256, HTTPS endpoints, and a supported client
+/// authentication method are required before the metadata is returned.
+pub fn web_auth_oidc_discover(metadata_url: string, expected_issuer: string,
+    ref provider: WebAuthOidcProvider) -> Result[bool, string] {
+  if !web_auth_oidc_https_url_valid(metadata_url) ||
+     !web_auth_oidc_issuer_valid(expected_issuer) {
+    return Result.Err("invalid configured OIDC discovery settings");
+  }
+  let response = https_get_url(metadata_url, 3);
+  if response.status != 200 || len(response.body) == 0 ||
+     len(response.body) > WEB_AUTH_OIDC_MAX_JWKS_BYTES {
+    return Result.Err("OIDC discovery request failed");
+  }
+  let doc = json_new();
+  match json_try_parse(ref doc, response.body, WEB_AUTH_OIDC_MAX_JWKS_BYTES, 32) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return Result.Err("invalid OIDC discovery document"); }
+  }
+  if json_kind(ref doc, 0) != 6 {
+    return Result.Err("OIDC discovery document must be an object");
+  }
+  let issuer = "";
+  let authorization_endpoint = "";
+  let token_endpoint = "";
+  let jwks_uri = "";
+  if !web_auth_oidc_required_string(ref doc, 0, "issuer", 2048, ref issuer) ||
+     issuer != expected_issuer ||
+     !web_auth_oidc_required_string(ref doc, 0, "authorization_endpoint",
+        2048, ref authorization_endpoint) ||
+     !web_auth_oidc_required_string(ref doc, 0, "token_endpoint",
+        2048, ref token_endpoint) ||
+     !web_auth_oidc_required_string(ref doc, 0, "jwks_uri",
+        2048, ref jwks_uri) {
+    return Result.Err("OIDC discovery issuer or endpoints are invalid");
+  }
+  if !web_auth_oidc_authorization_endpoint_valid(authorization_endpoint) ||
+     !web_auth_oidc_https_url_valid(token_endpoint) ||
+     !web_auth_oidc_https_url_valid(jwks_uri) {
+    return Result.Err("OIDC discovery endpoints must use valid HTTPS URLs");
+  }
+  let response_types_present = false;
+  if !web_auth_oidc_json_string_array_has(ref doc, 0,
+      "response_types_supported", "code", ref response_types_present) {
+    return Result.Err("OIDC provider does not advertise authorization code flow");
+  }
+  let algorithms_present = false;
+  if !web_auth_oidc_json_string_array_has(ref doc, 0,
+      "id_token_signing_alg_values_supported", "RS256",
+      ref algorithms_present) {
+    return Result.Err("OIDC provider does not advertise RS256 ID tokens");
+  }
+  let pkce_present = false;
+  let pkce_s256 = web_auth_oidc_json_string_array_has(ref doc, 0,
+      "code_challenge_methods_supported", "S256", ref pkce_present);
+  if pkce_present && !pkce_s256 {
+    return Result.Err("OIDC provider does not advertise PKCE S256");
+  }
+  let grants_present = false;
+  let code_grant = web_auth_oidc_json_string_array_has(ref doc, 0,
+      "grant_types_supported", "authorization_code", ref grants_present);
+  if grants_present && !code_grant {
+    return Result.Err("OIDC provider does not advertise authorization code grant");
+  }
+  let auth_basic_present = false;
+  let auth_basic = web_auth_oidc_json_string_array_has(ref doc, 0,
+      "token_endpoint_auth_methods_supported", "client_secret_basic",
+      ref auth_basic_present);
+  let auth_post_present = false;
+  let auth_post = web_auth_oidc_json_string_array_has(ref doc, 0,
+      "token_endpoint_auth_methods_supported", "client_secret_post",
+      ref auth_post_present);
+  let auth_none_present = false;
+  let auth_none = web_auth_oidc_json_string_array_has(ref doc, 0,
+      "token_endpoint_auth_methods_supported", "none", ref auth_none_present);
+  let auth_methods_present = auth_basic_present || auth_post_present ||
+      auth_none_present;
+  if auth_methods_present && !auth_basic && !auth_post && !auth_none {
+    return Result.Err("OIDC provider has no supported token endpoint auth method");
+  }
+  if !auth_methods_present { auth_basic = true; }
+  provider = WebAuthOidcProvider {
+    issuer: issuer, authorization_endpoint: authorization_endpoint,
+    token_endpoint: token_endpoint, jwks_uri: jwks_uri,
+    basic_client_auth_supported: auth_basic,
+    post_client_auth_supported: auth_post,
+    public_client_auth_supported: auth_none
+  };
+  return Result.Ok(true);
+}
+
+fn web_auth_oidc_host_is_ipv6(host: string) -> bool {
+  let i = 0;
+  while i < len(host) {
+    if byte_at(host, i) == 58 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn web_auth_oidc_https_request(url: string, method: string,
+    headers: List[string], body: string) -> HttpResponse {
+  if !web_auth_oidc_https_url_valid(url) {
+    return http_response_error("URL must be valid HTTPS");
+  }
+  let parsed = http_parse_url(url);
+  let response = http_response_error("HTTPS request could not resolve host");
+  if web_auth_oidc_host_is_ipv6(parsed.host) {
+    match net_ipv6_parse(parsed.host) {
+      Result.Ok(groups) => {
+        response = http_tls_request_ipv6(net_ipv6_octets(ref groups),
+            parsed.port, parsed.host, method, parsed.path, headers, body);
+      }
+      Result.Err(error) => { return http_response_error("invalid IPv6 host"); }
+    }
+    return response;
+  }
+  match net_ipv4_parse(parsed.host) {
+    Result.Ok(ip) => {
+      let address = buffer(4);
+      address[0] = net_ipv4_octet(ip, 0);
+      address[1] = net_ipv4_octet(ip, 1);
+      address[2] = net_ipv4_octet(ip, 2);
+      address[3] = net_ipv4_octet(ip, 3);
+      return http_tls_request_ipv4(address, parsed.port, parsed.host,
+          method, parsed.path, headers, body);
+    }
+    Result.Err(error) => { }
+  }
+  match net_dns_ipv4_system(parsed.host) {
+    Result.Ok(ip) => {
+      let address = buffer(4);
+      address[0] = net_ipv4_octet(ip, 0);
+      address[1] = net_ipv4_octet(ip, 1);
+      address[2] = net_ipv4_octet(ip, 2);
+      address[3] = net_ipv4_octet(ip, 3);
+      return http_tls_request_ipv4(address, parsed.port, parsed.host,
+          method, parsed.path, headers, body);
+    }
+    Result.Err(error) => { }
+  }
+  match net_dns_ipv6_system(parsed.host) {
+    Result.Ok(groups) => {
+      return http_tls_request_ipv6(net_ipv6_octets(ref groups),
+          parsed.port, parsed.host, method, parsed.path, headers, body);
+    }
+    Result.Err(error) => { return http_response_error("HTTPS DNS lookup failed"); }
+  }
+  return response;
+}
+
+/// Exchanges an authorization code using PKCE and returns the untrusted ID token.
+///
+/// Consume the persisted state transaction atomically before calling this
+/// function. Verify the returned token with web_auth_oidc_id_token_verify before
+/// creating a session. The token endpoint is called once and redirects are
+/// rejected so client credentials and authorization codes cannot be forwarded.
+pub fn web_auth_oidc_code_exchange(provider: WebAuthOidcProvider,
+    client_id: string, client_secret: string, code: string,
+    redirect_uri: string, transaction: WebAuthOidcLoginTransaction,
+    now: int) -> Result[string, string] {
+  if now <= 0 || !transaction.consumed ||
+     transaction.expires_at <= now ||
+     len(client_id) == 0 || len(client_id) > 512 ||
+     len(client_secret) > 2048 || len(code) == 0 || len(code) > 4096 ||
+     !web_auth_oidc_authorization_endpoint_valid(redirect_uri) {
+    return Result.Err("invalid OIDC code exchange fields");
+  }
+  let headers = List[string]();
+  push(ref headers, "Accept: application/json");
+  push(ref headers, "Content-Type: application/x-www-form-urlencoded");
+  let body = "grant_type=authorization_code" +
+      "&code=" + web_auth_oidc_url_component(code) +
+      "&redirect_uri=" + web_auth_oidc_url_component(redirect_uri) +
+      "&code_verifier=" + web_auth_oidc_url_component(transaction.code_verifier);
+  if client_secret != "" && provider.basic_client_auth_supported {
+    let credentials = web_auth_oidc_form_component(client_id) + ":" +
+        web_auth_oidc_form_component(client_secret);
+    let basic = text_b64_encode_string(bytes(credentials));
+    if basic == "" { return Result.Err("client credential encoding failed"); }
+    push(ref headers, "Authorization: Basic " + basic);
+  } else if client_secret != "" && provider.post_client_auth_supported {
+    body = body + "&client_id=" + web_auth_oidc_url_component(client_id) +
+        "&client_secret=" + web_auth_oidc_url_component(client_secret);
+  } else if client_secret == "" && provider.public_client_auth_supported {
+    body = body + "&client_id=" + web_auth_oidc_url_component(client_id);
+  } else {
+    return Result.Err("OIDC provider does not support the configured client authentication");
+  }
+  let response = web_auth_oidc_https_request(provider.token_endpoint,
+      "POST", headers, body);
+  if response.status != 200 || len(response.body) == 0 ||
+     len(response.body) > WEB_AUTH_OIDC_MAX_JWKS_BYTES {
+    return Result.Err("OIDC token endpoint rejected the authorization code");
+  }
+  let token_response = json_new();
+  match json_try_parse(ref token_response, response.body,
+      WEB_AUTH_OIDC_MAX_JWKS_BYTES, 32) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return Result.Err("invalid OIDC token response"); }
+  }
+  let id_token = "";
+  if !web_auth_oidc_required_string(ref token_response, 0, "id_token",
+      WEB_AUTH_OIDC_MAX_TOKEN_BYTES, ref id_token) {
+    return Result.Err("OIDC token response has no valid ID token");
+  }
+  return Result.Ok(id_token);
+}
+
+/// Fetches the configured signing keys document over validated HTTPS.
+pub fn web_auth_oidc_jwks_fetch(provider: WebAuthOidcProvider)
+    -> Result[string, string] {
+  let response = https_get_url(provider.jwks_uri, 3);
+  if response.status != 200 || len(response.body) == 0 ||
+     len(response.body) > WEB_AUTH_OIDC_MAX_JWKS_BYTES {
+    return Result.Err("OIDC JWKS request failed");
+  }
+  let doc = json_new();
+  match json_try_parse(ref doc, response.body, WEB_AUTH_OIDC_MAX_JWKS_BYTES, 32) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return Result.Err("invalid OIDC JWKS document"); }
+  }
+  let keys = -1;
+  if !web_auth_oidc_member(ref doc, 0, "keys", ref keys) ||
+     json_kind(ref doc, keys) != 5 ||
+     json_array_len(ref doc, keys) > WEB_AUTH_OIDC_MAX_KEYS {
+    return Result.Err("OIDC JWKS has an invalid key set");
+  }
+  return Result.Ok(response.body);
+}

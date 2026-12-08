@@ -1,0 +1,214 @@
+import "../src/web_auth_postgres.sd";
+import "../../pg_migrations/src/pg_migrations.sd";
+import "../../web_modules_postgres/src/web_modules_postgres.sd";
+fn check(ok: bool, message: string) {
+  if !ok { die("PostgreSQL integration failed: " + message); }
+}
+fn contains(values: List[string], wanted: string) -> bool {
+  let i = 0;
+  while i < len(values) {
+    if get(ref values, i) == wanted { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+fn main() {
+  let a = args();
+  if len(a) != 5 { die("usage: pg_integration HOST PORT USER PASSWORD DATABASE"); }
+  let now = clock_epoch_ms() / 1000;
+  match pg_connect(get(ref a, 0), int(get(ref a, 1)), get(ref a, 2),
+      get(ref a, 3), get(ref a, 4)) {
+    Result.Err(error) => { die("database connect failed: " + error); }
+    Result.Ok(db) => {
+      let migrated = false;
+      match web_auth_postgres_migrate(ref db, now) {
+        Result.Ok(applied) => { migrated = applied; }
+        Result.Err(error) => { pg_close(db); die("auth migration failed: " + error); }
+      }
+      check(migrated, "first auth migration applies");
+      match web_auth_postgres_migrate(ref db, now) {
+        Result.Ok(applied) => { check(!applied, "auth migration is idempotent"); }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+
+      let client_key = "198.51.100.7";
+      let retry_after = 0;
+      match web_auth_postgres_login_allowed(ref db, client_key, now, 5,
+          ref retry_after) {
+        Result.Ok(allowed) => { check(allowed, "new client is not rate limited"); }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      let failures = 0;
+      while failures < 5 {
+        match web_auth_postgres_login_failure(ref db, client_key, now, 60) {
+          Result.Ok(attempts) => { check(attempts == failures + 1, "failure counter increments"); }
+          Result.Err(error) => { pg_close(db); die(error); }
+        }
+        failures = failures + 1;
+      }
+      match web_auth_postgres_login_allowed(ref db, client_key, now, 5,
+          ref retry_after) {
+        Result.Ok(allowed) => {
+          check(!allowed && retry_after == 60, "rate limit blocks after threshold");
+        }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      match web_auth_postgres_login_allowed(ref db, client_key, now + 60, 5,
+          ref retry_after) {
+        Result.Ok(allowed) => { check(allowed, "expired rate window resets"); }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      match web_auth_postgres_login_reset(ref db, client_key) {
+        Result.Ok(reset) => { check(reset, "successful login clears limiter"); }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      let user_id = 0;
+      match web_auth_postgres_user_create(ref db, "dev@example.test",
+          "Seed Developer", "correct-horse-battery-staple", now) {
+        Result.Ok(id) => { user_id = id; }
+        Result.Err(error) => { pg_close(db); die("user create failed: " + error); }
+      }
+      check(user_id > 0, "user identity returned");
+      match web_auth_postgres_user_create(ref db, "DEV@example.test",
+          "Duplicate", "correct-horse-battery-staple", now) {
+        Result.Ok(ignored) => { pg_close(db); die("case-insensitive duplicate email was accepted"); }
+        Result.Err(error) => { }
+      }
+      let authenticated_id = 0; let email = ""; let name = "";
+      match web_auth_postgres_authenticate(ref db, "DEV@example.test",
+          "correct-horse-battery-staple", ref authenticated_id, ref email,
+          ref name) {
+        Result.Ok(ok) => { check(ok && authenticated_id == user_id, "valid login"); }
+        Result.Err(error) => { pg_close(db); die("valid login rejected: " + error); }
+      }
+      match web_auth_postgres_authenticate(ref db, "dev@example.test",
+          "wrong-password", ref authenticated_id, ref email, ref name) {
+        Result.Ok(ok) => { pg_close(db); die("wrong password was accepted"); }
+        Result.Err(error) => { check(error == "invalid credentials", "generic credential error"); }
+      }
+
+      match web_auth_postgres_role_create(ref db, "demands", "Demand manager") {
+        Result.Ok(ok) => { }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      match web_auth_postgres_user_assign_role(ref db, user_id, "demands", now) {
+        Result.Ok(ok) => { }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      match web_auth_postgres_role_grant(ref db, "demands", "demand.read", now) {
+        Result.Ok(ok) => { }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      let grants = List[string]();
+      match web_auth_postgres_user_permissions(ref db, user_id, ref grants) {
+        Result.Ok(ok) => { check(ok && contains(grants, "demand.read"), "RBAC grant loads"); }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+
+      let session = ""; let csrf = "";
+      match web_auth_token_new() {
+        Result.Ok(token) => { session = token; }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      match web_auth_token_new() {
+        Result.Ok(token) => { csrf = token; }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      match web_auth_postgres_session_create(ref db, user_id, session, csrf,
+          now, 3600) {
+        Result.Ok(expiry) => { check(expiry == now + 3600, "session expiry"); }
+        Result.Err(error) => { pg_close(db); die("session create failed: " + error); }
+      }
+      let found_user = 0; let csrf_hash = ""; let expires = 0;
+      match web_auth_postgres_session_lookup(ref db, session, now,
+          ref found_user, ref csrf_hash, ref expires) {
+        Result.Ok(ok) => { check(ok && found_user == user_id, "session lookup"); }
+        Result.Err(error) => { pg_close(db); die("session lookup failed: " + error); }
+      }
+      check(web_auth_postgres_csrf_valid(csrf_hash, csrf), "valid CSRF token");
+      check(!web_auth_postgres_csrf_valid(csrf_hash, session), "wrong CSRF token rejected");
+      match web_auth_postgres_session_revoke(ref db, session, now + 1) {
+        Result.Ok(revoked) => { check(revoked, "session revokes"); }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      match web_auth_postgres_session_lookup(ref db, session, now + 2,
+          ref found_user, ref csrf_hash, ref expires) {
+        Result.Ok(ok) => { pg_close(db); die("revoked session remained active"); }
+        Result.Err(error) => { }
+      }
+
+      let migration = List[string]();
+      push(ref migration, "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY)");
+      match pg_migrations_apply(ref db, "probe", 1, "initial", migration, now) {
+        Result.Ok(applied) => { check(applied, "version 1 applies"); }
+        Result.Err(error) => { pg_close(db); die("migration apply failed: " + error); }
+      }
+      match pg_migrations_apply(ref db, "probe", 1, "initial", migration, now) {
+        Result.Ok(applied) => { check(!applied, "applied version is a no-op"); }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      match pg_migrations_apply(ref db, "probe", 1, "renamed", migration, now) {
+        Result.Ok(applied) => { pg_close(db); die("migration key change was accepted"); }
+        Result.Err(error) => { }
+      }
+      match pg_migrations_apply(ref db, "probe", 3, "gap", migration, now) {
+        Result.Ok(applied) => { pg_close(db); die("migration version gap was accepted"); }
+        Result.Err(error) => { }
+      }
+      let module_names = List[string](); let module_versions = List[int]();
+      let migration_keys = List[string](); let statement_starts = List[int]();
+      let statement_counts = List[int](); let module_sql = List[string]();
+      let demands_sql = List[string]();
+      push(ref demands_sql, "CREATE TABLE module_demands_probe (identity_id INTEGER REFERENCES module_identity_probe(id))");
+      check(web_modules_postgres_migration_register(ref module_names,
+          ref module_versions, ref migration_keys, ref statement_starts,
+          ref statement_counts, ref module_sql, "demands", 1,
+          "demands-initial", demands_sql), "register demands migration");
+      let gap_sql = List[string]();
+      push(ref gap_sql, "SELECT 1");
+      check(!web_modules_postgres_migration_register(ref module_names,
+          ref module_versions, ref migration_keys, ref statement_starts,
+          ref statement_counts, ref module_sql, "demands", 3,
+          "demands-gap", gap_sql), "reject non-sequential module migration");
+      let identity_sql = List[string]();
+      push(ref identity_sql, "CREATE TABLE module_identity_probe (id INTEGER PRIMARY KEY)");
+      check(web_modules_postgres_migration_register(ref module_names,
+          ref module_versions, ref migration_keys, ref statement_starts,
+          ref statement_counts, ref module_sql, "identity", 1,
+          "identity-initial", identity_sql), "register identity migration");
+      let app_order = List[string]();
+      push(ref app_order, "identity"); push(ref app_order, "demands");
+      let module_migrated = false;
+      match web_modules_postgres_migrate(ref db, app_order, module_names,
+          module_versions, migration_keys, statement_starts, statement_counts,
+          module_sql, now) {
+        Result.Ok(applied) => { module_migrated = applied; }
+        Result.Err(error) => { pg_close(db); die("module migration failed: " + error); }
+      }
+      check(module_migrated, "module migrations apply in dependency order");
+      match web_modules_postgres_migrate(ref db, app_order, module_names,
+          module_versions, migration_keys, statement_starts, statement_counts,
+          module_sql, now) {
+        Result.Ok(applied) => { check(!applied, "module migrations are idempotent"); }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      let rollback_plan = List[string]();
+      push(ref rollback_plan, "CREATE TABLE migration_rollback_probe (id INTEGER)");
+      push(ref rollback_plan, "SELECT FROM deliberately_invalid_sql");
+      match pg_migrations_apply(ref db, "probe", 2, "rollback-check",
+          rollback_plan, now) {
+        Result.Ok(applied) => { pg_close(db); die("failed migration committed"); }
+        Result.Err(error) => { }
+      }
+      let valid_plan = List[string]();
+      push(ref valid_plan, "CREATE TABLE migration_rollback_probe (id INTEGER)");
+      match pg_migrations_apply(ref db, "probe", 2, "rollback-check",
+          valid_plan, now) {
+        Result.Ok(applied) => { check(applied, "failed migration rolled back atomically"); }
+        Result.Err(error) => { pg_close(db); die("retry after rollback failed: " + error); }
+      }
+      pg_close(db);
+      print("PostgreSQL integration passed");
+    }
+  }
+}

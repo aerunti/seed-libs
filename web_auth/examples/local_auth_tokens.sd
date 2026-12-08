@@ -1,0 +1,60 @@
+import "../src/web_auth.sd";
+
+fn main() {
+  let token = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { token = value; }
+    Result.Err(error) => { die("token generation failed: " + error); }
+  }
+
+  let stored_hash = "";
+  match web_auth_token_hash(token) {
+    Result.Ok(value) => { stored_hash = value; }
+    Result.Err(error) => { die("token hashing failed: " + error); }
+  }
+  if !web_auth_token_matches(token, stored_hash) {
+    die("generated token did not match its digest");
+  }
+
+  let cookie = "";
+  match web_auth_session_cookie(token, 1800, true) {
+    Result.Ok(value) => { cookie = value; }
+    Result.Err(error) => { die("session cookie construction failed: " + error); }
+  }
+  let expected_cookie = "seedweb_session=" + token +
+      "; Path=/; HttpOnly; SameSite=Lax; Max-Age=1800; Secure";
+  if cookie != expected_cookie {
+    die("session cookie is missing required security attributes");
+  }
+
+  let parsed_token = "";
+  if !web_auth_cookie_token("seedweb_session=" + token + "; theme=dark",
+      "seedweb_session", ref parsed_token) || parsed_token != token {
+    die("session token could not be recovered from its cookie");
+  }
+
+  let bearer = "";
+  if !web_auth_bearer_token("Authorization: Bearer " + token + "\r\n",
+      ref bearer) || bearer != token {
+    die("Bearer token could not be recovered from its header");
+  }
+
+  let csrf = "";
+  match web_auth_csrf_token() {
+    Result.Ok(value) => { csrf = value; }
+    Result.Err(error) => { die("CSRF token generation failed: " + error); }
+  }
+  let csrf_hash = "";
+  match web_auth_token_hash(csrf) {
+    Result.Ok(value) => { csrf_hash = value; }
+    Result.Err(error) => { die("CSRF token hashing failed: " + error); }
+  }
+  if !web_auth_token_matches(csrf, csrf_hash) || csrf == token {
+    die("CSRF token validation failed");
+  }
+
+  print("opaque token generation and digest verification: ok");
+  print("secure session cookie and header parsing: ok");
+  print("session-bound CSRF token primitive: ok");
+  print("raw credentials were not printed");
+}

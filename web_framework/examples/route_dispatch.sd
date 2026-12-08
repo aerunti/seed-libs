@@ -1,0 +1,47 @@
+import "../src/web_framework.sd";
+
+fn main() {
+  let methods = List[string]();
+  let paths = List[string]();
+  let handlers = List[string]();
+  let permissions = List[string]();
+  if !web_framework_route_add(ref methods, ref paths, ref handlers,
+      ref permissions, "GET", "/", "home", "") {
+    die("could not register public route");
+  }
+  if !web_framework_route_add(ref methods, ref paths, ref handlers,
+      ref permissions, "GET", "/systems/:system_id", "system_show",
+      "systems.read") {
+    die("could not register protected route");
+  }
+
+  let grants = List[string]();
+  let denied = web_framework_route_resolve(methods, paths, handlers,
+      permissions, "GET", "/systems/42", grants);
+  if denied != -2 {
+    die("protected route did not fail closed");
+  }
+  print("without systems.read: access denied");
+
+  push(ref grants, "systems.read");
+  let index = web_framework_route_resolve(methods, paths, handlers,
+      permissions, "GET", "/systems/42", grants);
+  if index < 0 {
+    die("authorized route did not resolve");
+  }
+  let request = HttpRequest { method: "GET", target: "/systems/42",
+      version: "HTTP/1.1", headers: "", body: "" };
+  let context = web_framework_request_context(request, "example-request");
+  context.locale = "en";
+  context.user_id = 7;
+  if web_framework_request_resolve(ref context, methods, paths, handlers,
+      permissions, grants) != 0 {
+    die("request context did not resolve the authorized route");
+  }
+  let system_id = web_framework_request_parameter(context, "system_id");
+  if system_id != "42" {
+    die("named route parameter was not captured");
+  }
+  print("dispatch handler: " + context.handler);
+  print("system_id: " + system_id);
+}

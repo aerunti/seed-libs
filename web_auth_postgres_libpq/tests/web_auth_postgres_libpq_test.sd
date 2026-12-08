@@ -1,0 +1,18 @@
+import "../src/web_auth_postgres_libpq.sd";
+fn check(ok: bool, message: string) {
+  if !ok { die("web_auth_postgres_libpq test failed: " + message); }
+}
+fn main() {
+  check(web_auth_postgres_libpq_email_valid("dev@example.test"), "valid email");
+  check(!web_auth_postgres_libpq_email_valid("@example.test"), "missing local part");
+  check(!web_auth_postgres_libpq_email_valid("dev@@example.test"), "duplicate at");
+  check(!web_auth_postgres_libpq_email_valid("dev example@test"), "space rejected");
+  check(!web_auth_postgres_libpq_email_valid("dev@example.test\n"), "newline rejected");
+  let schema = web_auth_postgres_libpq_schema();
+  check(len(schema) == 7, "schema includes auth, session, and RBAC tables");
+  check(get(ref schema, 0)[0..26] == "CREATE TABLE IF NOT EXISTS", "idempotent user migration");
+  check(get(ref schema, 2)[0..26] == "CREATE TABLE IF NOT EXISTS", "idempotent session migration");
+  check(web_auth_postgres_libpq_key_valid("demand.read", 200), "valid permission key");
+  check(!web_auth_postgres_libpq_key_valid("demand read", 200), "reject permission whitespace");
+  print("ok");
+}
