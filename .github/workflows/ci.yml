@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main, main-integration]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux x86-64 tests + catalog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: seed-libs
+      - uses: actions/checkout@v4
+        with:
+          repository: aerunti/seed-lang
+          path: seed-lang
+      - name: Toolchain and system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential jq libsodium23 libpq5 libsqlite3-0 libssl3 openssl
+          cc --version
+      - name: Build seedc
+        run: make -C seed-lang toolchain
+      - name: Catalog completeness
+        run: |
+          make -C seed-lang "$PWD/seed-lang/.build/seed_generate_libs"
+          seed-lang/.build/seed_generate_libs --seed-libs "$PWD/seed-libs" --out "$RUNNER_TEMP/libs.json"
+      - name: Library tests
+        working-directory: seed-libs
+        env:
+          SEED_LANG: ${{ github.workspace }}/seed-lang
+        run: |
+          ../seed-lang/.build/seedc run-tests.sd run-tests
+          chmod +x run-tests
+          ./run-tests
