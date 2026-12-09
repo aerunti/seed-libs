@@ -1,0 +1,87 @@
+import "../src/smtp.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("smtp test failed: " + msg); }
+}
+
+fn has(hay: string, needle: string) -> bool {
+  let n = len(needle);
+  if n == 0 || n > len(hay) { return false; }
+  let i = 0;
+  while i + n <= len(hay) {
+    let j = 0;
+    let same = true;
+    while j < n {
+      if byte_at(hay, i + j) != byte_at(needle, j) { same = false; }
+      j = j + 1;
+    }
+    if same { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// Every LF must be preceded by CR, or an SMTP server will see a bare newline.
+fn crlf_only(msg: string) -> bool {
+  let i = 0;
+  while i < len(msg) {
+    if byte_at(msg, i) == 10 && (i == 0 || byte_at(msg, i - 1) != 13) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+// Body lines are base64 wrapped at 76; check no line is longer.
+fn lines_bounded(msg: string, max: int) -> bool {
+  let start = 0;
+  let i = 0;
+  while i <= len(msg) {
+    if i == len(msg) || byte_at(msg, i) == 10 {
+      let end = i;
+      if end > start && byte_at(msg, end - 1) == 13 { end = end - 1; }
+      if end - start > max { return false; }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn main() {
+  let text = "Open this link to sign in: https://seed-lang.com/admin/auth?token=abc\n";
+  let msg = mail_build("suporte@aerun.ai", "alexandre@aerun.ai",
+                       "Seed login link", text, "");
+  check(has(msg, "From: suporte@aerun.ai\r\n"), "from header");
+  check(has(msg, "To: alexandre@aerun.ai\r\n"), "to header");
+  check(has(msg, "Subject: =?UTF-8?B?"), "subject is an encoded word");
+  check(has(msg, "MIME-Version: 1.0\r\n"), "mime version");
+  check(has(msg, "Content-Type: text/plain; charset=utf-8\r\n"), "plain content type");
+  check(has(msg, "Content-Transfer-Encoding: base64\r\n"), "base64 transfer");
+  check(has(msg, "Date: "), "date header");
+  check(has(msg, "Message-ID: <seed."), "message id");
+  check(crlf_only(msg), "every newline is CRLF");
+  check(lines_bounded(msg, 78), "headers and base64 lines stay short");
+  check(!has(msg, text), "the body is encoded, not raw");
+
+  let both = mail_build("suporte@aerun.ai", "alexandre@aerun.ai",
+                        "Seed login link", text,
+                        "<p>Open <a href=\"https://seed-lang.com\">the admin</a></p>");
+  check(has(both, "multipart/alternative; boundary="), "multipart when html is given");
+  check(has(both, "Content-Type: text/html; charset=utf-8"), "html part");
+  check(has(both, "Content-Type: text/plain; charset=utf-8"), "text part");
+  check(has(both, "--seed-alt-"), "the boundary is named");
+  check(crlf_only(both), "multipart newlines are CRLF");
+  check(lines_bounded(both, 78), "multipart lines stay short");
+
+  // A long body must wrap rather than emit one huge line.
+  let long = "";
+  let i = 0;
+  while i < 400 {
+    long = long + "linha de teste com acentos: ção. ";
+    i = i + 1;
+  }
+  let big = mail_build("suporte@aerun.ai", "alexandre@aerun.ai", "Grande", long, "");
+  check(lines_bounded(big, 78), "a long body wraps");
+
+  print("ok");
+}

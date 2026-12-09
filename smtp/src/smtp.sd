@@ -1,0 +1,244 @@
+// smtp.sd - SMTP submission over TLS in the seed/lang subset.
+//
+// Scope: implicit TLS (port 465 - the mail.aerun.ai/Stalwart setup), AUTH
+// LOGIN, one recipient, base64 MIME bodies. STARTTLS is not implemented; a
+// server that wants the plaintext-then-upgrade dance is not supported.
+//
+// `anchor_der` is the DER of the root the server chain must reach. The caller
+// owns the trust decision and loads it (the site keeps ISRG Root X1 in
+// site/data/mail-ca.pem). An empty anchor asks TLS to accept only a chain that
+// ends in a self-signed certificate, which a public CA never does.
+//
+// The message body is base64, so no line can start with '.' and dot-stuffing
+// is not needed on the DATA path.
+
+import "../../tls/src/tls.sd";
+import "../../net/src/net.sd";
+import "../../text/src/text.sd";
+import "../../datetime/src/datetime.sd";
+
+const SMTP_TIMEOUT_MS = 8000;
+const SMTP_MAX_REPLY_BYTES = 65536;
+
+struct SmtpConfig {
+  host: string;
+  port: int;
+  user: string;
+  password: string;
+  from: string;
+}
+
+struct Mail {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+}
+
+// ---- string helpers ---------------------------------------------------------
+fn smtp_find(hay: string, needle: string, from: int) -> int {
+  let n = len(needle);
+  if n == 0 { return from; }
+  let i = from;
+  while i + n <= len(hay) {
+    let j = 0;
+    while j < n && byte_at(hay, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == n { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+// RFC 2045: base64 lines are at most 76 characters.
+fn smtp_wrap(b64: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(b64) {
+    let end = i + 76;
+    if end > len(b64) { end = len(b64); }
+    out = out + b64[i..end] + "\r\n";
+    i = end;
+  }
+  return out;
+}
+
+fn smtp_month(m: int) -> string {
+  if m == 1 { return "Jan"; }
+  if m == 2 { return "Feb"; }
+  if m == 3 { return "Mar"; }
+  if m == 4 { return "Apr"; }
+  if m == 5 { return "May"; }
+  if m == 6 { return "Jun"; }
+  if m == 7 { return "Jul"; }
+  if m == 8 { return "Aug"; }
+  if m == 9 { return "Sep"; }
+  if m == 10 { return "Oct"; }
+  if m == 11 { return "Nov"; }
+  return "Dec";
+}
+
+fn smtp_two(n: int) -> string {
+  if n < 10 { return "0" + str(n); }
+  return str(n);
+}
+
+// RFC 5322 date-time in UTC; the optional day-of-week is left out.
+fn smtp_date(seconds: int) -> string {
+  let dt = datetime_from_unix(seconds);
+  return str(dt.day) + " " + smtp_month(dt.month) + " " + str(dt.year) + " "
+       + smtp_two(dt.hour) + ":" + smtp_two(dt.minute) + ":"
+       + smtp_two(dt.second) + " +0000";
+}
+
+// A MIME message: text/plain, or multipart/alternative when an HTML part is
+// given. Headers are CRLF-terminated; the body is base64.
+pub fn mail_build(from_addr: string, to: string, subject: string,
+                  text: string, html: string) -> string {
+  let msg = "From: " + from_addr + "\r\n";
+  msg = msg + "To: " + to + "\r\n";
+  msg = msg + "Subject: =?UTF-8?B?" + text_b64_encode_string(bytes(subject)) + "?=\r\n";
+  msg = msg + "Date: " + smtp_date(clock_epoch_ms() / 1000) + "\r\n";
+  msg = msg + "Message-ID: <seed." + str(clock_epoch_ms()) + "." + str(clock_monotonic_ms())
+      + "@seed-lang.com>\r\n";
+  msg = msg + "MIME-Version: 1.0\r\n";
+  if len(html) > 0 {
+    let boundary = "seed-alt-" + str(clock_monotonic_ms());
+    msg = msg + "Content-Type: multipart/alternative; boundary=\"" + boundary + "\"\r\n\r\n";
+    msg = msg + "--" + boundary + "\r\n";
+    msg = msg + "Content-Type: text/plain; charset=utf-8\r\n";
+    msg = msg + "Content-Transfer-Encoding: base64\r\n\r\n";
+    msg = msg + smtp_wrap(text_b64_encode_string(bytes(text))) + "\r\n";
+    msg = msg + "--" + boundary + "\r\n";
+    msg = msg + "Content-Type: text/html; charset=utf-8\r\n";
+    msg = msg + "Content-Transfer-Encoding: base64\r\n\r\n";
+    msg = msg + smtp_wrap(text_b64_encode_string(bytes(html))) + "\r\n";
+    msg = msg + "--" + boundary + "--\r\n";
+  } else {
+    msg = msg + "Content-Type: text/plain; charset=utf-8\r\n";
+    msg = msg + "Content-Transfer-Encoding: base64\r\n\r\n";
+    msg = msg + smtp_wrap(text_b64_encode_string(bytes(text))) + "\r\n";
+  }
+  return msg;
+}
+
+// ---- the session ------------------------------------------------------------
+// One reply: reads until a complete line is in `inbox`, returns its 3-digit
+// code, or -1 when the peer closed or the buffer ran away.
+fn smtp_reply(ref s: bytes, ref inbox: string) -> int {
+  let code = 0;
+  while true {
+    let nl = smtp_find(inbox, "\n", 0);
+    while nl < 0 {
+      if len(inbox) > SMTP_MAX_REPLY_BYTES { return -1; }
+      let chunk = tls_read(ref s, SMTP_TIMEOUT_MS);
+      if len(chunk) == 0 { return -1; }
+      inbox = inbox + str(chunk);
+      nl = smtp_find(inbox, "\n", 0);
+    }
+    let line = inbox[0..nl];
+    inbox = inbox[nl + 1..len(inbox)];
+    if len(line) < 3 { return -1; }
+    code = int(line[0..3]);
+    // "250-" continues a multiline reply, "250 " ends it.
+    if len(line) < 4 || byte_at(line, 3) != 45 { return code; }
+  }
+  return code;
+}
+
+fn smtp_command(ref s: bytes, ref inbox: string, command: string) -> int {
+  let data = bytes(command + "\r\n");
+  let written = tls_write(ref s, data, SMTP_TIMEOUT_MS);
+  if written < 0 { return -1; }
+  return smtp_reply(ref s, ref inbox);
+}
+
+fn smtp_login(ref s: bytes, ref inbox: string, config: SmtpConfig) -> string {
+  let code = smtp_command(ref s, ref inbox, "AUTH LOGIN");
+  if code != 334 { return "smtp: AUTH LOGIN refused (" + str(code) + ")"; }
+  code = smtp_command(ref s, ref inbox, text_b64_encode_string(bytes(config.user)));
+  if code != 334 { return "smtp: the user was refused (" + str(code) + ")"; }
+  code = smtp_command(ref s, ref inbox, text_b64_encode_string(bytes(config.password)));
+  if code != 235 { return "smtp: authentication failed (" + str(code) + ")"; }
+  return "";
+}
+
+fn smtp_session(ref s: bytes, config: SmtpConfig, mail: Mail) -> string {
+  let inbox = "";
+  let code = smtp_reply(ref s, ref inbox);
+  if code != 220 { return "smtp: no greeting (" + str(code) + ")"; }
+  code = smtp_command(ref s, ref inbox, "EHLO " + config.host);
+  if code != 250 { return "smtp: EHLO refused (" + str(code) + ")"; }
+  let reason = smtp_login(ref s, ref inbox, config);
+  if len(reason) > 0 { return reason; }
+  code = smtp_command(ref s, ref inbox, "MAIL FROM:<" + config.from + ">");
+  if code != 250 { return "smtp: sender refused (" + str(code) + ")"; }
+  code = smtp_command(ref s, ref inbox, "RCPT TO:<" + mail.to + ">");
+  if code != 250 && code != 251 { return "smtp: recipient refused (" + str(code) + ")"; }
+  code = smtp_command(ref s, ref inbox, "DATA");
+  if code != 354 { return "smtp: DATA refused (" + str(code) + ")"; }
+  let message = mail_build(config.from, mail.to, mail.subject, mail.text, mail.html);
+  let written = tls_write(ref s, bytes(message + "\r\n.\r\n"), SMTP_TIMEOUT_MS);
+  if written < 0 { return "smtp: the message was not written"; }
+  code = smtp_reply(ref s, ref inbox);
+  if code != 250 { return "smtp: the server rejected the message (" + str(code) + ")"; }
+  smtp_command(ref s, ref inbox, "QUIT");
+  return "";
+}
+
+// Opens the TLS connection and runs the session. "" means the message was
+// accepted; anything else is the reason it was not.
+pub fn smtp_send(config: SmtpConfig, anchor_der: bytes, mail: Mail) -> string {
+  let address = net_resolve(config.host);
+  match net_connect(address, config.port) {
+    Result.Err(error) => { return "smtp: connect failed: " + error; }
+    Result.Ok(socket) => {
+      let fd = 0;
+      unsafe { fd = file_fd(socket); }
+      let s = tls_new();
+      let reason = "";
+      let rc = tls_handshake(ref s, fd, config.host, anchor_der, SMTP_TIMEOUT_MS);
+      if rc != 0 {
+        reason = "smtp: tls handshake failed: " + tls_error(ref s);
+      } else {
+        reason = smtp_session(ref s, config, mail);
+      }
+      tls_close(ref s);
+      close(socket);
+      return reason;
+    }
+  }
+}
+
+// AUTH without sending anything: what a deploy checks before trusting the
+// credentials. "" means the server accepted them.
+pub fn smtp_check(config: SmtpConfig, anchor_der: bytes) -> string {
+  let address = net_resolve(config.host);
+  match net_connect(address, config.port) {
+    Result.Err(error) => { return "smtp: connect failed: " + error; }
+    Result.Ok(socket) => {
+      let fd = 0;
+      unsafe { fd = file_fd(socket); }
+      let s = tls_new();
+      let reason = "";
+      let rc = tls_handshake(ref s, fd, config.host, anchor_der, SMTP_TIMEOUT_MS);
+      if rc != 0 {
+        reason = "smtp: tls handshake failed: " + tls_error(ref s);
+      } else {
+        let inbox = "";
+        let code = smtp_reply(ref s, ref inbox);
+        if code != 220 { reason = "smtp: no greeting (" + str(code) + ")"; }
+        else {
+          code = smtp_command(ref s, ref inbox, "EHLO " + config.host);
+          if code != 250 { reason = "smtp: EHLO refused (" + str(code) + ")"; }
+          else {
+            reason = smtp_login(ref s, ref inbox, config);
+            if len(reason) == 0 { smtp_command(ref s, ref inbox, "QUIT"); }
+          }
+        }
+      }
+      tls_close(ref s);
+      close(socket);
+      return reason;
+    }
+  }
+}
