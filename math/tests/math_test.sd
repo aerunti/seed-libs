@@ -1,0 +1,28 @@
+import "../src/math.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("math test failed: " + msg); }
+}
+
+fn check_eq(got: f64, want: f64, msg: string) {
+  if got != want { die("math test failed: " + msg); }
+}
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+  let d = a - b;
+  if d < 0.0 { d = -d; }
+  return d <= eps;
+}
+
+fn main() {
+  check_eq(math_floor(2.5), 2.0, "floor positive");
+  check_eq(math_floor(2.0), 2.0, "floor exact");
+  check_eq(math_floor(0.0 - 2.5), 0.0 - 3.0, "floor negative");
+  check_eq(math_floor(0.0 - 2.0), 0.0 - 2.0, "floor negative exact");
+  check_eq(math_floor(0.05), 0.0, "floor small");
+  check_eq(math_floor(0.0 - 0.05), 0.0 - 1.0, "floor small negative");
+  check_eq(math_sqrt(0.0), 0.0, "sqrt zero");
+  check_eq(math_sqrt(0.25), 0.5, "sqrt quarter");
+  check(near(math_sqrt(2.0) * math_sqrt(2.0), 2.0, 0.000000000001), "sqrt two squared");
+  print("ok");
+}

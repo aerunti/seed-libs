@@ -422,6 +422,43 @@ pub fn format_f64_fixed(v: f64, decimals: int) -> string {
   return body;
 }
 
+// Fixed notation with exactly `decimals` fraction digits, zero-padded
+// (the C `%.9f` shape the benchmarks print). Derived from the trimmed
+// core form by padding only, so rounding matches format_f64_fixed.
+// Scientific-form magnitudes (>= 1e15) are returned unpadded.
+pub fn format_f64_fixed_exact(v: f64, decimals: int) -> string {
+  let d = format_clamp_decimals(decimals);
+  let body = format_f64_fixed(v, d);
+  if d == 0 {
+    return body;
+  }
+  let dot = -1;
+  let i = 0;
+  while i < len(body) {
+    let c = byte_at(body, i);
+    if c == 101 || c == 69 {
+      return body;
+    }
+    if c == 46 {
+      dot = i;
+    }
+    i = i + 1;
+  }
+  let frac_len = 0;
+  if dot >= 0 {
+    frac_len = len(body) - dot - 1;
+  }
+  let out = body;
+  if dot < 0 {
+    out = out + ".";
+  }
+  while frac_len < d {
+    out = out + "0";
+    frac_len = frac_len + 1;
+  }
+  return out;
+}
+
 // Scientific notation with the requested mantissa decimals. Finite input only.
 pub fn format_f64_sci(v: f64, decimals: int) -> string {
   let d = format_clamp_decimals(decimals);
