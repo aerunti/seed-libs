@@ -17,6 +17,7 @@ let G_CORE = "";
 let G_TMP = "";
 let G_PASS = 1;
 let G_FAIL = 0;
+let G_SKIP = 0;
 
 fn q(s: string) -> string {
   let out = Buf();
@@ -229,6 +230,76 @@ fn package_list() -> List[string] {
   return stable_unique(ref list);
 }
 
+// First system library declared in <pkg>/seed.toml ([package]
+// system_requires) that this host does not provide, or "" when all are
+// present (or the check does not apply, e.g. macOS library names differ).
+fn sysreq_missing(pkg: string) -> string {
+  if trim(cap("uname -s 2>/dev/null")) == "Darwin" { return ""; }
+  let path = G_ROOT + "/" + pkg + "/seed.toml";
+  if !file_exists(path) { return ""; }
+  let toml_lines = lines_of(read_file(path));
+  let li = 0;
+  while li < len(toml_lines) {
+    let line = trim(get(ref toml_lines, li));
+    li = li + 1;
+    if !starts(line, "system_requires") { continue; }
+    let item = "";
+    let inq = 0;
+    let m = 0;
+    while m < len(line) {
+      let c = byte_at(line, m);
+      if c == 34 {
+        if inq == 1 && len(item) > 0 {
+          let probe = "ldconfig -p 2>/dev/null | grep -qF -- " + q(item) +
+            " || test -e /lib/x86_64-linux-gnu/" + item +
+            " || test -e /usr/lib/" + item +
+            " || test -e /usr/local/lib/" + item;
+          if run_quiet(probe) != 0 { return item; }
+        }
+        item = "";
+        inq = 1 - inq;
+      } else if inq == 1 {
+        item = item + line[m .. m + 1];
+      }
+      m = m + 1;
+    }
+  }
+  return "";
+}
+
+// One non-<pkg>_test.sd program inside a package (the Postgres modules
+// absorbed their old packages' tests); same compile/run/ok contract.
+fn extra_test(ref seedc: string, pkg: string, file: string) {
+  let label = pkg + "/" + file;
+  let missing = sysreq_missing(pkg);
+  if len(missing) > 0 {
+    print("SKIP " + label + " (missing " + missing +
+          "; declared in " + pkg + "/seed.toml system_requires)");
+    G_SKIP = G_SKIP + 1;
+    return;
+  }
+  let bin = G_TMP + "/extra-" + pkg + "-" + file;
+  let builde = G_TMP + "/extra-" + pkg + "-" + file + ".build";
+  if sh(q(seedc) + " " + q(G_ROOT + "/" + pkg + "/tests/" + file) + " " +
+        q(bin) + " 2>" + q(builde)) != 0 {
+    print("FAIL " + label + " (compile)");
+    sh("sed 's/^/  /' " + q(builde));
+    G_FAIL = G_FAIL + 1;
+    return;
+  }
+  sh("chmod +x " + q(bin));
+  let out_file = G_TMP + "/extra-" + pkg + "-" + file + ".out";
+  if sh(q(bin) + " >" + q(out_file) + " 2>&1") != 0 ||
+     trim(read_file(out_file)) != "ok" {
+    print("FAIL " + label + " (run)");
+    sh("sed 's/^/  /' " + q(out_file));
+    G_FAIL = G_FAIL + 1;
+    return;
+  }
+  print("ok " + label);
+  G_PASS = G_PASS + 1;
+}
+
 fn run_units(ref seedc: string) {
   let pkgs = package_list();
   sh("mkdir -p " + q(G_TMP + "/units"));
@@ -254,6 +325,13 @@ fn run_units(ref seedc: string) {
     let pkg = get(ref pkgs, pi);
     pi = pi + 1;
     if len(pkg) == 0 { continue; }
+    let missing = sysreq_missing(pkg);
+    if len(missing) > 0 {
+      print("SKIP " + pkg + " (missing " + missing +
+            "; declared in " + pkg + "/seed.toml system_requires)");
+      G_SKIP = G_SKIP + 1;
+      continue;
+    }
     let src = G_ROOT + "/" + pkg + "/tests/" + pkg + "_test.sd";
     if len(overlay) > 0 {
       let osrc = overlay + "/" + pkg + "/tests/" + pkg + "_test.sd";
@@ -476,6 +554,9 @@ fn main() {
   }
 
   run_units(ref seedc);
+  extra_test(ref seedc, "postgres", "postgres_ffi_test.sd");
+  extra_test(ref seedc, "web_auth", "web_auth_postgres_test.sd");
+  extra_test(ref seedc, "web_auth", "web_auth_postgres_libpq_test.sd");
 
   let dns_bin = G_TMP + "/run_net_dns_wire";
   if sh(q(seedc) + " " + q(G_ROOT + "/net/tests/run_net_dns_wire.sd") + " " +
@@ -732,7 +813,8 @@ fn main() {
     print("ok sortfield");
   }
 
-  print("seed-libs: pass=" + str(G_PASS) + " fail=" + str(G_FAIL));
+  print("seed-libs: pass=" + str(G_PASS) + " fail=" + str(G_FAIL) +
+        " skip=" + str(G_SKIP));
   if G_FAIL != 0 { finish(1); }
   finish(0);
 }
