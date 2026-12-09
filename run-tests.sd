@@ -433,12 +433,18 @@ fn main() {
   let root_env = env("SEED_ROOT");
   if len(root_env) > 0 { G_ROOT = root_env; }
   if len(G_ROOT) == 0 { G_ROOT = "."; }
+  // Some checks cd elsewhere; absolute roots keep their arguments resolving.
+  let here = cwd();
+  if G_ROOT == "." { G_ROOT = here; }
+  else if byte_at(G_ROOT, 0) != 47 { G_ROOT = here + "/" + G_ROOT; }
   let core_env = env("SEED_LANG");
   if len(core_env) > 0 {
     G_CORE = core_env;
   } else {
     G_CORE = G_ROOT + "/../seed-lang";
   }
+  if G_CORE == "." { G_CORE = here; }
+  else if byte_at(G_CORE, 0) != 47 { G_CORE = here + "/" + G_CORE; }
   if run_quiet("test -d " + q(G_CORE)) != 0 {
     errln("seed-libs: missing sibling " + G_CORE);
     exit(1);
