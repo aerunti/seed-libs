@@ -1,6 +1,16 @@
 {
     "schema": 1,
     "packages": {
+        "analytics": {
+            "summary": "Page-view counters with two lifetimes: a rotated raw event log and permanent daily summaries.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Raw events keep a short window; day summaries and the path table persist. Fixed caps; no multi-process writer."
+        },
         "asn1": {
             "summary": "Strict DER reader: tags, definite lengths, OIDs, integers, printable strings and UTCTime/GeneralizedTime.",
             "status": "experimental",
@@ -21,6 +31,25 @@
             ],
             "notes": "Odd moduli up to 4216 bits; verification-sized work, no division or constant-time exponentiation."
         },
+        "build": {
+            "summary": "Compiler invocation helpers for Seed projects (check/build/run over the process package).",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+            ],
+            "notes": "Wraps shell commands; opt-in on Windows."
+        },
+        "cache": {
+            "summary": "Small content-addressed artifact cache keyed by caller-supplied stable keys.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": ""
+        },
         "channel": {
             "summary": "Bounded message queues between tasks with a shared page, ordered messages and poll descriptors.",
             "status": "experimental",
@@ -29,6 +58,16 @@
                 "macos-arm64"
             ],
             "notes": "Cooperative futex scheduler; no Windows implementation."
+        },
+        "checksum": {
+            "summary": "CRC-32 (IEEE) and Adler-32 with incremental init/update/final.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "The CRC is bitwise on purpose: a lookup table would be a mutable global that task code cannot read."
         },
         "cli": {
             "summary": "argv flags, option values, positionals and usage text.",
@@ -50,6 +89,16 @@
             ],
             "notes": "Table-driven AES is not constant-time; signatures are verified by rsa/ecdsa."
         },
+        "datetime": {
+            "summary": "UTC civil dates and times over Unix seconds: convert, validate, format, parse and add.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Gregorian years 0..9999, UTC only, no timezone database and no leap seconds."
+        },
         "db": {
             "summary": "Shared database value and result types for the sqlite, postgres and mysql drivers.",
             "status": "starter",
@@ -69,6 +118,26 @@
             ],
             "notes": "Verifies, never signs; Windows is opt-in because of current compiler/runtime gaps."
         },
+        "flat_tree": {
+            "summary": "Index-addressed tree arena with parent, first-child and next-sibling links.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Works around the absence of self-referential structs; a node with children cannot be removed."
+        },
+        "format": {
+            "summary": "Explicit decimal/hex/binary/octal formatting, padding, join, bool and f64 display.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Finite f64 only; format_f64_finite_ok() reports whether the backend digit loop works (true on Linux x86-64, Windows x86-64 and macOS arm64)."
+        },
         "fs": {
             "summary": "Recoverable text I/O, lines and scope-owned output files.",
             "status": "starter",
@@ -79,6 +148,16 @@
             ],
             "notes": ""
         },
+        "group": {
+            "summary": "Counts equal strings and keeps the top N rows without the Map entry cap.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "O(n log n) through sort; the output is parallel key/count lists in deterministic order."
+        },
         "guard": {
             "summary": "host:port dial-target splitting and a publicly-routable policy over IPv4/IPv6.",
             "status": "starter",
@@ -88,6 +167,16 @@
                 "windows-x86_64"
             ],
             "notes": "It decides, it never dials; resolve the name with net first."
+        },
+        "hash": {
+            "summary": "Open-addressing MapStrInt and MapIntInt above the builtin Map 2048-entry cap.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Capacity is fixed at creation; a full table dies with a message naming the fix."
         },
         "http": {
             "summary": "Bounded HTTP/1.0 and 1.1 parser, text server, static files and IPv4/IPv6 clients, with an optional verified HTTPS client and server.",
@@ -127,6 +216,16 @@
                 "windows-x86_64"
             ],
             "notes": "Malformed input is fatal."
+        },
+        "jwt": {
+            "summary": "Compact JWS verification for OIDC resource servers: HS256/RS256, base64url, RSA PEM/JWK conversion.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Bounded to what an OIDC resource server needs."
         },
         "log": {
             "summary": "One append-only file per caller with UTC millisecond stamps, a 1 MiB cap and tail-rewriting rotation.",
@@ -176,25 +275,70 @@
             ],
             "notes": "Callers choose the address family explicitly."
         },
-        "postgres": {
-            "summary": "Native PostgreSQL v3 frontend/backend client: cleartext and SCRAM-SHA-256 auth, simple and extended queries, typed text results.",
+        "net_linux": {
+            "summary": "Linux x86-64 socket peer helpers (e.g. getpeername) over the net package.",
             "status": "experimental",
             "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
+                "linux-x86_64"
             ],
-            "notes": "No TLS or MD5 yet; IPv4/IPv6 literals; one result set per query. postgres_ffi remains for libpq sslmode and old servers."
+            "notes": "Linux only."
         },
-        "postgres_ffi": {
-            "summary": "Optional libpq wrapper: connections, commands, result sets and escaped positional parameters.",
+        "password": {
+            "summary": "Argon2id password hashing through the system libsodium.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "Requires libsodium.so.23 (seed.toml system_requires); Linux only."
+        },
+        "pool": {
+            "summary": "Fixed-capacity slab of fixed-size objects with a freelist and byte/word accessors.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "8-byte slot granularity; a full slab returns -1 and a double free returns false."
+        },
+        "postgres": {
+            "summary": "PostgreSQL clients in one package: native v3 protocol client, optional libpq module (postgres_ffi), and pg_migrations/pg_migrations_libpq migration ledgers.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
                 "macos-arm64",
                 "windows-x86_64"
             ],
-            "notes": "Fallback and performance comparison; requires libpq.so.5, libpq.dll on PATH, or Homebrew libpq on macOS. Rows use the text format."
+            "notes": "No TLS or MD5 in the native client yet; IPv4/IPv6 literals; one result set per query. The libpq module covers sslmode and old servers; requires libpq.so.5, libpq.dll on PATH, or Homebrew libpq."
+        },
+        "process": {
+            "summary": "Argv process helpers over the Seed runtime (direct execve-style and shell forms).",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+            ],
+            "notes": "Shell forms assume /bin/sh."
+        },
+        "project": {
+            "summary": "Project discovery and seed.toml manifest access for Seed projects.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": ""
+        },
+        "random": {
+            "summary": "xoshiro256** PRNG with ranges, bytes, fill and Fisher-Yates shuffle.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Deterministic per seed; not cryptographic."
         },
         "rsa": {
             "summary": "RSAPublicKey DER reader with PKCS#1 v1.5 and PSS SHA-256 signature verification.",
@@ -215,6 +359,32 @@
             ],
             "notes": ""
         },
+        "secure_random": {
+            "summary": "Cryptographically secure random bytes backed by libsodium.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "Requires libsodium.so.23 (seed.toml system_requires)."
+        },
+        "smtp": {
+            "summary": "SMTP submission over implicit TLS: AUTH LOGIN, one recipient and base64 MIME messages.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "Implicit TLS only (no STARTTLS). The caller supplies the root anchor. Validated against mail.aerun.ai on evolua."
+        },
+        "sort": {
+            "summary": "Stable in-place sorts for List[int] and List[string], plus count/key row ordering.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Concrete element types (the subset has no user generics); strings compare by byte."
+        },
         "sqlite": {
             "summary": "SQLite 3 driver: open, scripts, prepared queries, typed rows, blobs and positional parameters.",
             "status": "starter",
@@ -224,6 +394,16 @@
                 "windows-x86_64"
             ],
             "notes": "Uses the system SQLite (winsqlite3.dll on Windows); floats are exposed as text and blobs as lowercase hex."
+        },
+        "store": {
+            "summary": "File-backed key/value store over text/json/toml/process helpers.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": ""
         },
         "sync": {
             "summary": "Shared atomic words, futex park/wake and a blocking lock between spawned tasks.",
@@ -253,26 +433,6 @@
             ],
             "notes": ""
         },
-        "sort": {
-            "summary": "Stable in-place sorts for List[int] and List[string], plus count/key row ordering.",
-            "status": "starter",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "Concrete element types (the subset has no user generics); strings compare by byte."
-        },
-        "group": {
-            "summary": "Counts equal strings and keeps the top N rows without the Map entry cap.",
-            "status": "starter",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "O(n log n) through sort; the output is parallel key/count lists in deterministic order."
-        },
         "test": {
             "summary": "Named assertions with got/want diagnostics for the package test convention.",
             "status": "starter",
@@ -293,6 +453,16 @@
             ],
             "notes": ""
         },
+        "time": {
+            "summary": "Portable wall clock and timestamp formatting over clock_epoch_ms.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": ""
+        },
         "tls": {
             "summary": "TLS 1.3 records and client sessions over crypto, x509, rsa and ecdsa, with a caller-owned transport.",
             "status": "experimental",
@@ -302,33 +472,15 @@
             ],
             "notes": "Client only; Windows is open and opt-in, TLS 1.2 and a server are not implemented."
         },
-        "web": {
-            "summary": "Bounded breadth-first crawl over hostname and local links.",
+        "toml": {
+            "summary": "Minimal TOML subset reader for Seed manifests: sections, string keys, comments.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
                 "macos-arm64",
                 "windows-x86_64"
             ],
-            "notes": "Max 64 pages; no TLS or JavaScript."
-        },
-        "web_framework": {
-            "summary": "Composable web routing with named path parameters, request context, middleware, module permissions, navigation and i18n.",
-            "status": "experimental",
-            "platforms": [
-                "linux-x86_64"
-            ],
-            "notes": "Applications own named handler dispatch. Route values stay percent-encoded; query helpers reject duplicates and positive integer helpers reject overflow."
-        },
-        "x509": {
-            "summary": "X.509 certificate fields, validity window and RFC 6125 name matching over caller-provided DER.",
-            "status": "experimental",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "Parses and reports; signature verification is done by rsa/ecdsa."
+            "notes": "Writer subset only; see package README."
         },
         "varint": {
             "summary": "LEB128 varints: unsigned 64-bit and zigzag i64, streaming append and exact-size encoders.",
@@ -340,93 +492,71 @@
             ],
             "notes": "Malformed input is Result.Err; use varint_next_* when the cursor is both position and destination."
         },
-        "checksum": {
-            "summary": "CRC-32 (IEEE) and Adler-32 with incremental init/update/final.",
-            "status": "starter",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "The CRC is bitwise on purpose: a lookup table would be a mutable global that task code cannot read."
-        },
-        "random": {
-            "summary": "xoshiro256** PRNG with ranges, bytes, fill and Fisher-Yates shuffle.",
-            "status": "starter",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "Deterministic per seed; not cryptographic."
-        },
-        "format": {
-            "summary": "Explicit decimal/hex/binary/octal formatting, padding, join, bool and f64 display.",
-            "status": "starter",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "Finite f64 only; format_f64_finite_ok() reports whether the backend digit loop works (true on Linux x86-64, Windows x86-64 and macOS arm64)."
-        },
-        "hash": {
-            "summary": "Open-addressing MapStrInt and MapIntInt above the builtin Map 2048-entry cap.",
-            "status": "starter",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "Capacity is fixed at creation; a full table dies with a message naming the fix."
-        },
-        "pool": {
-            "summary": "Fixed-capacity slab of fixed-size objects with a freelist and byte/word accessors.",
-            "status": "starter",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "8-byte slot granularity; a full slab returns -1 and a double free returns false."
-        },
-        "flat_tree": {
-            "summary": "Index-addressed tree arena with parent, first-child and next-sibling links.",
-            "status": "starter",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "Works around the absence of self-referential structs; a node with children cannot be removed."
-        },
-        "datetime": {
-            "summary": "UTC civil dates and times over Unix seconds: convert, validate, format, parse and add.",
-            "status": "starter",
-            "platforms": [
-                "linux-x86_64",
-                "macos-arm64",
-                "windows-x86_64"
-            ],
-            "notes": "Gregorian years 0..9999, UTC only, no timezone database and no leap seconds."
-        },
-        "analytics": {
-            "summary": "Page-view counters with two lifetimes: a rotated raw event log and permanent daily summaries.",
+        "web": {
+            "summary": "Bounded breadth-first crawl over hostname and local links.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
                 "macos-arm64",
                 "windows-x86_64"
             ],
-            "notes": "Raw events keep a short window; day summaries and the path table persist. Fixed caps; no multi-process writer."
+            "notes": "Max 64 pages; no TLS or JavaScript."
         },
-        "smtp": {
-            "summary": "SMTP submission over implicit TLS: AUTH LOGIN, one recipient and base64 MIME messages.",
+        "web_auth": {
+            "summary": "Local authentication helpers: Argon2id via password, session tokens, CSRF digests, RBAC; includes the PostgreSQL persistence adapters (native and libpq).",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+            ],
+            "notes": "Requires libsodium.so.23 and, for the libpq adapter, libpq.so.5 (seed.toml system_requires)."
+        },
+        "web_auth_oidc": {
+            "summary": "OpenID Connect primitives over HTTPS: discovery, PKCE exchange, ID-token verification; includes the PostgreSQL-backed JWKS cache module.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+            ],
+            "notes": "Requires libsodium.so.23, libssl.so.3 and libpq.so.5 (seed.toml system_requires)."
+        },
+        "web_auth_oidc_config": {
+            "summary": "Strict file-based OIDC provider configuration, discovery and client validation.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": ""
+        },
+        "web_framework": {
+            "summary": "Composable web routing with named path parameters, request context, middleware, module permissions, navigation and i18n.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64"
             ],
-            "notes": "Implicit TLS only (no STARTTLS). The caller supplies the root anchor. Validated against mail.aerun.ai on evolua."
+            "notes": "Applications own named handler dispatch. Route values stay percent-encoded; query helpers reject duplicates and positive integer helpers reject overflow. Also contains the web_modules_postgres module migrations (native and libpq)."
+        },
+        "web_template": {
+            "summary": "Minimal server-side HTML templates with escaped interpolation by default.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Trusted templates use {{key}} placeholders."
+        },
+        "x509": {
+            "summary": "X.509 certificate fields, validity window and RFC 6125 name matching over caller-provided DER.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "Parses and reports; signature verification is done by rsa/ecdsa."
         }
     }
 }
