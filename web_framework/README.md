@@ -86,6 +86,20 @@ Module-owned authorization and navigation APIs are available for explicit app co
 - `web_framework_module_navigation_register` records a module-owned menu link only when its exact path exists in the route table and the route permission equals the menu permission. Position metadata lets the app render entries in a stable order.
 - `web_framework_module_navigation_order` returns stable entry indices sorted by configured position; ties preserve registration order. `web_framework_module_navigation_authorized` filters each link using the caller's granted permission list. The application remains responsible for rendering labels from its locale catalog and applying authorization to handlers and data operations. Navigation entries registered through WebModuleRegistry must target a GET route owned by that same module.
 
-`WebModuleRegistry` composes these declarations with the dependency graph. Use `web_framework_registry_module_add`, then register permissions, routes, and navigation with the corresponding `web_framework_registry_*_add` functions. `web_framework_registry_validate` checks the complete graph and returns dependency startup order; route resolution and menu filtering can then use the same registry. Database migrations remain registered in `web_modules_postgres` against the same module names and startup order.
+`WebModuleRegistry` composes these declarations with the dependency graph. Use `web_framework_registry_module_add`, then register permissions, routes, and navigation with the corresponding `web_framework_registry_*_add` functions. `web_framework_registry_validate` checks the complete graph and returns dependency startup order; route resolution and menu filtering can then use the same registry. Database migrations remain registered in the `web_modules_postgres` module of this package against the same module names and startup order.
 
 Startup validation rechecks route methods and paths, rejects duplicate routes and menu entries, and validates permission label keys. These registries do not activate functions dynamically. The application explicitly registers routes, module metadata, migrations, and named handler dispatchers at startup, consistent with Seed's current function model.
+
+## Module migrations over PostgreSQL (absorbed packages)
+
+This package also contains the module-migration lifecycles that used to live
+in `web_modules_postgres` and `web_modules_postgres_libpq`:
+
+- `src/web_modules_postgres.sd` — registers per-module migrations and
+  applies them in the validated topological order over `pg_migrations`.
+- `src/web_modules_postgres_libpq.sd` — the same lifecycle over libpq
+  connections via `pg_migrations_libpq`.
+
+Enabled modules without migrations are allowed; a migration failure stops
+startup naming the module. `examples/migrate_modules.sd` is a standalone
+libpq consumer. SQL is trusted application source.

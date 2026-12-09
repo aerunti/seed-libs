@@ -53,3 +53,14 @@ chmod +x /tmp/seed-web-oidc-example
 The example uses the Seed wall clock for its timestamp. Production applications
 must persist the transaction values server-side, atomically
 consume stored state before code exchange, and validate the returned ID token.
+
+## PostgreSQL JWKS cache (absorbed package)
+
+`src/web_auth_oidc_postgres_libpq.sd` (formerly the
+`web_auth_oidc_postgres_libpq` package) provides reusable OIDC JWKS
+retrieval backed by the PostgreSQL cache in `web_auth_postgres_libpq`:
+`kid` hint parsing, fresh-cache lookup, atomic refresh claims, HTTPS key
+retrieval, bounded storage and fail-closed expiry. A cache hit is only a
+hint — always verify the ID token with
+`web_auth_oidc_id_token_verify` before accepting the identity. See
+`examples/jwks_cache.sd`.

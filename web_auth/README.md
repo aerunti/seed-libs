@@ -38,3 +38,24 @@ chmod +x /tmp/seed-web-auth-example
 The example exercises token helpers only. A real application must persist
 session digests server-side, bind the CSRF digest to the session, and validate
 it on every state-changing request.
+
+## PostgreSQL adapters (absorbed packages)
+
+This package also contains the PostgreSQL persistence adapters that used to
+live in the `web_auth_postgres` and `web_auth_postgres_libpq` packages:
+
+- `src/web_auth_postgres.sd` — adapter over the native `postgres` client:
+  schema migration `seedweb.auth` version 1 through `pg_migrations`, local
+  user creation with Argon2id hashing, generic-error password authentication,
+  role/permission assignment, permission loading, hashed revocable sessions,
+  CSRF digest validation, expired-session cleanup, external identity links
+  (migration v3), OIDC login-transaction storage and account lifecycle.
+- `src/web_auth_postgres_libpq.sd` — the same adapter over a libpq
+  connection handle (`postgres_ffi`, migrations via `pg_migrations_libpq`).
+
+User, session and RBAC values are parameterized; migration SQL is trusted
+source code and runs transactionally. Session cookies must be HttpOnly and
+SameSite=Lax, with Secure over HTTPS. See `examples/auth_flow.sd` for a
+framework-independent libpq consumer and `tests/run-postgres-integration.sh`
+for the disposable-cluster integration harness (requires initdb, pg_ctl,
+runuser, curl and a postgres system account).

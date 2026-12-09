@@ -70,13 +70,13 @@ seed-libs/
   web_auth/src/web_auth.sd session tokens, strict Bearer extraction, secure cookies and local-auth helpers
   web_auth_oidc/src/web_auth_oidc.sd OIDC discovery, PKCE exchange and ID-token verification
   web_auth_oidc_config/src/web_auth_oidc_config.sd strict provider configuration and identity mapping mode
-  web_auth_oidc_postgres_libpq/src/web_auth_oidc_postgres_libpq.sd reusable PostgreSQL-backed JWKS cache and refresh policy
-  web_auth_postgres/src/web_auth_postgres.sd users, session-revoking account status, and PostgreSQL RBAC persistence
-  web_auth_postgres_libpq/src/web_auth_postgres_libpq.sd libpq users, session-revoking account status, and PostgreSQL RBAC persistence
-  web_modules_postgres/src/web_modules_postgres.sd dependency-ordered module migrations
-  pg_migrations/src/pg_migrations.sd versioned PostgreSQL migrations with SQL fingerprints
-  pg_migrations_libpq/src/pg_migrations_libpq.sd transactional migrations over libpq
-  web_modules_postgres_libpq/src/web_modules_postgres_libpq.sd module migrations over libpq
+  web_auth_oidc/src/web_auth_oidc_postgres_libpq.sd reusable PostgreSQL-backed JWKS cache and refresh policy
+  web_auth/src/web_auth_postgres.sd users, session-revoking account status, and PostgreSQL RBAC persistence
+  web_auth/src/web_auth_postgres_libpq.sd libpq users, session-revoking account status, and PostgreSQL RBAC persistence
+  web_framework/src/web_modules_postgres.sd dependency-ordered module migrations
+  postgres/src/pg_migrations.sd versioned PostgreSQL migrations with SQL fingerprints
+  postgres/src/pg_migrations_libpq.sd transactional migrations over libpq
+  web_framework/src/web_modules_postgres_libpq.sd module migrations over libpq
   web_template/src/web_template.sd escaped HTML interpolation for trusted templates
   sync/src/sync.sd     shared words, futex waits and blocking locks between tasks
   io/src/io.sd         epoll, eventfd, timerfd and sockets named over one trap
@@ -94,7 +94,7 @@ seed-libs/
   db/src/db.sd         shared database value and result types
   sqlite/src/sqlite.sd SQLite 3 driver over the system library
   postgres/src/postgres.sd native PostgreSQL v3 protocol client
-  postgres_ffi/src/postgres_ffi.sd optional libpq wrapper
+  postgres/src/postgres_ffi.sd optional libpq wrapper
   mysql/src/mysql.sd   pure Seed MySQL/MariaDB text-protocol client
   varint/src/varint.sd LEB128 unsigned and zigzag integers over bytes/Buf
   checksum/src/checksum.sd CRC-32 (IEEE) and Adler-32, incremental
@@ -350,8 +350,7 @@ automation are not implemented yet.
 | `tls` | TLS 1.3 records, client sessions and a shape for a caller that owns its transport, all over `crypto`, `x509`, `rsa` and `ecdsa` | experimental; client only — TLS 1.2, a server and Windows are open; `tests/tls_interop.sh` runs it against an OpenSSL server |
 | `db` | shared `DbValue`/`DbResult`, accessors and blob hex conversion | starter; a float cell exposes its exact text because the language has no f64 conversion |
 | `sqlite` | SQLite 3: open, scripts, prepared queries, typed rows, blobs and `?` parameters | starter; uses the system SQLite (`winsqlite3.dll` on Windows) |
-| `postgres` | native PostgreSQL v3 protocol: cleartext/SCRAM-SHA-256 auth, simple and extended queries, typed text results | experimental; no TLS or MD5 yet, IPv4/IPv6 literals, one result set per query |
-| `postgres_ffi` | optional libpq wrapper: connections, commands, result sets and escaped `$1..$n` parameters | experimental; fallback/comparison, needs `libpq.so.5`/`libpq.dll`/Homebrew `libpq` |
+| `postgres` | native PostgreSQL v3 protocol (cleartext/SCRAM-SHA-256 auth, simple and extended queries, typed text results) plus the `postgres_ffi` libpq module and `pg_migrations`/`pg_migrations_libpq` migration ledgers in the same package | experimental; native has no TLS or MD5 yet, IPv4/IPv6 literals, one result set per query; the libpq module needs `libpq.so.5`/`libpq.dll`/Homebrew `libpq` |
 | `mysql` | pure Seed MySQL/MariaDB text protocol: native and caching_sha2 fast auth, typed rows and `?` parameters | experimental; IPv4 literals only, no TLS, DNS, `LOCAL INFILE` or binary prepared statements |
 | `varint` | LEB128 unsigned 64-bit and zigzag i64, streaming append and exact-size encoders | starter; malformed input is `Result.Err`; `varint_next_*` avoids passing one variable as both value and `ref` |
 | `checksum` | CRC-32 (IEEE) and Adler-32 with incremental init/update/final | starter; the CRC is bitwise on purpose — a lookup table would be a mutable global tasks cannot read |
@@ -376,7 +375,7 @@ runs one prepared statement with `sqlite_query` or `sqlite_run` (positional
 `?` parameters). Native `postgres` opens with
 `pg_connect(host, port, user, password, database)`, which returns
 `Result[file, string]`; `pg_query`/`pg_run` borrow that socket and use `$1..$n`
-parameters through the extended query protocol. `postgres_ffi` keeps the libpq
+parameters through the extended query protocol. The `postgres_ffi` module in the same package keeps the libpq
 wrapper with `pgf_*` functions and opaque integer handles for comparison or for
 `sslmode`/MD5 servers. `mysql` returns `Result[file, string]` from
 `mysql_connect`, and the caller passes the socket by reference to
@@ -389,7 +388,7 @@ Dependencies are deliberately small. SQLite is the system library (Windows
 source names the Linux SONAME; the compiler maps `libsqlite3.so.0` to the
 Windows and macOS names, so a compiler older than that mapping can only load
 the SQLite FFI on Linux. Native PostgreSQL has no client-library dependency: it
-speaks protocol v3 over the core TCP builtins. `postgres_ffi` is the optional
+speaks protocol v3 over the core TCP builtins. The `postgres_ffi` module is the optional
 libpq comparison/fallback and needs `libpq.so.5`, `libpq.dll` on `PATH`, or
 `brew install libpq` on macOS (keg-only, mapped to
 `/opt/homebrew/opt/libpq/lib/libpq.5.dylib`). MySQL has no client-library
@@ -397,15 +396,15 @@ dependency either. Because the portable Seed resolver is Linux-only,
 `mysql_connect` accepts an IPv4 literal and `pg_connect` accepts IPv4 or IPv6
 literals; neither performs DNS.
 
-TLS is not built into the native drivers. `postgres_ffi` exposes libpq's
+TLS is not built into the native drivers. The `postgres_ffi` module exposes libpq's
 `sslmode` in the conninfo string, which is the current path for TLS and for
 MD5-only servers. SQLite has no network surface, and MySQL TLS /
 `caching_sha2_password` full authentication remain open.
 
 `db`, `sqlite`, `mysql` and native `postgres` are in `tests/units.txt`.
-`postgres_ffi` is opt-in because the dynamic loader needs libpq before `main`
-runs: use `run-tests-windows.exe --package postgres_ffi` on Windows, or
-`RUN_UNITS_EXTRA=postgres_ffi ./run-tests` on Linux/macOS.
+The `postgres_ffi` module's tests are opt-in because the dynamic loader needs
+libpq before `main` runs. `postgres` declares `libpq.so.5` in `system_requires`
+and the runner SKIPs those tests by name when it is absent.
 
 `postgres/tests/postgres_bench.sd` compares the two drivers on the same
 statements. On the Linux host used for this work, 200 simple selects took
@@ -459,8 +458,8 @@ distributions, kernel versions and operating systems are not yet validated.
 | Feature | Runtime requirement and limit |
 |---|---|
 | Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. macOS arm64 uses the BSD syscall bridge in `../seed-lang/compiler/macos_arm64.sd`, and ad-hoc signing is a separate `codesign` step. |
-| macOS arm64 | The gate runs every package in `tests/units.txt` plus `io` from the overlay, including `db`, `sqlite`, `mysql` and native `postgres`: text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io, db, sqlite, mysql and postgres. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. `postgres_ffi` is opt-in there because Homebrew's `libpq` is keg-only. |
-| Windows library runner | Seed (`run-tests-windows.sd`) driven by the native `build/seedc.exe`; it compiles and runs the portable package tests plus `sortfield` and the net-hostname tool. The current run reports pass=40 fail=0. `io`, `sync`, `channel`, `task` and `mem` are Linux-only; `process` and `build` are opt-in because they wrap commands in `/bin/sh`, `tls`, `rsa`, `ecdsa` and `log` are opt-in, and `postgres_ffi` is opt-in because it needs `libpq.dll` on `PATH`. Shell integration suites are not run. |
+| macOS arm64 | The gate runs every package in `tests/units.txt` plus `io` from the overlay, including `db`, `sqlite`, `mysql` and native `postgres`: text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io, db, sqlite, mysql and postgres. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. the `postgres_ffi` module is opt-in there because Homebrew's `libpq` is keg-only. |
+| Windows library runner | Seed (`run-tests-windows.sd`) driven by the native `build/seedc.exe`; it compiles and runs the portable package tests plus `sortfield` and the net-hostname tool. The current run reports pass=40 fail=0. `io`, `sync`, `channel`, `task` and `mem` are Linux-only; `process` and `build` are opt-in because they wrap commands in `/bin/sh`, `tls`, `rsa`, `ecdsa` and `log` are opt-in, and the libpq Postgres module is opt-in because it needs `libpq.dll` on `PATH`. Shell integration suites are not run. |
 | Shared words (`sync`, `channel`, `task`) | The runtime maps the peek/poke window pinned at `0x1000`, so a binary that names `peek64`/`poke64` needs `vm.mmap_min_addr` at or below that address. Measured on the Debian 13 host (`65536`): `sync/tests/sync_test.sd` compiles, runs as root and dies at startup as an unprivileged user with `seedc: mmio window unavailable`. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |
@@ -468,7 +467,7 @@ distributions, kernel versions and operating systems are not yet validated.
 | HTTPS client/server | Optional dynamic dependency on `libssl.so.3`, glibc, and its dynamic loader; TLS support requires OpenSSL 3. |
 | SQLite | System `libsqlite3.so.0`, Windows `winsqlite3.dll`, or macOS `/usr/lib/libsqlite3.dylib`; no bundled SQLite. |
 | PostgreSQL (native) | No external library; IPv4/IPv6 literals, text-format results, no TLS or MD5 yet. |
-| PostgreSQL (`postgres_ffi`) | Optional `libpq.so.5`, `libpq.dll` on `PATH`, or Homebrew `libpq`; the text result format is used. |
+| PostgreSQL (`postgres/src/postgres_ffi.sd`) | Optional `libpq.so.5`, `libpq.dll` on `PATH`, or Homebrew `libpq`; the text result format is used. |
 | MySQL | Core TCP only; IPv4 literals, no DNS resolver, no TLS and no `caching_sha2_password` full authentication. |
 
 This is a limited validation record, not a claim that every Linux distribution
@@ -541,7 +540,7 @@ Linux-only packages. On the current runtime the portable set reports
 **pass=40 fail=0**. The Linux-only `io`, `sync`, `channel`, `task` and `mem`
 packages are skipped; `process` and `build` are opt-in because they wrap
 commands in `/bin/sh` with POSIX quoting, `tls`, `rsa`, `ecdsa` and `log` are
-opt-in because of current Windows compiler/runtime gaps, and `postgres_ffi`
+opt-in because of current Windows compiler/runtime gaps, and the libpq module
 is opt-in because running it needs `libpq.dll` on `PATH`. The shell
 integration suites are reported as skipped.
 
