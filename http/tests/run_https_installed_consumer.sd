@@ -1,4 +1,5 @@
 #!/usr/bin/env seed
+import "std.os";
 // run_https_installed_consumer.sd — installed HTTPS consumer over IPv4 and
 // IPv6 (port of http/tests/https_installed_consumer.sh).
 //
@@ -133,8 +134,17 @@ fn loopback6() -> bytes {
   return address;
 }
 
+// The server is a seed-run process tree (shell → project runner → binary);
+// killing only the subshell pid leaves the binary listening on the port.
+fn kill_server(pid: string, port: int) {
+  sh("kill " + pid + " 2>/dev/null");
+  sh("pkill -f 'https_consumer serve " + str(port) + "' 2>/dev/null");
+  sh("pkill -f 'https_consumer serve6 " + str(port) + "' 2>/dev/null");
+}
+
 fn run_case(seed_bin: string, project: string, mode: string, url: string,
-            port: int, cert: string, key: string, tag: string) -> bool {
+            port: int, cert: string, key: string, tag: string,
+            ca: string) -> bool {
   let server_log = G_TMP + "/server" + tag + ".log";
   let client_log = G_TMP + "/client" + tag + ".log";
   let rc_path = G_TMP + "/server" + tag + ".rc";
@@ -153,10 +163,14 @@ fn run_case(seed_bin: string, project: string, mode: string, url: string,
   sleep_ms(100);
   if !pid_alive(pid) {
     cat_err(server_log);
+    kill_server(pid, port);
     return false;
   }
 
-  let get = envp + q(seed_bin) + " run -- get " + q(url) + " " + q(cert);
+  // The client verifies against the CA, not the server leaf cert (passing
+  // cert here made every run fail X509 20 once the ETXTBSY build race was
+  // fixed and the handshake actually happened).
+  let get = envp + q(seed_bin) + " run -- get " + q(url) + " " + q(ca);
   let ready = 0;
   let tries = 0;
   while tries < 50 {
@@ -171,10 +185,12 @@ fn run_case(seed_bin: string, project: string, mode: string, url: string,
   if ready != 1 {
     cat_err(server_log);
     cat_err(client_log);
+    kill_server(pid, port);
     return false;
   }
   if last_line(client_log) != "https-ready" {
     cat_err(client_log);
+    kill_server(pid, port);
     return false;
   }
 
@@ -188,10 +204,12 @@ fn run_case(seed_bin: string, project: string, mode: string, url: string,
   if rc != "0" {
     cat_err(server_log);
     cat_err(client_log);
+    kill_server(pid, port);
     return false;
   }
   if last_line(server_log) != "https-consumer-server-ok" {
     cat_err(server_log);
+    kill_server(pid, port);
     return false;
   }
   return true;
@@ -291,7 +309,7 @@ fn main() {
   if port < 20000 { port = 20000; }
   let url = "https://localhost:" + str(port) + "/health";
   if !run_case(seed_bin, project, "serve", url, port, server_cert, server_key,
-               "4") {
+               "4", ca) {
     sh("rm -rf " + q(G_TMP));
     errln("https-consumer: IPv4 consumer failed");
     exit(1);
@@ -319,7 +337,7 @@ fn main() {
   }
   let url6 = "https://[::1]:" + str(port6) + "/health";
   if !run_case(seed_bin, project, "serve6", url6, port6, server_cert, server_key,
-               "6") {
+               "6", ca) {
     sh("rm -rf " + q(G_TMP));
     errln("https-consumer: IPv6 consumer failed");
     exit(1);
