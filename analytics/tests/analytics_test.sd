@@ -1,0 +1,98 @@
+import "../src/analytics.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("analytics test failed: " + msg); }
+}
+
+let LOG_PATH = "seed_lib_analytics.log";
+
+fn has(hay: string, needle: string) -> bool {
+  let n = len(needle);
+  if n == 0 || n > len(hay) { return false; }
+  let i = 0;
+  while i + n <= len(hay) {
+    let j = 0;
+    let same = true;
+    while j < n {
+      if byte_at(hay, i + j) != byte_at(needle, j) { same = false; }
+      j = j + 1;
+    }
+    if same { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn main() {
+  write_file(LOG_PATH, "");
+  write_file(LOG_PATH + ".days", "");
+  write_file(LOG_PATH + ".paths", "");
+  let a = analytics_new();
+  check(analytics_open(ref a, LOG_PATH) == ANALYTICS_OK, "open");
+  check(analytics_total(ref a) == 0, "an empty log has no views");
+  check(analytics_day_count(ref a) == 0, "an empty log has no days");
+  check(analytics_path_count(ref a) == 0, "an empty log has no paths");
+
+  check(analytics_record(ref a, 20400, 200, "v1", "/"), "record 1");
+  check(analytics_record(ref a, 20400, 200, "v2", "/docs/"), "record 2");
+  check(analytics_record(ref a, 20400, 200, "v1", "/"), "record 3");
+  check(analytics_record(ref a, 20400, 404, "v3", "/missing"), "record 4");
+  check(analytics_visitors(ref a, 20400) == 3, "three visitors on the live day");
+
+  // The first record of a new day closes the previous one.
+  check(analytics_record(ref a, 20401, 200, "v2", "/"), "record next day");
+  check(analytics_total(ref a) == 5, "five views");
+  check(analytics_errors(ref a) == 1, "one error");
+  check(analytics_day_views(ref a, 20400) == 4, "four views on day one");
+  check(analytics_day_views(ref a, 20401) == 1, "one view on day two");
+  check(analytics_visitors(ref a, 20400) == 3, "day one kept its visitor count");
+  check(analytics_visitors(ref a, 20401) == 1, "one visitor on the live day");
+
+  check(analytics_path_count(ref a) == 3, "three paths");
+  analytics_paths_sort(ref a);
+  check(analytics_path_at(ref a, 0) == "/", "the home page leads");
+  check(analytics_path_views(ref a, 0) == 3, "home has three views");
+
+  // A tab in the path must not split the record. The lexer does not turn "\t"
+  // into a tab, so the tab comes from rune(9).
+  let tab = str(rune(9));
+  check(analytics_record(ref a, 20401, 200, "v4", "/a" + tab + "b"), "record a hostile path");
+  check(analytics_total(ref a) == 6, "the hostile path still counts");
+
+  check(analytics_flush(ref a) == ANALYTICS_OK, "flush");
+
+  // Rotation: the summarized day leaves the raw log, the summary stays.
+  check(has(read_file(LOG_PATH + ".days"), "20400\t4\t1\t3"),
+        "the closed day is summarized");
+  check(analytics_compact(ref a, 20401) == ANALYTICS_OK, "compact");
+  let raw = read_file(LOG_PATH);
+  check(!has(raw, "20400"), "the summarized day left the raw log");
+  check(has(raw, "20401"), "the live day stays raw");
+
+  // Rebuild from disk: history (summary + path table) plus the raw tail.
+  let b = analytics_new();
+  check(analytics_open(ref b, LOG_PATH) == ANALYTICS_OK, "reopen");
+  check(analytics_total(ref b) == 6, "persisted total");
+  check(analytics_errors(ref b) == 1, "persisted errors");
+  check(analytics_day_views(ref b, 20400) == 4, "persisted day one");
+  check(analytics_day_views(ref b, 20401) == 2, "persisted day two");
+  check(analytics_visitors(ref b, 20400) == 3, "persisted day-one visitors");
+  check(analytics_visitors(ref b, 20401) == 2, "the live day rebuilt its visitors");
+  check(analytics_path_count(ref b) == 4, "the hostile path folded into /a b");
+  analytics_paths_sort(ref b);
+  check(analytics_path_at(ref b, 0) == "/", "path history survived compaction");
+  check(analytics_path_views(ref b, 0) == 3, "home kept its views across days");
+
+  let json = analytics_json(ref b, 20401);
+  check(has(json, "\"total\":6"), "json total");
+  check(has(json, "\"today\":2"), "json today");
+  check(has(json, "\"visitors\":2"), "json visitors");
+  check(has(json, "\"path\":\"/docs/\""), "json path");
+  check(has(json, "\"day\":20400"), "json day");
+  check(has(json, "\"visitors\":3"), "json day-one visitors");
+
+  // Flushing an empty buffer is a no-op, not a second write.
+  check(analytics_flush(ref b) == ANALYTICS_OK, "empty flush");
+
+  print("ok");
+}

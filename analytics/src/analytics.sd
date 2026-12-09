@@ -1,0 +1,487 @@
+// analytics.sd - privacy-friendly page-view aggregation for Seed web servers.
+//
+// Two files, two lifetimes:
+//
+//   analytics.log       raw events, recent only
+//                       <day>\t<status>\t<visitor>\t<path>
+//   analytics.log.days  one summary per finished day, kept forever
+//                       <day>\t<views>\t<errors>\t<visitors>
+//
+// `visitor` is an opaque id the server derives (for example an HMAC of the
+// address and the user agent), so a raw line cannot be turned back into a
+// person. It only exists to deduplicate visits inside one day; once the day is
+// summarized it is dropped. That is why retention and history do not
+// contradict each other: the raw log is rotated and the summaries grow by one
+// short line per day.
+//
+// The caller owns `Analytics` and hands it over with `ref`: Seed tasks cannot
+// touch mutable globals, and one server task owns the counters.
+
+import "../../text/src/text.sd";
+
+const ANALYTICS_OK = 0;
+const ANALYTICS_ERR_OPEN = 1;
+const ANALYTICS_ERR_WRITE = 2;
+
+// shortcut: fixed caps bound memory in a long-running server. When a cap is
+// hit, new keys are dropped (the total still counts). Raise them if a real
+// deployment needs more than 128 paths or 4096 daily visitors.
+const ANALYTICS_MAX_PATHS = 128;
+const ANALYTICS_MAX_VISITORS = 4096;
+const ANALYTICS_FLUSH_BYTES = 65536;
+
+// shortcut: the raw log is compacted down to the current day once it passes
+// this size (about 35k requests). A single day above the cap keeps growing
+// because its visitor set is still needed for deduplication; raise the cap, or
+// move the raw events to SQLite, if a deployment exceeds it daily.
+const ANALYTICS_RAW_CAP = 4194304;
+
+struct Analytics {
+  path: string;
+  days_path: string;
+  paths_path: string;
+  raw_bytes: int;
+  pending: string;
+  total: int;
+  errors: int;
+  days: List[int];
+  day_views: List[int];
+  day_errors: List[int];
+  day_visitors: List[int];
+  paths: List[string];
+  path_views: List[int];
+  seen_day: int;
+  seen: List[string];
+}
+
+pub fn analytics_error_text(code: int) -> string {
+  if code == ANALYTICS_OK { return "ok"; }
+  if code == ANALYTICS_ERR_OPEN { return "cannot open the analytics log"; }
+  if code == ANALYTICS_ERR_WRITE { return "cannot write the analytics log"; }
+  return "analytics error " + str(code);
+}
+
+pub fn analytics_new() -> Analytics {
+  return Analytics {
+    path: "", days_path: "", paths_path: "", raw_bytes: 0, pending: "",
+    total: 0, errors: 0,
+    days: List[int](), day_views: List[int](), day_errors: List[int](),
+    day_visitors: List[int](),
+    paths: List[string](), path_views: List[int](),
+    seen_day: -1, seen: List[string]()
+  };
+}
+
+// A path or a visitor id comes from the wire: tabs and newlines would break the
+// TSV record, so they are folded to spaces before anything is stored.
+fn analytics_clean(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 9 || c == 10 || c == 13 { out = out + " "; }
+    else { out = out + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn analytics_read(path: string) -> string {
+  let out = "";
+  match try_read_file(path) {
+    Result.Ok(body) => { out = body; }
+    Result.Err(reason) => { out = ""; }
+  }
+  return out;
+}
+
+// The handle is released by the match arm; no `return` inside it (the runtime
+// would close the handle twice and abort). See log.sd.
+fn analytics_append(path: string, text: string) -> int {
+  let result = ANALYTICS_ERR_OPEN;
+  let opened = try_open(path, "a");
+  match opened {
+    Result.Ok(handle) => {
+      let written = write(handle, text);
+      if written == len(text) { result = ANALYTICS_OK; }
+      else { result = ANALYTICS_ERR_WRITE; }
+    }
+    Result.Err(reason) => { result = ANALYTICS_ERR_OPEN; }
+  }
+  return result;
+}
+
+fn analytics_rewrite(path: string, text: string) -> int {
+  let result = ANALYTICS_ERR_OPEN;
+  let opened = try_open(path, "w");
+  match opened {
+    Result.Ok(handle) => {
+      let written = write(handle, text);
+      if written == len(text) { result = ANALYTICS_OK; }
+      else { result = ANALYTICS_ERR_WRITE; }
+    }
+    Result.Err(reason) => { result = ANALYTICS_ERR_OPEN; }
+  }
+  return result;
+}
+
+fn analytics_day_index(ref a: Analytics, day: int) -> int {
+  let i = 0;
+  while i < len(a.days) {
+    if get(ref a.days, i) == day { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+// Adds a day bucket, or updates it. Summary fields are replaced when `final`
+// is true (a closed day), never for the live day.
+fn analytics_day_add(ref a: Analytics, day: int, views: int, errors: int,
+                     visitors: int) {
+  let at = analytics_day_index(ref a, day);
+  if at < 0 {
+    // Keep the list ordered by day so compaction can trust the tail.
+    let pos = 0;
+    while pos < len(a.days) && get(ref a.days, pos) < day { pos = pos + 1; }
+    push(ref a.days, day);
+    push(ref a.day_views, views);
+    push(ref a.day_errors, errors);
+    push(ref a.day_visitors, visitors);
+    let k = len(a.days) - 1;
+    while k > pos {
+      a.days[k] = get(ref a.days, k - 1);
+      a.day_views[k] = get(ref a.day_views, k - 1);
+      a.day_errors[k] = get(ref a.day_errors, k - 1);
+      a.day_visitors[k] = get(ref a.day_visitors, k - 1);
+      k = k - 1;
+    }
+    a.days[pos] = day;
+    a.day_views[pos] = views;
+    a.day_errors[pos] = errors;
+    a.day_visitors[pos] = visitors;
+    return;
+  }
+  if views >= 0 { a.day_views[at] = views; }
+  if errors >= 0 { a.day_errors[at] = errors; }
+  if visitors >= 0 { a.day_visitors[at] = visitors; }
+}
+
+fn analytics_apply(ref a: Analytics, day: int, status: int,
+                    visitor: string, path: string) {
+  a.total = a.total + 1;
+  if status >= 400 { a.errors = a.errors + 1; }
+
+  let at = analytics_day_index(ref a, day);
+  if at < 0 {
+    analytics_day_add(ref a, day, 1, 0, -1);
+    at = analytics_day_index(ref a, day);
+    if status >= 400 { a.day_errors[at] = 1; }
+  } else {
+    a.day_views[at] = get(ref a.day_views, at) + 1;
+    if status >= 400 {
+      a.day_errors[at] = get(ref a.day_errors, at) + 1;
+    }
+  }
+
+  let i = 0;
+  let found = -1;
+  while i < len(a.paths) {
+    if get(ref a.paths, i) == path { found = i; }
+    i = i + 1;
+  }
+  if found < 0 {
+    if len(a.paths) < ANALYTICS_MAX_PATHS {
+      push(ref a.paths, path);
+      push(ref a.path_views, 1);
+    }
+  } else {
+    a.path_views[found] = get(ref a.path_views, found) + 1;
+  }
+
+  if a.seen_day != day {
+    a.seen_day = day;
+    a.seen = List[string]();
+  }
+  found = -1;
+  i = 0;
+  while i < len(a.seen) {
+    if get(ref a.seen, i) == visitor { found = i; }
+    i = i + 1;
+  }
+  if found < 0 && len(a.seen) < ANALYTICS_MAX_VISITORS {
+    push(ref a.seen, visitor);
+  }
+}
+
+fn analytics_apply_raw_line(ref a: Analytics, line: string) {
+  if len(line) == 0 { return; }
+  let fields = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(line) {
+    if byte_at(line, i) == 9 {
+      push(ref fields, line[start..i]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  push(ref fields, line[start..len(line)]);
+  if len(fields) != 4 { return; }
+  analytics_apply(ref a, int(get(ref fields, 0)), int(get(ref fields, 1)),
+                  get(ref fields, 2), get(ref fields, 3));
+}
+
+fn analytics_load_days(ref a: Analytics, text: string) {
+  let lines = text_lines(text);
+  let i = 0;
+  while i < len(lines) {
+    let fields = List[string]();
+    let line = get(ref lines, i);
+    let start = 0;
+    let k = 0;
+    while k < len(line) {
+      if byte_at(line, k) == 9 {
+        push(ref fields, line[start..k]);
+        start = k + 1;
+      }
+      k = k + 1;
+    }
+    push(ref fields, line[start..len(line)]);
+    if len(fields) == 4 {
+      let day = int(get(ref fields, 0));
+      let views = int(get(ref fields, 1));
+      let errors = int(get(ref fields, 2));
+      let visitors = int(get(ref fields, 3));
+      analytics_day_add(ref a, day, views, errors, visitors);
+      a.total = a.total + views;
+      a.errors = a.errors + errors;
+    }
+    i = i + 1;
+  }
+}
+
+fn analytics_last_day(ref a: Analytics) -> int {
+  if len(a.days) == 0 { return -1; }
+  return get(ref a.days, len(a.days) - 1);
+}
+
+fn analytics_load_paths(ref a: Analytics, text: string) {
+  let lines = text_lines(text);
+  let i = 0;
+  while i < len(lines) {
+    let line = get(ref lines, i);
+    let tab = 0;
+    while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
+    if tab > 0 && tab < len(line) {
+      push(ref a.paths, line[tab + 1..len(line)]);
+      push(ref a.path_views, int(line[0..tab]));
+    }
+    i = i + 1;
+  }
+}
+
+fn analytics_save_paths(ref a: Analytics) -> int {
+  if len(a.paths_path) == 0 { return ANALYTICS_OK; }
+  let text = "";
+  let i = 0;
+  while i < len(a.paths) {
+    text = text + str(get(ref a.path_views, i)) + "\t"
+         + get(ref a.paths, i) + "\n";
+    i = i + 1;
+  }
+  return analytics_rewrite(a.paths_path, text);
+}
+
+/// Binds `a` to the raw log `path`; summaries live at `path.days` and the
+/// cumulative path table at `path.paths`. A missing file is an empty history.
+pub fn analytics_open(ref a: Analytics, path: string) -> int {
+  a = analytics_new();
+  a.path = path;
+  a.days_path = path + ".days";
+  a.paths_path = path + ".paths";
+  let days_text = analytics_read(a.days_path);
+  analytics_load_days(ref a, days_text);
+  let last_summary = analytics_last_day(ref a);
+  analytics_load_paths(ref a, analytics_read(a.paths_path));
+
+  let raw = analytics_read(path);
+  a.raw_bytes = len(raw);
+  let lines = text_lines(raw);
+  let i = 0;
+  while i < len(lines) {
+    let line = get(ref lines, i);
+    // A line already folded into a summary must not count twice.
+    let tab = 0;
+    while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
+    if tab > 0 && tab < len(line) {
+      let day = int(line[0..tab]);
+      if day > last_summary { analytics_apply_raw_line(ref a, line); }
+    }
+    i = i + 1;
+  }
+  return ANALYTICS_OK;
+}
+
+/// Writes the summary of `day` from the live counters (or from the existing
+/// summary for an older day), then drops raw lines of summarized days when the
+/// raw log is over ANALYTICS_RAW_CAP.
+fn analytics_finalize(ref a: Analytics, day: int) {
+  if day < 0 { return; }
+  let at = analytics_day_index(ref a, day);
+  if at < 0 { return; }
+  let visitors = get(ref a.day_visitors, at);
+  if day == a.seen_day { visitors = len(a.seen); }
+  if visitors < 0 { visitors = 0; }
+  a.day_visitors[at] = visitors;
+  if len(a.days_path) > 0 {
+    let line = str(day) + "\t" + str(get(ref a.day_views, at)) + "\t"
+             + str(get(ref a.day_errors, at)) + "\t" + str(visitors) + "\n";
+    if analytics_append(a.days_path, line) != ANALYTICS_OK { return; }
+    if analytics_save_paths(ref a) != ANALYTICS_OK { return; }
+  }
+  if a.raw_bytes >= ANALYTICS_RAW_CAP { analytics_compact(ref a, day); }
+}
+
+/// Rewrites the raw log keeping only lines of `keep_from_day` and later.
+/// Callers pass a summarized day, so nothing is lost from the aggregates.
+pub fn analytics_compact(ref a: Analytics, keep_from_day: int) -> int {
+  if len(a.pending) > 0 {
+    if analytics_flush(ref a) != ANALYTICS_OK { return ANALYTICS_ERR_WRITE; }
+  }
+  let raw = analytics_read(a.path);
+  let lines = text_lines(raw);
+  let kept = "";
+  let i = 0;
+  while i < len(lines) {
+    let line = get(ref lines, i);
+    let tab = 0;
+    while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
+    if tab > 0 && tab < len(line) && int(line[0..tab]) >= keep_from_day {
+      kept = kept + line + "\n";
+    }
+    i = i + 1;
+  }
+  let rc = analytics_rewrite(a.path, kept);
+  if rc == ANALYTICS_OK { a.raw_bytes = len(kept); }
+  return rc;
+}
+
+/// Counts one request and buffers its log line. Closes the previous day (its
+/// summary and, when needed, compaction) before the first record of a new one.
+pub fn analytics_record(ref a: Analytics, day: int, status: int,
+                        visitor: string, path: string) -> bool {
+  if a.seen_day >= 0 && day != a.seen_day { analytics_finalize(ref a, a.seen_day); }
+  let clean_visitor = analytics_clean(visitor);
+  let clean_path = analytics_clean(path);
+  analytics_apply(ref a, day, status, clean_visitor, clean_path);
+  let line = str(day) + "\t" + str(status) + "\t" + clean_visitor + "\t"
+           + clean_path + "\n";
+  a.pending = a.pending + line;
+  a.raw_bytes = a.raw_bytes + len(line);
+  if len(a.pending) >= ANALYTICS_FLUSH_BYTES {
+    if analytics_flush(ref a) != ANALYTICS_OK { return false; }
+  }
+  return true;
+}
+
+/// Appends the buffered lines. A partial write is reported and the buffer is
+/// dropped rather than replayed, because a duplicate line skews the counts.
+pub fn analytics_flush(ref a: Analytics) -> int {
+  if a.path == "" || len(a.pending) == 0 { return ANALYTICS_OK; }
+  let text = a.pending;
+  a.pending = "";
+  return analytics_append(a.path, text);
+}
+
+pub fn analytics_total(ref a: Analytics) -> int { return a.total; }
+pub fn analytics_errors(ref a: Analytics) -> int { return a.errors; }
+
+pub fn analytics_day_views(ref a: Analytics, day: int) -> int {
+  let at = analytics_day_index(ref a, day);
+  if at < 0 { return 0; }
+  return get(ref a.day_views, at);
+}
+
+/// Unique visitors of `day`: the live set for the current day, the stored
+/// summary for a closed one.
+pub fn analytics_visitors(ref a: Analytics, day: int) -> int {
+  if a.seen_day == day { return len(a.seen); }
+  let at = analytics_day_index(ref a, day);
+  if at < 0 { return 0; }
+  let n = get(ref a.day_visitors, at);
+  if n < 0 { return 0; }
+  return n;
+}
+
+pub fn analytics_day_count(ref a: Analytics) -> int { return len(a.days); }
+pub fn analytics_day_at(ref a: Analytics, i: int) -> int { return get(ref a.days, i); }
+pub fn analytics_day_views_at(ref a: Analytics, i: int) -> int { return get(ref a.day_views, i); }
+pub fn analytics_day_visitors_at(ref a: Analytics, i: int) -> int {
+  let n = get(ref a.day_visitors, i);
+  if n < 0 { return 0; }
+  return n;
+}
+pub fn analytics_path_count(ref a: Analytics) -> int { return len(a.paths); }
+pub fn analytics_path_at(ref a: Analytics, i: int) -> string { return get(ref a.paths, i); }
+pub fn analytics_path_views(ref a: Analytics, i: int) -> int { return get(ref a.path_views, i); }
+
+/// Orders the path table by views, descending (ties keep insertion order).
+/// O(n^2) on at most ANALYTICS_MAX_PATHS entries.
+pub fn analytics_paths_sort(ref a: Analytics) {
+  let n = len(a.paths);
+  let i = 0;
+  while i < n {
+    let j = 0;
+    while j + 1 < n - i {
+      if get(ref a.path_views, j) < get(ref a.path_views, j + 1) {
+        let v = get(ref a.path_views, j);
+        a.path_views[j] = get(ref a.path_views, j + 1);
+        a.path_views[j + 1] = v;
+        let p = get(ref a.paths, j);
+        a.paths[j] = get(ref a.paths, j + 1);
+        a.paths[j + 1] = p;
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+}
+
+fn analytics_json_escape(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 34 { out = out + "\\\""; }
+    else if c == 92 { out = out + "\\\\"; }
+    else if c < 32 { out = out + " "; }
+    else { out = out + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Dashboard payload: totals, today, and the per-day and per-path tables.
+pub fn analytics_json(ref a: Analytics, day: int) -> string {
+  let out = "{\"total\":" + str(a.total) + ",\"errors\":" + str(a.errors);
+  out = out + ",\"today\":" + str(analytics_day_views(ref a, day));
+  out = out + ",\"visitors\":" + str(analytics_visitors(ref a, day));
+  out = out + ",\"days\":[";
+  let i = 0;
+  while i < len(a.days) {
+    if i > 0 { out = out + ","; }
+    out = out + "{\"day\":" + str(get(ref a.days, i))
+        + ",\"views\":" + str(get(ref a.day_views, i))
+        + ",\"visitors\":" + str(analytics_day_visitors_at(ref a, i)) + "}";
+    i = i + 1;
+  }
+  out = out + "],\"paths\":[";
+  i = 0;
+  while i < len(a.paths) {
+    if i > 0 { out = out + ","; }
+    out = out + "{\"path\":\"" + analytics_json_escape(get(ref a.paths, i))
+        + "\",\"views\":" + str(get(ref a.path_views, i)) + "}";
+    i = i + 1;
+  }
+  return out + "]}";
+}
