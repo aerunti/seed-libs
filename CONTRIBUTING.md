@@ -27,6 +27,11 @@ for the sign-off and third-party rules.
   package publication or install script execution.
 - A package is portable only when its tests pass on that target. A successful
   compile is not a support claim.
+- New packages are frozen by default: a package needs a named real consumer
+  and an integration test that exercises it end to end. Thin wrappers around
+  one or two builtins belong in the nearest existing package, not in a new
+  directory (this is how `time`, `math`, `secure_random` and `net_linux`
+  were folded into `datetime`, `format`, `password` and `net`).
 
 Read [README.md](README.md) and the language side's
 [platform contract](https://github.com/aerunti/seed-lang/blob/main/docs/PLATFORMS.md)

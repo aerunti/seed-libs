@@ -18,6 +18,8 @@
 //
 // The supported display range is years 0..9999 (four-digit output).
 
+import "std.os";
+
 const DT_SECONDS_PER_DAY = 86400;
 
 struct DateTime {
@@ -302,4 +304,18 @@ pub fn datetime_parse(s: string, ref out: DateTime) -> bool {
   }
   out = dt;
   return true;
+}
+
+// Portable wall clock and timestamps. `clock_epoch_ms()` is a compiler
+// builtin (CLOCK_REALTIME on Linux/macOS, GetSystemTimeAsFileTime on
+// Windows), so these values survive process restarts and are comparable
+// across machines. Use clock_monotonic_ms for deadlines and backoff.
+pub fn time_now_ms() -> int {
+  let now = clock_epoch_ms();
+  if now < 0 { return clock_monotonic_ms(); }
+  return now;
+}
+
+pub fn time_now_seconds() -> int {
+  return time_now_ms() / 1000;
 }

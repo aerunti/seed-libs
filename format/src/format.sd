@@ -470,3 +470,15 @@ pub fn format_f64_sci(v: f64, decimals: int) -> string {
   }
   return body;
 }
+
+// Floor for finite f64 with |x| < 2^63, built on the truncating int(f64)
+// conversion. Dies through int() outside that range or on NaN/infinities,
+// which the contract excludes. (Moved here from the retired math package;
+// math_sqrt was dropped with it: sqrt is the std.isa name itself.)
+pub fn math_floor(x: f64) -> f64 {
+  let t = f64(int(x));
+  if x < 0.0 && t != x {
+    return t - 1.0;
+  }
+  return t;
+}

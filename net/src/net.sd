@@ -1259,3 +1259,37 @@ pub fn net_resolve6(name: string) -> bytes {
     Result.Err(error) => { die("net_resolve6: " + error); }
   }
 }
+
+// Linux x86-64 socket peer helpers (formerly the net_linux package).
+const NET_LINUX_SYS_GETPEERNAME = 52;
+const NET_LINUX_AF_INET = 2;
+
+/// Returns the IPv4 peer address packed in network order for an accepted socket.
+pub fn net_linux_peer_ipv4(ref socket: file) -> Result[int, string] {
+  let fd = -1;
+  unsafe { fd = file_fd(socket); }
+  if fd < 0 { return Result.Err("invalid socket handle"); }
+  let address = buffer(16);
+  let address_length = buffer(4);
+  address_length[0] = 16;
+  let rc = -1;
+  unsafe {
+    rc = syscall(NET_LINUX_SYS_GETPEERNAME, fd, bytes_ptr(address),
+        bytes_ptr(address_length), 0, 0, 0);
+  }
+  if rc < 0 { return Result.Err("getpeername failed"); }
+  if address[0] != NET_LINUX_AF_INET {
+    return Result.Err("socket peer is not IPv4");
+  }
+  let packed = address[4] * 16777216 + address[5] * 65536 +
+      address[6] * 256 + address[7];
+  return Result.Ok(packed);
+}
+
+/// Formats a packed network-order IPv4 address as canonical dotted decimal.
+pub fn net_linux_ipv4_format(address: int) -> string {
+  return str(net_ipv4_octet(address, 0)) + "." +
+      str(net_ipv4_octet(address, 1)) + "." +
+      str(net_ipv4_octet(address, 2)) + "." +
+      str(net_ipv4_octet(address, 3));
+}
