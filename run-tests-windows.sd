@@ -180,10 +180,89 @@ fn is_linux_only(name: string) -> bool {
 }
 
 fn is_experimental(name: string) -> bool {
-  // tls/rsa/ecdsa/log are Windows compiler/runtime gaps; process and build
-  // wrap commands in /bin/sh with POSIX quoting, so their tests are POSIX-only.
+  // tls/rsa/ecdsa/log are Windows compiler/runtime gaps; process, build,
+  // cache and project wrap commands in /bin/sh with POSIX quoting, so their
+  // tests are POSIX-only.
   return name == "tls" || name == "rsa" || name == "ecdsa" || name == "log" ||
-         name == "process" || name == "build";
+         name == "process" || name == "build" || name == "cache" ||
+         name == "project";
+}
+
+// PATH search for a file name (compiled or interpreted; the runner cannot
+// rely on process_capture joining argv through cmd).
+fn find_in_path(name: string) -> string {
+  let path_env = env("PATH");
+  let sep = 59;   // ';'
+  if index_of(path_env, ";", 0) < 0 { sep = 58; }  // ':' (Git Bash style)
+  let dirs = List[string]();
+  let start = 0;
+  let i = 0;
+  while i <= len(path_env) {
+    if i == len(path_env) || byte_at(path_env, i) == sep {
+      let d = trim(path_env[start .. i]);
+      if len(d) > 0 { push(ref dirs, d); }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  let k = 0;
+  while k < len(dirs) {
+    let cand = get(ref dirs, k) + "\\" + name;
+    if file_exists(cand) { return cand; }
+    k = k + 1;
+  }
+  return "";
+}
+
+// Windows DLL that satisfies a seed.toml system_requires SONAME, or "" when
+// the entry has no Windows mapping (winsqlite3 ships with the OS).
+fn win_dll_for(soname: string) -> string {
+  if starts(soname, "libsodium.so.") { return "libsodium.dll"; }
+  if soname == "libpq.so.5" { return "libpq.dll"; }
+  if soname == "libssl.so.3" { return "libssl-3-x64.dll"; }
+  return "";
+}
+
+// First system library declared in <pkg>/seed.toml that this host cannot
+// load, or "" when all are present. Mirrors run-tests.sd's SKIP contract so a
+// declared dependency is a SKIP, never a FAIL.
+fn sysreq_missing(pkg: string) -> string {
+  let path = G_ROOT + "\\" + pkg + "\\seed.toml";
+  if !file_exists(path) { return ""; }
+  let raw = lines_of(read_file(path));
+  let li = 0;
+  while li < len(raw) {
+    let line = trim(get(ref raw, li));
+    li = li + 1;
+    if !starts(line, "system_requires") { continue; }
+    let item = "";
+    let inq = 0;
+    let m = 0;
+    while m < len(line) {
+      let c = byte_at(line, m);
+      if c == 34 {
+        if inq == 1 && len(item) > 0 {
+          let dll = win_dll_for(item);
+          if len(dll) > 0 {
+            let found = find_in_path(dll);
+            if len(found) == 0 {
+              // libsodium/libpq builds often sit next to the checkout.
+              if !file_exists(G_ROOT + "\\..\\seed-lang\\" + dll) &&
+                 !file_exists("C:\\Windows\\System32\\" + dll) {
+                return dll;
+              }
+            }
+          }
+        }
+        item = "";
+        inq = 1 - inq;
+      } else if inq == 1 {
+        item = item + line[m .. m + 1];
+      }
+      m = m + 1;
+    }
+  }
+  return "";
 }
 
 fn has_item(ref xs: List[string], v: string) -> bool {
@@ -419,6 +498,10 @@ fn main() {
       G_SKIP = G_SKIP + 1;
     } else if is_linux_only(name) && G_INCLUDE_LINUX == 0 {
       print("skip " + name + " (Linux-only; pass --include-linux-only to try)");
+      G_SKIP = G_SKIP + 1;
+    } else if len(sysreq_missing(name)) > 0 {
+      print("skip " + name + " (missing " + sysreq_missing(name) +
+            "; declared in " + name + "/seed.toml system_requires)");
       G_SKIP = G_SKIP + 1;
     } else {
       let exe = G_TMP + "\\" + name + "-test.exe";
