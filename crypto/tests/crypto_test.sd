@@ -39,6 +39,10 @@ fn check(ok: bool, msg: string) {
 }
 
 fn main() {
+  // The TLS session layer refuses table AES; the probe must report the
+  // forced-off regime deterministically.
+  check(env("SEED_NO_AESNI") != "1" || !crypto_aesni_available(),
+        "aesni probe honors SEED_NO_AESNI");
   let i = 0;
   check(hex(sha256(buffer(0))) ==
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty");

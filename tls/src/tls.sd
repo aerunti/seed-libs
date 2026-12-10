@@ -873,6 +873,9 @@ fn install_keys(ref s: bytes, area: int, iv_off: int, secret: bytes) {
 // 1.2 has: one PRF call makes a block of both halves of both directions, and the
 // pieces are cut out of it rather than each asked for by label.
 fn install_raw(ref s: bytes, area: int, iv_off: int, key: bytes, iv: bytes) {
+  if !crypto_aesni_available() {
+    die("tls: AES-NI unavailable; refusing secret session keys on table AES");
+  }
   let ctx = gcm_key(key);
   let i = 0;
   while i < len(ctx) { s[area + i] = ctx[i]; i = i + 1; }

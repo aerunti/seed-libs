@@ -652,7 +652,9 @@ fn gf_mul(a: int, b: int) -> int {
 
 // One table buffer: S-box at 0..255, x*2 at 256..511, x*3 at 512..767.
 // shortcut: table lookups are indexed by key-dependent state, so this AES is
-// not constant-time; the constant-time version is bitsliced AES.
+// not constant-time; the constant-time version is bitsliced AES. The table
+// path remains for published-vector/interop work; session keys refuse it
+// (see crypto_aesni_available and the guard in tls install_raw).
 pub fn build_tables() -> bytes {
   let out = buffer(768);
   let lg = buffer(256);
@@ -760,6 +762,20 @@ fn aes_block(ref io: bytes, ref rk: bytes, ref tb: bytes) {
   // this portable Seed implementation handles AES-128/192/256.
   if aesni_encrypt_blocks(ref io, ref rk) { return; }
   aes_block_soft(ref io, ref rk, ref tb);
+}
+
+// True when the hardware AES path will actually run on this host. The
+// table AES above is key-indexed and therefore not constant-time, so a
+// caller putting secret session keys behind it must ask first (tls does,
+// in install_raw). SEED_NO_AESNI=1 forces false: the deterministic way
+// for a test or an operator to select the refusing regime.
+pub fn crypto_aesni_available() -> bool {
+  if env("SEED_NO_AESNI") == "1" { return false; }
+  let tb = build_tables();
+  let zero_key = buffer(16);
+  let rk = aes_expand(zero_key, ref tb);
+  let blk = buffer(16);
+  return aesni_encrypt_blocks(ref blk, ref rk);
 }
 
 // ---------------------------------------------------------------- GCM

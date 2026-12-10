@@ -87,7 +87,7 @@
                 "macos-arm64",
                 "windows-x86_64"
             ],
-            "notes": "Table-driven AES is not constant-time and rsa/ecdsa have no blinding or constant-time path: interop, demos and offline verification only — do not protect secrets on shared hardware. Signatures are verified by rsa/ecdsa."
+            "notes": "Portable table AES is not constant-time (hardware AES-NI used when present; the TLS session layer refuses to run without it) and rsa/ecdsa have no blinding or constant-time path: interop, demos and offline verification only — do not protect secrets on shared hardware. Signatures are verified by rsa/ecdsa."
         },
         "datetime": {
             "summary": "UTC civil dates and times over Unix seconds: convert, validate, format, parse and add.",
@@ -478,7 +478,7 @@
                 "linux-x86_64",
                 "macos-arm64"
             ],
-            "notes": "Client only; Windows is open and opt-in, TLS 1.2 and a server are not implemented. Built on crypto (not constant-time): interop and demos only — production TLS goes through http_tls (OpenSSL 3) today."
+            "notes": "Client only; Windows is open and opt-in, TLS 1.2 and a server are not implemented. Built on crypto; secret session keys fail closed without AES-NI (crypto_aesni_available), so pure-Seed TLS is an x86-64 path today — production TLS goes through http_tls (OpenSSL 3)."
         },
         "toml": {
             "summary": "Minimal TOML subset reader for Seed manifests: sections, string keys, comments.",
