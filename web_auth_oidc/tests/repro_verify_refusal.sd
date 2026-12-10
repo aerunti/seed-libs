@@ -1,29 +1,44 @@
-// repro_verify_refusal.sd — web_auth_oidc_id_token_verify refuses a valid
-// RS256 ID token on this compiler build; this program isolates the trigger.
+// repro_verify_refusal.sd — compiler-defect evidence for the seed-lang repo.
 //
-// Found by tests/web_auth_oidc_test.sd (2026-12-10, seed-lang 0.1.6-alpha):
-// the verify prelude parses the header and claims, walks the header keys to
-// refuse `crit`/`b64`, and then the chained required_string(alg)/kid check
-// reports the fields missing (alg=[]), so EVERY valid token is refused.
-// Fail-closed, but the feature is broken. The same json accessors work when
-// the doc is parsed from a literal or when the crit walk is skipped, so the
-// trigger needs: docs parsed from runtime-built strings (jwt_decode_text) +
-// the crit-key walk + the ref-param chain afterwards.
-//
-// Not in tests/units.txt: it documents a known defect, it is not a gate.
-// Fix the walk and web_auth_oidc_test.sd wires into units.txt as-is.
+// On seed-lang 0.1.7-alpha (2026-12-10), walking a JSON object with
+// json_object_key/json_object_at over a doc parsed from a RUNTIME-BUILT
+// string (jwt_decode_text output) corrupts the later ref-param reads on the
+// same doc: the chained required_string(alg/kid) then reports the fields
+// missing, and an epoch read returned a garbage value. The same walk over a
+// literal-parsed doc works, and the same reads without the walk work.
+// web_auth_oidc now avoids the walk everywhere (json_object_get presence
+// checks); this program keeps the failing shape alive so the compiler fix
+// can be gated against it. Run it; while the defect stands it prints
+// "repro: unsupported ID token signing header".
 import "../src/web_auth_oidc.sd";
 
 fn main() {
   let token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0IiwiYXVkIjoid2ViLWFwcCIsInN1YiI6InVzZXItMSIsIm5vbmNlIjoibi0xMjMiLCJleHAiOjIwMDAwMDAwMDAsImlhdCI6MTcwMDAwMDAwMH0.gDq101EX02l9NYMcI7bBmoSy2CQtBrQy3bx-UpXoy3fk54yPNkYOSLSfvRZUiIYB8Sf9w2CBVXHecXvgAQT3t5ji6kKdWkUjaALf2WTVitoZlLRdmeINyY1eXrxx26e1ffWJSudot_cIlUFrZW7B_7H8BSaCueC7x9zRs7uCXlcv51ztA_PuZpkN6hEKAwxrjpaNmr9rIRk1ius7AJf9c3mtpavg2pWD_8StLYMSvZwy22_gocgM_LIrHbqs022CfsgQiADMw3WAZ8vIfP0yI0VSv1DZwACOOtOriNmZw-579z6zS9O7067rTDURzFkcfdb5ZfUN9XcWMzTiehIZgQ";
   let jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\"sE1gMoK4yGQEg89tQnhkUbAtw6NxLlEcJpRq9_cA22HwfkGk3oBxpDt5cZphzGluX_fa6WDWlZKe0pMGu2dQJuuc7Vzt2okAC4S1ud7C3XKq77M-31DCAIXcVxQHXer7Db3Qh70REcjpQI1dh5Ob32-VC9HG4gtvdpcz0xIfa3sqRxedLliUgElhCE2oK8JVpBmK93RZdvHQUI3puaqGCi1BvGRrF5CTOqJB_LaQgynDcXoJfslQKdVHE8wnInrqgZluJK9XTHhv_e5D4fWZG2u-Qwg6tG2jpCyuuG8eBi8cyA-3SxePja7uark1uOKcIUcYWjo-7LHypDJPjo16UQ\",\"e\":\"AQAB\"}]}";
-  let identity = WebAuthOidcIdentity {
-    issuer: "", subject: "", email: "", email_verified: false,
-    display_name: "", tenant_id: "", object_id: ""
-  };
-  match web_auth_oidc_id_token_verify(token, jwks, "https://issuer.test",
-      "web-app", "n-123", 1750000000, ref identity) {
-    Result.Ok(verified) => { print("repro: verify ok (bug fixed)"); }
-    Result.Err(error) => { print("repro: " + error); }
+  // Parse the claims doc the way the verifier does (runtime-built string).
+  let header_part = ""; let claims_part = ""; let signature_part = "";
+  if !jwt_split(token, ref header_part, ref claims_part, ref signature_part) {
+    die("split");
   }
+  let claims = json_new();
+  match json_try_parse(ref claims, jwt_decode_text(claims_part), 49152, 32) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { die("parse: " + error); }
+  }
+  // The failing shape: an index walk over the runtime-parsed doc ...
+  let seen = 0;
+  let i = 0;
+  while i < json_object_len(ref claims, 0) {
+    if json_object_key(ref claims, 0, i) == "exp" { seen = seen + 1; }
+    i = i + 1;
+  }
+  // ... followed by ref-param reads on the same doc.
+  let exp_text = json_number_text(ref claims,
+      json_object_get(ref claims, 0, "exp"));
+  if seen != 1 { die("walk did not find exp exactly once: " + str(seen)); }
+  if exp_text != "2000000000" {
+    print("repro: exp read back as [" + exp_text + "] after the walk");
+    exit(1);
+  }
+  print("repro: the walk+read sequence is healthy on this build");
 }

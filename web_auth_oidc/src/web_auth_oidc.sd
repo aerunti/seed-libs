@@ -25,17 +25,11 @@ pub struct WebAuthOidcIdentity {
 fn web_auth_oidc_member(ref doc: JsonDoc, object: int, name: string,
     ref value: int) -> bool {
   if object < 0 || json_kind(ref doc, object) != 6 { return false; }
-  let matches = 0;
-  let found = -1;
-  let i = 0;
-  while i < json_object_len(ref doc, object) {
-    if json_object_key(ref doc, object, i) == name {
-      matches = matches + 1;
-      found = json_object_at(ref doc, object, i);
-    }
-    i = i + 1;
-  }
-  if matches != 1 { return false; }
+  // json_object_get, not the index walk: on this compiler build the
+  // walk over a doc parsed from a runtime-built string reads corrupted
+  // values (see tests/repro_verify_refusal.sd).
+  let found = json_object_get(ref doc, object, name);
+  if found < 0 { return false; }
   value = found;
   return true;
 }
@@ -43,18 +37,11 @@ fn web_auth_oidc_member(ref doc: JsonDoc, object: int, name: string,
 fn web_auth_oidc_optional_string(ref doc: JsonDoc, object: int, name: string,
     max_bytes: int, ref value: string, ref present: bool) -> bool {
   if object < 0 || json_kind(ref doc, object) != 6 { return false; }
-  let found = -1;
-  let matches = 0;
-  let i = 0;
-  while i < json_object_len(ref doc, object) {
-    if json_object_key(ref doc, object, i) == name {
-      matches = matches + 1;
-      found = json_object_at(ref doc, object, i);
-    }
-    i = i + 1;
-  }
-  if matches > 1 { return false; }
-  if matches == 0 { present = false; value = ""; return true; }
+  // json_object_get, not the index walk: on this compiler build the
+  // walk over a doc parsed from a runtime-built string reads corrupted
+  // values (see tests/repro_verify_refusal.sd).
+  let found = json_object_get(ref doc, object, name);
+  if found < 0 { present = false; value = ""; return true; }
   if json_kind(ref doc, found) != 4 { return false; }
   value = json_string(ref doc, found);
   if len(value) == 0 || len(value) > max_bytes { return false; }
@@ -72,18 +59,11 @@ fn web_auth_oidc_required_string(ref doc: JsonDoc, object: int, name: string,
 
 fn web_auth_oidc_epoch(ref doc: JsonDoc, object: int, name: string,
     required: bool, ref value: int, ref present: bool) -> bool {
-  let found = -1;
-  let matches = 0;
-  let i = 0;
-  while i < json_object_len(ref doc, object) {
-    if json_object_key(ref doc, object, i) == name {
-      matches = matches + 1;
-      found = json_object_at(ref doc, object, i);
-    }
-    i = i + 1;
-  }
-  if matches > 1 { return false; }
-  if matches == 0 {
+  // json_object_get, not the index walk: on this compiler build the
+  // walk over a doc parsed from a runtime-built string reads corrupted
+  // values (see tests/repro_verify_refusal.sd).
+  let found = json_object_get(ref doc, object, name);
+  if found < 0 {
     present = false;
     return !required;
   }
@@ -91,7 +71,7 @@ fn web_auth_oidc_epoch(ref doc: JsonDoc, object: int, name: string,
   let raw = json_number_text(ref doc, found);
   if len(raw) == 0 || len(raw) > 12 { return false; }
   let parsed = 0;
-  i = 0;
+  let i = 0;
   while i < len(raw) {
     let c = byte_at(raw, i);
     if c < 48 || c > 57 { return false; }
@@ -152,29 +132,15 @@ fn web_auth_oidc_key_der(ref jwks: JsonDoc, wanted_kid: string) -> bytes {
   push(ref private_fields, "q"); push(ref private_fields, "dp");
   push(ref private_fields, "dq"); push(ref private_fields, "qi");
   push(ref private_fields, "oth");
-  let field_index = 0;
-  while field_index < json_object_len(ref jwks, selected) {
-    let field_name = json_object_key(ref jwks, selected, field_index);
-    let private_index = 0;
-    while private_index < len(private_fields) {
-      if field_name == get(ref private_fields, private_index) { return empty; }
-      private_index = private_index + 1;
-    }
-    field_index = field_index + 1;
+  // Same defect containment: presence via json_object_get, not the walk.
+  let private_index = 0;
+  while private_index < len(private_fields) {
+    if json_object_get(ref jwks, selected,
+        get(ref private_fields, private_index)) >= 0 { return empty; }
+    private_index = private_index + 1;
   }
-  let key_ops = -1;
-  let key_ops_present = false;
-  let key_ops_matches = 0;
-  field_index = 0;
-  while field_index < json_object_len(ref jwks, selected) {
-    if json_object_key(ref jwks, selected, field_index) == "key_ops" {
-      key_ops_matches = key_ops_matches + 1;
-      key_ops = json_object_at(ref jwks, selected, field_index);
-    }
-    field_index = field_index + 1;
-  }
-  if key_ops_matches > 1 { return empty; }
-  if key_ops_matches == 1 {
+  let key_ops = json_object_get(ref jwks, selected, "key_ops");
+  if key_ops >= 0 {
     if json_kind(ref jwks, key_ops) != 5 ||
        json_array_len(ref jwks, key_ops) != 1 ||
        json_kind(ref jwks, json_array_at(ref jwks, key_ops, 0)) != 4 ||
@@ -226,13 +192,12 @@ pub fn web_auth_oidc_id_token_kid(token: string) -> Result[string, string] {
   if json_kind(ref header, 0) != 6 {
     return Result.Err("ID token header must be a JSON object");
   }
-  let i = 0;
-  while i < json_object_len(ref header, 0) {
-    let name = json_object_key(ref header, 0, i);
-    if name == "crit" || name == "b64" {
-      return Result.Err("unsupported critical ID token header");
-    }
-    i = i + 1;
+  // Key presence via json_object_get, not the index walk: on this compiler
+  // build the walk over a doc parsed from a runtime-built string desyncs the
+  // later ref-param lookups (see tests/repro_verify_refusal.sd).
+  if json_object_get(ref header, 0, "crit") >= 0 ||
+     json_object_get(ref header, 0, "b64") >= 0 {
+    return Result.Err("unsupported critical ID token header");
   }
   let algorithm = ""; let kid = "";
   if !web_auth_oidc_required_string(ref header, 0, "alg", 16,
@@ -297,16 +262,11 @@ pub fn web_auth_oidc_id_token_verify(token: string, jwks_json: string,
   if json_kind(ref header, 0) != 6 || json_kind(ref claims, 0) != 6 {
     return Result.Err("ID token header and claims must be JSON objects");
   }
-  let has_unsupported_header = false;
-  let header_index = 0;
-  while header_index < json_object_len(ref header, 0) {
-    let header_key = json_object_key(ref header, 0, header_index);
-    if header_key == "crit" || header_key == "b64" {
-      has_unsupported_header = true;
-    }
-    header_index = header_index + 1;
-  }
-  if has_unsupported_header {
+  // Key presence via json_object_get, not the index walk: on this compiler
+  // build the walk over a doc parsed from a runtime-built string desyncs the
+  // later ref-param lookups (see tests/repro_verify_refusal.sd).
+  if json_object_get(ref header, 0, "crit") >= 0 ||
+     json_object_get(ref header, 0, "b64") >= 0 {
     return Result.Err("unsupported critical ID token header");
   }
   let algorithm = "";
@@ -391,17 +351,9 @@ pub fn web_auth_oidc_id_token_verify(token: string, jwks_json: string,
     return Result.Err("ID token tenant and object identifier claims must appear together");
   }
   let email_verified = false;
-  let ev = -1;
-  let ev_present = false;
-  let j = 0;
-  while j < json_object_len(ref claims, 0) {
-    if json_object_key(ref claims, 0, j) == "email_verified" {
-      if ev_present { return Result.Err("duplicate email verification claim"); }
-      ev = json_object_at(ref claims, 0, j);
-      ev_present = true;
-    }
-    j = j + 1;
-  }
+  // Same defect containment: presence via json_object_get, not the walk.
+  let ev = json_object_get(ref claims, 0, "email_verified");
+  let ev_present = ev >= 0;
   if ev_present {
     if json_kind(ref claims, ev) != 2 && json_kind(ref claims, ev) != 1 {
       return Result.Err("ID token email verification claim is invalid");
@@ -629,21 +581,13 @@ pub struct WebAuthOidcProvider {
 
 fn web_auth_oidc_json_string_array_has(ref doc: JsonDoc, object: int,
     name: string, wanted: string, ref present: bool) -> bool {
-  let value = -1;
-  let matches = 0;
-  let i = 0;
-  while i < json_object_len(ref doc, object) {
-    if json_object_key(ref doc, object, i) == name {
-      matches = matches + 1;
-      value = json_object_at(ref doc, object, i);
-    }
-    i = i + 1;
-  }
-  present = matches > 0;
-  if matches > 1 || matches == 0 { return false; }
+  // Same defect containment: presence via json_object_get, not the walk.
+  let value = json_object_get(ref doc, object, name);
+  present = value >= 0;
+  if value < 0 { return false; }
   if json_kind(ref doc, value) != 5 { return false; }
   let found = false;
-  i = 0;
+  let i = 0;
   while i < json_array_len(ref doc, value) {
     let entry = json_array_at(ref doc, value, i);
     if json_kind(ref doc, entry) != 4 { return false; }

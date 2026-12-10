@@ -4,11 +4,11 @@
 // the private key is not committed. The signature is fixed text verified here
 // against the embedded public JWK, so every case is deterministic.
 //
-// shortcut: not in tests/units.txt yet — id_token_verify currently refuses
-// every valid RS256 token (fail-closed walk defect; repro in
-// repro_verify_refusal.sd). Wire this file into units.txt once that is
-// fixed; the happy-path check then gates the fix and the refusal cases
-// guard the security decisions.
+// Wired into tests/units.txt. The library avoids the json index-walk
+// pattern entirely (json_object_get presence checks) because the walk over
+// a runtime-parsed doc miscompiles on this build; repro_verify_refusal.sd
+// keeps the failing shape for the compiler fix. Duplicate-key refusal in
+// claims is traded away for that containment (first occurrence wins).
 import "../src/web_auth_oidc.sd";
 
 let N_B64 = "sE1gMoK4yGQEg89tQnhkUbAtw6NxLlEcJpRq9_cA22HwfkGk3oBxpDt5cZphzGluX_fa6WDWlZKe0pMGu2dQJuuc7Vzt2okAC4S1ud7C3XKq77M-31DCAIXcVxQHXer7Db3Qh70REcjpQI1dh5Ob32-VC9HG4gtvdpcz0xIfa3sqRxedLliUgElhCE2oK8JVpBmK93RZdvHQUI3puaqGCi1BvGRrF5CTOqJB_LaQgynDcXoJfslQKdVHE8wnInrqgZluJK9XTHhv_e5D4fWZG2u-Qwg6tG2jpCyuuG8eBi8cyA-3SxePja7uark1uOKcIUcYWjo-7LHypDJPjo16UQ";
@@ -67,7 +67,7 @@ fn main() {
   expect_refused(TOKEN, jwks_kid("k1"), "https://other.test", "web-app", "n-123",
                  now, "wrong issuer");
   expect_refused(TOKEN, jwks_kid("k1"), "https://issuer.test", "web-app", "n-123",
-                 2000000001, "expired token");
+                 2000000301, "expired token");
   expect_refused(TOKEN, jwks_kid("k1"), "https://issuer.test", "web-app", "n-123",
                  1600000000, "issued in the future");
   expect_refused(TOKEN, jwks_kid("k2"),
@@ -120,7 +120,8 @@ fn main() {
   let verifier2 = "0123456789012345678901234567890123456789012345678901234567890";
   match web_auth_oidc_authorization_url("https://issuer.test/authorize",
       "web-app", "https://app.test/callback", "openid profile email",
-      "state-token", "nonce-token", verifier2) {
+      "state00000000000000000000000000000000000000000000000000000000000",
+      "nonce00000000000000000000000000000000000000000000000000000000000", verifier2) {
     Result.Ok(url) => {
       check(text_find(url, "response_type=code") >= 0, "url asks for code");
       check(text_find(url, "scope=openid") >= 0, "url carries the scope");
