@@ -456,13 +456,10 @@ fn dep_scan(root: string, all: int) {
   push(ref b, "-L");
   push(ref b, root);
   if status_of(b) == 0 { refuse("symlink or invalid path in dependency " + root); }
+  // Plain find + test probes: GNU find's -printf does not exist on macOS.
   let f = List[string]();
   push(ref f, "find");
   push(ref f, root);
-  push(ref f, "-mindepth");
-  push(ref f, "0");
-  push(ref f, "-printf");
-  push(ref f, "%y %P\n");
   let ls = lines(cap(f));
   let entries = 0;
   let count = 0;
@@ -470,11 +467,32 @@ fn dep_scan(root: string, all: int) {
   while i < len(ls) {
     let line = get(ref ls, i);
     if len(line) >= 2 {
-      let type = line[0 .. 1];
       let rel = "";
-      if len(line) > 2 { rel = line[2 .. len(line)]; }
+      if len(line) > len(root) + 1 { rel = line[len(root) + 1 .. len(line)]; }
       if len(rel) > 0 {
         entries = entries + 1;
+        let type = "?";
+        let lt = List[string]();
+        push(ref lt, "test");
+        push(ref lt, "-L");
+        push(ref lt, line);
+        if status_of(lt) == 0 {
+          type = "l";
+        } else {
+          let dt = List[string]();
+          push(ref dt, "test");
+          push(ref dt, "-d");
+          push(ref dt, line);
+          if status_of(dt) == 0 {
+            type = "d";
+          } else {
+            let ft = List[string]();
+            push(ref ft, "test");
+            push(ref ft, "-f");
+            push(ref ft, line);
+            if status_of(ft) == 0 { type = "f"; }
+          }
+        }
         if type == "l" { refuse("symlink in dependency: " + rel); }
         if type == "d" {
           if depth_of(rel) >= 64 { refuse("dependency exceeds depth 64"); }
