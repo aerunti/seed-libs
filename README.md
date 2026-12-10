@@ -440,8 +440,11 @@ one, which is verification work per public key and not a per-request tax.
 ## Platform support
 
 The supported target is Linux x86-64. The full library suite, including installed consumers and HTTP/HTTPS
-integrations, passed **51/51** in the last recorded Linux run, and earlier
-runs passed 45/45, 44/44 and 37/37 as the suite grew. The most recent records
+integrations, reported **84 pass / 0 fail / 5 skip** on the 2026-12-10 Linux
+run (Void Linux, kernel 7.2.15_1); the skips are the packages whose declared
+`libsodium.so.23` the host does not list under that exact SONAME (the
+compiler maps it for the built binaries; the runner still probes by name).
+Earlier runs passed 51/51, 45/45 and 37/37 as the suite grew; the records
 remain in git. The configurations were:
 
 | Userspace | Kernel | Runtime |
