@@ -13,9 +13,13 @@ fn main() {
     Result.Err(error) => { die("HTTPS listen failed: " + error); }
     Result.Ok(listener) => {
       print("ready");
-      let stats = https_serve_routes_until_signal_with_timeouts_stats(listener,
-          get(ref arguments, 1), get(ref arguments, 2), ref routes,
-          2, 2, 3000, 3000);
+      let config = http_server_config_default();
+      config.max_workers = 2;
+      config.request_timeout_ms = 3000;
+      config.write_timeout_ms = 3000;
+      let stats = https_serve_routes_until_signal_configured_stats(
+          listener, get(ref arguments, 1), get(ref arguments, 2),
+          ref routes, config);
       if stats.error != "" { die("signal HTTPS server failed: " + stats.error); }
       if stats.accepted != 1 || stats.completed_clients != 1 ||
          stats.failed_clients != 0 {

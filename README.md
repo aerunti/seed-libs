@@ -203,41 +203,29 @@ failures are isolated to that connection, so later clients can still be served.
 The route-pool integration test resets a client during a partial request,
 checks that its response-write failure is counted, and then verifies later
 clients still complete.
-`http_serve_routes_pool_with_limits` additionally sets the per-connection
-request count and total request deadline (1..600,000 ms); the shorter function
-uses 100 requests and a 30-second deadline. The corresponding
-`http_serve_routes_pool_with_limits_stats` returns `HttpPoolStats` with
-`accepted`, `completed_clients`, `failed_clients` and `error` fields. The
-error string is empty on success and carries listener or server-configuration
-failures; individual client failures remain in the counters.
-`http_serve_routes_pool_with_timeouts` and its `_stats` variant also set an
-independent total response-write deadline from 1 to 600,000 ms; older pool APIs
-retain the 30-second default.
-`http_serve_routes_until_shutdown_stats` runs the same bounded pool until a
-connection arrives on a second shutdown listener. It closes both listeners
-and drains accepted workers before returning. Bind the shutdown listener to
-loopback or a trusted administrative network: any connection is a stop signal.
-`http_serve_routes_until_shutdown_with_timeouts_stats` configures separate
-request-read and response-write deadlines for those workers. The
-`http_serve_routes_until_signal_with_timeouts_stats` variant provides the same
-configuration while stopping on SIGINT or SIGTERM.
-`http_serve_routes_until_signal_stats` instead blocks SIGINT and SIGTERM and
-uses Linux `signalfd` to stop the pool and drain active requests. Call it before
-creating other threads; the blocked signal mask is inherited by its workers and
-restored when the server returns. It owns the listener and its internal wake
-listener. The matching HTTPS API is
-`https_serve_routes_until_signal_stats`.
 `http_server_config_default()` returns the shared `HttpServerConfig` used by
-HTTP and HTTPS. Its fields set the finite pool's connection and worker caps,
-requests per connection, header and body byte limits, and total request-read
-and response-write deadlines. Shutdown and signal servers run until stopped,
-so `max_connections` is not a lifetime cap for those variants; their worker
-count and per-connection limits still apply. The `*_pool_configured_stats`,
+HTTP and HTTPS, and it is the single way to go past the defaults. Its fields
+set the finite pool's connection and worker caps, requests per connection,
+header and body byte limits, and total request-read and response-write
+deadlines (1..600,000 ms). `http_serve_routes_pool` keeps the plain
+Result-returning defaults; the `*_pool_configured_stats`,
 `*_until_shutdown_configured_stats`, and `*_until_signal_configured_stats`
-variants apply that configuration to every accepted connection, including
-reusable workers. Header and body values may be reduced up to the compiled
-ceilings of 64 KiB and 1 MiB; invalid settings are rejected before accepting
-clients.
+nuclei apply the configuration to every accepted connection, including
+reusable workers, and return `HttpPoolStats` (`accepted`,
+`completed_clients`, `failed_clients`, `error`); the error string carries
+listener or server-configuration failures and individual client failures
+remain in the counters. Shutdown and signal servers run until stopped, so
+`max_connections` is not a lifetime cap for those variants; their worker
+count and per-connection limits still apply. `*_until_shutdown_configured_stats`
+runs the bounded pool until a connection arrives on a second shutdown
+listener; bind that listener to loopback or a trusted administrative
+network: any connection is a stop signal. `*_until_signal_configured_stats`
+blocks SIGINT and SIGTERM and uses Linux `signalfd` to stop the pool; call
+it before creating other threads, the blocked signal mask is inherited by
+its workers and restored when the server returns, and it owns the listener
+and its internal wake listener. Header and body values may be reduced up to
+the compiled ceilings of 64 KiB and 1 MiB; invalid settings are rejected
+before accepting clients.
 Applications can still use `http_serve_text_worker(socket, path, body)` in a
 custom accept loop. Statement-form `spawn` and task pool marks support bounded
 dispatch without one named task handle per connection; unhandled tasks are

@@ -1246,13 +1246,6 @@ pub fn http_routes_config_decode(config: string,
   return "";
 }
 
-pub fn http_serve_routes_worker_with_limits(socket: file, config: string,
-                                            max_requests: int,
-                                            request_timeout_ms: int) -> int {
-  return http_serve_routes_worker_with_timeouts(socket, config, max_requests,
-      request_timeout_ms, HTTP_IO_TIMEOUT_MS);
-}
-
 pub fn http_serve_routes_worker_with_timeouts(socket: file, config: string,
                                             max_requests: int,
                                             request_timeout_ms: int,
@@ -1293,37 +1286,14 @@ pub fn http_serve_routes_worker_configured(socket: file, config: string,
 }
 
 pub fn http_serve_routes_worker(socket: file, config: string) -> int {
-  return http_serve_routes_worker_with_limits(socket, config, 100,
-                                               HTTP_REQUEST_TIMEOUT_MS);
+  return http_serve_routes_worker_with_timeouts(socket, config, 100,
+      HTTP_REQUEST_TIMEOUT_MS, HTTP_IO_TIMEOUT_MS);
 }
 
 // Accept up to max_connections and serve them with at most max_workers
 // concurrent task workers. The listener stops accepting while all slots are
 // occupied, leaving excess clients in the kernel listen backlog. The function
 // owns the listener and joins every worker before returning.
-pub fn http_serve_routes_pool_with_limits_stats(listener: file,
-                              ref routes: HttpRoutes, max_connections: int,
-                              max_workers: int, max_requests: int,
-                              request_timeout_ms: int) -> HttpPoolStats {
-  return http_serve_routes_pool_with_timeouts_stats(listener, ref routes,
-      max_connections, max_workers, max_requests, request_timeout_ms,
-      HTTP_IO_TIMEOUT_MS);
-}
-
-pub fn http_serve_routes_pool_with_timeouts_stats(listener: file,
-                              ref routes: HttpRoutes, max_connections: int,
-                              max_workers: int, max_requests: int,
-                              request_timeout_ms: int,
-                              write_timeout_ms: int) -> HttpPoolStats {
-  let config = http_server_config_default();
-  config.max_connections = max_connections;
-  config.max_workers = max_workers;
-  config.max_requests = max_requests;
-  config.request_timeout_ms = request_timeout_ms;
-  config.write_timeout_ms = write_timeout_ms;
-  return http_serve_routes_pool_configured_stats(listener, ref routes, config);
-}
-
 pub fn http_serve_routes_pool_configured_stats(listener: file,
                               ref routes: HttpRoutes,
                               server_config: HttpServerConfig) -> HttpPoolStats {
@@ -1631,33 +1601,6 @@ fn http_serve_routes_until_shutdown_internal(listener: file,
       failed_clients: failed_clients, error: "" };
 }
 
-pub fn http_serve_routes_until_shutdown_stats(listener: file,
-                              shutdown_listener: file,
-                              ref routes: HttpRoutes, max_workers: int,
-                              max_requests: int,
-                              request_timeout_ms: int) -> HttpPoolStats {
-  let config = http_server_config_default();
-  config.max_workers = max_workers;
-  config.max_requests = max_requests;
-  config.request_timeout_ms = request_timeout_ms;
-  return http_serve_routes_until_shutdown_configured_stats(listener,
-      shutdown_listener, ref routes, config);
-}
-
-pub fn http_serve_routes_until_shutdown_with_timeouts_stats(listener: file,
-                              shutdown_listener: file,
-                              ref routes: HttpRoutes, max_workers: int,
-                              max_requests: int, request_timeout_ms: int,
-                              write_timeout_ms: int) -> HttpPoolStats {
-  let config = http_server_config_default();
-  config.max_workers = max_workers;
-  config.max_requests = max_requests;
-  config.request_timeout_ms = request_timeout_ms;
-  config.write_timeout_ms = write_timeout_ms;
-  return http_serve_routes_until_shutdown_configured_stats(listener,
-      shutdown_listener, ref routes, config);
-}
-
 pub fn http_serve_routes_until_shutdown_configured_stats(listener: file,
                               shutdown_listener: file,
                               ref routes: HttpRoutes,
@@ -1672,28 +1615,6 @@ pub fn http_serve_routes_until_shutdown_configured_stats(listener: file,
       shutdown_listener, ref routes, config.max_workers, config.max_requests,
       config.request_timeout_ms, config.write_timeout_ms,
       config.max_header_bytes, config.max_body_bytes, 0 - 1);
-}
-
-pub fn http_serve_routes_until_signal_stats(listener: file,
-                              ref routes: HttpRoutes, max_workers: int,
-                              max_requests: int,
-                              request_timeout_ms: int) -> HttpPoolStats {
-  return http_serve_routes_until_signal_with_timeouts_stats(listener,
-      ref routes, max_workers, max_requests, request_timeout_ms,
-      HTTP_IO_TIMEOUT_MS);
-}
-
-pub fn http_serve_routes_until_signal_with_timeouts_stats(listener: file,
-                              ref routes: HttpRoutes, max_workers: int,
-                              max_requests: int, request_timeout_ms: int,
-                              write_timeout_ms: int) -> HttpPoolStats {
-  let config = http_server_config_default();
-  config.max_workers = max_workers;
-  config.max_requests = max_requests;
-  config.request_timeout_ms = request_timeout_ms;
-  config.write_timeout_ms = write_timeout_ms;
-  return http_serve_routes_until_signal_configured_stats(listener, ref routes,
-      config);
 }
 
 pub fn http_serve_routes_until_signal_configured_stats(listener: file,
@@ -1735,42 +1656,16 @@ pub fn http_serve_routes_until_signal_configured_stats(listener: file,
       failed_clients: 0, error: "signal server ended unexpectedly" };
 }
 
-pub fn http_serve_routes_pool_with_limits(listener: file,
-                              ref routes: HttpRoutes, max_connections: int,
-                              max_workers: int, max_requests: int,
-                              request_timeout_ms: int) -> Result[int, string] {
-  let stats = http_serve_routes_pool_with_limits_stats(listener, ref routes,
-      max_connections, max_workers, max_requests, request_timeout_ms);
-  if stats.error != "" { return Result.Err(stats.error); }
-  return Result.Ok(stats.accepted);
-}
-
-pub fn http_serve_routes_pool_with_timeouts(listener: file,
-                              ref routes: HttpRoutes, max_connections: int,
-                              max_workers: int, max_requests: int,
-                              request_timeout_ms: int,
-                              write_timeout_ms: int) -> Result[int, string] {
-  let stats = http_serve_routes_pool_with_timeouts_stats(listener, ref routes,
-      max_connections, max_workers, max_requests, request_timeout_ms,
-      write_timeout_ms);
-  if stats.error != "" { return Result.Err(stats.error); }
-  return Result.Ok(stats.accepted);
-}
-
-pub fn http_serve_routes_pool_configured(listener: file,
-                              ref routes: HttpRoutes,
-                              config: HttpServerConfig) -> Result[int, string] {
+pub fn http_serve_routes_pool(listener: file, ref routes: HttpRoutes,
+                              max_connections: int,
+                              max_workers: int) -> Result[int, string] {
+  let config = http_server_config_default();
+  config.max_connections = max_connections;
+  config.max_workers = max_workers;
   let stats = http_serve_routes_pool_configured_stats(listener, ref routes,
       config);
   if stats.error != "" { return Result.Err(stats.error); }
   return Result.Ok(stats.accepted);
-}
-
-pub fn http_serve_routes_pool(listener: file, ref routes: HttpRoutes,
-                              max_connections: int,
-                              max_workers: int) -> Result[int, string] {
-  return http_serve_routes_pool_with_limits(listener, ref routes,
-      max_connections, max_workers, 100, HTTP_REQUEST_TIMEOUT_MS);
 }
 
 // Serve a bounded number of accepted connections in sequence. This function

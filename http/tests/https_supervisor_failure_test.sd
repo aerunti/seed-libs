@@ -36,8 +36,13 @@ fn main() {
       Result.Err(error) => { die("HTTPS listener failed: " + error); }
       Result.Ok(listener) => {
         let routes = http_routes();
-        let stats = https_serve_routes_pool_with_limits_stats(listener,
-            cert_file, mismatched_key, ref routes, 1, 1, 1, 1000);
+        let config = http_server_config_default();
+        config.max_connections = 1;
+        config.max_workers = 1;
+        config.max_requests = 1;
+        config.request_timeout_ms = 1000;
+        let stats = https_serve_routes_pool_configured_stats(
+            listener, cert_file, mismatched_key, ref routes, config);
         if stats.error == "" || stats.accepted != 0 ||
            stats.completed_clients != 0 || stats.failed_clients != 0 {
           die("HTTPS pool did not reject mismatched server credentials before accept");
@@ -67,9 +72,12 @@ fn main() {
           }
           Result.Ok(shutdown_listener) => {
             let routes = http_routes();
-            let stats = https_serve_routes_until_shutdown_stats(
+            let config = http_server_config_default();
+            config.max_workers = 1;
+            config.request_timeout_ms = 1000;
+            let stats = https_serve_routes_until_shutdown_configured_stats(
                 connected_socket, shutdown_listener, cert_file, key_file,
-                ref routes, 2, 1, 1000);
+                ref routes, config);
             if stats.error == "" || stats.accepted != 0 ||
                stats.completed_clients != 0 || stats.failed_clients != 0 {
               die("HTTPS supervisor did not report the invalid listener");
@@ -94,8 +102,12 @@ fn main() {
           Result.Err(error) => { close(listener); die("shutdown listener failed: " + error); }
           Result.Ok(shutdown_listener) => {
             let routes = http_routes();
-            let stats = https_serve_routes_until_shutdown_stats(listener,
-                shutdown_listener, cert_file, key_file, ref routes, 2, 1, 1000);
+            let config = http_server_config_default();
+            config.max_workers = 1;
+            config.request_timeout_ms = 1000;
+            let stats = https_serve_routes_until_shutdown_configured_stats(
+                listener, shutdown_listener, cert_file, key_file,
+                ref routes, config);
             if stats.error == "" || stats.accepted != 0 ||
                stats.completed_clients != 0 || stats.failed_clients != 0 {
               die("HTTPS supervisor did not report listener duplication failure");

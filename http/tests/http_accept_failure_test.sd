@@ -19,8 +19,11 @@ fn main() {
         }
         Result.Ok(shutdown_listener) => {
           let routes = http_routes();
-          let stats = http_serve_routes_until_shutdown_stats(connected_socket,
-              shutdown_listener, ref routes, 2, 1, 1000);
+          let config = http_server_config_default();
+                  config.max_workers = 1;
+          config.request_timeout_ms = 1000;
+          let stats = http_serve_routes_until_shutdown_configured_stats(
+              connected_socket, shutdown_listener, ref routes, config);
           if stats.error == "" || stats.accepted != 0 ||
              stats.completed_clients != 0 || stats.failed_clients != 0 {
             die("HTTP supervisor did not report the invalid listener");

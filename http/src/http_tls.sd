@@ -1157,16 +1157,6 @@ pub fn https_serve_routes_n(listener: file, cert_file: string,
   return Result.Ok(served);
 }
 
-pub fn https_serve_routes_worker_with_limits(socket: file, cert_file: string,
-                                 key_file: string, route_config: string,
-                                 max_requests: int,
-                                 request_timeout_ms: int) -> int {
-  return https_serve_routes_worker_with_timeouts(socket, cert_file, key_file,
-      route_config, str(max_requests) + ":" + str(request_timeout_ms) + ":" +
-      str(HTTP_TLS_IO_TIMEOUT_MS) + ":" + str(HTTP_TLS_MAX_HEAD) + ":" +
-      str(HTTP_TLS_MAX_BODY));
-}
-
 pub fn https_serve_routes_worker_with_timeouts(socket: file, cert_file: string,
                                  key_file: string, route_config: string,
                                  timeouts: string) -> int {
@@ -1208,8 +1198,9 @@ pub fn https_serve_routes_worker_with_timeouts(socket: file, cert_file: string,
 
 pub fn https_serve_routes_worker(socket: file, cert_file: string,
                                  key_file: string, route_config: string) -> int {
-  return https_serve_routes_worker_with_limits(socket, cert_file, key_file,
-      route_config, 100, HTTP_TLS_REQUEST_TIMEOUT_MS);
+  return https_serve_routes_worker_with_timeouts(socket, cert_file, key_file,
+      route_config, str(HTTP_TLS_REQUEST_TIMEOUT_MS) + ":" +
+      str(HTTP_TLS_IO_TIMEOUT_MS));
 }
 
 // Validate certificate and key configuration before the listener accepts
@@ -1252,34 +1243,6 @@ fn https_validate_server_credentials(cert_file: string,
 
 // Bounded HTTPS task dispatch with kernel-backlog backpressure. Each worker
 // owns its TLS context and accepted socket; all workers are joined on exit.
-pub fn https_serve_routes_pool_with_limits_stats(listener: file,
-                               cert_file: string,
-                               key_file: string, ref routes: HttpRoutes,
-                               max_connections: int, max_workers: int,
-                               max_requests: int,
-                               request_timeout_ms: int) -> HttpPoolStats {
-  return https_serve_routes_pool_with_timeouts_stats(listener, cert_file,
-      key_file, ref routes, max_connections, max_workers, max_requests,
-      request_timeout_ms, HTTP_TLS_IO_TIMEOUT_MS);
-}
-
-pub fn https_serve_routes_pool_with_timeouts_stats(listener: file,
-                               cert_file: string,
-                               key_file: string, ref routes: HttpRoutes,
-                               max_connections: int, max_workers: int,
-                               max_requests: int,
-                               request_timeout_ms: int,
-                               write_timeout_ms: int) -> HttpPoolStats {
-  let config = http_server_config_default();
-  config.max_connections = max_connections;
-  config.max_workers = max_workers;
-  config.max_requests = max_requests;
-  config.request_timeout_ms = request_timeout_ms;
-  config.write_timeout_ms = write_timeout_ms;
-  return https_serve_routes_pool_configured_stats(listener, cert_file,
-      key_file, ref routes, config);
-}
-
 pub fn https_serve_routes_pool_configured_stats(listener: file,
                                cert_file: string, key_file: string,
                                ref routes: HttpRoutes,
@@ -1439,35 +1402,6 @@ pub fn https_serve_routes_reusable_worker(listener: file,
   }
   close(listener); close(shutdown_listener);
   return accepted * HTTP_REUSABLE_WORKER_STATS_BASE + failed;
-}
-
-pub fn https_serve_routes_until_shutdown_stats(listener: file,
-                               shutdown_listener: file,
-                               cert_file: string, key_file: string,
-                               ref routes: HttpRoutes, max_workers: int,
-                               max_requests: int,
-                               request_timeout_ms: int) -> HttpPoolStats {
-  let config = http_server_config_default();
-  config.max_workers = max_workers;
-  config.max_requests = max_requests;
-  config.request_timeout_ms = request_timeout_ms;
-  return https_serve_routes_until_shutdown_configured_stats(listener,
-      shutdown_listener, cert_file, key_file, ref routes, config);
-}
-
-pub fn https_serve_routes_until_shutdown_with_timeouts_stats(listener: file,
-                               shutdown_listener: file,
-                               cert_file: string, key_file: string,
-                               ref routes: HttpRoutes, max_workers: int,
-                               max_requests: int, request_timeout_ms: int,
-                               write_timeout_ms: int) -> HttpPoolStats {
-  let config = http_server_config_default();
-  config.max_workers = max_workers;
-  config.max_requests = max_requests;
-  config.request_timeout_ms = request_timeout_ms;
-  config.write_timeout_ms = write_timeout_ms;
-  return https_serve_routes_until_shutdown_configured_stats(listener,
-      shutdown_listener, cert_file, key_file, ref routes, config);
 }
 
 pub fn https_serve_routes_until_shutdown_configured_stats(listener: file,
@@ -1653,30 +1587,6 @@ fn https_serve_routes_until_shutdown_internal(listener: file,
       failed_clients: failed_clients, error: "" };
 }
 
-pub fn https_serve_routes_until_signal_stats(listener: file,
-                               cert_file: string, key_file: string,
-                               ref routes: HttpRoutes, max_workers: int,
-                               max_requests: int,
-                               request_timeout_ms: int) -> HttpPoolStats {
-  return https_serve_routes_until_signal_with_timeouts_stats(listener,
-      cert_file, key_file, ref routes, max_workers, max_requests,
-      request_timeout_ms, HTTP_TLS_IO_TIMEOUT_MS);
-}
-
-pub fn https_serve_routes_until_signal_with_timeouts_stats(listener: file,
-                               cert_file: string, key_file: string,
-                               ref routes: HttpRoutes, max_workers: int,
-                               max_requests: int, request_timeout_ms: int,
-                               write_timeout_ms: int) -> HttpPoolStats {
-  let config = http_server_config_default();
-  config.max_workers = max_workers;
-  config.max_requests = max_requests;
-  config.request_timeout_ms = request_timeout_ms;
-  config.write_timeout_ms = write_timeout_ms;
-  return https_serve_routes_until_signal_configured_stats(listener,
-      cert_file, key_file, ref routes, config);
-}
-
 pub fn https_serve_routes_until_signal_configured_stats(listener: file,
                                cert_file: string, key_file: string,
                                ref routes: HttpRoutes,
@@ -1718,39 +1628,17 @@ pub fn https_serve_routes_until_signal_configured_stats(listener: file,
       failed_clients: 0, error: "signal server ended unexpectedly" };
 }
 
-pub fn https_serve_routes_pool_with_limits(listener: file, cert_file: string,
-                               key_file: string, ref routes: HttpRoutes,
-                               max_connections: int, max_workers: int,
-                               max_requests: int,
-                               request_timeout_ms: int) -> Result[int, string] {
-  let stats = https_serve_routes_pool_with_limits_stats(listener, cert_file,
-      key_file, ref routes, max_connections, max_workers, max_requests,
-      request_timeout_ms);
-  if stats.error != "" { return Result.Err(stats.error); }
-  return Result.Ok(stats.accepted);
-}
-
-pub fn https_serve_routes_pool_with_timeouts(listener: file,
-                               cert_file: string, key_file: string,
-                               ref routes: HttpRoutes,
-                               max_connections: int, max_workers: int,
-                               max_requests: int,
-                               request_timeout_ms: int,
-                               write_timeout_ms: int) -> Result[int, string] {
-  let stats = https_serve_routes_pool_with_timeouts_stats(listener, cert_file,
-      key_file, ref routes, max_connections, max_workers, max_requests,
-      request_timeout_ms, write_timeout_ms);
-  if stats.error != "" { return Result.Err(stats.error); }
-  return Result.Ok(stats.accepted);
-}
-
 pub fn https_serve_routes_pool(listener: file, cert_file: string,
                                key_file: string, ref routes: HttpRoutes,
                                max_connections: int,
                                max_workers: int) -> Result[int, string] {
-  return https_serve_routes_pool_with_limits(listener, cert_file, key_file,
-      ref routes, max_connections, max_workers, 100,
-      HTTP_TLS_REQUEST_TIMEOUT_MS);
+  let config = http_server_config_default();
+  config.max_connections = max_connections;
+  config.max_workers = max_workers;
+  let stats = https_serve_routes_pool_configured_stats(listener, cert_file,
+      key_file, ref routes, config);
+  if stats.error != "" { return Result.Err(stats.error); }
+  return Result.Ok(stats.accepted);
 }
 
 // Handle bounded sequential HTTP requests on one TLS connection. Pipelining is
