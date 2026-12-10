@@ -250,10 +250,21 @@ fn sysreq_missing(pkg: string) -> string {
       let c = byte_at(line, m);
       if c == 34 {
         if inq == 1 && len(item) > 0 {
-          let probe = "ldconfig -p 2>/dev/null | grep -qF -- " + q(item) +
-            " || test -e /lib/x86_64-linux-gnu/" + item +
-            " || test -e /usr/lib/" + item +
-            " || test -e /usr/local/lib/" + item;
+          // libsodium ships different majors per distro (.23 Ubuntu,
+          // .26 Void/Fedora) with the same ABI; the compiler remaps the
+          // declared SONAME to the host major, so any major satisfies it.
+          let probe = "";
+          if starts(item, "libsodium.so.") {
+            probe = "ldconfig -p 2>/dev/null | grep -qE -- 'libsodium[.]so[.][0-9]+'" +
+              " || test -e /lib/x86_64-linux-gnu/libsodium.so.*" +
+              " || test -e /usr/lib/libsodium.so.*" +
+              " || test -e /usr/local/lib/libsodium.so.*";
+          } else {
+            probe = "ldconfig -p 2>/dev/null | grep -qF -- " + q(item) +
+              " || test -e /lib/x86_64-linux-gnu/" + item +
+              " || test -e /usr/lib/" + item +
+              " || test -e /usr/local/lib/" + item;
+          }
           if run_quiet(probe) != 0 { return item; }
         }
         item = "";
