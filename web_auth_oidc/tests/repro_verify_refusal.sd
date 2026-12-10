@@ -1,43 +1,155 @@
 // repro_verify_refusal.sd — compiler-defect evidence for the seed-lang repo.
 //
-// On seed-lang 0.1.7-alpha (2026-12-10), walking a JSON object with
-// json_object_key/json_object_at over a doc parsed from a RUNTIME-BUILT
-// string (jwt_decode_text output) corrupts the later ref-param reads on the
-// same doc: the chained required_string(alg/kid) then reports the fields
-// missing, and an epoch read returned a garbage value. The same walk over a
-// literal-parsed doc works, and the same reads without the walk work.
-// web_auth_oidc now avoids the walk everywhere (json_object_get presence
-// checks); this program keeps the failing shape alive so the compiler fix
-// can be gated against it. Run it; while the defect stands it prints
-// "repro: unsupported ID token signing header".
-import "../src/web_auth_oidc.sd";
+// FAITHFUL SHAPE (rewritten 2026-12-10): this is the exact helper sequence
+// the pre-694d705 verifier used — json_object_key/json_object_at index
+// walks over docs parsed from runtime-built strings (jwt_decode_text
+// output), with reads through ref out-params on the SAME doc after a walk:
+// the crit/b64 scan loop, then required_string("alg")/("kid") on the
+// header doc, then the epoch walk+parse on the claims doc.
+//
+// On seed-lang 0.1.7-alpha (2026-12-10) this prints DEFECT and exits 1:
+// the header reads back corrupted after the walks, so the verifier
+// refuses a valid token ("unsupported ID token signing header"). The
+// earlier simplified shape (walk the claims doc, then read exp through
+// json_object_get) passed on the same build and did NOT reproduce —
+// do not simplify this back. When the compiler is fixed, every read
+// below matches and this prints healthy with exit 0; move it into
+// tests/units.txt only at that point.
+//
+// web_auth_oidc avoids the walk everywhere (json_object_get presence
+// checks); this program keeps the failing shape alive for the fix.
+import "../../json/src/json.sd";
+import "../../jwt/src/jwt.sd";
+
+// --- verbatim walk helpers from web_auth_oidc @ 694d705^ (renamed walk_) ---
+
+fn walk_member(ref doc: JsonDoc, object: int, name: string,
+    ref value: int) -> bool {
+  if object < 0 || json_kind(ref doc, object) != 6 { return false; }
+  let matches = 0;
+  let found = -1;
+  let i = 0;
+  while i < json_object_len(ref doc, object) {
+    if json_object_key(ref doc, object, i) == name {
+      matches = matches + 1;
+      found = json_object_at(ref doc, object, i);
+    }
+    i = i + 1;
+  }
+  if matches != 1 { return false; }
+  value = found;
+  return true;
+}
+
+fn walk_optional_string(ref doc: JsonDoc, object: int, name: string,
+    max_bytes: int, ref value: string, ref present: bool) -> bool {
+  if object < 0 || json_kind(ref doc, object) != 6 { return false; }
+  let found = -1;
+  let matches = 0;
+  let i = 0;
+  while i < json_object_len(ref doc, object) {
+    if json_object_key(ref doc, object, i) == name {
+      matches = matches + 1;
+      found = json_object_at(ref doc, object, i);
+    }
+    i = i + 1;
+  }
+  if matches > 1 { return false; }
+  if matches == 0 { present = false; value = ""; return true; }
+  if json_kind(ref doc, found) != 4 { return false; }
+  value = json_string(ref doc, found);
+  if len(value) == 0 || len(value) > max_bytes { return false; }
+  present = true;
+  return true;
+}
+
+fn walk_required_string(ref doc: JsonDoc, object: int, name: string,
+    max_bytes: int, ref value: string) -> bool {
+  let present = false;
+  if !walk_optional_string(ref doc, object, name, max_bytes,
+      ref value, ref present) { return false; }
+  return present;
+}
+
+fn walk_epoch(ref doc: JsonDoc, object: int, name: string,
+    required: bool, ref value: int, ref present: bool) -> bool {
+  let found = -1;
+  let matches = 0;
+  let i = 0;
+  while i < json_object_len(ref doc, object) {
+    if json_object_key(ref doc, object, i) == name {
+      matches = matches + 1;
+      found = json_object_at(ref doc, object, i);
+    }
+    i = i + 1;
+  }
+  if matches > 1 { return false; }
+  if matches == 0 {
+    present = false;
+    return !required;
+  }
+  if json_kind(ref doc, found) != 3 { return false; }
+  let raw = json_number_text(ref doc, found);
+  if len(raw) == 0 || len(raw) > 12 { return false; }
+  let parsed = 0;
+  i = 0;
+  while i < len(raw) {
+    let c = byte_at(raw, i);
+    if c < 48 || c > 57 { return false; }
+    let digit = c - 48;
+    if parsed > (253402300799 - digit) / 10 { return false; }
+    parsed = parsed * 10 + digit;
+    i = i + 1;
+  }
+  value = parsed;
+  present = true;
+  return true;
+}
+
+// --- the verifier's sequence on the same token the OIDC tests use ---
 
 fn main() {
   let token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0IiwiYXVkIjoid2ViLWFwcCIsInN1YiI6InVzZXItMSIsIm5vbmNlIjoibi0xMjMiLCJleHAiOjIwMDAwMDAwMDAsImlhdCI6MTcwMDAwMDAwMH0.gDq101EX02l9NYMcI7bBmoSy2CQtBrQy3bx-UpXoy3fk54yPNkYOSLSfvRZUiIYB8Sf9w2CBVXHecXvgAQT3t5ji6kKdWkUjaALf2WTVitoZlLRdmeINyY1eXrxx26e1ffWJSudot_cIlUFrZW7B_7H8BSaCueC7x9zRs7uCXlcv51ztA_PuZpkN6hEKAwxrjpaNmr9rIRk1ius7AJf9c3mtpavg2pWD_8StLYMSvZwy22_gocgM_LIrHbqs022CfsgQiADMw3WAZ8vIfP0yI0VSv1DZwACOOtOriNmZw-579z6zS9O7067rTDURzFkcfdb5ZfUN9XcWMzTiehIZgQ";
-  let jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\"sE1gMoK4yGQEg89tQnhkUbAtw6NxLlEcJpRq9_cA22HwfkGk3oBxpDt5cZphzGluX_fa6WDWlZKe0pMGu2dQJuuc7Vzt2okAC4S1ud7C3XKq77M-31DCAIXcVxQHXer7Db3Qh70REcjpQI1dh5Ob32-VC9HG4gtvdpcz0xIfa3sqRxedLliUgElhCE2oK8JVpBmK93RZdvHQUI3puaqGCi1BvGRrF5CTOqJB_LaQgynDcXoJfslQKdVHE8wnInrqgZluJK9XTHhv_e5D4fWZG2u-Qwg6tG2jpCyuuG8eBi8cyA-3SxePja7uark1uOKcIUcYWjo-7LHypDJPjo16UQ\",\"e\":\"AQAB\"}]}";
-  // Parse the claims doc the way the verifier does (runtime-built string).
   let header_part = ""; let claims_part = ""; let signature_part = "";
   if !jwt_split(token, ref header_part, ref claims_part, ref signature_part) {
     die("split");
   }
+  // Header doc parsed from the runtime-built string, crit/b64 scan walk,
+  // then required-string reads on the same doc (the corrupting shape).
+  let header = json_new();
+  match json_try_parse(ref header, jwt_decode_text(header_part), 16384, 16) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { die("header parse: " + error); }
+  }
+  let i = 0;
+  while i < json_object_len(ref header, 0) {
+    let name = json_object_key(ref header, 0, i);
+    if name == "crit" || name == "b64" {
+      print("repro: DEFECT crit/b64 scan saw [" + name + "] at " + str(i));
+      exit(1);
+    }
+    i = i + 1;
+  }
+  let algorithm = ""; let kid = "";
+  let ok_alg = walk_required_string(ref header, 0, "alg", 16, ref algorithm);
+  let ok_kid = walk_required_string(ref header, 0, "kid", 256, ref kid);
+  if !ok_alg || algorithm != "RS256" || !ok_kid || kid != "k1" {
+    print("repro: DEFECT header reads corrupted after walks: alg_ok=" +
+          str(ok_alg) + " alg=[" + algorithm + "] kid_ok=" + str(ok_kid) +
+          " kid=[" + kid + "]");
+    exit(1);
+  }
+  // Claims doc: epoch walk + parse must read exp back exactly.
   let claims = json_new();
   match json_try_parse(ref claims, jwt_decode_text(claims_part), 49152, 32) {
     Result.Ok(valid) => { }
-    Result.Err(error) => { die("parse: " + error); }
+    Result.Err(error) => { die("claims parse: " + error); }
   }
-  // The failing shape: an index walk over the runtime-parsed doc ...
-  let seen = 0;
-  let i = 0;
-  while i < json_object_len(ref claims, 0) {
-    if json_object_key(ref claims, 0, i) == "exp" { seen = seen + 1; }
-    i = i + 1;
-  }
-  // ... followed by ref-param reads on the same doc.
-  let exp_text = json_number_text(ref claims,
-      json_object_get(ref claims, 0, "exp"));
-  if seen != 1 { die("walk did not find exp exactly once: " + str(seen)); }
-  if exp_text != "2000000000" {
-    print("repro: exp read back as [" + exp_text + "] after the walk");
+  let exp = 0; let exp_present = false;
+  let ok_exp = walk_epoch(ref claims, 0, "exp", true, ref exp, ref exp_present);
+  if !ok_exp || !exp_present || exp != 2000000000 {
+    print("repro: DEFECT claims epoch read corrupted after walk: ok=" +
+          str(ok_exp) + " present=" + str(exp_present) + " exp=" + str(exp));
     exit(1);
   }
   print("repro: the walk+read sequence is healthy on this build");
