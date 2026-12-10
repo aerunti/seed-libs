@@ -425,14 +425,41 @@ fn depth_of(rel: string) -> int {
   return n;
 }
 
-fn sha_file(path: string) -> string {
+fn sha256_of_file(path: string) -> string {
   let a = List[string]();
   push(ref a, "sha256sum");
   push(ref a, path);
   let text = trim(cap(a));
+  if len(text) == 0 {
+    // macOS ships shasum instead of sha256sum; same output shape.
+    let b = List[string]();
+    push(ref b, "shasum");
+    push(ref b, "-a");
+    push(ref b, "256");
+    push(ref b, path);
+    text = trim(cap(b));
+  }
   let sp = index_of(text, " ", 0);
   if sp >= 0 { return text[0 .. sp]; }
   return text;
+}
+
+fn sha_file(path: string) -> string {
+  return sha256_of_file(path);
+}
+
+fn parse_size(s: string) -> int {
+  let t = trim(s);
+  if len(t) == 0 { return 0 - 1; }
+  let n = 0;
+  let i = 0;
+  while i < len(t) {
+    let c = byte_at(t, i);
+    if c < 48 || c > 57 { return 0 - 1; }
+    n = n * 10 + (c - 48);
+    i = i + 1;
+  }
+  return n;
 }
 
 fn file_size(path: string) -> int {
@@ -440,7 +467,16 @@ fn file_size(path: string) -> int {
   push(ref a, "stat");
   push(ref a, "-c%s");
   push(ref a, path);
-  return int(trim(cap(a)));
+  let n = parse_size(cap(a));
+  if n >= 0 { return n; }
+  // BSD stat spells the size format -f %z (the seed_run.stat_num shape).
+  let b = List[string]();
+  push(ref b, "stat");
+  push(ref b, "-f %z");
+  push(ref b, path);
+  let m = parse_size(cap(b));
+  if m >= 0 { return m; }
+  return 0;
 }
 
 fn dep_scan(root: string, all: int) {
@@ -733,15 +769,10 @@ fn lock_names(lock: string) -> List[string] {
 
 fn tree_hash12(d: Dep) -> string {
   let s = dep_json(Dep { name: d.name, path: d.path, version: "", files: d.files });
-  let h = List[string]();
-  push(ref h, "sha256sum");
-  // sha256sum needs a file; use a temp so the newline is identical to <<<.
+  // The hash needs a file; use a temp so the newline matches sha256sum <<<.
   let tmp = tmp_path("tree.hash");
   write_file(tmp, s + "\n");
-  push(ref h, tmp);
-  let digest = trim(cap(h));
-  let sp = index_of(digest, " ", 0);
-  if sp >= 0 { digest = digest[0 .. sp]; }
+  let digest = sha256_of_file(tmp);
   return digest[0 .. 12];
 }
 
