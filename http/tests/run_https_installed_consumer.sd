@@ -153,7 +153,11 @@ fn run_case(seed_bin: string, project: string, mode: string, url: string,
              q(project) + " && ";
   let serve = envp + q(seed_bin) + " run -- " + mode + " " + str(port) + " " +
               q(cert) + " " + q(key);
+  // Write the exit code to a temp file and rename: the reader polling
+  // file_exists must never observe a created-but-still-empty .rc (that
+  // race read back as "server exit code was ''").
   let run_line = "( " + serve + " >" + q(server_log) + " 2>&1; echo $? >" +
+                 q(rc_path + ".tmp") + "; mv " + q(rc_path + ".tmp") + " " +
                  q(rc_path) + " ) >/dev/null 2>&1 & echo $!";
   let pid = trim(cap(run_line));
   if len(pid) == 0 {
@@ -194,13 +198,21 @@ fn run_case(seed_bin: string, project: string, mode: string, url: string,
     return false;
   }
 
+  // Poll for non-empty content (up to 5s), not mere existence.
+  let rc = "";
   let waited = 0;
-  while waited < 1000 && !file_exists(rc_path) {
-    if !pid_alive(pid) { break; }
-    sleep_ms(10);
+  while waited < 500 && len(rc) == 0 {
+    rc = trim(file_text(rc_path));
+    if len(rc) == 0 { sleep_ms(10); }
     waited = waited + 1;
   }
-  let rc = trim(file_text(rc_path));
+  if len(rc) == 0 {
+    errln("https-consumer: server exit code never arrived (tag " + tag + ")");
+    cat_err(server_log);
+    cat_err(client_log);
+    kill_server(pid, port);
+    return false;
+  }
   if rc != "0" {
     errln("https-consumer: server exit code was '" + rc + "' (tag " + tag + ")");
     cat_err(server_log);
