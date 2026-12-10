@@ -474,7 +474,7 @@ compiler:
 - a `return` of another function's enum did the same.
 
 They also drove `List` returns: `text_lines`, `text_split_once`,
-`cli_positionals` and `fs_read_lines` return `List[string]` naturally, and the
+`cli_positionals` and `fs_try_read_lines` return `List[string]` naturally, and the
 compiler now gives the callee's descriptor to the caller's let.
 
 `len` of a `List` field reached through a struct `ref` used to read the address
@@ -496,8 +496,8 @@ repo-local files.
 They also drove `try_read_file`, List payloads and user resources:
 `fs_try_read_text` is the recoverable read, `fs_try_read_lines` returns
 `Result[List[string], string]`, and `FsOut` is a scope-owned output file whose
-generated drop closes it (`fs_out_open`/`fs_out_write`). `fs_read_text` and
-`fs_read_lines` remain fatal convenience wrappers.
+generated drop closes it (`fs_out_open`/`fs_out_write`). The fatal forms are
+named for it: `fs_read_text_fatal` and `fs_read_lines_fatal`.
 
 ## Running
 

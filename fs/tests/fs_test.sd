@@ -23,9 +23,9 @@ fn main() {
       Result.Ok(n) => { check(n == 8, "write count"); }
       Result.Err(e) => { check(false, e); }
     }
-    check(fs_read_text(path) == "um\ndois\n", "read text");
+    check(fs_read_text_fatal(path) == "um\ndois\n", "read text");
 
-    let lines = fs_read_lines(path);
+    let lines = fs_read_lines_fatal(path);
     check(len(lines) == 2, "read lines count");
     check(lines[1] == "dois", "read line 1");
 
@@ -34,21 +34,21 @@ fn main() {
       Result.Ok(n) => { check(n == 5, "append count"); }
       Result.Err(e) => { check(false, e); }
     }
-    check(fs_read_text(path) == "um\ndois\ntres\n", "after append");
+    check(fs_read_text_fatal(path) == "um\ndois\ntres\n", "after append");
 
     let written = fs_write_lines(path, lines);
     match written {
       Result.Ok(n) => { check(n == 8, "write lines count"); }
       Result.Err(e) => { check(false, e); }
     }
-    check(fs_read_text(path) == "um\ndois\n", "write lines content");
+    check(fs_read_text_fatal(path) == "um\ndois\n", "write lines content");
 
     let copied = fs_copy_text(path, "seed_lib_fs_copy.txt");
     match copied {
       Result.Ok(n) => { check(n == 8, "copy count"); }
       Result.Err(e) => { check(false, e); }
     }
-    check(fs_read_text("seed_lib_fs_copy.txt") == "um\ndois\n",
+    check(fs_read_text_fatal("seed_lib_fs_copy.txt") == "um\ndois\n",
           "copy content");
 
     let bad = fs_write_text("/no/such/dir/seed_lib.txt", "x");
@@ -82,7 +82,7 @@ fn main() {
     check(fs_out_write(ref out, "hi") == 2, "out write");
 
   }
-  check(fs_read_text("seed_lib_out.txt") == "hi", "out content");
+  check(fs_read_text_fatal("seed_lib_out.txt") == "hi", "out content");
 
   check(mem_live() == 0, "resource leak before try_out");
   match fs_try_out_open("seed_lib_try_out.txt") {
@@ -112,6 +112,16 @@ fn main() {
   }
   check(mem_live() == 0, "lines_with leak");
 
+  match fs_try_read_text("/no/such/dir/seed_lib.txt") {
+    Result.Ok(s) => { check(false, "try_read_text accepted a bad path"); }
+    Result.Err(e) => { check(e == "not found", "try_read_text error"); }
+  }
+  match fs_copy_text("/no/such/dir/seed_lib.txt", "seed_lib_copy_out.txt") {
+    Result.Ok(n) => { check(false, "copy_text accepted a bad source"); }
+    Result.Err(e) => { check(e == "not found", "copy_text error"); }
+  }
+  check(mem_live() == 0, "try_read/copy recoverable leak");
+
   check(mem_live() == 0, "before open_with");
   match fs_try_out_open_with("seed_lib_out_with.txt", "hi") {
     Result.Ok(o) => { check(mem_live() == 1, "open_with owns one handle"); }
@@ -132,8 +142,8 @@ fn main() {
     check(fs_out_write(ref removed, "second") == 6, "list removed write");
   }
   check(mem_live() == 0, "resource list leak");
-  check(fs_read_text("seed_lib_list_first.txt") == "first", "list first content");
-  check(fs_read_text("seed_lib_list_second.txt") == "second", "list second content");
+  check(fs_read_text_fatal("seed_lib_list_first.txt") == "first", "list first content");
+  check(fs_read_text_fatal("seed_lib_list_second.txt") == "second", "list second content");
   match resource_list_open_failure("/no/such/dir/seed_lib.txt") {
     Result.Ok(n) => { check(false, "list accepted a bad path"); }
     Result.Err(e) => { check(e == "not found", "list open error"); }
@@ -146,7 +156,7 @@ fn main() {
       Result.Ok(n) => { check(n == 10, "crlf write count"); }
       Result.Err(e) => { check(false, e); }
     }
-    let crlf = fs_read_lines("seed_lib_crlf.txt");
+    let crlf = fs_read_lines_fatal("seed_lib_crlf.txt");
     check(len(crlf) == 2, "crlf read count");
     check(crlf[0] == "um", "crlf line 0");
     check(crlf[1] == "dois", "crlf line 1");

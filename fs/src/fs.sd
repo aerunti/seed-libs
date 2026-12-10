@@ -73,7 +73,10 @@ pub fn fs_append_text(path: string, text: string) -> Result[int, string] {
   }
 }
 
-pub fn fs_read_text(path: string) -> string {
+// Fatal convenience wrapper: dies (via read_file) when the path cannot be
+// read. The short name is the recoverable form below; use _fatal only where
+// dying on a missing/unreadable file is the intended contract.
+pub fn fs_read_text_fatal(path: string) -> string {
   return read_file(path);
 }
 
@@ -81,7 +84,7 @@ pub fn fs_try_read_text(path: string) -> Result[string, string] {
   return try_read_file(path);
 }
 
-pub fn fs_read_lines(path: string) -> List[string] {
+pub fn fs_read_lines_fatal(path: string) -> List[string] {
   return fs_split_lines(read_file(path));
 }
 
@@ -108,7 +111,8 @@ pub fn fs_write_lines(path: string,
 }
 
 pub fn fs_copy_text(src: string, dst: string) -> Result[int, string] {
-  return fs_write_text(dst, read_file(src));
+  let text = try_read_file(src)?;
+  return fs_write_text(dst, text);
 }
 
 // A recoverable output file: the caller sees the failure, and the arm that
