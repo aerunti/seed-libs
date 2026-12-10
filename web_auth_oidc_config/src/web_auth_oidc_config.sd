@@ -50,7 +50,7 @@ pub fn web_auth_oidc_config_load(path: string,
   let raw = "";
   match fs_try_read_text(path) {
     Result.Ok(value) => { raw = value; }
-    Result.Err(error) => { print("OIDC config could not be read"); return false; }
+    Result.Err(error) => { return false; }
   }
   if len(raw) == 0 || len(raw) > 8192 { return false; }
   let keys = List[string](); let values = List[string]();
@@ -116,7 +116,7 @@ pub fn web_auth_oidc_config_load(path: string,
   let provider = web_auth_oidc_config_empty().provider;
   match web_auth_oidc_discover(metadata_url, issuer, ref provider) {
     Result.Ok(valid) => { }
-    Result.Err(error) => { print("OIDC provider discovery failed"); return false; }
+    Result.Err(error) => { return false; }
   }
   if client_secret == "" && !provider.public_client_auth_supported { return false; }
   if client_secret != "" && !provider.basic_client_auth_supported &&
