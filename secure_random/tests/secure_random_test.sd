@@ -1,0 +1,49 @@
+// secure_random_test.sd — libsodium-backed random bytes as hex.
+import "../src/secure_random.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("secure_random test failed");
+  }
+}
+
+fn hex_digit(b: int) -> bool {
+  return (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
+}
+
+fn main() {
+  let first = "";
+  match secure_random_hex(32) {
+    Result.Err(error) => { die("32 bytes refused: " + error); }
+    Result.Ok(value) => {
+      check(len(value) == 64, "32 bytes are 64 hex characters");
+      let i = 0;
+      while i < len(value) {
+        check(hex_digit(byte_at(value, i)), "lowercase hex digit");
+        i = i + 1;
+      }
+      first = value;
+    }
+  }
+  match secure_random_hex(32) {
+    Result.Err(error) => { die("second 32 bytes refused: " + error); }
+    Result.Ok(value) => {
+      check(value != first, "two draws differ");
+    }
+  }
+  // Bounds are the contract: below 1 and above 1024 are Err, never a draw.
+  match secure_random_hex(0) {
+    Result.Ok(value) => { die("zero bytes accepted"); }
+    Result.Err(error) => { }
+  }
+  match secure_random_hex(1025) {
+    Result.Ok(value) => { die("over-cap accepted"); }
+    Result.Err(error) => { }
+  }
+  match secure_random_hex(1) {
+    Result.Err(error) => { die("one byte refused: " + error); }
+    Result.Ok(value) => { check(len(value) == 2, "one byte is 2 hex characters"); }
+  }
+  print("ok");
+}

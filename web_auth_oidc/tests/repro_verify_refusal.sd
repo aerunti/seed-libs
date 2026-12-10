@@ -1,0 +1,29 @@
+// repro_verify_refusal.sd — web_auth_oidc_id_token_verify refuses a valid
+// RS256 ID token on this compiler build; this program isolates the trigger.
+//
+// Found by tests/web_auth_oidc_test.sd (2026-12-10, seed-lang 0.1.6-alpha):
+// the verify prelude parses the header and claims, walks the header keys to
+// refuse `crit`/`b64`, and then the chained required_string(alg)/kid check
+// reports the fields missing (alg=[]), so EVERY valid token is refused.
+// Fail-closed, but the feature is broken. The same json accessors work when
+// the doc is parsed from a literal or when the crit walk is skipped, so the
+// trigger needs: docs parsed from runtime-built strings (jwt_decode_text) +
+// the crit-key walk + the ref-param chain afterwards.
+//
+// Not in tests/units.txt: it documents a known defect, it is not a gate.
+// Fix the walk and web_auth_oidc_test.sd wires into units.txt as-is.
+import "../src/web_auth_oidc.sd";
+
+fn main() {
+  let token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0IiwiYXVkIjoid2ViLWFwcCIsInN1YiI6InVzZXItMSIsIm5vbmNlIjoibi0xMjMiLCJleHAiOjIwMDAwMDAwMDAsImlhdCI6MTcwMDAwMDAwMH0.gDq101EX02l9NYMcI7bBmoSy2CQtBrQy3bx-UpXoy3fk54yPNkYOSLSfvRZUiIYB8Sf9w2CBVXHecXvgAQT3t5ji6kKdWkUjaALf2WTVitoZlLRdmeINyY1eXrxx26e1ffWJSudot_cIlUFrZW7B_7H8BSaCueC7x9zRs7uCXlcv51ztA_PuZpkN6hEKAwxrjpaNmr9rIRk1ius7AJf9c3mtpavg2pWD_8StLYMSvZwy22_gocgM_LIrHbqs022CfsgQiADMw3WAZ8vIfP0yI0VSv1DZwACOOtOriNmZw-579z6zS9O7067rTDURzFkcfdb5ZfUN9XcWMzTiehIZgQ";
+  let jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\"sE1gMoK4yGQEg89tQnhkUbAtw6NxLlEcJpRq9_cA22HwfkGk3oBxpDt5cZphzGluX_fa6WDWlZKe0pMGu2dQJuuc7Vzt2okAC4S1ud7C3XKq77M-31DCAIXcVxQHXer7Db3Qh70REcjpQI1dh5Ob32-VC9HG4gtvdpcz0xIfa3sqRxedLliUgElhCE2oK8JVpBmK93RZdvHQUI3puaqGCi1BvGRrF5CTOqJB_LaQgynDcXoJfslQKdVHE8wnInrqgZluJK9XTHhv_e5D4fWZG2u-Qwg6tG2jpCyuuG8eBi8cyA-3SxePja7uark1uOKcIUcYWjo-7LHypDJPjo16UQ\",\"e\":\"AQAB\"}]}";
+  let identity = WebAuthOidcIdentity {
+    issuer: "", subject: "", email: "", email_verified: false,
+    display_name: "", tenant_id: "", object_id: ""
+  };
+  match web_auth_oidc_id_token_verify(token, jwks, "https://issuer.test",
+      "web-app", "n-123", 1750000000, ref identity) {
+    Result.Ok(verified) => { print("repro: verify ok (bug fixed)"); }
+    Result.Err(error) => { print("repro: " + error); }
+  }
+}

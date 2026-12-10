@@ -1,0 +1,60 @@
+// web_auth_oidc_config_test.sd — rejects for the strict provider config file.
+//
+// The happy path calls web_auth_oidc_discover, which speaks real HTTPS to the
+// provider: it needs a live provider (or a local HTTPS integration host), so
+// this file pins the offline-reachable contract — the load rejects — and
+// web_auth_oidc_config_empty.
+import "../src/web_auth_oidc_config.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("web_auth_oidc_config test failed");
+  }
+}
+
+fn write_config(name: string, body: string) -> string {
+  let path = name;
+  write_file(path, body);
+  return path;
+}
+
+fn load_fails(path: string, why: string) {
+  let config = web_auth_oidc_config_empty();
+  if web_auth_oidc_config_load(path, ref config) {
+    die("accepted: " + why);
+  }
+}
+
+fn main() {
+  let empty = web_auth_oidc_config_empty();
+  check(!empty.enabled, "empty config is disabled");
+  check(empty.scopes == "openid profile email", "empty config default scopes");
+
+  let base = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n"; // ignored keys are refused, so no package section belongs here
+  load_fails(write_config("oidc_config_unknown_key.txt",
+      "metadata_url = https://i.test/.well-known/openid-configuration\n" +
+      "issuer = https://i.test\nclient_id = app\nredirect_uri = https://app.test/cb\n" +
+      "mystery_key = value\n"), "unknown key");
+  load_fails(write_config("oidc_config_duplicate_key.txt",
+      "metadata_url = https://i.test/.well-known/openid-configuration\n" +
+      "issuer = https://i.test\nclient_id = app\nclient_id = app2\n" +
+      "redirect_uri = https://app.test/cb\n"), "duplicate key");
+  load_fails(write_config("oidc_config_missing_redirect.txt",
+      "metadata_url = https://i.test/.well-known/openid-configuration\n" +
+      "issuer = https://i.test\nclient_id = app\n"), "missing redirect_uri");
+  load_fails(write_config("oidc_config_missing_metadata.txt",
+      "issuer = https://i.test\nclient_id = app\n" +
+      "redirect_uri = https://app.test/cb\n"), "missing metadata_url");
+  load_fails(write_config("oidc_config_bad_mode.txt",
+      "metadata_url = https://i.test/.well-known/openid-configuration\n" +
+      "issuer = https://i.test\nclient_id = app\n" +
+      "redirect_uri = https://app.test/cb\nidentity_mode = wild\n"),
+      "unknown identity_mode");
+  load_fails(write_config("oidc_config_plain_http.txt",
+      "metadata_url = http://i.test/.well-known/openid-configuration\n" +
+      "issuer = https://i.test\nclient_id = app\n" +
+      "redirect_uri = https://app.test/cb\n"), "plain-http metadata_url");
+  load_fails("oidc_config_missing_file.txt", "missing file");
+  print("ok");
+}

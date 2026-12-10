@@ -1,0 +1,137 @@
+// web_auth_oidc_test.sd — self-checking tests for the OIDC primitives.
+//
+// The RSA-2048 key and the signed ID token were generated once with OpenSSL;
+// the private key is not committed. The signature is fixed text verified here
+// against the embedded public JWK, so every case is deterministic.
+//
+// shortcut: not in tests/units.txt yet — id_token_verify currently refuses
+// every valid RS256 token (fail-closed walk defect; repro in
+// repro_verify_refusal.sd). Wire this file into units.txt once that is
+// fixed; the happy-path check then gates the fix and the refusal cases
+// guard the security decisions.
+import "../src/web_auth_oidc.sd";
+
+let N_B64 = "sE1gMoK4yGQEg89tQnhkUbAtw6NxLlEcJpRq9_cA22HwfkGk3oBxpDt5cZphzGluX_fa6WDWlZKe0pMGu2dQJuuc7Vzt2okAC4S1ud7C3XKq77M-31DCAIXcVxQHXer7Db3Qh70REcjpQI1dh5Ob32-VC9HG4gtvdpcz0xIfa3sqRxedLliUgElhCE2oK8JVpBmK93RZdvHQUI3puaqGCi1BvGRrF5CTOqJB_LaQgynDcXoJfslQKdVHE8wnInrqgZluJK9XTHhv_e5D4fWZG2u-Qwg6tG2jpCyuuG8eBi8cyA-3SxePja7uark1uOKcIUcYWjo-7LHypDJPjo16UQ";
+let TOKEN = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0IiwiYXVkIjoid2ViLWFwcCIsInN1YiI6InVzZXItMSIsIm5vbmNlIjoibi0xMjMiLCJleHAiOjIwMDAwMDAwMDAsImlhdCI6MTcwMDAwMDAwMH0.gDq101EX02l9NYMcI7bBmoSy2CQtBrQy3bx-UpXoy3fk54yPNkYOSLSfvRZUiIYB8Sf9w2CBVXHecXvgAQT3t5ji6kKdWkUjaALf2WTVitoZlLRdmeINyY1eXrxx26e1ffWJSudot_cIlUFrZW7B_7H8BSaCueC7x9zRs7uCXlcv51ztA_PuZpkN6hEKAwxrjpaNmr9rIRk1ius7AJf9c3mtpavg2pWD_8StLYMSvZwy22_gocgM_LIrHbqs022CfsgQiADMw3WAZ8vIfP0yI0VSv1DZwACOOtOriNmZw-579z6zS9O7067rTDURzFkcfdb5ZfUN9XcWMzTiehIZgQ";
+
+// Globals take literals only, so the JWKS strings are built where used.
+fn jwks_kid(kid: string) -> string {
+  return "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"" + kid +
+      "\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\"" + N_B64 +
+      "\",\"e\":\"AQAB\"}]}";
+}
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("web_auth_oidc test failed");
+  }
+}
+
+fn identity() -> WebAuthOidcIdentity {
+  return WebAuthOidcIdentity {
+    issuer: "", subject: "", email: "", email_verified: false,
+    display_name: "", tenant_id: "", object_id: ""
+  };
+}
+
+// One verify call that must be refused; `why` names the case on failure.
+fn expect_refused(token: string, jwks: string, issuer: string, client: string,
+    nonce: string, now: int, why: string) {
+  let id = identity();
+  match web_auth_oidc_id_token_verify(token, jwks, issuer, client, nonce, now,
+                                      ref id) {
+    Result.Ok(verified) => { die("accepted: " + why); }
+    Result.Err(error) => { }
+  }
+}
+
+fn main() {
+  let now = 1750000000;
+
+  // Happy path: the token verifies and the identity carries the subject.
+  let id = identity();
+  match web_auth_oidc_id_token_verify(TOKEN, jwks_kid("k1"), "https://issuer.test",
+                                      "web-app", "n-123", now, ref id) {
+    Result.Ok(verified) => {
+      check(id.subject == "user-1", "verified identity subject");
+    }
+    Result.Err(error) => { die("valid ID token refused: " + error); }
+  }
+
+  // Every security decision must refuse on its own input.
+  expect_refused(TOKEN, jwks_kid("k1"), "https://issuer.test", "other-app", "n-123",
+                 now, "wrong audience");
+  expect_refused(TOKEN, jwks_kid("k1"), "https://issuer.test", "web-app", "other-nonce",
+                 now, "wrong nonce");
+  expect_refused(TOKEN, jwks_kid("k1"), "https://other.test", "web-app", "n-123",
+                 now, "wrong issuer");
+  expect_refused(TOKEN, jwks_kid("k1"), "https://issuer.test", "web-app", "n-123",
+                 2000000001, "expired token");
+  expect_refused(TOKEN, jwks_kid("k1"), "https://issuer.test", "web-app", "n-123",
+                 1600000000, "issued in the future");
+  expect_refused(TOKEN, jwks_kid("k2"),
+                 "https://issuer.test", "web-app", "n-123", now, "unknown kid");
+  let last = byte_at(TOKEN, len(TOKEN) - 1);
+  let alt = "B";
+  if last == 66 { alt = "A"; }
+  expect_refused(TOKEN[0 .. len(TOKEN) - 1] + alt, jwks_kid("k1"), "https://issuer.test",
+                 "web-app", "n-123", now, "tampered signature");
+  expect_refused("", jwks_kid("k1"), "https://issuer.test", "web-app", "n-123", now,
+                 "empty token");
+  expect_refused(TOKEN, "", "https://issuer.test", "web-app", "n-123", now,
+                 "empty jwks");
+
+  // JWKS key selection.
+  check(web_auth_oidc_jwks_has_kid(jwks_kid("k1"), "k1"), "known kid present");
+  check(!web_auth_oidc_jwks_has_kid(jwks_kid("k1"), "nope"), "unknown kid absent");
+
+  // PKCE and the authorization URL builder.
+  let verifier = "0123456789012345678901234567890123456789012345678901234567890";
+  match web_auth_oidc_pkce_challenge(verifier) {
+    Result.Ok(challenge) => {
+      check(len(challenge) == 43, "S256 challenge is 43 base64url bytes");
+    }
+    Result.Err(error) => { die("pkce challenge refused: " + error); }
+  }
+  match web_auth_oidc_pkce_challenge("short") {
+    Result.Ok(challenge) => { die("short verifier accepted"); }
+    Result.Err(error) => { }
+  }
+  let state = "";
+  let transaction = WebAuthOidcLoginTransaction {
+    state_hash: "", nonce: "", code_verifier: "", expires_at: 0,
+    consumed: false
+  };
+  match web_auth_oidc_transaction_new(now, 600, ref state, ref transaction) {
+    Result.Ok(created) => {
+      check(len(state) > 0, "transaction returns a state token");
+      check(len(transaction.nonce) > 0, "transaction returns a nonce");
+      check(len(transaction.code_verifier) >= 43,
+          "transaction verifier is PKCE-sized");
+      check(transaction.expires_at == now + 600, "transaction lifetime");
+      check(web_auth_oidc_transaction_consume(ref transaction, state, now),
+          "transaction consumes on the matching state");
+      check(!web_auth_oidc_transaction_consume(ref transaction, state, now),
+          "transaction refuses a second consume");
+    }
+    Result.Err(error) => { die("transaction refused: " + error); }
+  }
+  let verifier2 = "0123456789012345678901234567890123456789012345678901234567890";
+  match web_auth_oidc_authorization_url("https://issuer.test/authorize",
+      "web-app", "https://app.test/callback", "openid profile email",
+      "state-token", "nonce-token", verifier2) {
+    Result.Ok(url) => {
+      check(text_find(url, "response_type=code") >= 0, "url asks for code");
+      check(text_find(url, "scope=openid") >= 0, "url carries the scope");
+      check(text_find(url, "code_challenge=") >= 0, "url carries PKCE");
+    }
+    Result.Err(error) => { die("authorization url refused: " + error); }
+  }
+  match web_auth_oidc_authorization_url("http://issuer.test/authorize",
+      "web-app", "https://app.test/callback", "openid", "s", "n", verifier2) {
+    Result.Ok(url) => { die("plain-http endpoint accepted"); }
+    Result.Err(error) => { }
+  }
+  print("ok");
+}

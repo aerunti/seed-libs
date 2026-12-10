@@ -23,5 +23,17 @@ fn main() {
   let bad = toml_new();
   check(toml_parse_into(ref bad, "not a line\n") == "invalid line in manifest: not a line", "invalid line");
   check(toml_parse_into(ref bad, "k = bare\n") == "value must be a string: k", "bare value");
+
+  // [package] system_requires is the one accepted list value; it is stored
+  // raw for the caller to parse, and unbalanced quotes are refused.
+  let sys = toml_new();
+  check(toml_parse_into(ref sys, "[package]\nname = \"p\"\nsystem_requires = [\"libssl.so.3\", \"libpq.so.5\"]\n") == "",
+      "system_requires list parses");
+  check(toml_get(ref sys, "package", "system_requires") ==
+        "[\"libssl.so.3\", \"libpq.so.5\"]", "system_requires stored raw");
+  check(toml_parse_into(ref bad, "[package]\nsystem_requires = [\"a.so\n") !=
+        "", "unbalanced quotes refused");
+  check(toml_parse_into(ref bad, "[package]\nother_list = [\"x\"]\n") ==
+        "value must be a string: other_list", "lists stay package/system_requires only");
   print("ok");
 }

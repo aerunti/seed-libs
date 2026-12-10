@@ -1,0 +1,55 @@
+// net_linux_test.sd — the Linux socket-peer helpers over a loopback pair.
+import "../src/net_linux.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("net_linux test failed");
+  }
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn main() {
+  // getpeername on an accepted loopback connection reports 127.0.0.1 in
+  // network order; the helper repacks it as the big-endian integer the net
+  // package uses everywhere. The address buffers are pre-built locals (the
+  // house pattern: net_listen takes the four octets by value).
+  let port = 23000 + (clock_monotonic_ms() % 8000);
+  let address = loopback();
+  match net_listen(address, port) {
+    Result.Err(error) => { die("listen failed: " + error); }
+    Result.Ok(listener) => {
+      let client_ok = false;
+      match net_connect(address, port) {
+        Result.Err(error) => { die("connect failed: " + error); }
+        Result.Ok(client) => {
+          match net_accept(listener) {
+            Result.Err(error) => { die("accept failed: " + error); }
+            Result.Ok(accepted) => {
+              match net_linux_peer_ipv4(ref accepted) {
+                Result.Err(error) => { die("peer failed: " + error); }
+                Result.Ok(packed) => {
+                  check(packed == 2130706433, "loopback peer address");
+                  check(net_linux_ipv4_format(packed) == "127.0.0.1",
+                      "loopback peer formatted");
+                  client_ok = true;
+                }
+              }
+              close(accepted);
+            }
+          }
+          close(client);
+        }
+      }
+      close(listener);
+      check(client_ok, "round trip completed");
+    }
+  }
+  print("ok");
+}
