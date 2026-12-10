@@ -520,7 +520,10 @@ pub fn json_new() -> JsonDoc {
   };
 }
 
-pub fn json_parse_into(ref d: JsonDoc, text: string) {
+/// Parses into the DOM and dies on malformed input. Trusted, repo-local
+/// documents only; external input must go through json_parse_into or
+/// json_try_parse, which report malformed input as Err.
+pub fn json_parse_into_fatal(ref d: JsonDoc, text: string) {
   let raw = bytes(text);
   let nodes = List[JsonNode]();
   let strings = List[JsonString](jcount_string_starts(ref raw));
@@ -924,7 +927,22 @@ pub fn json_try_parse(ref doc: JsonDoc, text: string, max_bytes: int,
     Result.Ok(valid) => { }
     Result.Err(error) => { return Result.Err(error); }
   }
-  json_parse_into(ref doc, text);
+  json_parse_into_fatal(ref doc, text);
+  return Result.Ok(true);
+}
+
+/// Parses JSON into the DOM and reports malformed input as Err instead of
+/// dying: the safe default for external input. The whole input is accepted
+/// (bounded by its own length) with the validator's maximum nesting depth;
+/// callers that need tighter limits use json_try_parse, and trusted
+/// repo-local files may use json_parse_into_fatal.
+pub fn json_parse_into(ref d: JsonDoc, text: string) -> Result[bool, string] {
+  if len(text) == 0 { return Result.Err("JSON document is empty"); }
+  match json_validate(text, len(text), 256) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  json_parse_into_fatal(ref d, text);
   return Result.Ok(true);
 }
 

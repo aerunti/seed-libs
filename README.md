@@ -330,7 +330,7 @@ automation are not implemented yet.
 | `cli` | argv flags, option values, positionals and usage text | starter; schema-free |
 | `fs` | recoverable text I/O, lines and scope-owned output files | starter |
 | `scan` | allocation-free scans over borrowed byte views | specialized |
-| `json` | flat JSON DOM, serializer, bounded syntax validation and safe parse wrapper | experimental; direct `json_parse_into` remains fatal on malformed input |
+| `json` | flat JSON DOM, serializer, bounded syntax validation and safe parse wrapper | experimental; `json_parse_into` reports malformed input as `Err`, `json_parse_into_fatal` keeps the die contract |
 | `net` | IPv4/IPv6 parsing, TCP/UDP sockets and bounded DNS A/AAAA lookup | experimental; callers choose address family explicitly |
 | `guard` | `host:port` dial-target splitting and a publicly-routable policy over v4 and v6 octets, v4-mapped included | starter; it decides, it never dials — resolve the name with `net` first, or a public name pointing at 127.0.0.1 walks past the check |
 | `log` | one append-only file per caller: UTC millisecond stamps, a 1 MiB cap and a tail-rewriting rotation | starter; the cap is a `const`, a failure is dropped rather than fatal, and it reads the clock with byte reads so it starts as an unprivileged user where `sync` and `channel` cannot |
@@ -496,10 +496,11 @@ would interleave with its parent.
 
 The JSON DOM is flat (`List[JsonNode]` plus string/member arrays, `ref` readers)
 because a recursive value enum would copy the subtree at every pass; see the
-comment at the top of `json/src/json.sd`. `json_try_parse` validates byte and
-nesting limits and reports malformed input through `Result` before calling the
-legacy `json_parse_into`. Direct calls to `json_parse_into` still fail fatally on
-malformed input; external data should use `json_try_parse`.
+comment at the top of `json/src/json.sd`. `json_parse_into` validates the
+document and reports malformed input through `Result` — the safe default for
+external input. `json_try_parse` does the same with explicit byte and nesting
+limits, and `json_parse_into_fatal` keeps the old die contract for trusted,
+repo-local files.
 
 They also drove `try_read_file`, List payloads and user resources:
 `fs_try_read_text` is the recoverable read, `fs_try_read_lines` returns

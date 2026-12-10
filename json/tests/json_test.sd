@@ -9,13 +9,13 @@ fn check(ok: bool, msg: string) {
 
 fn parse_local(ref d: JsonDoc) {
   let text = "{\"\":\"\",\"n\":-42,\"a\\nb\":\"x\\ty\"}" + " ";
-  json_parse_into(ref d, text);
+  json_parse_into_fatal(ref d, text);
 }
 
 fn main() {
   let input = "{\"a\":1.25e+2,\"b\":[true,false,null,\"x\\n\"],\"c\":{\"n\":-2},\"e\":{},\"f\":[],\"k\\u0065y\":\"plain\"}";
   let d = json_new();
-  json_parse_into(ref d, input);
+  json_parse_into_fatal(ref d, input);
 
   check(json_kind(ref d, 0) == 6, "root object");
   check(json_object_len(ref d, 0) == 6, "object count");
@@ -80,7 +80,28 @@ fn main() {
         "safe parser enforces body size limit"); }
   }
   let canon = json_new();
-  json_parse_into(ref canon, "{\"b\":1,\"a\":{\"z\":2,\"y\":3}}");
+  json_parse_into_fatal(ref canon, "{\"b\":1,\"a\":{\"z\":2,\"y\":3}}");
   check(json_canonical(ref canon) == "{\"a\":{\"y\":3,\"z\":2},\"b\":1}", "canonical compact");
-  check(json_canonical_pretty(ref canon) == "{\n  \"a\": {\n    \"y\": 3,\n    \"z\": 2\n  },\n  \"b\": 1\n}", "canonical pretty");  print("ok");
+  check(json_canonical_pretty(ref canon) == "{\n  \"a\": {\n    \"y\": 3,\n    \"z\": 2\n  },\n  \"b\": 1\n}", "canonical pretty");
+
+  // json_parse_into is the safe default: Err on malformed input, no death.
+  let safe = json_new();
+  match json_parse_into(ref safe, "{\"k\":1}") {
+    Result.Ok(parsed) => {
+      check(json_int(ref safe, json_object_get(ref safe, 0, "k")) == 1,
+          "safe parse reads the document");
+    }
+    Result.Err(error) => { die("safe parse refused valid JSON: " + error); }
+  }
+  let bad = json_new();
+  match json_parse_into(ref bad, "{\"k\":") {
+    Result.Ok(parsed) => { die("safe parse accepted malformed JSON"); }
+    Result.Err(error) => { }
+  }
+  match json_parse_into(ref bad, "") {
+    Result.Ok(parsed) => { die("safe parse accepted an empty document"); }
+    Result.Err(error) => { check(error == "JSON document is empty",
+        "safe parse reports empty documents"); }
+  }
+  print("ok");
 }

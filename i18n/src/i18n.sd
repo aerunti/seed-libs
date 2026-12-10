@@ -183,7 +183,10 @@ pub fn i18n_pick_preferred(preferred: string, accept_language: string,
 pub fn i18n_message(catalog: string, key: string) -> string {
   if len(catalog) == 0 { return key; }
   let d = json_new();
-  json_parse_into(ref d, catalog);
+  match json_parse_into(ref d, catalog) {
+    Result.Ok(parsed) => { }
+    Result.Err(error) => { return key; }
+  }
   let idx = json_object_get(ref d, 0, key);
   if idx < 0 { return key; }
   return json_string(ref d, idx);
