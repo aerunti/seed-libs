@@ -4,11 +4,12 @@
 // the private key is not committed. The signature is fixed text verified here
 // against the embedded public JWK, so every case is deterministic.
 //
-// Wired into tests/units.txt. The library avoids the json index-walk
-// pattern entirely (json_object_get presence checks) because the walk over
-// a runtime-parsed doc miscompiles on this build; repro_verify_refusal.sd
-// keeps the failing shape for the compiler fix. Duplicate-key refusal in
-// claims is traded away for that containment (first occurrence wins).
+// Wired into tests/units.txt. The library uses json_object_get presence
+// checks rather than the index walk: the walk miscompiled on the pre-fix
+// compiler (string_from_bytes char-rc bug, fixed 2026-12-10;
+// repro_verify_refusal.sd is the regression gate and now passes).
+// Duplicate-key refusal in claims remains traded away for that
+// containment (first occurrence wins).
 import "../src/web_auth_oidc.sd";
 
 let N_B64 = "sE1gMoK4yGQEg89tQnhkUbAtw6NxLlEcJpRq9_cA22HwfkGk3oBxpDt5cZphzGluX_fa6WDWlZKe0pMGu2dQJuuc7Vzt2okAC4S1ud7C3XKq77M-31DCAIXcVxQHXer7Db3Qh70REcjpQI1dh5Ob32-VC9HG4gtvdpcz0xIfa3sqRxedLliUgElhCE2oK8JVpBmK93RZdvHQUI3puaqGCi1BvGRrF5CTOqJB_LaQgynDcXoJfslQKdVHE8wnInrqgZluJK9XTHhv_e5D4fWZG2u-Qwg6tG2jpCyuuG8eBi8cyA-3SxePja7uark1uOKcIUcYWjo-7LHypDJPjo16UQ";

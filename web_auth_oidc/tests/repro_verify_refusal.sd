@@ -7,14 +7,13 @@
 // the crit/b64 scan loop, then required_string("alg")/("kid") on the
 // header doc, then the epoch walk+parse on the claims doc.
 //
-// On seed-lang 0.1.7-alpha (2026-12-10) this prints DEFECT and exits 1:
-// the header reads back corrupted after the walks, so the verifier
-// refuses a valid token ("unsupported ID token signing header"). The
-// earlier simplified shape (walk the claims doc, then read exp through
-// json_object_get) passed on the same build and did NOT reproduce —
-// do not simplify this back. When the compiler is fixed, every read
-// below matches and this prints healthy with exit 0; move it into
-// tests/units.txt only at that point.
+// On the pre-fix compiler this printed DEFECT and exited 1 (header
+// reads back corrupted after the walks; the verifier refused a valid
+// token). Fixed 2026-12-10 (string_from_bytes char-rc init in
+// seed-lang cg_expr): every read below now matches and this prints
+// healthy with exit 0. The earlier simplified shape (walk the claims
+// doc, then read exp through json_object_get) passed even on the
+// broken build and did NOT reproduce — do not simplify this back.
 //
 // web_auth_oidc avoids the walk everywhere (json_object_get presence
 // checks); this program keeps the failing shape alive for the fix.

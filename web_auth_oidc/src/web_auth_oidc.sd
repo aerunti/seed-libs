@@ -25,9 +25,10 @@ pub struct WebAuthOidcIdentity {
 fn web_auth_oidc_member(ref doc: JsonDoc, object: int, name: string,
     ref value: int) -> bool {
   if object < 0 || json_kind(ref doc, object) != 6 { return false; }
-  // json_object_get, not the index walk: on this compiler build the
-  // walk over a doc parsed from a runtime-built string reads corrupted
-  // values (see tests/repro_verify_refusal.sd).
+  // json_object_get, not the index walk: the walk read corrupted
+  // values on the pre-fix compiler (string_from_bytes char-rc bug,
+  // fixed 2026-12-10; tests/repro_verify_refusal.sd is the gate).
+  // Presence checks stay: cheaper and containment-proven.
   let found = json_object_get(ref doc, object, name);
   if found < 0 { return false; }
   value = found;
@@ -37,9 +38,10 @@ fn web_auth_oidc_member(ref doc: JsonDoc, object: int, name: string,
 fn web_auth_oidc_optional_string(ref doc: JsonDoc, object: int, name: string,
     max_bytes: int, ref value: string, ref present: bool) -> bool {
   if object < 0 || json_kind(ref doc, object) != 6 { return false; }
-  // json_object_get, not the index walk: on this compiler build the
-  // walk over a doc parsed from a runtime-built string reads corrupted
-  // values (see tests/repro_verify_refusal.sd).
+  // json_object_get, not the index walk: the walk read corrupted
+  // values on the pre-fix compiler (string_from_bytes char-rc bug,
+  // fixed 2026-12-10; tests/repro_verify_refusal.sd is the gate).
+  // Presence checks stay: cheaper and containment-proven.
   let found = json_object_get(ref doc, object, name);
   if found < 0 { present = false; value = ""; return true; }
   if json_kind(ref doc, found) != 4 { return false; }
@@ -59,9 +61,10 @@ fn web_auth_oidc_required_string(ref doc: JsonDoc, object: int, name: string,
 
 fn web_auth_oidc_epoch(ref doc: JsonDoc, object: int, name: string,
     required: bool, ref value: int, ref present: bool) -> bool {
-  // json_object_get, not the index walk: on this compiler build the
-  // walk over a doc parsed from a runtime-built string reads corrupted
-  // values (see tests/repro_verify_refusal.sd).
+  // json_object_get, not the index walk: the walk read corrupted
+  // values on the pre-fix compiler (string_from_bytes char-rc bug,
+  // fixed 2026-12-10; tests/repro_verify_refusal.sd is the gate).
+  // Presence checks stay: cheaper and containment-proven.
   let found = json_object_get(ref doc, object, name);
   if found < 0 {
     present = false;
@@ -132,7 +135,7 @@ fn web_auth_oidc_key_der(ref jwks: JsonDoc, wanted_kid: string) -> bytes {
   push(ref private_fields, "q"); push(ref private_fields, "dp");
   push(ref private_fields, "dq"); push(ref private_fields, "qi");
   push(ref private_fields, "oth");
-  // Same defect containment: presence via json_object_get, not the walk.
+  // Same containment as member(): presence via json_object_get, not the walk.
   let private_index = 0;
   while private_index < len(private_fields) {
     if json_object_get(ref jwks, selected,
@@ -192,8 +195,8 @@ pub fn web_auth_oidc_id_token_kid(token: string) -> Result[string, string] {
   if json_kind(ref header, 0) != 6 {
     return Result.Err("ID token header must be a JSON object");
   }
-  // Key presence via json_object_get, not the index walk: on this compiler
-  // build the walk over a doc parsed from a runtime-built string desyncs the
+  // Key presence via json_object_get, not the index walk (see the
+  // member() note: former compiler defect, fixed 2026-12-10; the walk desyncs the
   // later ref-param lookups (see tests/repro_verify_refusal.sd).
   if json_object_get(ref header, 0, "crit") >= 0 ||
      json_object_get(ref header, 0, "b64") >= 0 {
@@ -262,8 +265,8 @@ pub fn web_auth_oidc_id_token_verify(token: string, jwks_json: string,
   if json_kind(ref header, 0) != 6 || json_kind(ref claims, 0) != 6 {
     return Result.Err("ID token header and claims must be JSON objects");
   }
-  // Key presence via json_object_get, not the index walk: on this compiler
-  // build the walk over a doc parsed from a runtime-built string desyncs the
+  // Key presence via json_object_get, not the index walk (see the
+  // member() note: former compiler defect, fixed 2026-12-10; the walk desyncs the
   // later ref-param lookups (see tests/repro_verify_refusal.sd).
   if json_object_get(ref header, 0, "crit") >= 0 ||
      json_object_get(ref header, 0, "b64") >= 0 {
@@ -351,7 +354,7 @@ pub fn web_auth_oidc_id_token_verify(token: string, jwks_json: string,
     return Result.Err("ID token tenant and object identifier claims must appear together");
   }
   let email_verified = false;
-  // Same defect containment: presence via json_object_get, not the walk.
+  // Same containment as member(): presence via json_object_get, not the walk.
   let ev = json_object_get(ref claims, 0, "email_verified");
   let ev_present = ev >= 0;
   if ev_present {
@@ -581,7 +584,7 @@ pub struct WebAuthOidcProvider {
 
 fn web_auth_oidc_json_string_array_has(ref doc: JsonDoc, object: int,
     name: string, wanted: string, ref present: bool) -> bool {
-  // Same defect containment: presence via json_object_get, not the walk.
+  // Same containment as member(): presence via json_object_get, not the walk.
   let value = json_object_get(ref doc, object, name);
   present = value >= 0;
   if value < 0 { return false; }
