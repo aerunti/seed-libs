@@ -781,9 +781,12 @@ pub fn io_write_from(fd: int, ref arena: bytes, off: int, have: int) -> int {
 
 // -------------------------------------------------------------------- signals
 pub fn io_block_signals() -> int {
-  let mask = buffer(4);
+  // Darwin sigset_t is 128 bytes; sigprocmask reads and writes all of
+  // it, so a 4-byte mask buffer would overrun the descriptor on both
+  // macOS targets (the arm64 heap layout merely hid it).
+  let mask = buffer(128);
   put_u32(ref mask, 0, 1 + 16384);           // SIGHUP | SIGTERM
-  let old = buffer(4);
+  let old = buffer(128);
   let rc = 0;
   unsafe {
     rc = syscall(SYS_RT_SIGPROCMASK, SIG_BLOCK, bytes_ptr(mask),
