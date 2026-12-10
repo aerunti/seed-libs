@@ -48,7 +48,7 @@ AUTH_PID=$!
 
 BASE="http://127.0.0.1:$HTTP_PORT"
 COOKIE_JAR="$TMP/cookies.txt"
-for attempt in $(seq 1 40); do
+for attempt in $(seq 1 300); do
   if curl --max-time 2 -sS -o /dev/null "$BASE/"; then break; fi
   sleep 0.1
 done
@@ -110,8 +110,10 @@ LIMIT_CODE="$(curl --max-time 5 -sS -b "$COOKIE_JAR" -o /dev/null -w '%{http_cod
   --data-urlencode "csrf=$LOGIN_CSRF" --data-urlencode 'email=admin@example.test' \
   --data-urlencode 'password=Seedweb-Test-Password-123!' "$BASE/login")"
 [[ "$LIMIT_CODE" == 429 ]]
-"$PG_BIN/psql" "host=127.0.0.1 port=$DB_PORT dbname=postgres user=postgres sslmode=disable" \
-  -X -qAt -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'postgres' AND usename = 'postgres' AND pid <> pg_backend_pid()" >/dev/null
+# Simulate a database outage by stopping the server: the auth server
+# opens a fresh libpq connection per request, so terminating existing
+# backends would not make readiness fail (new connections still work).
+runuser -u postgres -- "$PG_BIN/pg_ctl" -D "$TMP/data" -m fast -w stop >/dev/null
 READY_DOWN_CODE="$(curl --max-time 5 -sS -o "$TMP/ready-down.json" -w '%{http_code}' "$BASE/health/ready")"
 [[ "$READY_DOWN_CODE" == 503 ]]
 grep -q '"status":"unavailable"' "$TMP/ready-down.json"
