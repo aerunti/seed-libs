@@ -7,10 +7,11 @@
 // half-written, a wait that costs no CPU, and a lock that blocks instead of
 // burning a core.
 //
-// Linux x86-64 only, for one reason with two halves: the shared word is reached
-// with `peek64`/`poke64` and the waits are `futex` traps, and the Windows target
-// refuses both (`spec/surface.txt` unsafe builtins, `docs/WINDOWS_PORT.md`). The
-// Windows form of the same API is `WaitOnAddress` plus
+// Linux x86-64 and macOS arm64, for one reason with two halves: the shared word
+// is reached with `peek64`/`poke64` and the waits are `futex` traps. The macOS
+// backend runs futex as a cooperative scheduler (no Linux parallel speedup);
+// the Windows target refuses both (`spec/surface.txt` unsafe builtins,
+// `docs/WINDOWS_PORT.md`). Its form of the same API is `WaitOnAddress` plus
 // `InterlockedCompareExchange`, under the same names, in phase P5.
 //
 // Layout of the shared memory: one region, split into 8-byte slots. A slot's

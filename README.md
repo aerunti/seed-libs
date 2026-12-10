@@ -327,7 +327,7 @@ automation are not implemented yet.
 | `sync` | shared atomic words, futex park/wake and a blocking lock between spawned tasks | experimental; Linux x86-64 and macOS arm64 (cooperative futex scheduler; `peek64`/`poke64` and `futex` are refused on Windows) |
 | `io` | the traps one event loop needs, named: epoll, eventfd, timerfd, sockets, clocks | experimental; Linux x86-64 runs the epoll/eventfd/timerfd module, macOS arm64 runs `io_macos.sd` (poll(2) readiness and EVFILT_SIGNAL for signalfd) with the same API. Deliberately thin — it exports functions and predicates, never a constant, so a caller writes no `unsafe` |
 | `channel` | bounded message queues between tasks: one shared page, whole messages in order, a drain-then-report close, and a descriptor for `poll` only on the queues a caller arms | experimental; Linux x86-64 and macOS arm64 for the same cooperative scheduler as `sync` — `tests/channel_bench.sd` has the cost against a socketpair |
-| `task` | a table of worker slots over those queues, one shared answer queue and one descriptor for the whole pool | experimental; Linux x86-64 only, and not an M:N scheduler — the caller owns the `spawn` loops, because the language has no function values; `tests/task_bench.sd` has the cost against a socketpair per slot at sixteen live workers |
+| `task` | a table of worker slots over those queues, one shared answer queue and one descriptor for the whole pool | experimental; Linux x86-64 and macOS arm64 (cooperative futex scheduler, so no Linux parallel speedup) and not an M:N scheduler — the caller owns the `spawn` loops; `tests/task_bench.sd` has the cost against a socketpair per slot at sixteen live workers |
 | `mem` | arena segment arithmetic for sizing a task's allocations, plus this desk's live and peak water marks | experimental; the budget constants describe the hosted Linux runtime, where a task's carved segments are capped at 8 MiB and go back to the parent only when the task exits |
 | `crypto` | SHA-256, SHA-384, HMAC, HKDF, MGF1, AES-256-GCM and X25519 written in Seed against the kernel alone | experimental; the portable table AES is not constant-time (hardware AES-NI is used when present, and the TLS session layer refuses to run without it), MGF1 exists for `rsa`'s PSS padding, and signatures are verified by `rsa`, not here |
 | `asn1` | strict DER reader: tags, definite lengths, OIDs, integers, printable strings and UTCTime/GeneralizedTime | experimental; refuses BER, indefinite length and non-shortest lengths, reports failure as `false` and never panics on untrusted bytes |
@@ -428,12 +428,14 @@ one, which is verification work per public key and not a per-request tax.
 ## Platform support
 
 The supported target is Linux x86-64. The full library suite, including installed consumers and HTTP/HTTPS
-integrations, reported **84 pass / 0 fail / 5 skip** on the 2026-12-10 Linux
-run (Void Linux, kernel 7.2.15_1); the skips are the packages whose declared
-`libsodium.so.23` the host does not list under that exact SONAME (the
-compiler maps it for the built binaries; the runner still probes by name).
-Earlier runs passed 51/51, 45/45 and 37/37 as the suite grew; the records
-remain in git. The configurations were:
+integrations, reported **90 pass / 0 fail / 0 skip** on the 2026-12-10 Linux
+run (Void Linux, kernel 7.2.15_1) with the runner rebuilt from `run-tests.sd`.
+The earlier **84 pass / 0 fail / 5 skip** used a runner binary built before
+`ad50144`, which fixed the `system_requires` probe to accept any installed
+libsodium major (the compiler remaps the declared SONAME to the host's major);
+that stale binary still reports six skips here. Rebuild `run-tests` after
+editing the runner source. Earlier runs passed 51/51, 45/45 and 37/37 as the
+suite grew; the records remain in git. The configurations were:
 
 | Userspace | Kernel | Runtime |
 |---|---|---|

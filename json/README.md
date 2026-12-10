@@ -4,7 +4,7 @@ Experimental flat JSON document model for Seed. The API stores parsed nodes in p
 
 ## Safe parsing of external input
 
-`json_parse_into` retains its historical fatal-error behavior for malformed input. For network or other untrusted data, call `json_try_parse` instead:
+`json_parse_into` is the safe default for external input: it reports malformed input as `Result.Err` instead of dying. Use `json_try_parse` when you need explicit byte and nesting limits:
 
 ```seed
 let doc = json_new();
