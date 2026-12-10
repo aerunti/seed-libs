@@ -33,6 +33,10 @@ runuser -u postgres -- "$PG_BIN/pg_ctl" -D "$TMP/data" -o "-h 127.0.0.1 -p $DB_P
 chmod +x "$TMP/pg-integration"
 "$TMP/pg-integration" 127.0.0.1 "$DB_PORT" postgres "" postgres
 
+"$SEEDC" "$LIB_ROOT/tests/pg_jwks_native_test.sd" "$TMP/pg-jwks-native"
+chmod +x "$TMP/pg-jwks-native"
+"$TMP/pg-jwks-native" 127.0.0.1 "$DB_PORT" postgres "" postgres
+
 "$SEEDC" "$SEED_WEB/examples/auth_server/bootstrap.sd" "$TMP/auth-bootstrap"
 "$SEEDC" "$SEED_WEB/examples/auth_server/main.sd" "$TMP/auth-server"
 chmod +x "$TMP/auth-bootstrap" "$TMP/auth-server"

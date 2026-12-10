@@ -110,7 +110,7 @@ pub fn web_auth_postgres_oidc_jwks_store(ref socket: file, issuer: string,
   push(ref params, db_int(claim_started_at)); push(ref params, db_int(fetched_at));
   push(ref params, db_int(ttl_seconds));
   let result = pg_run(ref socket,
-      "UPDATE seedweb_oidc_jwks_cache SET jwks_json = $4, fetched_at = $6, expires_at = $6 + $7 WHERE cache_key = $1 AND issuer = $2 AND jwks_uri = $3 AND refresh_started_at = $5 RETURNING cache_key",
+      "UPDATE seedweb_oidc_jwks_cache SET jwks_json = $4, fetched_at = $6, expires_at = $6::BIGINT + $7::BIGINT WHERE cache_key = $1 AND issuer = $2 AND jwks_uri = $3 AND refresh_started_at = $5 RETURNING cache_key",
       params);
   if !db_result_ok(ref result) {
     return Result.Err("OIDC JWKS cache store failed: " + db_result_error(ref result));

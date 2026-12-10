@@ -139,8 +139,11 @@ pub fn web_auth_pgcore_oidc_jwks_cache_key(issuer: string,
      issuer[0..8] != "https://" || jwks_uri[0..8] != "https://" {
     return false;
   }
-  match web_auth_token_hash("seedweb-oidc-jwks\n" + issuer + "\n" + jwks_uri) {
-    Result.Ok(value) => { cache_key = value; return len(value) == 64; }
-    Result.Err(error) => { return false; }
-  }
+  // hex(sha256(prefix + issuer + uri)): a 64-char cache key for any input
+  // length. (Not web_auth_token_hash: that hashes the 32 raw bytes a
+  // 64-hex session token decodes to, and refuses everything else, which
+  // made every JWKS cache operation fail before reaching the database.)
+  cache_key = text_hex_encode_string(
+      sha256(bytes("seedweb-oidc-jwks\n" + issuer + "\n" + jwks_uri)));
+  return len(cache_key) == 64;
 }

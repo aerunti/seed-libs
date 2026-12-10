@@ -1,0 +1,101 @@
+// Live-PostgreSQL check of the NATIVE adapter's OIDC JWKS cache
+// (web_auth_postgres_oidc_jwks_get/refresh_claim/store) and of migration 5
+// (oidc-jwks-cache), which the libpq adapter always had and the native
+// adapter gained when the two were deduplicated onto
+// web_auth_postgres_core.sd. Self-contained: it creates and drops its own
+// database (seedweb_jwks_test) on the server named by the args, so the
+// first-migrate assertion does not depend on pg_integration having run
+// (or not) before it. Wired into run-postgres-integration.sh.
+import "std.os";
+import "../src/web_auth_postgres.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("native JWKS integration failed: " + message); }
+}
+
+fn main() {
+  let a = args();
+  if len(a) != 5 { die("usage: pg_jwks_native HOST PORT USER PASSWORD DATABASE"); }
+  let host = get(ref a, 0); let port = int(get(ref a, 1));
+  let user = get(ref a, 2); let password = get(ref a, 3);
+  let now = 1700000000;
+  match pg_connect(host, port, user, password, get(ref a, 4)) {
+    Result.Err(error) => { die("database connect failed: " + error); }
+    Result.Ok(admin) => {
+      let dropped = pg_query(ref admin, "DROP DATABASE IF EXISTS seedweb_jwks_test");
+      check(db_result_ok(ref dropped), "drop stale test database");
+      let created = pg_query(ref admin, "CREATE DATABASE seedweb_jwks_test");
+      check(db_result_ok(ref created), "create test database");
+      pg_close(admin);
+    }
+  }
+  match pg_connect(host, port, user, password, "seedweb_jwks_test") {
+    Result.Err(error) => { die("test database connect failed: " + error); }
+    Result.Ok(db) => {
+      match web_auth_postgres_migrate(ref db, now) {
+        Result.Ok(applied) => { check(applied, "first migrate applies (incl. v5)"); }
+        Result.Err(error) => { pg_close(db); die("migrate failed: " + error); }
+      }
+      match web_auth_postgres_migrate(ref db, now) {
+        Result.Ok(applied) => { check(!applied, "second migrate is a no-op"); }
+        Result.Err(error) => { pg_close(db); die(error); }
+      }
+      let issuer = "https://issuer.test";
+      let jwks_uri = "https://issuer.test/.well-known/jwks.json";
+      let cached = "unset";
+      match web_auth_postgres_oidc_jwks_get(ref db, issuer, jwks_uri, now,
+          ref cached) {
+        Result.Ok(found) => { check(!found, "cache miss before any claim"); }
+        Result.Err(error) => { pg_close(db); die("get before claim: " + error); }
+      }
+      match web_auth_postgres_oidc_jwks_refresh_claim(ref db, issuer, jwks_uri,
+          now, 300) {
+        Result.Ok(claimed) => { check(claimed, "first refresh claim wins"); }
+        Result.Err(error) => { pg_close(db); die("refresh claim: " + error); }
+      }
+      match web_auth_postgres_oidc_jwks_refresh_claim(ref db, issuer, jwks_uri,
+          now, 300) {
+        Result.Ok(claimed) => { check(!claimed, "second claim inside cooldown loses"); }
+        Result.Err(error) => { pg_close(db); die("second claim: " + error); }
+      }
+      match web_auth_postgres_oidc_jwks_store(ref db, issuer, jwks_uri,
+          "{\"keys\":[]}", now, now + 10, 3600) {
+        Result.Ok(stored) => { check(stored, "store under held claim"); }
+        Result.Err(error) => { pg_close(db); die("store: " + error); }
+      }
+      match web_auth_postgres_oidc_jwks_get(ref db, issuer, jwks_uri, now + 20,
+          ref cached) {
+        Result.Ok(found) => {
+          check(found, "cache hit after store");
+          check(cached == "{\"keys\":[]}", "cached JWKS round-trips");
+        }
+        Result.Err(error) => { pg_close(db); die("get after store: " + error); }
+      }
+      match web_auth_postgres_oidc_jwks_get(ref db, issuer, jwks_uri, now + 4000,
+          ref cached) {
+        Result.Ok(found) => { check(!found, "expired cache entry fails closed"); }
+        Result.Err(error) => { pg_close(db); die("get expired: " + error); }
+      }
+      match web_auth_postgres_oidc_jwks_store(ref db, issuer, jwks_uri,
+          "{\"keys\":[1]}", now + 999, now + 1000, 3600) {
+        Result.Ok(stored) => { check(false, "store without the claim must refuse"); }
+        Result.Err(error) => { }
+      }
+      match web_auth_postgres_oidc_jwks_get(ref db, "http://issuer.test",
+          jwks_uri, now, ref cached) {
+        Result.Ok(found) => { check(false, "non-https issuer must refuse"); }
+        Result.Err(error) => { }
+      }
+      pg_close(db);
+    }
+  }
+  match pg_connect(host, port, user, password, get(ref a, 4)) {
+    Result.Err(error) => { die("cleanup connect failed: " + error); }
+    Result.Ok(admin) => {
+      let dropped = pg_query(ref admin, "DROP DATABASE seedweb_jwks_test");
+      check(db_result_ok(ref dropped), "drop test database");
+      pg_close(admin);
+    }
+  }
+  print("ok");
+}
