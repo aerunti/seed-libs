@@ -157,6 +157,14 @@ fn run_quiet(line: string) -> int {
   return sh(line + " >/dev/null 2>&1");
 }
 
+// Apple Silicon SIGKILLs unsigned Mach-O at exec; ad-hoc sign fresh
+// test binaries on Darwin (no-op elsewhere).
+fn sign_macos(path: string) {
+  if trim(cap("uname -s 2>/dev/null")) == "Darwin" {
+    run_quiet("codesign --force --sign - " + q(path));
+  }
+}
+
 fn which(name: string) -> bool {
   let out = trim(cap("command -v " + q(name) + " 2>/dev/null"));
   return len(out) > 0;
@@ -299,6 +307,7 @@ fn extra_test(ref seedc: string, pkg: string, file: string) {
     return;
   }
   sh("chmod +x " + q(bin));
+  sign_macos(bin);
   let out_file = G_TMP + "/extra-" + pkg + "-" + file + ".out";
   if sh(q(bin) + " >" + q(out_file) + " 2>&1") != 0 ||
      trim(read_file(out_file)) != "ok" {
@@ -316,6 +325,9 @@ fn run_units(ref seedc: string) {
   sh("mkdir -p " + q(G_TMP + "/units"));
   let overlay = env("RUN_UNITS_OVERLAY");
   let sign = env("RUN_UNITS_SIGN");
+  if len(sign) == 0 && trim(cap("uname -s 2>/dev/null")) == "Darwin" {
+    sign = "1";
+  }
   let tmo = env("RUN_UNITS_TIMEOUT");
   let limit = 0;
   if len(trim(tmo)) > 0 {
@@ -558,6 +570,7 @@ fn main() {
     finish(1);
   }
   sh("chmod +x " + q(G_TMP + "/seedc"));
+  sign_macos(G_TMP + "/seedc");
   let seedc = G_TMP + "/seedc";
 
   if installed_project(ref seedc) != 0 {
@@ -581,6 +594,7 @@ fn main() {
     G_FAIL = G_FAIL + 1;
   } else {
     sh("chmod +x " + q(dns_bin));
+    sign_macos(dns_bin);
     suite("DNS wire protocol integration", q(dns_bin) + " " + q(seedc));
   }
   let nh_bin = G_TMP + "/run_net_hostname";
@@ -591,6 +605,7 @@ fn main() {
     G_FAIL = G_FAIL + 1;
   } else {
     sh("chmod +x " + q(nh_bin));
+    sign_macos(nh_bin);
     suite("portable local hostname resolution",
           q(nh_bin) + " " + q(seedc));
   }
@@ -604,6 +619,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(route_bin));
+      sign_macos(route_bin);
       suite("bounded HTTP route server", q(route_bin) + " " + q(seedc));
     }
     if which("unshare") &&
@@ -616,6 +632,7 @@ fn main() {
         G_FAIL = G_FAIL + 1;
       } else {
         sh("chmod +x " + q(v6_bin));
+        sign_macos(v6_bin);
         suite("IPv6-only installed HTTP consumer", q(v6_bin) + " " + q(seedc));
       }
     } else {
@@ -629,6 +646,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(shut_bin));
+      sign_macos(shut_bin);
       suite("controlled HTTP shutdown", q(shut_bin) + " " + q(seedc));
     }
     let sig_bin = G_TMP + "/run_http_signal_shutdown";
@@ -639,6 +657,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(sig_bin));
+      sign_macos(sig_bin);
       suite("HTTP SIGTERM shutdown", q(sig_bin) + " " + q(seedc));
       suite("HTTP SIGINT shutdown", q(sig_bin) + " " + q(seedc) + " SIGINT");
     }
@@ -650,6 +669,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(acc_bin));
+      sign_macos(acc_bin);
       suite("HTTP accept failure cleanup", q(acc_bin) + " " + q(seedc));
     }
     let dup_bin = G_TMP + "/run_http_dup_failure";
@@ -660,6 +680,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(dup_bin));
+      sign_macos(dup_bin);
       suite("HTTP listener duplication failure", q(dup_bin) + " " + q(seedc));
     }
     let wd_bin = G_TMP + "/run_http_write_deadline";
@@ -670,6 +691,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(wd_bin));
+      sign_macos(wd_bin);
       suite("HTTP total write deadline", q(wd_bin) + " " + q(seedc));
     }
     let static_bin = G_TMP + "/run_http_static_security";
@@ -680,6 +702,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(static_bin));
+      sign_macos(static_bin);
       suite("static HTTP root confinement", q(static_bin) + " " + q(seedc));
     }
   } else {
@@ -694,6 +717,7 @@ fn main() {
     G_FAIL = G_FAIL + 1;
   } else {
     sh("chmod +x " + q(stream_bin));
+    sign_macos(stream_bin);
     suite("HTTP chunked streaming", q(stream_bin) + " " + q(seedc));
   }
 
@@ -708,6 +732,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(htls_bin));
+      sign_macos(htls_bin);
       suite_quiet("HTTPS client — OpenSSL 3", q(htls_bin) + " " + q(seedc));
     }
     let hsht_bin = G_TMP + "/run_https_shutdown";
@@ -718,6 +743,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(hsht_bin));
+      sign_macos(hsht_bin);
       suite("controlled HTTPS shutdown", q(hsht_bin) + " " + q(seedc));
     }
     let sup_bin = G_TMP + "/run_https_supervisor_failure";
@@ -728,6 +754,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(sup_bin));
+      sign_macos(sup_bin);
       suite("HTTPS accept and listener duplication failures",
             q(sup_bin) + " " + q(seedc));
     }
@@ -739,6 +766,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(hs_bin));
+      sign_macos(hs_bin);
       suite("HTTPS SIGTERM shutdown", q(hs_bin) + " " + q(seedc));
     }
     let hwd_bin = G_TMP + "/run_https_write_deadline";
@@ -749,6 +777,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(hwd_bin));
+      sign_macos(hwd_bin);
       suite("HTTPS total write deadline", q(hwd_bin) + " " + q(seedc));
     }
     let inst_bin = G_TMP + "/run_https_installed_consumer";
@@ -759,6 +788,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(inst_bin));
+      sign_macos(inst_bin);
       suite_named("installed HTTPS consumer — client + server",
                   "installed HTTPS consumer",
                   q(inst_bin) + " " + q(G_TMP + "/prefix/bin/seed"));
@@ -771,6 +801,7 @@ fn main() {
       G_FAIL = G_FAIL + 1;
     } else {
       sh("chmod +x " + q(tls_bin));
+      sign_macos(tls_bin);
       suite("native TLS 1.3 and 1.2 interop - OpenSSL server",
             q(tls_bin) + " " + q(seedc));
     }
@@ -810,6 +841,7 @@ fn main() {
     G_FAIL = G_FAIL + 1;
   } else {
     sh("chmod +x " + q(G_TMP + "/sortfield"));
+    sign_macos(G_TMP + "/sortfield");
     write_file(G_TMP + "/sf_in.txt", "b 2\na 9\nc 1\n");
     sf_case(ref G_TMP, "field0", 0, "a 9\nb 2\nc 1", "./sortfield sf_in.txt");
     sf_case(ref G_TMP, "field1", 0, "c 1\nb 2\na 9",
