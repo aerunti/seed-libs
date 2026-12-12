@@ -562,6 +562,142 @@ pub fn quic_parse_handshake_header(ref pkt: bytes, off: int, total: int,
   return pn_off <= total;
 }
 
+// ------------------------------------------------------------ Retry packets
+// §17.2.5 + RFC 9001 §5.8 integrity tag: AEAD_AES_128_GCM with the
+// fixed key/nonce below over the Retry Pseudo-Packet (ODCID length +
+// ODCID prepended to the transmitted Retry bytes sans tag), empty
+// plaintext — the output is the 16-byte tag alone.
+
+fn quic_retry_key(ref out: bytes) {
+  out[0] = 190; out[1] = 12; out[2] = 105; out[3] = 11;
+  out[4] = 159; out[5] = 102; out[6] = 87; out[7] = 90;
+  out[8] = 29; out[9] = 118; out[10] = 107; out[11] = 84;
+  out[12] = 227; out[13] = 104; out[14] = 200; out[15] = 78;
+}
+
+fn quic_retry_nonce(ref out: bytes) {
+  out[0] = 70; out[1] = 21; out[2] = 153; out[3] = 211;
+  out[4] = 93; out[5] = 99; out[6] = 43; out[7] = 242;
+  out[8] = 35; out[9] = 152; out[10] = 37; out[11] = 187;
+}
+
+fn quic_retry_pseudo(ref pkt: bytes, off: int, end: int,
+                     ref odcid: bytes, ref pseudo: bytes) -> int {
+  let p = 0;
+  pseudo[p] = len(odcid);
+  p = p + 1;
+  let i = 0;
+  while i < len(odcid) {
+    pseudo[p + i] = odcid[i];
+    i = i + 1;
+  }
+  p = p + len(odcid);
+  let j = 0;
+  while off + j < end {
+    pseudo[p + j] = pkt[off + j];
+    j = j + 1;
+  }
+  return p + j;
+}
+
+pub fn quic_build_retry(ref pkt: bytes, off: int, dcid: bytes,
+                        scid: bytes, ref token: bytes,
+                        ref odcid: bytes) -> int {
+  let total = 1 + 4 + 1 + len(dcid) + 1 + len(scid) + len(token) + 16;
+  if off < 0 || off + total > len(pkt) { return 0; }
+  let p = off;
+  pkt[p] = 240;
+  p = p + 1;
+  pkt[p] = 0; pkt[p + 1] = 0; pkt[p + 2] = 0; pkt[p + 3] = 1;
+  p = p + 4;
+  pkt[p] = len(dcid);
+  p = p + 1;
+  let i = 0;
+  while i < len(dcid) {
+    pkt[p + i] = dcid[i];
+    i = i + 1;
+  }
+  p = p + len(dcid);
+  pkt[p] = len(scid);
+  p = p + 1;
+  i = 0;
+  while i < len(scid) {
+    pkt[p + i] = scid[i];
+    i = i + 1;
+  }
+  p = p + len(scid);
+  i = 0;
+  while i < len(token) {
+    pkt[p + i] = token[i];
+    i = i + 1;
+  }
+  p = p + len(token);
+  let pseudo = buffer(p - off + 1 + len(odcid));
+  let plen = quic_retry_pseudo(ref pkt, off, p, ref odcid, ref pseudo);
+  let key = buffer(16);
+  quic_retry_key(ref key);
+  let nonce = buffer(12);
+  quic_retry_nonce(ref nonce);
+  let aad = clone(pseudo[0..plen]);
+  let sealed = gcm_encrypt(key, nonce, aad, buffer(0));
+  if len(sealed) != 16 { return 0; }
+  i = 0;
+  while i < 16 {
+    pkt[p + i] = sealed[i];
+    i = i + 1;
+  }
+  return total;
+}
+
+pub fn quic_parse_retry_header(ref pkt: bytes, off: int, total: int,
+                               ref dcid_off: int, ref dcid_len: int,
+                               ref scid_off: int, ref scid_len: int,
+                               ref tok_off: int, ref tok_len: int) -> bool {
+  if off < 0 || total > len(pkt) || off + 6 > total { return false; }
+  let b0 = pkt[off];
+  if (b0 & 192) != 192 || ((b0 >> 4) & 3) != 3 { return false; }
+  if pkt[off + 1] != 0 || pkt[off + 2] != 0 || pkt[off + 3] != 0 ||
+     pkt[off + 4] != 1 {
+    return false;
+  }
+  let p = off + 5;
+  dcid_len = pkt[p];
+  dcid_off = p + 1;
+  p = p + 1 + dcid_len;
+  if p + 1 > total { return false; }
+  scid_len = pkt[p];
+  scid_off = p + 1;
+  p = p + 1 + scid_len;
+  if p + 16 > total { return false; }
+  tok_off = p;
+  tok_len = total - p - 16;
+  return tok_len > 0;
+}
+
+// Verifies the Retry Integrity Tag over pkt[off..off+total) against
+// the original DCID the client used.
+pub fn quic_retry_tag_ok(ref pkt: bytes, off: int, total: int,
+                         ref odcid: bytes) -> bool {
+  if total < 16 || off + total > len(pkt) { return false; }
+  let pseudo = buffer(total - 16 + 1 + len(odcid));
+  let plen = quic_retry_pseudo(ref pkt, off, off + total - 16,
+                               ref odcid, ref pseudo);
+  let key = buffer(16);
+  quic_retry_key(ref key);
+  let nonce = buffer(12);
+  quic_retry_nonce(ref nonce);
+  let aad = clone(pseudo[0..plen]);
+  let sealed = gcm_encrypt(key, nonce, aad, buffer(0));
+  if len(sealed) != 16 { return false; }
+  let diff = 0;
+  let i = 0;
+  while i < 16 {
+    diff = diff | (sealed[i] ^ pkt[off + total - 16 + i]);
+    i = i + 1;
+  }
+  return diff == 0;
+}
+
 // ------------------------------------------------------------ short header (1-RTT)
 // §17.3: one byte (form 0, fixed 1, spin 0, reserved, pn length),
 // the connection ID, then the packet number. The connection ID the

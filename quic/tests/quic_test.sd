@@ -1431,6 +1431,42 @@ fn main() {
   check(cc5.cwnd == 7800, "non-pc just halves got " + str(cc5.cwnd));
 
 
+  // Retry packet build/parse/tag (RFC 9001 §5.8): roundtrip
+  // verifies, tamper and wrong-odcid reject.
+  let rt_dcid = unhex("f067a5502a4262b5");
+  let rt_scid = unhex("1122334455667788");
+  let rt_odcid = unhex("8394c8f03e515708");
+  let rt_token = unhex("00112233445566778899aabbccddeeff");
+  let rt_pkt = buffer(200);
+  let rt_len = quic_build_retry(ref rt_pkt, 0, rt_dcid, rt_scid,
+                                ref rt_token, ref rt_odcid);
+  check(rt_len == 1 + 4 + 1 + 8 + 1 + 8 + 16 + 16, "retry build length");
+  let r_doff = 0;
+  let r_dlen = 0;
+  let r_soff = 0;
+  let r_slen = 0;
+  let r_toff = 0;
+  let r_tlen = 0;
+  check(quic_parse_retry_header(ref rt_pkt, 0, rt_len, ref r_doff,
+                                ref r_dlen, ref r_soff, ref r_slen,
+                                ref r_toff, ref r_tlen) &&
+        r_dlen == 8 && r_slen == 8 && r_tlen == 16 &&
+        rt_pkt[r_doff] == 240 && rt_pkt[r_toff] == 0 &&
+        rt_pkt[r_toff + 15] == 255, "retry parse fields");
+  check(quic_retry_tag_ok(ref rt_pkt, 0, rt_len, ref rt_odcid),
+        "retry tag verifies");
+  let rt_bad = buffer(rt_len);
+  let rbi = 0;
+  while rbi < rt_len {
+    rt_bad[rbi] = rt_pkt[rbi];
+    rbi = rbi + 1;
+  }
+  rt_bad[r_toff] = rt_bad[r_toff] ^ 1;
+  check(!quic_retry_tag_ok(ref rt_bad, 0, rt_len, ref rt_odcid),
+        "retry tag rejects tampered token");
+  check(!quic_retry_tag_ok(ref rt_pkt, 0, rt_len, ref rt_dcid),
+        "retry tag rejects wrong odcid");
+
   // Burst-window pacing (RFC 9002 §7.7 lite): one cwnd of new data
   // per RTT-min window; window rolls and restamps on the next send.
   let pace_conn = quic_conn_new(true, unhex("f067a5502a4262b5"),
@@ -1491,6 +1527,7 @@ fn main() {
     let srv_conn = quic_conn_new(true, scid_s, buffer(0), "", buffer(0),
                                  buffer(0), cert, secret, 1048576,
                                  262144, 262144, 1048576, 1200);
+    srv_conn.retry_enabled = true;
     let cs_i = quic_space_new(true);
     let cs_h = quic_space_new(true);
     let cs_a = quic_space_new(false);
@@ -1542,6 +1579,8 @@ fn main() {
       }
     }
     check(cli_conn.hs_done && srv_conn.hs_done, "drv handshake both done");
+    check(srv_conn.retry_validated && cli_conn.retry_validated,
+          "drv retry demanded and followed");
     let x_c1 = buffer(48);
     let x_s1 = buffer(48);
     let x_ca = buffer(48);

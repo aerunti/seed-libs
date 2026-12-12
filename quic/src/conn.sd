@@ -23,7 +23,8 @@
 //
 // Foundation limits, stated plainly: coalesced datagrams are
 // walked by length and each packet copied to a scratch buffer,
-// Retry and 0-RTT packets are refused, key updates are not done,
+// 0-RTT packets are refused, Retry is supported with a
+// connection-bound token (not stateless across restarts), key updates are not done,
 // sender flow control is enforced by refusing to packetize beyond
 // QuicStreams/CC windows at send time, and pacing is the
 // burst-window lite form in quic_conn_pacing_blocked below (no
@@ -76,6 +77,12 @@ pub struct QuicConn {
   max_dgram: int;
   pace_win_start_ms: int;     // burst-window pacing (RFC 9002 §7.7-lite)
   pace_win_bytes: int;
+  retry_enabled: bool;        // server: demand Retry before handshake sends
+  retry_validated: bool;      // server: valid token seen; client: retry followed
+  retry_pending: bool;        // server: Retry queued for the next send
+  retry_token: List[int];
+  retry_scid: List[int];      // server-chosen CID carried by the Retry
+  pump_dirty: bool;           // tls pump has runnable work (see conn_pump)
   sq_sid: List[int];
   sq_off: List[int];
   sq_len: List[int];
@@ -156,6 +163,9 @@ pub fn quic_conn_new(is_server: bool, our_scid: bytes,
     peer_tp_uni: 0, peer_ack_exp: 3, peer_max_ack_delay: 25,
     peer_max_dgram: 1200, max_dgram: max_datagram,
     pace_win_start_ms: 0, pace_win_bytes: 0,
+    retry_enabled: false, retry_validated: false, retry_pending: false,
+    retry_token: List[int](), retry_scid: List[int](),
+    pump_dirty: true,
     sq_sid: List[int](), sq_off: List[int](), sq_len: List[int](),
     sq_pos: List[int](), sq_sent: List[int](), sq_acked: List[int](),
     sq_fin: List[int](),
@@ -321,6 +331,12 @@ fn conn_build_server_tp(ref conn: QuicConn,
   conn_tp_bytes(ref out, ref olen, 0, ref odcid);
   let scid_b = conn_i2b(conn.our_scid);
   conn_tp_bytes(ref out, ref olen, 15, ref scid_b);
+  // retry_source_connection_id (0x10): REQUIRED iff a Retry was
+  // sent, carrying the SCID from that Retry packet (§7.3/§18.2).
+  if len(conn.retry_scid) > 0 {
+    let rscid_b = conn_i2b(conn.retry_scid);
+    conn_tp_bytes(ref out, ref olen, 16, ref rscid_b);
+  }
   conn_tp_int(ref out, ref olen, 4, streams.conn_recv_max);
   conn_tp_int(ref out, ref olen, 5, streams.def_recv_max);
   conn_tp_int(ref out, ref olen, 6, streams.def_recv_max);
@@ -387,8 +403,8 @@ fn conn_append_crypto(ref conn: QuicConn, ref pool: bytes, slot: int,
 // ServerHello message boundary (Initial level vs Handshake level).
 fn conn_drain(ref conn: QuicConn, ref tls: bytes,
               ref crypto_pool: bytes) -> bool {
-  let tmp = buffer(16384);
   if conn.is_server && !conn.sent_split_done {
+    let tmp = buffer(16384);
     let tlen = 0;
     while true {
       let n = tls_net_out(ref tls, ref tmp, tlen, len(tmp) - tlen);
@@ -458,6 +474,14 @@ fn conn_refresh_keys(ref conn: QuicConn, ref tls: bytes) {
 fn conn_pump(ref conn: QuicConn, ref tls: bytes,
              ref crypto_pool: bytes, ref streams: QuicStreams,
              now_ms: int) -> int {
+  // Idle spins (callers polling conn_send on a timer) must not
+  // re-run the handshake machine: each turn allocates (TP build,
+  // cert/secret clones, transcript hashes) and a long-lived task's
+  // arena does not reclaim nested-call allocations between spins —
+  // measured OOM after ~90 idle turns. The pump only has work when
+  // crypto was fed since the last turn or the last turn drained
+  // staged output with more immediately runnable (AGAIN+progress).
+  if !conn.pump_dirty { return 0; }
   let rc = 0;
   if conn.is_server {
     let tp = conn_build_server_tp(ref conn, ref streams);
@@ -477,6 +501,7 @@ fn conn_pump(ref conn: QuicConn, ref tls: bytes,
     conn.err = tls_error(ref tls);
     return 0 - 1;
   }
+  let before = conn.crypto_init_len + conn.crypto_hs_len;
   if !conn_drain(ref conn, ref tls, ref crypto_pool) {
     conn.closed = true;
     conn.err = "quic: crypto retention overflow";
@@ -484,6 +509,10 @@ fn conn_pump(ref conn: QuicConn, ref tls: bytes,
   }
   conn_refresh_keys(ref conn, ref tls);
   if rc == 0 { conn.hs_done = true; }
+  if rc == 0 ||
+     conn.crypto_init_len + conn.crypto_hs_len == before {
+    conn.pump_dirty = false;
+  }
   return 0;
 }
 
@@ -495,6 +524,7 @@ fn conn_feed_crypto(ref conn: QuicConn, ref tls: bytes,
                           conn.crypto_in_init - conn.fed_init);
     if n <= 0 { break; }
     conn.fed_init = conn.fed_init + n;
+    conn.pump_dirty = true;
   }
   while conn.fed_hs < conn.crypto_in_hs {
     let n = tls_quic_feed(ref tls, ref crypto_pool,
@@ -502,6 +532,7 @@ fn conn_feed_crypto(ref conn: QuicConn, ref tls: bytes,
                           conn.crypto_in_hs - conn.fed_hs);
     if n <= 0 { break; }
     conn.fed_hs = conn.fed_hs + n;
+    conn.pump_dirty = true;
   }
   return true;
 }
@@ -1087,8 +1118,37 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         return 0 - 1;
       }
       if ptype == 3 {
-        conn.err = "quic: retry unsupported";
-        return 0 - 1;
+        // Retry (§17.2.5): verify the integrity tag against the
+        // DCID we originally used, then adopt the server's SCID as
+        // our DCID (initial secrets change with it), keep the
+        // staged ClientHello crypto for resend with the token.
+        let r_doff = 0;
+        let r_dlen = 0;
+        let r_soff = 0;
+        let r_slen = 0;
+        let r_toff = 0;
+        let r_tlen = 0;
+        let odcid_b = conn_i2b(conn.dcid_c);
+        if !conn.is_server && !conn.retry_validated &&
+           quic_parse_retry_header(ref pkt, off, total, ref r_doff,
+                                   ref r_dlen, ref r_soff, ref r_slen,
+                                   ref r_toff, ref r_tlen) &&
+           quic_retry_tag_ok(ref pkt, off, total - off, ref odcid_b) {
+          let tok = clone(pkt[r_toff..r_toff + r_tlen]);
+          conn.retry_token = conn_b2i(tok);
+          let nscid = clone(pkt[r_soff..r_soff + r_slen]);
+          conn.retry_scid = conn_b2i(nscid);
+          conn.dcid_c = conn.retry_scid;
+          let init_sec = quic_initial_secret(conn_i2b(conn.dcid_c));
+          conn.sec_init_c = conn_b2i(quic_expand_secret(
+            init_sec, "client in", 32));
+          conn.sec_init_s = conn_b2i(quic_expand_secret(
+            init_sec, "server in", 32));
+          conn.crypto_init_sent = 0;
+          conn.retry_validated = true;
+        }
+        off = total;
+        continue;
       }
       // Long header: determine this packet's extent, copy it out.
       let d_off = 0;
@@ -1141,6 +1201,46 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
           init_sec, "client in", 32));
         conn.sec_init_s = conn_b2i(quic_expand_secret(
           init_sec, "server in", 32));
+      }
+      // Server Retry demand: a tokenless Initial queues one Retry
+      // (and handshake sends stay gated until a valid token
+      // arrives); a valid token switches the Initial secrets to
+      // the DCID the client now uses (our Retry SCID). The token
+      // is bound to this connection instance (foundation: not
+      // stateless across restarts/processes).
+      if conn.is_server && conn.retry_enabled &&
+         !conn.retry_validated && ptype == 0 {
+        let tok_ok = false;
+        if t_len > 0 && t_len == len(conn.retry_token) {
+          let diff = 0;
+          let ti = 0;
+          while ti < t_len {
+            diff = diff | (scratch[t_off - off + ti] ^
+                           get(ref conn.retry_token, ti));
+            ti = ti + 1;
+          }
+          tok_ok = diff == 0;
+        }
+        if tok_ok {
+          let nd = clone(scratch[d_off..d_off + d_len]);
+          let init_sec = quic_initial_secret(nd);
+          conn.sec_init_c = conn_b2i(quic_expand_secret(
+            init_sec, "client in", 32));
+          conn.sec_init_s = conn_b2i(quic_expand_secret(
+            init_sec, "server in", 32));
+          conn.retry_validated = true;
+          conn.retry_pending = false;
+        } else {
+          if len(conn.retry_token) == 0 {
+            let tok = buffer(16);
+            io_random(ref tok);
+            conn.retry_token = conn_b2i(tok);
+            let rscid = buffer(8);
+            io_random(ref rscid);
+            conn.retry_scid = conn_b2i(rscid);
+          }
+          conn.retry_pending = true;
+        }
       }
       let plain = buffer(pkt_len);
       let pn_out = 0;
@@ -1337,7 +1437,22 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
   let dcid_b = conn_i2b(conn.dcid_c);
   let peer_scid_b = conn_i2b(conn.peer_scid);
   let our_scid_b = conn_i2b(conn.our_scid);
+  let tok_b = buffer(0);
+  if !conn.is_server { tok_b = conn_i2b(conn.retry_token); }
+  if conn.is_server && conn.retry_pending {
+    let rscid_b = conn_i2b(conn.retry_scid);
+    let rtok_b = conn_i2b(conn.retry_token);
+    let rlen = quic_build_retry(ref pkt, 0, peer_scid_b, rscid_b,
+                                ref rtok_b, ref dcid_b);
+    if rlen == 0 {
+      conn.err = "quic: retry build failed";
+      return 0 - 1;
+    }
+    conn.retry_pending = false;
+    return rlen;
+  }
   if conn.crypto_init_sent < conn.crypto_init_len &&
+     (!conn.retry_enabled || conn.retry_validated) &&
      !quic_conn_pacing_blocked(ref conn, ref cc, ref sp_app, budget,
                                now_ms) {
     let pn = sp_init.next_pn;
@@ -1346,7 +1461,7 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
     if conn.is_server { dcid_send = peer_scid_b; }
     let room = budget - conn_long_hdr_est(ref conn, true,
                                           len(dcid_send),
-                                          len(our_scid_b), 0,
+                                          len(our_scid_b), len(tok_b),
                                           pn_len + 1200, pn_len) - 16;
     if room < 8 { return 0; }
     let chunk = conn.crypto_init_len - conn.crypto_init_sent;
@@ -1355,7 +1470,7 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
              quic_varint_len(chunk) + chunk;
     let pad = 0;
     let hdr_len = quic_build_initial_header(ref pkt, 0, dcid_send,
-                                            our_scid_b, buffer(0), fw,
+                                            our_scid_b, tok_b, fw,
                                             pn, pn_len);
     if hdr_len == 0 { return 0 - 1; }
     if !conn.is_server && conn.crypto_init_sent == 0 {
@@ -1391,6 +1506,7 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
     return total;
   }
   if conn.crypto_hs_sent < conn.crypto_hs_len && conn.hs_keys_ready &&
+     (!conn.retry_enabled || conn.retry_validated) &&
      !quic_conn_pacing_blocked(ref conn, ref cc, ref sp_app, budget,
                                now_ms) {
     let pn = sp_hs.next_pn;
@@ -1437,7 +1553,8 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
   if conn.ack_due_hs && conn.hs_keys_ready {
     return conn_send_ack(ref conn, ref sp_hs, ref pkt, 1, now_ms, ref cc);
   }
-  if conn.ack_due_init {
+  if conn.ack_due_init &&
+     (!conn.retry_enabled || conn.retry_validated) {
     return conn_send_ack(ref conn, ref sp_init, ref pkt, 0, now_ms,
                          ref cc);
   }
@@ -1457,7 +1574,8 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
     return conn_send_ping(ref conn, ref sp_hs, ref pkt, 1, now_ms,
                           ref cc);
   }
-  if quic_space_pto_expired(ref sp_init, now_ms) {
+  if quic_space_pto_expired(ref sp_init, now_ms) &&
+     (!conn.retry_enabled || conn.retry_validated) {
     quic_space_on_probe(ref sp_init, now_ms);
     return conn_send_ping(ref conn, ref sp_init, ref pkt, 0, now_ms,
                           ref cc);
@@ -1487,8 +1605,10 @@ fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
     hdr_len = quic_build_handshake_header(ref pkt, 0, dcid_send,
                                           our_scid_b, ackw, pn, pn_len);
   } else {
+    let tok_b = buffer(0);
+    if !conn.is_server { tok_b = conn_i2b(conn.retry_token); }
     hdr_len = quic_build_initial_header(ref pkt, 0, dcid_send,
-                                        our_scid_b, buffer(0), ackw, pn,
+                                        our_scid_b, tok_b, ackw, pn,
                                         pn_len);
   }
   if hdr_len == 0 { return 0 - 1; }
@@ -1560,8 +1680,10 @@ fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
                                           our_scid_b, payload_len, pn,
                                           pn_len);
   } else {
+    let tok_b = buffer(0);
+    if !conn.is_server { tok_b = conn_i2b(conn.retry_token); }
     hdr_len = quic_build_initial_header(ref pkt, 0, dcid_send,
-                                        our_scid_b, buffer(0),
+                                        our_scid_b, tok_b,
                                         payload_len, pn, pn_len);
   }
   if hdr_len == 0 { return 0 - 1; }
