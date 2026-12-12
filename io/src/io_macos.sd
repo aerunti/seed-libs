@@ -739,6 +739,26 @@ pub fn io_connect_tcp(address: int, port: int) -> int {
   return 0 - errno_linux(0 - rc);
 }
 
+// Connects a UDP socket to a peer (see io.sd): kernel-side peer
+// filtering for the read_into/write_from paths.
+pub fn io_udp_connect(fd: int, addr: bytes, port: int) -> int {
+  if len(addr) < 4 { return 0 - 22; }
+  let sa = buffer(16);
+  sa[0] = AF_INET % 256;
+  sa[1] = AF_INET / 256;
+  put_port(ref sa, 2, port);
+  sa[4] = addr[0];
+  sa[5] = addr[1];
+  sa[6] = addr[2];
+  sa[7] = addr[3];
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CONNECT, fd, bytes_ptr(sa), 16, 0, 0, 0);
+  }
+  if rc == 0 { return 0; }
+  return 0 - errno_linux(0 - rc);
+}
+
 pub fn io_peer_port(fd: int) -> int {
   let sa = buffer(16);
   let len = buffer(4);
