@@ -1,0 +1,182 @@
+// quic.sd — QUIC packet protection (RFC 9000 §17, RFC 9001 §5):
+// Initial-secret derivation and AEAD/header protection for long- and
+// short-header packets. This is the foundation layer of the QUIC
+// stack (PLANO-USHER Phase 8); handshake, streams, loss recovery and
+// QPACK are not here yet.
+//
+// As in the tls lib, one connection's cryptographic state is a caller
+// buffer, not a struct: keys travel as separate `bytes` the caller
+// fills (quic_packet_keys) and passes back in.
+
+import "../../crypto/src/crypto.sd";
+
+// HKDF-Extract salt for the current QUIC version (RFC 9001 §5.2).
+fn quic_initial_salt() -> bytes {
+  let s = buffer(20);
+  s[0] = 56;
+  s[1] = 118;
+  s[2] = 44;
+  s[3] = 247;
+  s[4] = 245;
+  s[5] = 89;
+  s[6] = 52;
+  s[7] = 179;
+  s[8] = 77;
+  s[9] = 23;
+  s[10] = 154;
+  s[11] = 230;
+  s[12] = 164;
+  s[13] = 200;
+  s[14] = 12;
+  s[15] = 173;
+  s[16] = 204;
+  s[17] = 187;
+  s[18] = 127;
+  s[19] = 10;
+  return s;
+}
+
+pub fn quic_initial_secret(dcid: bytes) -> bytes {
+  return hmac_sha256(quic_initial_salt(), dcid);
+}
+
+pub fn quic_expand_secret(secret: bytes, label: string,
+                          out_len: int) -> bytes {
+  return hkdf_expand_label_sha256(secret, bytes(label), buffer(0),
+                                  out_len);
+}
+
+// Derives the AEAD key (16), IV (12) and header-protection key (16)
+// for one encryption level from its secret — the "quic key" /
+// "quic iv" / "quic hp" labels of RFC 9001 §5.1. The buffers are
+// caller-owned and must already be at least those sizes.
+pub fn quic_packet_keys(secret: bytes, ref key: bytes, ref iv: bytes,
+                        ref hp: bytes) -> bool {
+  if len(key) < 16 || len(iv) < 12 || len(hp) < 16 { return false; }
+  let k = quic_expand_secret(secret, "quic key", 16);
+  let n = quic_expand_secret(secret, "quic iv", 12);
+  let h = quic_expand_secret(secret, "quic hp", 16);
+  let i = 0;
+  while i < 16 {
+    key[i] = k[i];
+    hp[i] = h[i];
+    i = i + 1;
+  }
+  let j = 0;
+  while j < 12 {
+    iv[j] = n[j];
+    j = j + 1;
+  }
+  return true;
+}
+
+// Keys for the Initial level of one side, from the Destination
+// Connection ID of the client's first Initial packet ("client in" /
+// "server in", RFC 9001 §5.2).
+pub fn quic_initial_keys(dcid: bytes, server: bool, ref key: bytes,
+                         ref iv: bytes, ref hp: bytes) -> bool {
+  let label = "client in";
+  if server { label = "server in"; }
+  let secret = quic_expand_secret(quic_initial_secret(dcid), label, 32);
+  return quic_packet_keys(secret, ref key, ref iv, ref hp);
+}
+
+// nonce = iv XOR packet number (RFC 9001 §5.3, 62-bit number in the
+// low 8 bytes). The nonce buffer is caller-owned, at least 12 bytes.
+fn quic_nonce(ref iv: bytes, pn: int, ref nonce: bytes) {
+  let i = 0;
+  while i < 12 {
+    nonce[i] = iv[i];
+    i = i + 1;
+  }
+  let v = pn;
+  let pos = 11;
+  while pos >= 4 {
+    nonce[pos] = nonce[pos] ^ (v & 255);
+    v = v >> 8;
+    pos = pos - 1;
+  }
+}
+
+// Protects the packet in pkt[0..plain_end+16): header_len bytes of
+// header (packet-number field already encoded, in its last pn_len
+// bytes) followed by the plaintext payload. On success the packet
+// holds header || ciphertext || tag and the caller sends
+// plain_end+16 bytes. The buffer must have that much room.
+pub fn quic_protect(ref pkt: bytes, header_len: int, plain_end: int,
+                    pn: int, pn_len: int, long_header: bool,
+                    ref key: bytes, ref iv: bytes,
+                    ref hp: bytes) -> bool {
+  if pn_len < 1 || pn_len > 4 || header_len < 1 + pn_len {
+    return false;
+  }
+  if plain_end + 16 > len(pkt) || header_len > plain_end {
+    return false;
+  }
+  let nonce = buffer(12);
+  quic_nonce(ref iv, pn, ref nonce);
+  let aad = clone(pkt[0..header_len]);
+  let ctx = gcm_key(key);
+  let sealed = buffer(plain_end - header_len + 16);
+  if !gcm_seal_at(ref ctx, nonce, ref aad, ref pkt, header_len,
+                  plain_end - header_len, ref sealed, 0) {
+    return false;
+  }
+  let ci = 0;
+  while ci < len(sealed) {
+    pkt[header_len + ci] = sealed[ci];
+    ci = ci + 1;
+  }
+  let sample = clone(pkt[header_len..header_len + 16]);
+  let mask = aes_encrypt_block(hp, sample);
+  let pn_off = header_len - pn_len;
+  if long_header {
+    pkt[0] = pkt[0] ^ (mask[0] & 15);
+  } else {
+    pkt[0] = pkt[0] ^ (mask[0] & 31);
+  }
+  let i = 1;
+  while i <= pn_len {
+    pkt[pn_off + i - 1] = pkt[pn_off + i - 1] ^ mask[i];
+    i = i + 1;
+  }
+  return true;
+}
+
+// Opens the protected packet pkt[0..total_len) whose packet number the
+// caller already knows (the §5.5 window search that recovers a number
+// from its truncated encoding belongs to connection state, not here).
+// plain receives the payload; its room is the caller's check via
+// total_len. False means the tag did not verify (or the shape is
+// impossible) and plain is untouched.
+pub fn quic_unprotect(ref pkt: bytes, header_len: int, total_len: int,
+                      pn: int, pn_len: int, long_header: bool,
+                      ref key: bytes, ref iv: bytes, ref hp: bytes,
+                      ref plain: bytes) -> bool {
+  if pn_len < 1 || pn_len > 4 || header_len < 1 + pn_len {
+    return false;
+  }
+  if total_len > len(pkt) || total_len - header_len < 16 {
+    return false;
+  }
+  if len(plain) < total_len - header_len - 16 { return false; }
+  let sample = clone(pkt[header_len..header_len + 16]);
+  let mask = aes_encrypt_block(hp, sample);
+  let aad = clone(pkt[0..header_len]);
+  let pn_off = header_len - pn_len;
+  if long_header {
+    aad[0] = aad[0] ^ (mask[0] & 15);
+  } else {
+    aad[0] = aad[0] ^ (mask[0] & 31);
+  }
+  let i = 1;
+  while i <= pn_len {
+    aad[pn_off + i - 1] = aad[pn_off + i - 1] ^ mask[i];
+    i = i + 1;
+  }
+  let nonce = buffer(12);
+  quic_nonce(ref iv, pn, ref nonce);
+  let ctx = gcm_key(key);
+  return gcm_open_at(ref ctx, nonce, ref aad, ref pkt, header_len,
+                     total_len - header_len, ref plain, 0);
+}

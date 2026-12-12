@@ -723,6 +723,18 @@ pub fn aes_expand(key: bytes, ref tb: bytes) -> bytes {
   return rk;
 }
 
+// One raw AES block encryption (ECB over a single 16-byte block):
+// QUIC header protection encrypts its sample with this. Prefers the
+// AES-NI path when present (aes_block decides); the software tables
+// are the fallback, as everywhere else in this library.
+pub fn aes_encrypt_block(key: bytes, block: bytes) -> bytes {
+  let tb = build_tables();
+  let rk = aes_expand(key, ref tb);
+  let io = clone(block);
+  aes_block(ref io, ref rk, ref tb);
+  return io;
+}
+
 fn aes_block_soft(ref io: bytes, ref rk: bytes, ref tb: bytes) {
   let rounds = len(rk) / 16 - 1;
   let i = 0;
