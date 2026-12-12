@@ -2035,6 +2035,12 @@ pub fn http_read_response(socket: file) -> HttpResponse {
   return response;
 }
 
+// The same framed read without the close: the caller owns the socket and may
+// reuse it for the next response on a kept-alive connection (the proxy does).
+pub fn http_read_response_keep(ref socket: file) -> HttpResponse {
+  return http_read_response_inner(ref socket);
+}
+
 fn http_url_error(message: string) -> HttpUrl {
   return HttpUrl { host: "", port: 0, path: "", secure: false,
                    valid: false, error: message };

@@ -1980,6 +1980,7 @@ fn tls_hs_hello(ref s: bytes, dl: int) -> int {
   let early = hmac_sha384(zeros, zeros);
   let derived = derive(early, "derived", empty_th, TLS_HASH);
   let hs_secret = hmac_sha384(derived, shared);
+  mem_fill_at(ref shared, 0, len(shared), 0);
   let th1 = tr_hash(ref s);
   let c_hs = derive(hs_secret, "c hs traffic", th1, TLS_HASH);
   let s_hs = derive(hs_secret, "s hs traffic", th1, TLS_HASH);
@@ -1997,6 +1998,10 @@ fn tls_hs_hello(ref s: bytes, dl: int) -> int {
   wval(ref s, A_HS + TLS_SHARE + TLS_HASH, c_hs, TLS_HASH);
   let s_fin = derive(s_hs, "finished", buffer(0), TLS_HASH);
   wval(ref s, A_HS + TLS_SHARE + 2 * TLS_HASH, s_fin, TLS_HASH);
+  mem_fill_at(ref hs_secret, 0, len(hs_secret), 0);
+  mem_fill_at(ref c_hs, 0, len(c_hs), 0);
+  mem_fill_at(ref s_hs, 0, len(s_hs), 0);
+  mem_fill_at(ref s_fin, 0, len(s_fin), 0);
   si(ref s, S_HSTEP, STEP_ENCRYPTED);
   return TLS_OK;
 }
@@ -2282,7 +2287,9 @@ fn tls_hs_kex12(ref s: bytes, dl: int) -> int {
   // self-consistent, seals every record the peer will not open, and matches nobody.
   let seed = concat(crand, srand);
   let ms = prf_sha384(shared, bytes("master secret"), seed, TLS_HASH);
+  mem_fill_at(ref shared, 0, len(shared), 0);
   wval(ref s, A_K2 + K_MASTER, ms, TLS_HASH);
+  mem_fill_at(ref ms, 0, len(ms), 0);
   si(ref s, S_CURVE, group);
   si(ref s, S_HSTEP, STEP_12_DONE);
   return TLS_OK;
@@ -2430,6 +2437,12 @@ fn tls_hs_done12(ref s: bytes, dl: int) -> int {
   // it had merely computed would write a record the peer is not yet ready to read.
   install_raw(ref s, A_TXC, A_IV + TLS_IV, cli_key, iv12(cli_salt));
   install_raw(ref s, A_RXC, A_IV, srv_key, iv12(srv_salt));
+  mem_fill_at(ref ms, 0, len(ms), 0);
+  mem_fill_at(ref block, 0, len(block), 0);
+  mem_fill_at(ref cli_key, 0, len(cli_key), 0);
+  mem_fill_at(ref srv_key, 0, len(srv_key), 0);
+  mem_fill_at(ref cli_salt, 0, len(cli_salt), 0);
+  mem_fill_at(ref srv_salt, 0, len(srv_salt), 0);
   si(ref s, S_HSTEP, STEP_12_REPLY);
   return TLS_OK;
 }
@@ -2479,6 +2492,7 @@ fn tls_hs_reply12(ref s: bytes, dl: int) -> int {
     // cipher's: a client that wrote forty-eight here would be refused by every server
     // alive.
     let verify = prf_sha384(ms, bytes("client finished"), tr_hash(ref s), TLS_VERIFY12);
+    mem_fill_at(ref ms, 0, len(ms), 0);
     let at = A_TR + gi(ref s, S_TRLEN);
     s[at] = HS_FINISHED;
     w24(ref s, at + 1, TLS_VERIFY12);
@@ -2517,6 +2531,7 @@ fn tls_hs_fin12(ref s: bytes, dl: int) -> int {
   let ms = clone(s[A_K2 + K_MASTER .. A_K2 + K_MASTER + TLS_HASH]);
   let th = tr_hash_at(ref s, gi(ref s, S_MSGEND) - len(body) - 4);
   let want = prf_sha384(ms, bytes("server finished"), th, TLS_VERIFY12);
+  mem_fill_at(ref ms, 0, len(ms), 0);
   if !const_eq(want, body) {
     alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
     return fail(ref s, "tls: the server Finished does not match the transcript");
@@ -3164,6 +3179,7 @@ fn tls_srv_run(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {
   let early = hmac_sha384(zeros, zeros);
   let derived = derive(early, "derived", empty_th, TLS_HASH);
   let hs_secret = hmac_sha384(derived, shared);
+  mem_fill_at(ref shared, 0, len(shared), 0);
   let th1 = tr_hash(ref s);
   let c_hs = derive(hs_secret, "c hs traffic", th1, TLS_HASH);
   let s_hs = derive(hs_secret, "s hs traffic", th1, TLS_HASH);
