@@ -23,6 +23,7 @@ import "../../crypto/src/crypto.sd";
 import "../../ecdsa/src/ecdsa.sd";
 import "../../rsa/src/rsa.sd";
 import "../../zstd/src/zstd.sd";
+import "../../brotli/src/brotli.sd";
 
 struct ProxyRoute {
   prefix: string;
@@ -604,12 +605,14 @@ fn proxy_encoding_q(part: string) -> int {
   return whole * 1000 + frac;
 }
 
-// Content-encoding choice from Accept-Encoding: 2 = zstd, 1 = gzip, 0 = none.
-// qvalues are compared in milli-units; ties go to zstd. A wildcard applies
-// to encodings not named explicitly.
+// Content-encoding choice from Accept-Encoding: 3 = brotli ("br"),
+// 2 = zstd, 1 = gzip, 0 = none. qvalues are compared in milli-units;
+// ties go brotli, then zstd. A wildcard applies to encodings not named
+// explicitly.
 fn proxy_encoding_pick(headers: string) -> int {
   let ae = http_header_value(headers, "accept-encoding");
   if ae == "" { return 0; }
+  let bq = 0 - 1;
   let zq = 0 - 1;
   let gq = 0 - 1;
   let star = 0 - 1;
@@ -623,7 +626,9 @@ fn proxy_encoding_pick(headers: string) -> int {
       if semi >= 0 { name = trim_spaces(part[0..semi]); }
       let q = proxy_encoding_q(part);
       let lname = lower(name);
-      if lname == "zstd" {
+      if lname == "br" {
+        bq = q;
+      } else if lname == "zstd" {
         zq = q;
       } else if lname == "gzip" {
         gq = q;
@@ -634,8 +639,10 @@ fn proxy_encoding_pick(headers: string) -> int {
     }
     i = i + 1;
   }
+  if bq < 0 { bq = star; }
   if zq < 0 { zq = star; }
   if gq < 0 { gq = star; }
+  if bq > 0 && bq >= zq && bq >= gq { return 3; }
   if zq > 0 && zq >= gq { return 2; }
   if gq > 0 { return 1; }
   return 0;
@@ -710,11 +717,18 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
   let head = proxy_response_head(resp, len(resp.body), "");
   let gz = buffer(0);
   let zz = buffer(0);
+  let bb = buffer(0);
   let use_comp = 0;
   if len(resp.body) >= 256 &&
      http_header_value(resp.headers, "content-encoding") == "" {
     let pick = proxy_encoding_pick(req.headers);
-    if pick == 2 {
+    if pick == 3 {
+      bb = brotli_compress(bytes(resp.body));
+      if len(bb) < len(resp.body) {
+        use_comp = 3;
+        head = proxy_response_head(resp, len(bb), "br");
+      }
+    } else if pick == 2 {
       zz = zstd_compress(bytes(resp.body));
       if len(zz) < len(resp.body) {
         use_comp = 2;
@@ -741,6 +755,12 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
       let written = write(client, zz);
       if written != len(zz) { io_error = "short zstd write"; }
     }
+  } else if use_comp == 3 {
+    io_error = proxy_write(ref client, head);
+    if io_error == "" {
+      let written = write(client, bb);
+      if written != len(bb) { io_error = "short brotli write"; }
+    }
   } else {
     io_error = proxy_write(ref client, head + resp.body);
   }
@@ -749,6 +769,8 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
     sent_bytes = len(head) + len(gz);
   } else if use_comp == 2 {
     sent_bytes = len(head) + len(zz);
+  } else if use_comp == 3 {
+    sent_bytes = len(head) + len(bb);
   }
   if io_error != "" {
     return ProxyResult { status: resp.status, error: io_error,

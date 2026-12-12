@@ -1,0 +1,1485 @@
+//! Brotli (RFC 7932) decompression, and a literals-only compressor.
+//!
+//! Decoder: full stream format - window header, compressed metablocks
+//! (block types/counts, context modes and maps with inverse move-to-front,
+//! simple and complex prefix codes), uncompressed and metadata metablocks,
+//! backward references with the last-4 distance ring, and static dictionary
+//! references with word transforms (data in dict_data.sd, generated from
+//! RFC 7932 Appendix A/B with CRCs verified).
+//!
+//! Encoder (`brotli_compress`): valid streams only. Non-final 64 KiB chunks
+//! are stored uncompressed metablocks; the final chunk is a compressed
+//! metablock with a single literal block (near-equal code lengths from
+//! symbol frequencies - shorter codes to frequent symbols), one
+//! insert-and-copy command (copy length ignored at MLEN) and no matches.
+//! Ratios are literals-only, like the zstd v1 encoder; match search is a
+//! later phase behind the same API. The encoder never emits dictionary
+//! references.
+
+import "dict_data.sd";
+
+// ------------------------------------------------------------------ bit reader
+pub struct BrBits {
+  pos: int;
+  buf: int;
+  cnt: int;
+  bad: bool;
+}
+
+fn br_read(data: bytes, ref r: BrBits, n: int) -> int {
+  if n == 0 { return 0; }
+  while r.cnt < n {
+    if r.pos >= len(data) {
+      r.bad = true;
+      r.buf = r.buf << 8;
+      r.cnt = r.cnt + 8;
+    } else {
+      r.buf = r.buf | (data[r.pos] << r.cnt);
+      r.pos = r.pos + 1;
+      r.cnt = r.cnt + 8;
+    }
+  }
+  let v = r.buf & ((1 << n) - 1);
+  r.buf = r.buf >> n;
+  r.cnt = r.cnt - n;
+  return v;
+}
+
+fn br_align(ref r: BrBits) {
+  // Skip bits up to the next byte boundary, then unload whole buffered
+  // bytes so r.pos points at the first raw byte past the boundary.
+  let total = r.pos * 8 - r.cnt;
+  let rem = ((total % 8) + 8) % 8;
+  let skip = (8 - rem) % 8;
+  if skip > 0 {
+    r.buf = r.buf >> skip;
+    r.cnt = r.cnt - skip;
+  }
+  let whole = r.cnt / 8;
+  r.pos = r.pos - whole;
+  r.buf = 0;
+  r.cnt = 0;
+}
+
+// ------------------------------------------------------------ length tables
+fn br_ins_extra_table(ref t: List[int]) {
+  let vals = List[int]();
+  push(ref vals, 0); push(ref vals, 0); push(ref vals, 0); push(ref vals, 0);
+  push(ref vals, 0); push(ref vals, 0); push(ref vals, 1); push(ref vals, 1);
+  push(ref vals, 2); push(ref vals, 2); push(ref vals, 3); push(ref vals, 3);
+  push(ref vals, 4); push(ref vals, 4); push(ref vals, 5); push(ref vals, 5);
+  push(ref vals, 6); push(ref vals, 7); push(ref vals, 8); push(ref vals, 9);
+  push(ref vals, 10); push(ref vals, 12); push(ref vals, 14); push(ref vals, 24);
+  let i = 0;
+  while i < 24 { push(ref t, get(ref vals, i)); i = i + 1; }
+}
+
+fn br_ins_base_table(ref t: List[int]) {
+  let vals = List[int]();
+  push(ref vals, 0); push(ref vals, 1); push(ref vals, 2); push(ref vals, 3);
+  push(ref vals, 4); push(ref vals, 5); push(ref vals, 6); push(ref vals, 8);
+  push(ref vals, 10); push(ref vals, 14); push(ref vals, 18); push(ref vals, 26);
+  push(ref vals, 34); push(ref vals, 50); push(ref vals, 66); push(ref vals, 98);
+  push(ref vals, 130); push(ref vals, 194); push(ref vals, 322); push(ref vals, 578);
+  push(ref vals, 1090); push(ref vals, 2114); push(ref vals, 6210); push(ref vals, 22594);
+  let i = 0;
+  while i < 24 { push(ref t, get(ref vals, i)); i = i + 1; }
+}
+
+fn br_copy_extra_table(ref t: List[int]) {
+  let vals = List[int]();
+  push(ref vals, 0); push(ref vals, 0); push(ref vals, 0); push(ref vals, 0);
+  push(ref vals, 0); push(ref vals, 0); push(ref vals, 0); push(ref vals, 0);
+  push(ref vals, 1); push(ref vals, 1); push(ref vals, 2); push(ref vals, 2);
+  push(ref vals, 3); push(ref vals, 3); push(ref vals, 4); push(ref vals, 4);
+  push(ref vals, 5); push(ref vals, 5); push(ref vals, 6); push(ref vals, 7);
+  push(ref vals, 8); push(ref vals, 9); push(ref vals, 10); push(ref vals, 24);
+  let i = 0;
+  while i < 24 { push(ref t, get(ref vals, i)); i = i + 1; }
+}
+
+fn br_copy_base_table(ref t: List[int]) {
+  let vals = List[int]();
+  push(ref vals, 2); push(ref vals, 3); push(ref vals, 4); push(ref vals, 5);
+  push(ref vals, 6); push(ref vals, 7); push(ref vals, 8); push(ref vals, 9);
+  push(ref vals, 10); push(ref vals, 12); push(ref vals, 14); push(ref vals, 18);
+  push(ref vals, 22); push(ref vals, 30); push(ref vals, 38); push(ref vals, 54);
+  push(ref vals, 70); push(ref vals, 102); push(ref vals, 134); push(ref vals, 198);
+  push(ref vals, 326); push(ref vals, 582); push(ref vals, 1094); push(ref vals, 2118);
+  let i = 0;
+  while i < 24 { push(ref t, get(ref vals, i)); i = i + 1; }
+}
+
+fn br_blk_extra_table(ref t: List[int]) {
+  let vals = List[int]();
+  push(ref vals, 2); push(ref vals, 2); push(ref vals, 2); push(ref vals, 2);
+  push(ref vals, 3); push(ref vals, 3); push(ref vals, 3); push(ref vals, 3);
+  push(ref vals, 4); push(ref vals, 4); push(ref vals, 4); push(ref vals, 4);
+  push(ref vals, 5); push(ref vals, 5); push(ref vals, 5); push(ref vals, 6);
+  push(ref vals, 6); push(ref vals, 6); push(ref vals, 7); push(ref vals, 8);
+  push(ref vals, 9); push(ref vals, 10); push(ref vals, 11); push(ref vals, 12);
+  push(ref vals, 13); push(ref vals, 24);
+  let i = 0;
+  while i < 26 { push(ref t, get(ref vals, i)); i = i + 1; }
+}
+
+fn br_blk_base_table(ref t: List[int]) {
+  let vals = List[int]();
+  push(ref vals, 1); push(ref vals, 5); push(ref vals, 9); push(ref vals, 13);
+  push(ref vals, 17); push(ref vals, 25); push(ref vals, 33); push(ref vals, 41);
+  push(ref vals, 49); push(ref vals, 65); push(ref vals, 81); push(ref vals, 97);
+  push(ref vals, 113); push(ref vals, 145); push(ref vals, 177); push(ref vals, 209);
+  push(ref vals, 241); push(ref vals, 305); push(ref vals, 369); push(ref vals, 497);
+  push(ref vals, 753); push(ref vals, 1265); push(ref vals, 2289); push(ref vals, 4337);
+  push(ref vals, 8433); push(ref vals, 16625);
+  let i = 0;
+  while i < 26 { push(ref t, get(ref vals, i)); i = i + 1; }
+}
+
+fn br_cl_order(ref t: List[int]) {
+  push(ref t, 1); push(ref t, 2); push(ref t, 3); push(ref t, 4);
+  push(ref t, 0); push(ref t, 5); push(ref t, 17); push(ref t, 6);
+  push(ref t, 16); push(ref t, 7); push(ref t, 8); push(ref t, 9);
+  push(ref t, 10); push(ref t, 11); push(ref t, 12); push(ref t, 13);
+  push(ref t, 14); push(ref t, 15);
+}
+
+fn br_alpha_bits(alpha: int) -> int {
+  let b = 0;
+  while (1 << b) < alpha { b = b + 1; }
+  return b;
+}
+
+// ------------------------------------------------------- canonical building
+fn br_build_codes(ref codes: List[int], ref lens: List[int], base: int,
+                  alpha: int) {
+  let bl_count = List[int]();
+  let i0 = 0;
+  while i0 < 16 { push(ref bl_count, 0); i0 = i0 + 1; }
+  let s = 0;
+  while s < alpha {
+    let l = get(ref lens, base + s);
+    if l > 0 { set(ref bl_count, l, get(ref bl_count, l) + 1); }
+    s = s + 1;
+  }
+  let next_code = List[int]();
+  let i1 = 0;
+  while i1 < 16 { push(ref next_code, 0); i1 = i1 + 1; }
+  let code = 0;
+  let bits = 1;
+  while bits <= 15 {
+    code = (code + get(ref bl_count, bits - 1)) << 1;
+    set(ref next_code, bits, code);
+    bits = bits + 1;
+  }
+  let s2 = 0;
+  while s2 < alpha {
+    let l2 = get(ref lens, base + s2);
+    if l2 > 0 {
+      set(ref codes, base + s2, get(ref next_code, l2));
+      set(ref next_code, l2, get(ref next_code, l2) + 1);
+    }
+    s2 = s2 + 1;
+  }
+}
+
+fn br_decode_sym(data: bytes, ref r: BrBits, ref codes: List[int],
+                 ref lens: List[int], base: int, alpha: int,
+                 only: int) -> int {
+  if only >= 0 { return only; }
+  let code = 0;
+  let l = 1;
+  while l <= 15 {
+    code = (code << 1) | br_read(data, ref r, 1);
+    if r.bad { return 0 - 1; }
+    let s = 0;
+    while s < alpha {
+      if get(ref lens, base + s) == l && get(ref codes, base + s) == code {
+        return s;
+      }
+      s = s + 1;
+    }
+    l = l + 1;
+  }
+  return 0 - 1;
+}
+
+// Code-length-code fixed variable code (RFC 7932 Section 3.5), stream order:
+// 00->0, 01->3, 10->4, 110->2, 1110->1, 1111->5.
+fn br_read_cl_value(data: bytes, ref r: BrBits) -> int {
+  let b1 = br_read(data, ref r, 1);
+  let b2 = br_read(data, ref r, 1);
+  if b1 == 0 && b2 == 0 { return 0; }
+  if b1 == 0 && b2 == 1 { return 3; }
+  if b1 == 1 && b2 == 0 { return 4; }
+  let b3 = br_read(data, ref r, 1);
+  if b3 == 0 { return 2; }
+  let b4 = br_read(data, ref r, 1);
+  if b4 == 0 { return 1; }
+  return 5;
+}
+
+// Read one prefix code (simple or complex) for an alphabet of size alpha,
+// appending alpha entries to codes/lens and one entry to onlys. Returns
+// false on a corrupt stream. base_out/only_out describe the new tree.
+// The complex length sequence follows the reference state machine:
+// space (Kraft sum over 32768) reaching zero ends the sequence with the
+// remaining lengths implicit zero; a repeat that would pass the alphabet
+// end is clamped and then rejected by the final space check.
+fn br_read_prefix(data: bytes, ref r: BrBits, alpha: int,
+                  ref codes: List[int], ref lens: List[int],
+                  ref onlys: List[int], ref base_out: int,
+                  ref only_out: int) -> bool {
+  let base = len(codes);
+  base_out = base;
+  only_out = 0 - 1;
+  let first = br_read(data, ref r, 2);
+  if r.bad { return false; }
+  if first == 1 {
+    // Simple prefix code.
+    let nsym = br_read(data, ref r, 2) + 1;
+    let abits = br_alpha_bits(alpha);
+    let syms = List[int]();
+    let i = 0;
+    while i < nsym {
+      let s = br_read(data, ref r, abits);
+      if s >= alpha { return false; }
+      let j = 0;
+      while j < i {
+        if get(ref syms, j) == s { return false; }
+        j = j + 1;
+      }
+      push(ref syms, s);
+      i = i + 1;
+    }
+    let k = 0;
+    while k < alpha { push(ref codes, 0); push(ref lens, 0); k = k + 1; }
+    if nsym == 1 {
+      only_out = get(ref syms, 0);
+      push(ref onlys, only_out);
+      return true;
+    }
+    let applens = List[int]();
+    if nsym == 2 {
+      push(ref applens, 1); push(ref applens, 1);
+    } else if nsym == 3 {
+      push(ref applens, 1); push(ref applens, 2); push(ref applens, 2);
+    } else {
+      let sel = br_read(data, ref r, 1);
+      if sel == 0 {
+        push(ref applens, 2); push(ref applens, 2);
+        push(ref applens, 2); push(ref applens, 2);
+      } else {
+        push(ref applens, 1); push(ref applens, 2);
+        push(ref applens, 3); push(ref applens, 3);
+      }
+    }
+    let m = 0;
+    while m < nsym {
+      set(ref lens, base + get(ref syms, m), get(ref applens, m));
+      m = m + 1;
+    }
+    br_build_codes(ref codes, ref lens, base, alpha);
+    push(ref onlys, 0 - 1);
+    return true;
+  }
+  // Complex prefix code; first holds HSKIP (0, 2 or 3).
+  let hskip = first;
+  if hskip != 0 && hskip != 2 && hskip != 3 { return false; }
+  let cl_lens = List[int]();
+  let ci = 0;
+  while ci < 18 { push(ref cl_lens, 0); ci = ci + 1; }
+  let order = List[int]();
+  br_cl_order(ref order);
+  let kraft = 0;
+  let nz = 0;
+  let only_cl = 0 - 1;
+  let idx = hskip;
+  let done = false;
+  while idx < 18 && !done {
+    let v = br_read_cl_value(data, ref r);
+    if r.bad { return false; }
+    let sym = get(ref order, idx);
+    set(ref cl_lens, sym, v);
+    if v > 0 {
+      nz = nz + 1;
+      only_cl = sym;
+      kraft = kraft + (32 >> v);
+      if kraft > 32 { return false; }
+      if kraft == 32 { done = true; }
+    }
+    idx = idx + 1;
+  }
+  let cl_codes = List[int]();
+  let seq = List[int]();
+  let si0 = 0;
+  while si0 < alpha { push(ref seq, 0); si0 = si0 + 1; }
+  let cl_only = 0 - 1;
+  if nz == 1 && kraft != 32 {
+    // Single-symbol code-length code: its symbol decodes with zero bits.
+    cl_only = only_cl;
+    let cj = 0;
+    while cj < 18 { push(ref cl_codes, 0); cj = cj + 1; }
+  } else {
+    if kraft != 32 { return false; }
+    let cj2 = 0;
+    while cj2 < 18 { push(ref cl_codes, 0); cj2 = cj2 + 1; }
+    br_build_codes(ref cl_codes, ref cl_lens, 0, 18);
+  }
+  // Length sequence state machine (ProcessSingle/ProcessRepeated).
+  let symbol = 0;
+  let repeat = 0;
+  let repeat_code_len = 0;
+  let prev_code_len = 8;
+  let space = 32768;
+  while symbol < alpha && space > 0 {
+    let s = br_decode_sym(data, ref r, ref cl_codes, ref cl_lens, 0, 18,
+                          cl_only);
+    if s < 0 || s > 17 { return false; }
+    if s < 16 {
+      repeat = 0;
+      if s != 0 {
+        prev_code_len = s;
+        space = (space - (32768 >> s)) & 4294967295;
+      }
+      set(ref seq, symbol, s);
+      symbol = symbol + 1;
+    } else {
+      let extra_bits = 3;
+      if s == 16 { extra_bits = 2; }
+      let repeat_delta_bits = br_read(data, ref r, extra_bits);
+      if r.bad { return false; }
+      let new_len = 0;
+      if s == 16 { new_len = prev_code_len; }
+      if repeat_code_len != new_len {
+        repeat = 0;
+        repeat_code_len = new_len;
+      }
+      let old_repeat = repeat;
+      if repeat > 0 {
+        repeat = (repeat - 2) << extra_bits;
+      }
+      repeat = repeat + repeat_delta_bits + 3;
+      let delta = repeat - old_repeat;
+      if symbol + delta > alpha {
+        // Clamped by the reference; the space check below rejects it.
+        symbol = alpha;
+        space = 1048575;
+      } else {
+        if new_len != 0 {
+          space = (space - (delta << (15 - new_len))) & 4294967295;
+        }
+        let w = 0;
+        while w < delta {
+          set(ref seq, symbol + w, new_len);
+          w = w + 1;
+        }
+        symbol = symbol + delta;
+      }
+    }
+  }
+  if space != 0 {
+    // Kraft sum did not complete exactly. One-symbol codes (a single
+    // non-zero length) are accepted as zero-length codes below.
+    let nzf0 = 0;
+    let s0 = 0;
+    while s0 < alpha {
+      if get(ref seq, s0) > 0 { nzf0 = nzf0 + 1; }
+      s0 = s0 + 1;
+    }
+    if nzf0 != 1 { return false; }
+  }
+  let k2 = 0;
+  while k2 < alpha { push(ref codes, 0); push(ref lens, get(ref seq, k2)); k2 = k2 + 1; }
+  let nzf = 0;
+  let onlyf = 0 - 1;
+  let s3 = 0;
+  while s3 < alpha {
+    let l3 = get(ref lens, base + s3);
+    if l3 > 0 {
+      nzf = nzf + 1;
+      onlyf = s3;
+      if l3 > 15 { return false; }
+    }
+    s3 = s3 + 1;
+  }
+  if nzf == 1 {
+    only_out = onlyf;
+    let s4 = 0;
+    while s4 < alpha { set(ref lens, base + s4, 0); s4 = s4 + 1; }
+  }
+  br_build_codes(ref codes, ref lens, base, alpha);
+  push(ref onlys, only_out);
+  return true;
+}
+
+// ------------------------------------------------------------ variable reads
+fn br_read_wbits(data: bytes, ref r: BrBits) -> int {
+  let b0 = br_read(data, ref r, 1);
+  if r.bad { return 0 - 1; }
+  if b0 == 0 { return 16; }
+  let nn = br_read(data, ref r, 3);
+  let n = 1 + (nn << 1);
+  if n == 1 {
+    let m = br_read(data, ref r, 3);
+    if r.bad { return 0 - 1; }
+    if m == 0 { return 17; }
+    if m == 1 { return 0 - 1; }
+    return 8 + m;
+  }
+  return 17 + (n - 1) / 2;
+}
+
+fn br_read_nbltypes(data: bytes, ref r: BrBits) -> int {
+  let b0 = br_read(data, ref r, 1);
+  if r.bad { return 0 - 1; }
+  if b0 == 0 { return 1; }
+  let nn = br_read(data, ref r, 3);
+  let n = 1 + (nn << 1);
+  let base = 0;
+  let extra = 0;
+  if n == 1 { base = 2; extra = 0; }
+  else if n == 3 { base = 3; extra = 1; }
+  else if n == 5 { base = 5; extra = 2; }
+  else if n == 7 { base = 9; extra = 3; }
+  else if n == 9 { base = 17; extra = 4; }
+  else if n == 11 { base = 33; extra = 5; }
+  else if n == 13 { base = 65; extra = 6; }
+  else if n == 15 { base = 129; extra = 7; }
+  else { return 0 - 1; }
+  let v = base + br_read(data, ref r, extra);
+  if r.bad || v < 1 || v > 256 { return 0 - 1; }
+  return v;
+}
+
+fn br_read_block_count(data: bytes, ref r: BrBits, ref codes: List[int],
+                       ref lens: List[int], base: int, only: int) -> int {
+  let sym = br_decode_sym(data, ref r, ref codes, ref lens, base, 26, only);
+  if sym < 0 || sym > 25 { return 0 - 1; }
+  let ex = List[int]();
+  let bt = List[int]();
+  br_blk_extra_table(ref ex);
+  br_blk_base_table(ref bt);
+  let v = get(ref bt, sym) + br_read(data, ref r, get(ref ex, sym));
+  if r.bad { return 0 - 1; }
+  return v;
+}
+
+// Read one block category header (types tree + counts tree + first count)
+// when ntypes >= 2. Returns false on corruption. Outputs via refs.
+fn br_read_block_header(data: bytes, ref r: BrBits, ref codes: List[int],
+                        ref lens: List[int], ref onlys: List[int],
+                        ref ntypes_out: int, ref btype_base_out: int,
+                        ref btype_only_out: int, ref blen_base_out: int,
+                        ref blen_only_out: int,
+                        ref first_count_out: int) -> bool {
+  let nt = br_read_nbltypes(data, ref r);
+  if nt < 0 { return false; }
+  ntypes_out = nt;
+  btype_base_out = 0;
+  btype_only_out = 0 - 1;
+  blen_base_out = 0;
+  blen_only_out = 0 - 1;
+  first_count_out = 16777216;
+  if nt < 2 { return true; }
+  let bb = 0;
+  let bo = 0 - 1;
+  if !br_read_prefix(data, ref r, nt + 2, ref codes, ref lens, ref onlys,
+                     ref bb, ref bo) { return false; }
+  btype_base_out = bb;
+  btype_only_out = bo;
+  let b2 = 0;
+  let o2 = 0 - 1;
+  if !br_read_prefix(data, ref r, 26, ref codes, ref lens, ref onlys,
+                     ref b2, ref o2) { return false; }
+  blen_base_out = b2;
+  blen_only_out = o2;
+  let fc = br_read_block_count(data, ref r, ref codes, ref lens, b2, o2);
+  if fc < 0 { return false; }
+  first_count_out = fc;
+  return true;
+}
+
+// Block switch when the running count hit zero. cur/prev/count are refs.
+fn br_block_switch(data: bytes, ref r: BrBits, ref codes: List[int],
+                   ref lens: List[int], btype_base: int, btype_only: int,
+                   blen_base: int, blen_only: int, ntypes: int,
+                   ref cur: int, ref prev: int, ref count: int) -> bool {
+  if ntypes < 2 { return true; }
+  if count != 0 { return true; }
+  let sym = br_decode_sym(data, ref r, ref codes, ref lens, btype_base,
+                          ntypes + 2, btype_only);
+  if sym < 0 { return false; }
+  let newtype = 0;
+  if sym == 0 {
+    newtype = prev;
+  } else if sym == 1 {
+    newtype = cur + 1;
+    if newtype >= ntypes { newtype = 0; }
+  } else {
+    newtype = sym - 2;
+    if newtype >= ntypes { return false; }
+  }
+  prev = cur;
+  cur = newtype;
+  let c = br_read_block_count(data, ref r, ref codes, ref lens, blen_base,
+                              blen_only);
+  if c < 0 { return false; }
+  count = c;
+  return true;
+}
+
+// Context map (Section 7.3). Appends size entries to cmap.
+fn br_read_cmap(data: bytes, ref r: BrBits, size: int, ntrees: int,
+                ref cmap: List[int], ref codes: List[int],
+                ref lens: List[int], ref onlys: List[int]) -> bool {
+  if ntrees < 2 {
+    let i0 = 0;
+    while i0 < size { push(ref cmap, 0); i0 = i0 + 1; }
+    return true;
+  }
+  let b0 = br_read(data, ref r, 1);
+  let rlemax = 0;
+  if b0 != 0 {
+    rlemax = br_read(data, ref r, 4) + 1;
+  }
+  if r.bad { return false; }
+  let base = 0;
+  let only = 0 - 1;
+  if !br_read_prefix(data, ref r, ntrees + rlemax, ref codes, ref lens,
+                     ref onlys, ref base, ref only) { return false; }
+  let filled = 0;
+  while filled < size {
+    let sym = br_decode_sym(data, ref r, ref codes, ref lens, base,
+                            ntrees + rlemax, only);
+    if sym < 0 { return false; }
+    let val = 0;
+    let rep = 1;
+    if rlemax == 0 {
+      val = sym;
+    } else if sym == 0 {
+      val = 0;
+      rep = 1;
+    } else if sym <= rlemax {
+      rep = (1 << sym) + br_read(data, ref r, sym);
+      if r.bad { return false; }
+      val = 0;
+    } else {
+      val = sym - rlemax;
+    }
+    if val > 255 { return false; }
+    if filled + rep > size { return false; }
+    let q = 0;
+    while q < rep { push(ref cmap, val); q = q + 1; }
+    filled = filled + rep;
+  }
+  let imtf = br_read(data, ref r, 1);
+  if r.bad { return false; }
+  if imtf != 0 {
+    let mtf = List[int]();
+    let mi = 0;
+    while mi < 256 { push(ref mtf, mi); mi = mi + 1; }
+    let i = 0;
+    while i < size {
+      let idx = get(ref cmap, i);
+      if idx < 0 || idx > 255 { return false; }
+      let value = get(ref mtf, idx);
+      set(ref cmap, i, value);
+      let j = idx;
+      while j > 0 {
+        set(ref mtf, j, get(ref mtf, j - 1));
+        j = j - 1;
+      }
+      set(ref mtf, 0, value);
+      i = i + 1;
+    }
+  }
+  return true;
+}
+
+// --------------------------------------------------------- dictionary words
+fn br_ferment(ref word: bytes, wlen: int, pos: int) -> int {
+  let b = word[pos];
+  if b < 192 {
+    if b >= 97 && b <= 122 { word[pos] = b ^ 32; }
+    return 1;
+  }
+  if b < 224 {
+    if pos + 1 < wlen { word[pos + 1] = word[pos + 1] ^ 32; }
+    return 2;
+  }
+  if pos + 2 < wlen { word[pos + 2] = word[pos + 2] ^ 5; }
+  return 3;
+}
+
+// Build the transformed dictionary word for (clen, distance). Returns its
+// length, or -1 when the reference is invalid.
+fn br_dict_word(ref dictb: bytes, ref ndbits: List[int], clen: int,
+                distance: int, max_allowed: int, ref word: bytes) -> int {
+  if clen < 4 || clen > 24 { return 0 - 1; }
+  let nd = get(ref ndbits, clen);
+  let nwords = 1 << nd;
+  let word_id = distance - (max_allowed + 1);
+  if word_id < 0 { return 0 - 1; }
+  let index = word_id % nwords;
+  let transform_id = word_id >> nd;
+  if transform_id > 120 { return 0 - 1; }
+  let base_off = 0;
+  let l = 0;
+  while l < clen {
+    if l >= 4 { base_off = base_off + l * (1 << get(ref ndbits, l)); }
+    l = l + 1;
+  }
+  let src = base_off + index * clen;
+  if src + clen > len(dictb) { return 0 - 1; }
+  let packed = brotli_transform_packed();
+  let pos = 0;
+  let tid = 0;
+  let pre_start = 0;
+  let pre_len = 0;
+  let kind = 0;
+  let suf_start = 0;
+  let suf_len = 0;
+  while tid <= transform_id {
+    pre_start = pos;
+    while pos < len(packed) && packed[pos] != 0 { pos = pos + 1; }
+    pre_len = pos - pre_start;
+    pos = pos + 1;
+    kind = packed[pos];
+    pos = pos + 1;
+    suf_start = pos;
+    while pos < len(packed) && packed[pos] != 0 { pos = pos + 1; }
+    suf_len = pos - suf_start;
+    pos = pos + 1;
+    tid = tid + 1;
+  }
+  let out_len = 0;
+  let i = 0;
+  while i < pre_len { word[out_len + i] = packed[pre_start + i]; i = i + 1; }
+  out_len = out_len + pre_len;
+  let mid_start = out_len;
+  let mid_len = 0;
+  if kind == 0 {
+    let j = 0;
+    while j < clen { word[out_len + j] = dictb[src + j]; j = j + 1; }
+    mid_len = clen;
+  } else if kind == 1 || kind == 2 {
+    let j2 = 0;
+    while j2 < clen { word[out_len + j2] = dictb[src + j2]; j2 = j2 + 1; }
+    mid_len = clen;
+    if kind == 1 {
+      if mid_len > 0 { br_ferment(ref word, mid_start + mid_len, mid_start); }
+    } else {
+      let p = mid_start;
+      let end = mid_start + mid_len;
+      while p < end { p = p + br_ferment(ref word, end, p); }
+    }
+  } else if kind >= 3 && kind <= 11 {
+    let k = kind - 2;
+    let j3 = 0;
+    while j3 < clen && j3 + k < clen {
+      word[out_len + j3] = dictb[src + k + j3];
+      j3 = j3 + 1;
+    }
+    if clen > k { mid_len = clen - k; } else { mid_len = 0; }
+  } else {
+    let k2 = kind - 11;
+    if clen > k2 { mid_len = clen - k2; } else { mid_len = 0; }
+    let j4 = 0;
+    while j4 < mid_len { word[out_len + j4] = dictb[src + j4]; j4 = j4 + 1; }
+  }
+  out_len = out_len + mid_len;
+  let i2 = 0;
+  while i2 < suf_len { word[out_len + i2] = packed[suf_start + i2]; i2 = i2 + 1; }
+  out_len = out_len + suf_len;
+  return out_len;
+}
+
+// --------------------------------------------------------------- decompress
+pub fn brotli_decompress(data: bytes, ref olen_out: int,
+                         ref error: string) -> bytes {
+  let bad = buffer(0);
+  let out = buffer(65536);
+  let olen = 0;
+  if len(data) == 0 {
+    error = "empty input";
+    olen_out = 0 - 1;
+    return bad;
+  }
+  let r = BrBits { pos: 0, buf: 0, cnt: 0, bad: false };
+  let wbits = br_read_wbits(data, ref r);
+  if wbits < 0 {
+    error = "bad window bits";
+    olen_out = 0 - 1;
+    return bad;
+  }
+  let window = (1 << wbits) - 16;
+  // Last-4 distance ring: d0 last, d3 fourth-to-last; init 16,15,11,4.
+  let d0 = 4;
+  let d1 = 11;
+  let d2 = 15;
+  let d3 = 16;
+  let p1 = 0;
+  let p2 = 0;
+  let lut0 = List[int]();
+  let lut1 = List[int]();
+  let lut2 = List[int]();
+  brotli_lut0(ref lut0);
+  brotli_lut1(ref lut1);
+  brotli_lut2(ref lut2);
+  let dictb = buffer(0);
+  let have_dict = false;
+  let ndbits = List[int]();
+  brotli_dict_ndbits(ref ndbits);
+  let ins_ex = List[int]();
+  let ins_base = List[int]();
+  let copy_ex = List[int]();
+  let copy_base = List[int]();
+  br_ins_extra_table(ref ins_ex);
+  br_ins_base_table(ref ins_base);
+  br_copy_extra_table(ref copy_ex);
+  br_copy_base_table(ref copy_base);
+  let stream_done = false;
+  while !stream_done {
+    let islast = br_read(data, ref r, 1);
+    if r.bad {
+      error = "truncated stream header";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    if islast != 0 && br_read(data, ref r, 1) != 0 {
+      stream_done = true;
+    }
+    if stream_done { break; }
+    let mnib_code = br_read(data, ref r, 2);
+    let mnib = 0;
+    if mnib_code == 0 { mnib = 4; }
+    else if mnib_code == 1 { mnib = 5; }
+    else if mnib_code == 2 { mnib = 6; }
+    else { mnib = 0; }
+    if r.bad {
+      error = "truncated metablock header";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    if mnib == 0 {
+      let reserved = br_read(data, ref r, 1);
+      let skipbytes = br_read(data, ref r, 2);
+      let skiplen = 0;
+      if skipbytes > 0 {
+        let raw = br_read(data, ref r, skipbytes * 8);
+        skiplen = raw + 1;
+        if skipbytes > 1 && (raw >> (8 * (skipbytes - 1))) == 0 {
+          error = "non-canonical metadata length";
+          olen_out = 0 - 1;
+          return bad;
+        }
+      }
+      if reserved != 0 || r.bad {
+        error = "bad metadata metablock";
+        olen_out = 0 - 1;
+        return bad;
+      }
+      br_align(ref r);
+      r.pos = r.pos + skiplen;
+      if r.pos > len(data) {
+        error = "truncated metadata";
+        olen_out = 0 - 1;
+        return bad;
+      }
+      if islast != 0 { stream_done = true; }
+      continue;
+    }
+    let mlenm1 = br_read(data, ref r, mnib * 4);
+    let mlen = mlenm1 + 1;
+    if mnib > 4 && (mlenm1 >> (4 * (mnib - 1))) == 0 {
+      error = "non-canonical metablock length";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    if r.bad {
+      error = "truncated metablock length";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    if islast == 0 {
+      let isunc = br_read(data, ref r, 1);
+      if isunc != 0 {
+        br_align(ref r);
+        while olen + mlen > len(out) {
+          let bigger1 = buffer(len(out) * 2);
+          let cp1 = 0;
+          while cp1 < olen { bigger1[cp1] = out[cp1]; cp1 = cp1 + 1; }
+          out = bigger1;
+        }
+        if r.pos + mlen > len(data) {
+          error = "truncated uncompressed metablock";
+          olen_out = 0 - 1;
+          return bad;
+        }
+        let ui = 0;
+        while ui < mlen {
+          let b = data[r.pos + ui];
+          out[olen] = b;
+          olen = olen + 1;
+          p2 = p1;
+          p1 = b;
+          ui = ui + 1;
+        }
+        r.pos = r.pos + mlen;
+        continue;
+      }
+    }
+    // Compressed metablock header.
+    let codes = List[int]();
+    let lens = List[int]();
+    let onlys = List[int]();
+    let ntypes_l = 1;
+    let btype_l_base = 0;
+    let btype_l_only = 0 - 1;
+    let blen_l_base = 0;
+    let blen_l_only = 0 - 1;
+    let count_l = 16777216;
+    if !br_read_block_header(data, ref r, ref codes, ref lens, ref onlys,
+                             ref ntypes_l, ref btype_l_base,
+                             ref btype_l_only, ref blen_l_base,
+                             ref blen_l_only, ref count_l) {
+      error = "bad literal block header";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    let ntypes_i = 1;
+    let btype_i_base = 0;
+    let btype_i_only = 0 - 1;
+    let blen_i_base = 0;
+    let blen_i_only = 0 - 1;
+    let count_i = 16777216;
+    if !br_read_block_header(data, ref r, ref codes, ref lens, ref onlys,
+                             ref ntypes_i, ref btype_i_base,
+                             ref btype_i_only, ref blen_i_base,
+                             ref blen_i_only, ref count_i) {
+      error = "bad insert-copy block header";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    let ntypes_d = 1;
+    let btype_d_base = 0;
+    let btype_d_only = 0 - 1;
+    let blen_d_base = 0;
+    let blen_d_only = 0 - 1;
+    let count_d = 16777216;
+    if !br_read_block_header(data, ref r, ref codes, ref lens, ref onlys,
+                             ref ntypes_d, ref btype_d_base,
+                             ref btype_d_only, ref blen_d_base,
+                             ref blen_d_only, ref count_d) {
+      error = "bad distance block header";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    let npostfix = br_read(data, ref r, 2);
+    let ndirect = br_read(data, ref r, 4) << npostfix;
+    let dist_alpha = 16 + ndirect + (48 << npostfix);
+    let cmodes = List[int]();
+    let cm_i = 0;
+    while cm_i < ntypes_l {
+      push(ref cmodes, br_read(data, ref r, 2));
+      cm_i = cm_i + 1;
+    }
+    let ntrees_l = br_read_nbltypes(data, ref r);
+    let cmapl = List[int]();
+    if ntrees_l < 0 ||
+       !br_read_cmap(data, ref r, 64 * ntypes_l, ntrees_l, ref cmapl,
+                     ref codes, ref lens, ref onlys) {
+      error = "bad literal context map";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    let ntrees_d = br_read_nbltypes(data, ref r);
+    let cmapd = List[int]();
+    if ntrees_d < 0 ||
+       !br_read_cmap(data, ref r, 4 * ntypes_d, ntrees_d, ref cmapd,
+                     ref codes, ref lens, ref onlys) {
+      error = "bad distance context map";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    if r.bad {
+      error = "truncated metablock header";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    let lit_only_start = len(onlys);
+    let lit_base = len(codes);
+    let t = 0;
+    let trees_ok = true;
+    while t < ntrees_l && trees_ok {
+      let tb = 0;
+      let to = 0 - 1;
+      if !br_read_prefix(data, ref r, 256, ref codes, ref lens, ref onlys,
+                         ref tb, ref to) { trees_ok = false; }
+      t = t + 1;
+    }
+    let ic_only_start = len(onlys);
+    let ic_base = len(codes);
+    let t2 = 0;
+    while t2 < ntypes_i && trees_ok {
+      let tb2 = 0;
+      let to2 = 0 - 1;
+      if !br_read_prefix(data, ref r, 704, ref codes, ref lens, ref onlys,
+                         ref tb2, ref to2) { trees_ok = false; }
+      t2 = t2 + 1;
+    }
+    let dist_only_start = len(onlys);
+    let dist_base = len(codes);
+    let t3 = 0;
+    while t3 < ntrees_d && trees_ok {
+      let tb3 = 0;
+      let to3 = 0 - 1;
+      if !br_read_prefix(data, ref r, dist_alpha, ref codes, ref lens,
+                         ref onlys, ref tb3, ref to3) { trees_ok = false; }
+      t3 = t3 + 1;
+    }
+    if !trees_ok {
+      error = "bad prefix code";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    let cur_l = 0;
+    let prev_l = 1;
+    let cur_i = 0;
+    let prev_i = 1;
+    let cur_d = 0;
+    let prev_d = 1;
+    let produced = 0;
+    let mb_bad = false;
+    while produced < mlen && !mb_bad {
+      if !br_block_switch(data, ref r, ref codes, ref lens, btype_i_base,
+                          btype_i_only, blen_i_base, blen_i_only, ntypes_i,
+                          ref cur_i, ref prev_i, ref count_i) {
+        mb_bad = true;
+      }
+      count_i = count_i - 1;
+      let ic_sym = br_decode_sym(data, ref r, ref codes, ref lens,
+                                 ic_base + cur_i * 704, 704,
+                                 get(ref onlys, ic_only_start + cur_i));
+      if ic_sym < 0 || ic_sym > 703 { mb_bad = true; }
+      let dist_implicit = ic_sym < 128 && ic_sym >= 0;
+      let ins_code = 0;
+      let copy_code = 0;
+      if !mb_bad {
+        if ic_sym < 64 {
+          ins_code = (ic_sym >> 3) & 7;
+          copy_code = ic_sym & 7;
+        } else if ic_sym < 128 {
+          ins_code = ((ic_sym - 64) >> 3) & 7;
+          copy_code = 8 + ((ic_sym - 64) & 7);
+        } else if ic_sym < 192 {
+          ins_code = ((ic_sym - 128) >> 3) & 7;
+          copy_code = (ic_sym - 128) & 7;
+        } else if ic_sym < 256 {
+          ins_code = ((ic_sym - 192) >> 3) & 7;
+          copy_code = 8 + ((ic_sym - 192) & 7);
+        } else if ic_sym < 320 {
+          ins_code = 8 + (((ic_sym - 256) >> 3) & 7);
+          copy_code = (ic_sym - 256) & 7;
+        } else if ic_sym < 384 {
+          ins_code = 8 + (((ic_sym - 320) >> 3) & 7);
+          copy_code = 8 + ((ic_sym - 320) & 7);
+        } else if ic_sym < 448 {
+          ins_code = ((ic_sym - 384) >> 3) & 7;
+          copy_code = 16 + ((ic_sym - 384) & 7);
+        } else if ic_sym < 512 {
+          ins_code = 16 + (((ic_sym - 448) >> 3) & 7);
+          copy_code = (ic_sym - 448) & 7;
+        } else if ic_sym < 576 {
+          ins_code = 8 + (((ic_sym - 512) >> 3) & 7);
+          copy_code = 16 + ((ic_sym - 512) & 7);
+        } else if ic_sym < 640 {
+          ins_code = 16 + (((ic_sym - 576) >> 3) & 7);
+          copy_code = 8 + ((ic_sym - 576) & 7);
+        } else {
+          ins_code = 16 + (((ic_sym - 640) >> 3) & 7);
+          copy_code = 16 + ((ic_sym - 640) & 7);
+        }
+      }
+      let ilen = 0;
+      let clen = 0;
+      if !mb_bad {
+        ilen = get(ref ins_base, ins_code) +
+               br_read(data, ref r, get(ref ins_ex, ins_code));
+        clen = get(ref copy_base, copy_code) +
+               br_read(data, ref r, get(ref copy_ex, copy_code));
+        if r.bad { mb_bad = true; }
+      }
+      if produced + ilen > mlen { mb_bad = true; }
+      if !mb_bad {
+        while olen + ilen + clen + 64 > len(out) {
+          let bigger2 = buffer(len(out) * 2 + 65536);
+          let cp2 = 0;
+          while cp2 < olen { bigger2[cp2] = out[cp2]; cp2 = cp2 + 1; }
+          out = bigger2;
+        }
+        let lit_i = 0;
+        while lit_i < ilen && !mb_bad {
+          if !br_block_switch(data, ref r, ref codes, ref lens, btype_l_base,
+                              btype_l_only, blen_l_base, blen_l_only,
+                              ntypes_l, ref cur_l, ref prev_l,
+                              ref count_l) {
+            mb_bad = true;
+          }
+          count_l = count_l - 1;
+          let cmode = get(ref cmodes, cur_l);
+          let cid = 0;
+          if cmode == 0 {
+            cid = p1 & 63;
+          } else if cmode == 1 {
+            cid = p1 >> 2;
+          } else if cmode == 2 {
+            cid = get(ref lut0, p1) | get(ref lut1, p2);
+          } else {
+            cid = (get(ref lut2, p1) << 3) | get(ref lut2, p2);
+          }
+          let tree_idx = get(ref cmapl, 64 * cur_l + cid);
+          let lit = br_decode_sym(data, ref r, ref codes, ref lens,
+                                  lit_base + tree_idx * 256, 256,
+                                  get(ref onlys, lit_only_start + tree_idx));
+          if lit < 0 { mb_bad = true; }
+          if !mb_bad {
+            out[olen] = lit;
+            olen = olen + 1;
+            p2 = p1;
+            p1 = lit;
+          }
+          lit_i = lit_i + 1;
+        }
+        produced = produced + ilen;
+      }
+      if !mb_bad && produced == mlen {
+        // Last command: copy length ignored.
+      } else if !mb_bad {
+        let dist = 0;
+        let dcode = 0;
+        if dist_implicit {
+          dist = d0;
+          dcode = 0;
+        } else {
+          if !br_block_switch(data, ref r, ref codes, ref lens, btype_d_base,
+                              btype_d_only, blen_d_base, blen_d_only,
+                              ntypes_d, ref cur_d, ref prev_d,
+                              ref count_d) {
+            mb_bad = true;
+          }
+          count_d = count_d - 1;
+          let cidd = 3;
+          if clen == 2 { cidd = 0; }
+          else if clen == 3 { cidd = 1; }
+          else if clen == 4 { cidd = 2; }
+          if !mb_bad {
+            let dtree = get(ref cmapd, 4 * cur_d + cidd);
+            let dsym = br_decode_sym(data, ref r, ref codes, ref lens,
+                                     dist_base + dtree * dist_alpha,
+                                     dist_alpha,
+                                     get(ref onlys, dist_only_start + dtree));
+            if dsym < 0 { mb_bad = true; }
+            dcode = dsym;
+            if dsym >= 0 && dsym < 16 {
+              if dsym == 0 { dist = d0; }
+              else if dsym == 1 { dist = d1; }
+              else if dsym == 2 { dist = d2; }
+              else if dsym == 3 { dist = d3; }
+              else if dsym == 4 { dist = d0 - 1; }
+              else if dsym == 5 { dist = d0 + 1; }
+              else if dsym == 6 { dist = d0 - 2; }
+              else if dsym == 7 { dist = d0 + 2; }
+              else if dsym == 8 { dist = d0 - 3; }
+              else if dsym == 9 { dist = d0 + 3; }
+              else if dsym == 10 { dist = d1 - 1; }
+              else if dsym == 11 { dist = d1 + 1; }
+              else if dsym == 12 { dist = d1 - 2; }
+              else if dsym == 13 { dist = d1 + 2; }
+              else if dsym == 14 { dist = d1 - 3; }
+              else { dist = d1 + 3; }
+              if dist <= 0 { mb_bad = true; }
+            } else if dsym >= 16 && dsym < 16 + ndirect {
+              dist = dsym - 15;
+            } else if dsym >= 16 + ndirect {
+              let ndistbits = 1 + ((dsym - ndirect - 16) >> (npostfix + 1));
+              let dextra = br_read(data, ref r, ndistbits);
+              if r.bad { mb_bad = true; }
+              let hcode = (dsym - ndirect - 16) >> npostfix;
+              let lcode = (dsym - ndirect - 16) & ((1 << npostfix) - 1);
+              let offset = ((2 + (hcode & 1)) << ndistbits) - 4;
+              dist = ((offset + dextra) << npostfix) + lcode + ndirect + 1;
+            }
+          }
+        }
+        if !mb_bad {
+          let max_allowed = window;
+          if olen < max_allowed { max_allowed = olen; }
+          let is_dict = dist > max_allowed;
+          if dcode != 0 && !is_dict {
+            d3 = d2;
+            d2 = d1;
+            d1 = d0;
+            d0 = dist;
+          }
+          if !mb_bad && is_dict {
+            if !have_dict {
+              dictb = brotli_dict_bytes();
+              have_dict = true;
+            }
+            let word = buffer(64);
+            let wl = br_dict_word(ref dictb, ref ndbits, clen, dist,
+                                  max_allowed, ref word);
+            if wl < 0 || produced + wl > mlen {
+              mb_bad = true;
+            } else {
+              let wi = 0;
+              while wi < wl {
+                let wb = word[wi];
+                out[olen] = wb;
+                olen = olen + 1;
+                p2 = p1;
+                p1 = wb;
+                wi = wi + 1;
+              }
+              produced = produced + wl;
+            }
+          } else if !mb_bad {
+            if produced + clen > mlen { mb_bad = true; }
+            if dist <= 0 || dist > olen { mb_bad = true; }
+            let ci2 = 0;
+            while ci2 < clen && !mb_bad {
+              let cb = out[olen - dist];
+              out[olen] = cb;
+              olen = olen + 1;
+              p2 = p1;
+              p1 = cb;
+              ci2 = ci2 + 1;
+            }
+            produced = produced + clen;
+          }
+        }
+      }
+    }
+    if mb_bad {
+      error = "corrupt compressed metablock";
+      olen_out = 0 - 1;
+      return bad;
+    }
+    if islast != 0 { stream_done = true; }
+  }
+  olen_out = olen;
+  let res = out[0..olen];
+  return res;
+}
+
+// ------------------------------------------------------------------ encoder
+pub struct BrBitW {
+  acc: int;
+  cnt: int;
+  pos: int;
+}
+
+fn bw_bits(ref out: bytes, ref w: BrBitW, value: int, n: int) {
+  let i = 0;
+  while i < n {
+    w.acc = w.acc | (((value >> i) & 1) << w.cnt);
+    w.cnt = w.cnt + 1;
+    i = i + 1;
+  }
+  while w.cnt >= 8 {
+    out[w.pos] = w.acc & 255;
+    w.pos = w.pos + 1;
+    w.acc = w.acc >> 8;
+    w.cnt = w.cnt - 8;
+  }
+}
+
+fn bw_code(ref out: bytes, ref w: BrBitW, code: int, n: int) {
+  let i = n - 1;
+  while i >= 0 {
+    bw_bits(ref out, ref w, (code >> i) & 1, 1);
+    i = i - 1;
+  }
+}
+
+fn bw_align(ref out: bytes, ref w: BrBitW) {
+  if w.cnt > 0 {
+    out[w.pos] = w.acc & 255;
+    w.pos = w.pos + 1;
+    w.acc = 0;
+    w.cnt = 0;
+  }
+}
+
+// Fixed variable code for code-length-code lengths (Section 3.5), stream
+// order bit patterns: 0:00, 3:01, 4:10, 2:110, 1:1110, 5:1111.
+fn bw_cl_value(ref out: bytes, ref w: BrBitW, v: int) {
+  if v == 0 {
+    bw_bits(ref out, ref w, 0, 1); bw_bits(ref out, ref w, 0, 1);
+  } else if v == 3 {
+    bw_bits(ref out, ref w, 0, 1); bw_bits(ref out, ref w, 1, 1);
+  } else if v == 4 {
+    bw_bits(ref out, ref w, 1, 1); bw_bits(ref out, ref w, 0, 1);
+  } else if v == 2 {
+    bw_bits(ref out, ref w, 1, 1); bw_bits(ref out, ref w, 1, 1);
+    bw_bits(ref out, ref w, 0, 1);
+  } else if v == 1 {
+    bw_bits(ref out, ref w, 1, 1); bw_bits(ref out, ref w, 1, 1);
+    bw_bits(ref out, ref w, 1, 1); bw_bits(ref out, ref w, 0, 1);
+  } else {
+    bw_bits(ref out, ref w, 1, 1); bw_bits(ref out, ref w, 1, 1);
+    bw_bits(ref out, ref w, 1, 1); bw_bits(ref out, ref w, 1, 1);
+  }
+}
+
+pub fn brotli_compress(data: bytes) -> bytes {
+  let total = len(data);
+  let out = buffer(total * 2 + 65536);
+  let w = BrBitW { acc: 0, cnt: 0, pos: 0 };
+  bw_bits(ref out, ref w, 0, 1);  // WBITS = 16
+  if total == 0 {
+    bw_bits(ref out, ref w, 1, 1);  // ISLAST
+    bw_bits(ref out, ref w, 1, 1);  // ISLASTEMPTY
+    bw_align(ref out, ref w);
+    let res0 = out[0..w.pos];
+    return res0;
+  }
+  let ins_ex = List[int]();
+  let ins_base = List[int]();
+  br_ins_extra_table(ref ins_ex);
+  br_ins_base_table(ref ins_base);
+  let pos = 0;
+  while pos < total {
+    let chunk_len = total - pos;
+    if chunk_len > 65536 { chunk_len = 65536; }
+    let last = pos + chunk_len >= total;
+    if !last {
+      bw_bits(ref out, ref w, 0, 1);  // ISLAST = 0
+      bw_bits(ref out, ref w, 0, 2);  // MNIBBLES = 4
+      bw_bits(ref out, ref w, chunk_len - 1, 16);
+      bw_bits(ref out, ref w, 1, 1);  // ISUNCOMPRESSED
+      bw_align(ref out, ref w);
+      let i = 0;
+      while i < chunk_len {
+        out[w.pos] = data[pos + i];
+        w.pos = w.pos + 1;
+        i = i + 1;
+      }
+    } else {
+      // Final chunk: one compressed metablock, literals only.
+      let freqs = List[int]();
+      let fi = 0;
+      while fi < 256 { push(ref freqs, 0); fi = fi + 1; }
+      let ci = 0;
+      while ci < chunk_len {
+        let b = data[pos + ci];
+        set(ref freqs, b, get(ref freqs, b) + 1);
+        ci = ci + 1;
+      }
+      let present = List[int]();
+      let pi = 0;
+      while pi < 256 {
+        if get(ref freqs, pi) > 0 { push(ref present, pi); }
+        pi = pi + 1;
+      }
+      let distinct = len(present);
+      let lens = List[int]();
+      let codes = List[int]();
+      let li = 0;
+      while li < 256 { push(ref lens, 0); push(ref codes, 0); li = li + 1; }
+      let single_sym = 0 - 1;
+      if distinct == 1 {
+        single_sym = get(ref present, 0);
+      } else {
+        let big_l = 0;
+        while (1 << big_l) < distinct { big_l = big_l + 1; }
+        let short_n = (1 << big_l) - distinct;
+        // Rank present symbols by frequency descending (selection sort of
+        // indexes into present).
+        let ranked = List[int]();
+        let ri = 0;
+        while ri < distinct { push(ref ranked, get(ref present, ri)); ri = ri + 1; }
+        let a = 0;
+        while a < distinct {
+          let best = a;
+          let b2 = a + 1;
+          while b2 < distinct {
+            if get(ref freqs, get(ref ranked, b2)) >
+               get(ref freqs, get(ref ranked, best)) { best = b2; }
+            b2 = b2 + 1;
+          }
+          if best != a {
+            let tmp = get(ref ranked, a);
+            set(ref ranked, a, get(ref ranked, best));
+            set(ref ranked, best, tmp);
+          }
+          a = a + 1;
+        }
+        let rk = 0;
+        while rk < distinct {
+          let sym = get(ref ranked, rk);
+          if rk < short_n { set(ref lens, sym, big_l - 1); }
+          else { set(ref lens, sym, big_l); }
+          rk = rk + 1;
+        }
+        br_build_codes(ref codes, ref lens, 0, 256);
+      }
+      // Insert-and-copy code for (insert = chunk_len, copy code 0).
+      let ins_code = 0;
+      let ic = 0;
+      while ic < 24 {
+        let lo = get(ref ins_base, ic);
+        let hi = 0;
+        if ic == 23 { hi = lo + (1 << 24); }
+        else { hi = lo + (1 << get(ref ins_ex, ic)); }
+        if chunk_len >= lo && chunk_len < hi { ins_code = ic; }
+        ic = ic + 1;
+      }
+      let ic_sym = 0;
+      if ins_code < 8 {
+        ic_sym = ins_code * 8;
+      } else if ins_code < 16 {
+        ic_sym = 256 + (ins_code - 8) * 8;
+      } else {
+        ic_sym = 448 + (ins_code - 16) * 8;
+      }
+      // Metablock header.
+      bw_bits(ref out, ref w, 1, 1);  // ISLAST
+      bw_bits(ref out, ref w, 0, 1);  // ISLASTEMPTY = 0
+      bw_bits(ref out, ref w, 0, 2);  // MNIBBLES = 4
+      bw_bits(ref out, ref w, chunk_len - 1, 16);
+      bw_bits(ref out, ref w, 0, 1);  // NBLTYPESL = 1
+      bw_bits(ref out, ref w, 0, 1);  // NBLTYPESI = 1
+      bw_bits(ref out, ref w, 0, 1);  // NBLTYPESD = 1
+      bw_bits(ref out, ref w, 0, 2);  // NPOSTFIX = 0
+      bw_bits(ref out, ref w, 0, 4);  // NDIRECT high bits = 0
+      bw_bits(ref out, ref w, 0, 2);  // CMODE[0] = LSB6
+      bw_bits(ref out, ref w, 0, 1);  // NTREESL = 1
+      bw_bits(ref out, ref w, 0, 1);  // NTREESD = 1
+      // Literal prefix code.
+      if distinct == 1 {
+        bw_bits(ref out, ref w, 1, 2);  // simple
+        bw_bits(ref out, ref w, 0, 2);  // NSYM = 1
+        bw_bits(ref out, ref w, single_sym, 8);
+      } else {
+        // Frequencies of the length values themselves.
+        let big_l2 = 0;
+        while (1 << big_l2) < distinct { big_l2 = big_l2 + 1; }
+        let cnt_short = (1 << big_l2) - distinct;
+        let cnt_long = distinct - cnt_short;
+        let cnt_zero = 256 - distinct;
+        let v_short = big_l2 - 1;
+        let v_long = big_l2;
+        // Assign code-length-code lengths: most frequent value gets 1,
+        // the others 2 (single distinct value: length 1, zero-length
+        // special code on the decoder side).
+        let cvals = List[int]();
+        push(ref cvals, v_short);
+        push(ref cvals, v_long);
+        push(ref cvals, 0);
+        let cnts = List[int]();
+        push(ref cnts, cnt_short);
+        push(ref cnts, cnt_long);
+        push(ref cnts, cnt_zero);
+        let used_vals = List[int]();
+        let used_cnts = List[int]();
+        let u = 0;
+        while u < 3 {
+          if get(ref cnts, u) > 0 {
+            let dup = false;
+            let u2 = 0;
+            while u2 < len(used_vals) {
+              if get(ref used_vals, u2) == get(ref cvals, u) { dup = true; }
+              u2 = u2 + 1;
+            }
+            if !dup {
+              push(ref used_vals, get(ref cvals, u));
+              push(ref used_cnts, get(ref cnts, u));
+            }
+          }
+          u = u + 1;
+        }
+        let cl_lens = List[int]();
+        let cj = 0;
+        while cj < 18 { push(ref cl_lens, 0); cj = cj + 1; }
+        if len(used_vals) == 1 {
+          set(ref cl_lens, get(ref used_vals, 0), 1);
+        } else if len(used_vals) == 2 {
+          set(ref cl_lens, get(ref used_vals, 0), 1);
+          set(ref cl_lens, get(ref used_vals, 1), 1);
+        } else {
+          // Most frequent gets length 1, others 2.
+          let top = 0;
+          if get(ref used_cnts, 1) > get(ref used_cnts, top) { top = 1; }
+          if get(ref used_cnts, 2) > get(ref used_cnts, top) { top = 2; }
+          let u3 = 0;
+          while u3 < 3 {
+            if u3 == top { set(ref cl_lens, get(ref used_vals, u3), 1); }
+            else { set(ref cl_lens, get(ref used_vals, u3), 2); }
+            u3 = u3 + 1;
+          }
+        }
+        let cl_codes = List[int]();
+        let cj2 = 0;
+        while cj2 < 18 { push(ref cl_codes, 0); cj2 = cj2 + 1; }
+        if len(used_vals) > 1 {
+          br_build_codes(ref cl_codes, ref cl_lens, 0, 18);
+        }
+        bw_bits(ref out, ref w, 0, 2);  // complex, HSKIP = 0
+        let order = List[int]();
+        br_cl_order(ref order);
+        let kraft = 0;
+        let oi = 0;
+        let stop = false;
+        while oi < 18 && !stop {
+          let clv = get(ref cl_lens, get(ref order, oi));
+          bw_cl_value(ref out, ref w, clv);
+          if clv > 0 {
+            kraft = kraft + (32 >> clv);
+            if kraft == 32 && len(used_vals) > 1 { stop = true; }
+          }
+          oi = oi + 1;
+        }
+        if len(used_vals) > 1 {
+          // Stop at the last non-zero length: the decoder ends the
+          // sequence when the Kraft sum completes.
+          let last_nz = 255;
+          while last_nz > 0 && get(ref lens, last_nz) == 0 {
+            last_nz = last_nz - 1;
+          }
+          let si = 0;
+          while si <= last_nz {
+            let lv = get(ref lens, si);
+            bw_code(ref out, ref w, get(ref cl_codes, lv), get(ref cl_lens, lv));
+            si = si + 1;
+          }
+        }
+      }
+      // Insert-and-copy prefix code: simple, one symbol.
+      bw_bits(ref out, ref w, 1, 2);
+      bw_bits(ref out, ref w, 0, 2);
+      bw_bits(ref out, ref w, ic_sym, 10);
+      // Distance prefix code: simple, one symbol (never used).
+      bw_bits(ref out, ref w, 1, 2);
+      bw_bits(ref out, ref w, 0, 2);
+      bw_bits(ref out, ref w, 0, 6);
+      // One command: insert extra bits, then the literals.
+      bw_bits(ref out, ref w, chunk_len - get(ref ins_base, ins_code),
+              get(ref ins_ex, ins_code));
+      let di = 0;
+      while di < chunk_len {
+        let b3 = data[pos + di];
+        if distinct > 1 {
+          bw_code(ref out, ref w, get(ref codes, b3), get(ref lens, b3));
+        }
+        di = di + 1;
+      }
+    }
+    pos = pos + chunk_len;
+  }
+  bw_align(ref out, ref w);
+  let res = out[0..w.pos];
+  return res;
+}
