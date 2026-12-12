@@ -1117,6 +1117,9 @@ struct ProxyConfig {
   cors_credentials: bool;
   cors_max_age: int;
   cache_capacity: int;
+  tls_port: int;
+  tls_cert: string;
+  tls_key: string;
   valid: bool;
   error: string;
 }
@@ -1135,6 +1138,7 @@ pub fn proxy_config_default() -> ProxyConfig {
                        cors_origins: List[string](), cors_methods: "",
                        cors_headers: "", cors_credentials: false,
                        cors_max_age: 0, cache_capacity: 0,
+                       tls_port: 0, tls_cert: "", tls_key: "",
                        valid: false, error: "no config was loaded" };
 }
 
@@ -1150,6 +1154,7 @@ fn proxy_bad(message: string) -> ProxyConfig {
                        cors_origins: List[string](), cors_methods: "",
                        cors_headers: "", cors_credentials: false,
                        cors_max_age: 0, cache_capacity: 0,
+                       tls_port: 0, tls_cert: "", tls_key: "",
                        valid: false, error: message };
 }
 
@@ -1220,6 +1225,10 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
   let cors_max_age_seen = 0;
   let cache_capacity = 0;
   let cache_seen = 0;
+  let tls_port = 0;
+  let tls_cert = "";
+  let tls_key = "";
+  let tls_seen = 0;
   let ver = 0;
   let vi = 0;
   while vi < len(lines) {
@@ -1448,6 +1457,22 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         }
         seen_lb = 1;
         table.lb = get(ref f, 1);
+      } else if ver == 2 && get(ref f, 0) == "listen_tls" {
+        if len(f) != 4 {
+          return proxy_bad(where + "listen_tls takes <port> <cert.pem> <key.pem>");
+        }
+        if tls_seen != 0 { return proxy_bad(where + "listen_tls appears twice"); }
+        let tp = proxy_decimal(get(ref f, 1));
+        if tp < 1 || tp > 65535 {
+          return proxy_bad(where + "listen_tls port must be 1..65535");
+        }
+        if len(get(ref f, 2)) == 0 || len(get(ref f, 3)) == 0 {
+          return proxy_bad(where + "listen_tls cert and key must not be empty");
+        }
+        tls_seen = 1;
+        tls_port = tp;
+        tls_cert = get(ref f, 2);
+        tls_key = get(ref f, 3);
       } else if ver == 2 && get(ref f, 0) == "read_ms" {
         if len(f) != 2 { return proxy_bad(where + "read_ms takes one number"); }
         let r = proxy_decimal(get(ref f, 1));
@@ -1488,6 +1513,8 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
                        cors_credentials: cors_credentials,
                        cors_max_age: cors_max_age,
                        cache_capacity: cache_capacity,
+                       tls_port: tls_port, tls_cert: tls_cert,
+                       tls_key: tls_key,
                        valid: true, error: "" };
 }
 

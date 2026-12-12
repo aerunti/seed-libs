@@ -318,7 +318,7 @@ fn eq_bytes(a: bytes, b: bytes) -> bool {
 
 fn zstd_case() {
   let address = loopback();
-  let base = 58000 + io_random_below(10000);
+  let base = 57000 + io_random_below(8000);
   match net_listen(address, base) {
     Result.Ok(up_l) => {
       match net_connect(address, base) {
@@ -713,6 +713,21 @@ fn config_case() {
   check(proxy_route_at(ref wst, 0).kind == "ws", "ws kind");
   check(!proxy_config_parse("version 1\nws /a 127.0.0.1 9001\nroute / 127.0.0.1 9000\n").valid,
         "ws needs v2");
+
+  // v2 TLS listener: port + cert/key paths, at most once, v2 only.
+  let tlsc = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlisten_tls 9443 /etc/usher/cert.pem /etc/usher/key.pem\n");
+  check(tlsc.valid, "tls config: " + tlsc.error);
+  check(tlsc.tls_port == 9443, "tls port parsed");
+  check(tlsc.tls_cert == "/etc/usher/cert.pem", "tls cert parsed");
+  check(tlsc.tls_key == "/etc/usher/key.pem", "tls key parsed");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlisten_tls 9443 a.pem b.pem\nlisten_tls 9444 c.pem d.pem\n").valid,
+        "second listen_tls refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlisten_tls 70000 a.pem b.pem\n").valid,
+        "tls port range refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlisten_tls 9443 a.pem\n").valid,
+        "listen_tls arity refused");
+  check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000\nlisten_tls 9443 a.pem b.pem\n").valid,
+        "listen_tls needs v2");
 
   // v2 header ops + rates parse.
   let ops = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nreq_header set X-One 1\nreq_header add X-Two 2\nreq_header del X-Three\nresp_header set X-Frame DENY\nrate 100 200\nrate_route /api 5 9\n");
