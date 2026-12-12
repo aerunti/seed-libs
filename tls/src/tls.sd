@@ -36,8 +36,10 @@
 //
 // Deliberately narrow, so that what is here is what is tested:
 //   - the client half only; the server half lands with P5;
-//   - TLS 1.3 with one suite, TLS_AES_256_GCM_SHA384 (0x1302) and one key share
-//     group (x25519), plus TLS 1.2 with the two ECDHE AES-256-GCM-SHA384 suites
+//   - TLS 1.3 with one suite, TLS_AES_256_GCM_SHA384 (0x1302) and two key share
+//     groups (X25519MLKEM768 offered first, then x25519; a server answers
+//     with the hybrid when the client's share is usable), plus TLS 1.2
+//     with the two ECDHE AES-256-GCM-SHA384 suites
 //     (0xC030 with an RSA leaf, 0xC024 with an ECDSA one) — the same cipher and the
 //     same hash behind the PRF, so one set of primitives serves both versions and
 //     the only 1.2 machinery of its own is the record format, the P_SHA key
@@ -48,21 +50,22 @@
 //     SHA-256, RSA PKCS#1 v1.5 with SHA-256, ECDSA over P-256 with SHA-256 and
 //     ECDSA over P-384 with SHA-384, which is what Let's Encrypt hands out today.
 //     secp384r1 is named in supported_groups for the same reason, while the 1.3 key
-//     share stays x25519 and the server has to answer with it. 1.2 asks for four
+//     shares are the hybrid and x25519 ones above. 1.2 asks for four
 //     groups, because a peer frozen at that version reads x25519 as 30 and not 29,
 //     and a P-384 leaf's server refuses a hello that names only the former;
 //   - no session tickets, no 0-RTT, no renegotiation, and a HelloRetryRequest
 //     ends the handshake with its own message instead of silently retrying.
 //
 // One session is one buffer: v0.1 structs cannot hold `bytes` fields, so the
-// layout below is the struct, with sixteen 8-byte slots and then the byte areas.
-// A connection costs about 67 KB of it, most of that the two 9 KB GHASH tables
+// layout below is the struct, with thirty-six 8-byte slots and then the byte areas.
+// A connection costs about 90 KB of it, most of that the two 9 KB GHASH tables
 // and the 32 KB transcript.
 
 import "../../io/src/io.sd";
 import "../../mem/src/mem.sd";
 import "../../crypto/src/crypto.sd";
 import "../../x509/src/x509.sd";
+import "../../mlkem/src/mlkem.sd";
 
 // ------------------------------------------------------------- protocol numbers
 const TLS_SUITE = 4866;        // 0x1302 TLS_AES_256_GCM_SHA384
@@ -72,6 +75,10 @@ const TLS_VERSION = 772;       // 0x0304, the version the handshake really is
 const TLS_12_VERSION = 771;    // 0x0303, what a 1.2 peer negotiated
 const TLS_LEGACY = 771;        // 0x0303, the version fields lie on purpose
 const TLS_GROUP = 29;          // x25519 — the same number in both versions (RFC 8736)
+const TLS_GROUP_HYBRID = 4588; // X25519MLKEM768 (0x11EC), draft-ietf-tls-hybrid-design
+const TLS_ML_PK = 1184;        // ML-KEM-768 public key
+const TLS_ML_SK = 2400;        // ML-KEM-768 secret key
+const TLS_ML_CT = 1088;        // ML-KEM-768 ciphertext
 const TLS_GROUP_P256 = 23;     // secp256r1
 const TLS_GROUP_P384 = 24;     // secp384r1, named only for the leaf's curve
 const TLS_SHARE = 32;
@@ -215,8 +222,8 @@ const STEP_MAX = 12;
 const TLS_ENTROPY = 144;
 
 // ---------------------------------------------------------------- session shape
-const TLS_SLOTS = 35;
-const TLS_INT = 280;          // the slots occupy this much, then the byte areas
+const TLS_SLOTS = 36;
+const TLS_INT = 288;          // the slots occupy this much, then the byte areas
 
 const S_FD = 0;         // the plaintext socket, owned by the caller
 const S_EP = 1;         // epoll fd, created by the handshake
@@ -273,36 +280,37 @@ const S_SENT = 33;      // how far the 1.2 reply step got: 0 nothing, 1 the
                         // it still owes, which is what keeps any of them from going
                         // out twice
 const S_KEXLEN = 34;    // length of the peer's 1.2 public value
+const S_MLHAV = 35;     // 1 iff the peer's hybrid X25519MLKEM768 share was captured
 
 // A const in this subset takes one literal number, so the areas are written out
 // instead of derived from the sizes. layout_ok() below re-derives them, so the
 // drift that the literals invite is caught on the first connection rather than
 // in a record that decrypts into somebody else's bytes.
-const A_RXC = 280;                  // server write key, as a gcm context
-const A_TXC = 9496;                 // client write key
-const A_IV = 18712;                 // rx iv, then tx iv
-const A_SEC = 18736;                // client, then server application secret
-const A_HS = 18832;                 // the handshake's own state: the x25519 scalar,
+const A_RXC = 288;                  // server write key, as a gcm context
+const A_TXC = 9504;                 // client write key
+const A_IV = 18720;                 // rx iv, then tx iv
+const A_SEC = 18744;                // client, then server application secret
+const A_HS = 18840;                 // the handshake's own state: the x25519 scalar,
                                     // then the handshake secret, then the two
                                     // handshake traffic secrets. A resumable
                                     // handshake has to hold them between calls,
                                     // which is 176 bytes it used to keep in frames.
-const A_EVT = 19008;                // one epoll_event
-const A_REC = 19020;                // the record as it arrives on the wire
+const A_EVT = 19016;                // one epoll_event
+const A_REC = 19028;                // the record as it arrives on the wire
 const TLS_REC_LEN = 16896;          // 16384 + 512; a sealed record carries the
                                     // content type inside the ciphertext too
-const A_TR = 35916;                 // transcript, and the message being assembled
+const A_TR = 35924;                 // transcript, and the message being assembled
 const TLS_TR = 32768;
-const A_ERR = 68684;
+const A_ERR = 68692;
 const TLS_ERR_LEN = 128;
-const A_NAME = 68812;
+const A_NAME = 68820;
 const TLS_NAME_LEN = 256;
-const A_OUT = 69068;                // scratch for alerts
-const A_SEND = 69132;               // the record going out, kept apart from the
+const A_OUT = 69076;                // scratch for alerts
+const A_SEND = 69140;               // the record going out, kept apart from the
                                     // one coming in so that a half-flushed write
                                     // and a half-read record can be outstanding on
                                     // the same session at the same time
-const A_K2 = 86028;                 // what a 1.2 handshake has to remember between
+const A_K2 = 86036;                 // what a 1.2 handshake has to remember between
                                     // calls and no 1.3 step ever needed: the two
                                     // randoms the PRF is seeded with, the ephemeral
                                     // scalar, the peer's public value and the master
@@ -315,7 +323,9 @@ const K_SCALAR = 64;                // the 1.2 ephemeral, 48 bytes whatever the 
 const K_PEER = 112;                 // the peer's public value, 97 at the most
 const K_MASTER = 209;               // the master secret, 48
 const TLS_K2_LEN = 273;
-const TLS_SESSION = 86301;
+const A_ML = 86309;                 // the hybrid area: the client's ML-KEM secret key
+const TLS_ML_LEN = 4096;            // 2400 of secret key, or 1184 of peer public key
+const TLS_SESSION = 90405;
 
 fn layout_ok() -> bool {
   if TLS_INT != TLS_SLOTS * 8 { return false; }
@@ -337,7 +347,8 @@ fn layout_ok() -> bool {
   if K_PEER != K_SCALAR + 48 { return false; }
   if K_MASTER != K_PEER + 97 { return false; }
   if TLS_K2_LEN != K_MASTER + 48 + 16 { return false; }
-  if TLS_SESSION != A_K2 + TLS_K2_LEN { return false; }
+  if A_ML != A_K2 + TLS_K2_LEN { return false; }
+  if TLS_SESSION != A_ML + TLS_ML_LEN { return false; }
   if TLS_REC_LEN < TLS_HDR + TLS_RECORD_MAX + 1 + TLS_TAG { return false; }
   return true;
 }
@@ -1313,8 +1324,9 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
   // curves are here for a leaf on one of them, whose server refuses a hello that does not
   // name the curve it needs.
   p = w16(ref s, p, EXT_SUPPORTED_GROUPS);
+  p = w16(ref s, p, 10);
   p = w16(ref s, p, 8);
-  p = w16(ref s, p, 6);
+  p = w16(ref s, p, TLS_GROUP_HYBRID);
   p = w16(ref s, p, TLS_GROUP);
   p = w16(ref s, p, TLS_GROUP_P384);
   p = w16(ref s, p, TLS_GROUP_P256);
@@ -1324,12 +1336,14 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
   p = w16(ref s, p, 2);
   p = w8(ref s, p, 1);
   p = w8(ref s, p, 0);
+  // `share` is the whole entries list: each entry is group(2) ||
+  // key_exchange length(2) || key_exchange. The caller builds it (the
+  // hybrid entry first, then the plain x25519 one), so a peer that knows
+  // only x25519 answers with the second entry and never has to retry.
   p = w16(ref s, p, EXT_KEY_SHARE);
-  p = w16(ref s, p, 38);
-  p = w16(ref s, p, 36);
-  p = w16(ref s, p, TLS_GROUP);
-  p = w16(ref s, p, TLS_SHARE);
-  p = wval(ref s, p, share, TLS_SHARE);
+  p = w16(ref s, p, len(share) + 2);
+  p = w16(ref s, p, len(share));
+  p = wval(ref s, p, share, len(share));
   // RFC 5746's empty renegotiated_connection. A 1.2 server that supports the signalling
   // answers with the same empty extension, and one that does not is open to an
   // attacker-inserted renegotiation, so offering it is the only way to learn which the
@@ -1387,10 +1401,15 @@ fn tls_server_hello(ref s: bytes, body: bytes) -> bytes {
     }
     if et == EXT_KEY_SHARE && suite == TLS_SUITE {
       if len(peer) != 0 { return why(ref s, "tls: duplicate key_share in ServerHello"); }
-      if el != 36 || r16(ref body, v) != TLS_GROUP || r16(ref body, v + 2) != TLS_SHARE {
-        return why(ref s, "tls: the server key share is not x25519");
+      if el == 36 && r16(ref body, v) == TLS_GROUP && r16(ref body, v + 2) == TLS_SHARE {
+        peer = mem_take(ref body, v + 4, TLS_SHARE);
+      } else if el == 4 + TLS_SHARE + TLS_ML_CT &&
+                r16(ref body, v) == TLS_GROUP_HYBRID &&
+                r16(ref body, v + 2) == TLS_SHARE + TLS_ML_CT {
+        peer = mem_take(ref body, v + 4, TLS_SHARE + TLS_ML_CT);
+      } else {
+        return why(ref s, "tls: the server key share is not a share we sent");
       }
-      peer = mem_take(ref body, v + 4, TLS_SHARE);
     }
     p = v + el;
   }
@@ -1399,7 +1418,9 @@ fn tls_server_hello(ref s: bytes, body: bytes) -> bytes {
   mem_copy_at(ref s, A_K2 + K_SRAND, ref body, 2, 32);
   if suite == TLS_SUITE {
     if said != TLS_VERSION { return why(ref s, "tls: the server did not confirm TLS 1.3"); }
-    if len(peer) != TLS_SHARE { return why(ref s, "tls: ServerHello has no key share"); }
+    if len(peer) != TLS_SHARE && len(peer) != TLS_SHARE + TLS_ML_CT {
+      return why(ref s, "tls: ServerHello has no key share");
+    }
     si(ref s, S_VERSION, TLS_VERSION);
     return peer;
   }
@@ -1851,6 +1872,7 @@ fn tls_wipe_keys(ref s: bytes) {
   // it, so this is the copy that gets erased.
   mem_fill_at(ref s, A_RXC, A_EVT - A_RXC, 0);
   mem_fill_at(ref s, A_K2, TLS_K2_LEN, 0);
+  mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
 }
 
 fn tls_hs_reset(ref s: bytes) {
@@ -1939,7 +1961,30 @@ fn tls_hs_start(ref s: bytes, server_name: string, entropy: bytes, dl: int) -> i
   while i < TLS_SHARE { s[A_HS + i] = priv[i]; i = i + 1; }
   mem_copy_at(ref s, A_K2 + K_SCALAR, ref draw, 96, 48);
   mem_copy_at(ref s, A_K2 + K_CRAND, ref draw, 0, 32);
-  let c = tls_client_hello(ref s, len(name), x25519_public(priv),
+  // The hybrid share: an ML-KEM-768 keypair seeded from the same draw
+  // (SHAKE-256 of it, so the seed is ours alone and never leaves the
+  // process), then x25519||pk as the first entry and the plain x25519
+  // entry after it. The secret key waits in the session's ML area for
+  // the decapsulation, and is wiped once the handshake secret exists.
+  let xpub = x25519_public(priv);
+  let mlseed = mlkem_shake256(draw, 64);
+  let pkml = buffer(TLS_ML_PK);
+  let skml = buffer(TLS_ML_SK);
+  mlkem_keygen_seeded(mlseed, 3, ref pkml, ref skml);
+  i = 0;
+  while i < TLS_ML_SK { s[A_ML + i] = skml[i]; i = i + 1; }
+  mem_fill_at(ref skml, 0, len(skml), 0);
+  let entries = buffer(4 + TLS_SHARE + TLS_ML_PK + 4 + TLS_SHARE);
+  let ep = w16(ref entries, 0, TLS_GROUP_HYBRID);
+  ep = w16(ref entries, ep, TLS_SHARE + TLS_ML_PK);
+  // The hybrid share is the ML-KEM public key followed by the X25519
+  // public key; the server's answer mirrors it with the ciphertext first.
+  ep = wval(ref entries, ep, pkml, TLS_ML_PK);
+  ep = wval(ref entries, ep, xpub, TLS_SHARE);
+  ep = w16(ref entries, ep, TLS_GROUP);
+  ep = w16(ref entries, ep, TLS_SHARE);
+  ep = wval(ref entries, ep, xpub, TLS_SHARE);
+  let c = tls_client_hello(ref s, len(name), entries,
                            draw[0 .. 32], draw[32 .. 64]);
   if c != TLS_OK { return c; }
   si(ref s, S_HSTEP, STEP_HELLO);
@@ -1961,12 +2006,38 @@ fn tls_hs_hello(ref s: bytes, dl: int) -> int {
   // The 1.2 half of the machine. Nothing is installed yet: that version's keys come
   // from a master secret the ServerKeyExchange makes possible, several messages later.
   if is_12(ref s) {
+    mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
     si(ref s, S_HSTEP, STEP_12_CERT);
     return TLS_OK;
   }
-  let shared = x25519(priv0, peer);
-  if len(shared) != TLS_SHARE || tls_all_zero(shared) {
+  let xpeer = clone(peer[len(peer) - TLS_SHARE..len(peer)]);
+  let shared_x = x25519(priv0, xpeer);
+  if len(shared_x) != TLS_SHARE || tls_all_zero(shared_x) {
+    mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
     return fail(ref s, "tls: the key agreement failed");
+  }
+  // X25519MLKEM768: the shared secret is mlkem_ss || x25519_ss, fed to
+  // the same HKDF-Extract as the plain share would be.
+  let shared = shared_x;
+  if len(peer) == TLS_SHARE + TLS_ML_CT {
+    let ct = clone(peer[0..TLS_ML_CT]);
+    let skml = clone(s[A_ML..A_ML + TLS_ML_SK]);
+    let ssml = buffer(32);
+    if !mlkem_decaps(skml, ct, 3, ref ssml) {
+      mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
+      return fail(ref s, "tls: the hybrid decapsulation failed");
+    }
+    mem_fill_at(ref skml, 0, len(skml), 0);
+    mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
+    let both = buffer(TLS_SHARE + 32);
+    let bi = 0;
+    while bi < 32 { both[bi] = ssml[bi]; bi = bi + 1; }
+    while bi < TLS_SHARE + 32 { both[bi] = shared_x[bi - 32]; bi = bi + 1; }
+    mem_fill_at(ref ssml, 0, len(ssml), 0);
+    mem_fill_at(ref shared_x, 0, len(shared_x), 0);
+    shared = both;
+  } else {
+    mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
   }
 
   // The transcript holds ClientHello and ServerHello, which is the point at
@@ -2879,6 +2950,7 @@ fn srv_send(ref s: bytes, mtype: int, body: bytes, dl: int) -> int {
 // buffer" rule the client follows, and it avoids reassigning a bytes ref
 // parameter, which the subset does not support.
 fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
+  si(ref s, S_MLHAV, 0);
   if len(ch) < 2 + 32 + 1 + 2 + 1 + 2 {
     return fail(ref s, "tls: ClientHello is too short");
   }
@@ -2959,8 +3031,27 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
           return fail(ref s, "tls: ClientHello key share runs past the extension");
         }
         if group == TLS_GROUP && klen == TLS_SHARE {
+          // Not when the hybrid entry already landed: its X25519 half
+          // is a different public value from this entry's (a client
+          // draws one keypair per entry), and the hybrid agreement
+          // must use the half that traveled with the ML-KEM key.
+          if gi(ref s, S_MLHAV) == 0 {
+            let sk = 0;
+            while sk < klen { s[A_HS + sk] = ch[q + sk]; sk = sk + 1; }
+          }
+          share_ok = true;
+        }
+        if group == TLS_GROUP_HYBRID && klen == TLS_SHARE + TLS_ML_PK {
+          // The share layout is the ML-KEM public key first, then the
+          // X25519 public key: the public key goes into the ML area,
+          // the X25519 half into the usual place, and the flag marks
+          // that the reply encapsulates against it. A malformed hybrid
+          // length is simply not a share we can use; the plain entry
+          // still counts.
           let sk = 0;
-          while sk < klen { s[A_HS + sk] = ch[q + sk]; sk = sk + 1; }
+          while sk < TLS_ML_PK { s[A_ML + sk] = ch[q + sk]; sk = sk + 1; }
+          while sk < klen { s[A_HS + sk - TLS_ML_PK] = ch[q + sk]; sk = sk + 1; }
+          si(ref s, S_MLHAV, 1);
           share_ok = true;
         }
         q = q + klen;
@@ -3025,8 +3116,8 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
   return TLS_OK;
 }
 
-fn srv_server_hello_body(rand: bytes, sid: bytes, pub: bytes) -> bytes {
-  let b = buffer(2 + 32 + 1 + 32 + 2 + 1 + 2 + 6 + 40);
+fn srv_server_hello_body(rand: bytes, sid: bytes, pub: bytes, grp: int) -> bytes {
+  let b = buffer(2 + 32 + 1 + len(sid) + 2 + 1 + 2 + 6 + 4 + 4 + len(pub));
   let at = 0;
   at = w16(ref b, at, TLS_LEGACY);
   at = wval(ref b, at, rand, 32);
@@ -3040,10 +3131,10 @@ fn srv_server_hello_body(rand: bytes, sid: bytes, pub: bytes) -> bytes {
   at = w16(ref b, at, 2);
   at = w16(ref b, at, TLS_VERSION);
   at = w16(ref b, at, EXT_KEY_SHARE);
-  at = w16(ref b, at, 4 + 32);
-  at = w16(ref b, at, TLS_GROUP);
-  at = w16(ref b, at, 32);
-  at = wval(ref b, at, pub, 32);
+  at = w16(ref b, at, 4 + len(pub));
+  at = w16(ref b, at, grp);
+  at = w16(ref b, at, len(pub));
+  at = wval(ref b, at, pub, len(pub));
   w16(ref b, ext_at, at - ext_at - 2);
   let out = b[0 .. at];
   return out;
@@ -3191,14 +3282,48 @@ fn tls_srv_run(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {
   let draw = buffer(64);
   io_random(ref draw);
   let eph = draw[32 .. 64];
-  let pub = x25519_public(eph);
-  let hello_body = srv_server_hello_body(draw[0 .. 32], sid, pub);
+  let xpub = x25519_public(eph);
+  // Hybrid when the client sent a usable X25519MLKEM768 share: encapsulate
+  // against its public key (stashed in the ML area by the parse) and send
+  // ciphertext||x25519 back under the hybrid group. The combined secret
+  // below mirrors the client's exactly.
+  let have_ml = gi(ref s, S_MLHAV) == 1;
+  let ssml = buffer(32);
+  let sharemat = xpub;
+  let grp = TLS_GROUP;
+  if have_ml {
+    let pkml = clone(s[A_ML..A_ML + TLS_ML_PK]);
+    let ct = buffer(TLS_ML_CT);
+    if !mlkem_encaps(pkml, 3, ref ct, ref ssml) {
+      return fail(ref s, "tls: the hybrid encapsulation failed");
+    }
+    mem_fill_at(ref pkml, 0, len(pkml), 0);
+    let both = buffer(TLS_SHARE + TLS_ML_CT);
+    let bi = 0;
+    while bi < TLS_ML_CT { both[bi] = ct[bi]; bi = bi + 1; }
+    while bi < TLS_SHARE + TLS_ML_CT { both[bi] = xpub[bi - TLS_ML_CT]; bi = bi + 1; }
+    mem_fill_at(ref ct, 0, len(ct), 0);
+    sharemat = both;
+    grp = TLS_GROUP_HYBRID;
+  }
+  mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
+  let hello_body = srv_server_hello_body(draw[0 .. 32], sid, sharemat, grp);
   let c = srv_send(ref s, HS_REPLY, hello_body, dl);
   if c != TLS_OK { return c; }
 
-  let shared = x25519(eph, share);
-  if len(shared) != TLS_SHARE || tls_all_zero(shared) {
+  let shared_x = x25519(eph, share);
+  if len(shared_x) != TLS_SHARE || tls_all_zero(shared_x) {
     return fail(ref s, "tls: the key agreement failed");
+  }
+  let shared = shared_x;
+  if have_ml {
+    let both = buffer(TLS_SHARE + 32);
+    let bi = 0;
+    while bi < 32 { both[bi] = ssml[bi]; bi = bi + 1; }
+    while bi < TLS_SHARE + 32 { both[bi] = shared_x[bi - 32]; bi = bi + 1; }
+    mem_fill_at(ref ssml, 0, len(ssml), 0);
+    mem_fill_at(ref shared_x, 0, len(shared_x), 0);
+    shared = both;
   }
   let zeros = buffer(TLS_HASH);
   let empty_th = sha384(buffer(0));

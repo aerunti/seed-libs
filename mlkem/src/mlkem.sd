@@ -1,0 +1,970 @@
+//! ML-KEM (FIPS 203) key encapsulation, parameter sets 512/768/1024
+//! (k = 2/3/4), plus the Keccak sponge SHA3/SHAKE it is built on.
+//!
+//! Shapes follow the FIPS 203 internal functions so seeded variants
+//! are directly cross-checkable against independent implementations:
+//! key generation from a 64-byte seed `(d || z)`, encapsulation from a
+//! 32-byte message `m`. Random production entry points draw from
+//! `io_random`. Decapsulation is the FO implicit-rejection transform:
+//! ciphertexts are always re-encrypted and compared in full, and the
+//! fallback key comes from a second PRF output, so the result is a
+//! well-formed shared secret either way.
+//!
+//! Side-channel note: the NTT and sampling loops are fixed-shape and
+//! the decapsulation comparison/selection is mask-based, but modular
+//! reductions use `%` and the CBD/NTT arithmetic is not claimed
+//! constant-time at the instruction level.
+
+import "std.os";
+import "../../io/src/io.sd";
+
+// ------------------------------------------------------------------ Keccak
+fn ml_rot(x: int, n: int) -> int {
+  if n == 0 { return x; }
+  return (x << n) | ((x >> (64 - n)) & ((1 << n) - 1));
+}
+
+fn ml_keccak_rc(ref rc: List[int]) {
+  push(ref rc, 1);
+  push(ref rc, 32898);
+  push(ref rc, -9223372036854742902);
+  push(ref rc, -9223372034707259392);
+  push(ref rc, 32907);
+  push(ref rc, 2147483649);
+  push(ref rc, -9223372034707259263);
+  push(ref rc, -9223372036854743031);
+  push(ref rc, 138);
+  push(ref rc, 136);
+  push(ref rc, 2147516425);
+  push(ref rc, 2147483658);
+  push(ref rc, 2147516555);
+  push(ref rc, -9223372036854775669);
+  push(ref rc, -9223372036854742903);
+  push(ref rc, -9223372036854743037);
+  push(ref rc, -9223372036854743038);
+  push(ref rc, -9223372036854775680);
+  push(ref rc, 32778);
+  push(ref rc, -9223372034707292150);
+  push(ref rc, -9223372034707259263);
+  push(ref rc, -9223372036854742912);
+  push(ref rc, 2147483649);
+  push(ref rc, -9223372034707259384);
+}
+
+fn ml_keccak_rot(ref rot: List[int]) {
+  push(ref rot, 0);
+  push(ref rot, 1);
+  push(ref rot, 62);
+  push(ref rot, 28);
+  push(ref rot, 27);
+  push(ref rot, 36);
+  push(ref rot, 44);
+  push(ref rot, 6);
+  push(ref rot, 55);
+  push(ref rot, 20);
+  push(ref rot, 3);
+  push(ref rot, 10);
+  push(ref rot, 43);
+  push(ref rot, 25);
+  push(ref rot, 39);
+  push(ref rot, 41);
+  push(ref rot, 45);
+  push(ref rot, 15);
+  push(ref rot, 21);
+  push(ref rot, 8);
+  push(ref rot, 18);
+  push(ref rot, 2);
+  push(ref rot, 61);
+  push(ref rot, 56);
+  push(ref rot, 14);
+}
+
+fn ml_keccak_f(ref st: List[int]) {
+  let rc = List[int](24);
+  ml_keccak_rc(ref rc);
+  let rot = List[int](25);
+  ml_keccak_rot(ref rot);
+  let round = 0;
+  while round < 24 {
+    // theta
+    let c0 = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20];
+    let c1 = st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21];
+    let c2 = st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22];
+    let c3 = st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23];
+    let c4 = st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24];
+    let d0 = c4 ^ ml_rot(c1, 1);
+    let d1 = c0 ^ ml_rot(c2, 1);
+    let d2 = c1 ^ ml_rot(c3, 1);
+    let d3 = c2 ^ ml_rot(c4, 1);
+    let d4 = c3 ^ ml_rot(c0, 1);
+    let x = 0;
+    while x < 5 {
+      let d = d0;
+      if x == 1 { d = d1; }
+      if x == 2 { d = d2; }
+      if x == 3 { d = d3; }
+      if x == 4 { d = d4; }
+      let y = 0;
+      while y < 5 {
+        set(ref st, x + 5 * y, get(ref st, x + 5 * y) ^ d);
+        y = y + 1;
+      }
+      x = x + 1;
+    }
+    // rho + pi
+    let b = List[int](25);
+    let i = 0;
+    while i < 25 { push(ref b, 0); i = i + 1; }
+    let xx = 0;
+    while xx < 5 {
+      let yy = 0;
+      while yy < 5 {
+        set(ref b, yy + 5 * ((2 * xx + 3 * yy) % 5),
+            ml_rot(get(ref st, xx + 5 * yy), get(ref rot, xx + 5 * yy)));
+        yy = yy + 1;
+      }
+      xx = xx + 1;
+    }
+    // chi
+    let y2 = 0;
+    while y2 < 5 {
+      let x2 = 0;
+      while x2 < 5 {
+        set(ref st, x2 + 5 * y2,
+            get(ref b, x2 + 5 * y2) ^
+            ((get(ref b, ((x2 + 1) % 5) + 5 * y2) ^ -1) &
+             get(ref b, ((x2 + 2) % 5) + 5 * y2)));
+        x2 = x2 + 1;
+      }
+      y2 = y2 + 1;
+    }
+    // iota
+    set(ref st, 0, get(ref st, 0) ^ get(ref rc, round));
+    round = round + 1;
+  }
+}
+
+pub struct MlShake {
+  st: List[int];
+  rate: int;
+  pos: int;
+}
+
+fn ml_shake_init(ref sh: MlShake, data: bytes, rate: int, suffix: int) {
+  sh.st = List[int](25);
+  let i = 0;
+  while i < 25 {
+    push(ref sh.st, 0);
+    i = i + 1;
+  }
+  sh.rate = rate;
+  sh.pos = 0;
+  let p = 0;
+  while p < len(data) {
+    let lane = sh.pos / 8;
+    set(ref sh.st, lane, get(ref sh.st, lane) ^ (data[p] << (8 * (sh.pos % 8))));
+    sh.pos = sh.pos + 1;
+    if sh.pos == rate {
+      let stmp = sh.st;
+      ml_keccak_f(ref stmp);
+      sh.st = stmp;
+      sh.pos = 0;
+    }
+    p = p + 1;
+  }
+  let lane2 = sh.pos / 8;
+  set(ref sh.st, lane2,
+      get(ref sh.st, lane2) ^ (suffix << (8 * (sh.pos % 8))));
+  let last = (rate - 1) / 8;
+  set(ref sh.st, last, get(ref sh.st, last) ^ (128 << (8 * ((rate - 1) % 8))));
+  let stmp2 = sh.st;
+  ml_keccak_f(ref stmp2);
+  sh.st = stmp2;
+  sh.pos = 0;
+}
+
+fn ml_shake_byte(ref sh: MlShake) -> int {
+  if sh.pos >= sh.rate {
+    let stmp3 = sh.st;
+    ml_keccak_f(ref stmp3);
+    sh.st = stmp3;
+    sh.pos = 0;
+  }
+  let lane = sh.pos / 8;
+  let v = (get(ref sh.st, lane) >> (8 * (sh.pos % 8))) & 255;
+  sh.pos = sh.pos + 1;
+  return v;
+}
+
+fn ml_sponge(data: bytes, suffix: int, rate: int, out_len: int) -> bytes {
+  let sh = MlShake { st: List[int](), rate: rate, pos: 0 };
+  ml_shake_init(ref sh, data, rate, suffix);
+  let out = buffer(out_len);
+  let i = 0;
+  while i < out_len {
+    out[i] = ml_shake_byte(ref sh);
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn mlkem_sha3_256(data: bytes) -> bytes {
+  let r = ml_sponge(data, 6, 136, 32);
+  return r;
+}
+
+pub fn mlkem_sha3_512(data: bytes) -> bytes {
+  let r = ml_sponge(data, 6, 72, 64);
+  return r;
+}
+
+pub fn mlkem_shake128(data: bytes, out_len: int) -> bytes {
+  let r = ml_shake128_out(data, out_len);
+  return r;
+}
+
+pub fn mlkem_shake256(data: bytes, out_len: int) -> bytes {
+  let r = ml_sponge(data, 31, 136, out_len);
+  return r;
+}
+
+fn ml_shake128_out(data: bytes, out_len: int) -> bytes {
+  let r = ml_sponge(data, 31, 168, out_len);
+  return r;
+}
+
+// ------------------------------------------------------------------ params
+fn ml_k_of_pk_len(n: int) -> int {
+  // pk = 384k + 32 encoded bytes.
+  return (n - 32) / 384;
+}
+
+fn ml_eta1(k: int) -> int {
+  if k == 2 { return 3; }
+  return 2;
+}
+
+fn ml_du(k: int) -> int {
+  if k == 4 { return 11; }
+  return 10;
+}
+
+fn ml_dv(k: int) -> int {
+  if k == 4 { return 5; }
+  return 4;
+}
+
+pub fn mlkem_pk_len(k: int) -> int { return 384 * k + 32; }
+pub fn mlkem_sk_len(k: int) -> int { return 768 * k + 96; }
+pub fn mlkem_ct_len(k: int) -> int {
+  // du-part: du*32k bytes octets = du*256*k/8, dv-part: dv*32.
+  return ml_du(k) * 32 * k + ml_dv(k) * 32;
+}
+
+// ------------------------------------------------------------------ poly utils
+fn ml_zeros(n: int) -> List[int] {
+  let v = List[int](n);
+  let i = 0;
+  while i < n {
+    push(ref v, 0);
+    i = i + 1;
+  }
+  return v;
+}
+
+fn ml_mod(v: int) -> int {
+  // Seed shifts are logical: (r >> 63) is the sign bit as 0/1, and the
+  // truncated remainder is in (-3329, 3329), so adding q * sign lands
+  // in [0, 3329). (3329 itself can appear only from v % q == 0 with a
+  // negative v, where r == 0 and the sign bit is 0.)
+  let r = v % 3329;
+  let s = (r >> 63) & 1;
+  return r + 3329 * s;
+}
+
+fn ml_modadd(a: int, b: int) -> int {
+  let v = a + b;
+  if v >= 3329 { return v - 3329; }
+  return v;
+}
+
+fn ml_zetas() -> List[int] {
+  let z = List[int](128);
+  let i = 0;
+  while i < 128 {
+    // bit-reverse of i in 7 bits
+    let rev = 0;
+    let b = 0;
+    while b < 7 {
+      rev = rev * 2 + ((i >> b) & 1);
+      b = b + 1;
+    }
+    let e = rev % 128;
+    // 17^e mod 3329 by square-and-multiply on the exponent bits of e.
+    let acc = 1;
+    let base = 17;
+    let ee = e;
+    while ee > 0 {
+      if (ee & 1) != 0 { acc = (acc * base) % 3329; }
+      base = (base * base) % 3329;
+      ee = ee >> 1;
+    }
+    push(ref z, acc);
+    i = i + 1;
+  }
+  return z;
+}
+
+fn ml_ntt(ref a: List[int]) {
+  let zetas = ml_zetas();
+  let zetas = ml_zetas();
+  let k = 1;
+  let len = 128;
+  while len >= 2 {
+    let start = 0;
+    while start < 256 {
+      let zeta = get(ref zetas, k);
+      k = k + 1;
+      let j = start;
+      while j < start + len {
+        let t = (zeta * get(ref a, j + len)) % 3329;
+        set(ref a, j + len, ml_mod(get(ref a, j) - t));
+        set(ref a, j, ml_modadd(get(ref a, j), t));
+        j = j + 1;
+      }
+      start = start + 2 * len;
+    }
+    len = len / 2;
+  }
+}
+
+fn ml_intt(ref a: List[int]) {
+  let zetas = ml_zetas();
+  let k = 127;
+  let len = 2;
+  while len <= 128 {
+    let start = 0;
+    while start < 256 {
+      let zeta = get(ref zetas, k);
+      k = k - 1;
+      let j = start;
+      while j < start + len {
+        let t = get(ref a, j);
+        set(ref a, j, ml_modadd(t, get(ref a, j + len)));
+        set(ref a, j + len, ml_mod((get(ref a, j + len) - t) * zeta));
+        j = j + 1;
+      }
+      start = start + 2 * len;
+    }
+    len = len * 2;
+  }
+  let i = 0;
+  while i < 256 {
+    set(ref a, i, (get(ref a, i) * 3303) % 3329);
+    i = i + 1;
+  }
+}
+
+
+fn ml_poly_mul_ntt(ref a: List[int], ref b: List[int], ref out: List[int],
+                   ref zetas: List[int]) {
+  // Pairs (4p, 4p+1) multiply modulo X^2 - zetas[64+p] and pairs
+  // (4p+2, 4p+3) modulo X^2 + zetas[64+p], p = 0..63.
+  let p = 0;
+  while p < 64 {
+    let gamma = get(ref zetas, 64 + p);
+    let neg_gamma = ml_mod(0 - gamma);
+    let i0 = 4 * p;
+    set(ref out, i0, ml_mod(get(ref a, i0) * get(ref b, i0) +
+                        get(ref a, i0 + 1) * get(ref b, i0 + 1) * gamma));
+    set(ref out, i0 + 1, ml_mod(get(ref a, i0) * get(ref b, i0 + 1) +
+                        get(ref a, i0 + 1) * get(ref b, i0)));
+    let i1 = i0 + 2;
+    set(ref out, i1, ml_mod(get(ref a, i1) * get(ref b, i1) +
+                        get(ref a, i1 + 1) * get(ref b, i1 + 1) * neg_gamma));
+    set(ref out, i1 + 1, ml_mod(get(ref a, i1) * get(ref b, i1 + 1) +
+                        get(ref a, i1 + 1) * get(ref b, i1)));
+    p = p + 1;
+  }
+}
+
+// ------------------------------------------------------------------ sampling
+fn ml_sample_ntt(seed32: bytes, ref poly: List[int]) {
+  let input = buffer(34);
+  let i = 0;
+  while i < len(seed32) && i < 34 {
+    input[i] = seed32[i];
+    i = i + 1;
+  }
+  let sh = MlShake { st: List[int](), rate: 168, pos: 0 };
+  ml_shake_init(ref sh, input, 168, 31);
+  let filled = 0;
+  while filled < 256 {
+    let b0 = ml_shake_byte(ref sh);
+    let b1 = ml_shake_byte(ref sh);
+    let b2 = ml_shake_byte(ref sh);
+    let d1 = b0 + 256 * (b1 & 15);
+    let d2 = (b1 >> 4) + 16 * b2;
+    if d1 < 3329 {
+      set(ref poly, filled, d1);
+      filled = filled + 1;
+    }
+    if filled < 256 && d2 < 3329 {
+      set(ref poly, filled, d2);
+      filled = filled + 1;
+    }
+  }
+}
+
+fn ml_prf(sigma: bytes, nonce: int, eta: int, ref poly: List[int]) {
+  // SHAKE256(sigma || nonce_byte, 64*eta): FIPS 203 PRF takes the
+  // nonce as a single byte.
+  let input = buffer(33);
+  let i = 0;
+  while i < 32 {
+    input[i] = sigma[i];
+    i = i + 1;
+  }
+  input[32] = nonce & 255;
+  let stream = ml_sponge(input, 31, 136, 64 * eta);
+  let filled = 0;
+  while filled < 256 {
+    let acc = 0;
+    let j = 0;
+    while j < eta {
+      let byte_idx = (2 * eta * filled + j) / 8;
+      let bit = (stream[byte_idx] >> ((2 * eta * filled + j) % 8)) & 1;
+      acc = acc + bit;
+      j = j + 1;
+    }
+    let sub = 0;
+    let j2 = 0;
+    while j2 < eta {
+      let byte_idx2 = (2 * eta * filled + eta + j2) / 8;
+      let bit2 = (stream[byte_idx2] >> ((2 * eta * filled + eta + j2) % 8)) & 1;
+      sub = sub + bit2;
+      j2 = j2 + 1;
+    }
+    set(ref poly, filled, ml_mod(acc - sub));
+    filled = filled + 1;
+  }
+}
+
+// ------------------------------------------------------------------ encoding
+fn ml_byte_encode(d: int, ref poly: List[int], ref out: bytes, off: int) {
+  let acc = 0;
+  let accbits = 0;
+  let pos = off;
+  let i = 0;
+  while i < 256 {
+    acc = acc | (get(ref poly, i) << accbits);
+    accbits = accbits + d;
+    while accbits >= 8 {
+      out[pos] = acc & 255;
+      pos = pos + 1;
+      acc = acc >> 8;
+      accbits = accbits - 8;
+    }
+    i = i + 1;
+  }
+  if accbits > 0 {
+    out[pos] = acc & 255;
+  }
+}
+
+fn ml_byte_decode(d: int, data: bytes, off: int, ref poly: List[int]) {
+  let acc = 0;
+  let accbits = 0;
+  let mask_total = (1 << d) - 1;
+  let pos = off;
+  let i = 0;
+  while i < 256 {
+    while accbits < d {
+      acc = acc | (data[pos] << accbits);
+      pos = pos + 1;
+      accbits = accbits + 8;
+    }
+    set(ref poly, i, acc & mask_total);
+    acc = acc >> d;
+    accbits = accbits - d;
+    i = i + 1;
+  }
+}
+
+fn ml_compress(d: int, x: int) -> int {
+  // floor(2^d * x / q + 1/2) mod 2^d, in exact integer form.
+  return (((x << d) << 1) + 3329) / 6658 % (1 << d);
+}
+
+fn ml_decompress(d: int, y: int) -> int {
+  return (y * 3329 + (1 << (d - 1))) >> d;
+}
+
+// ------------------------------------------------------------------ K-PKE
+fn ml_gen_a(rho: bytes, k: int, ref amat: List[int]) {
+  let i = 0;
+  while i < k {
+    let j = 0;
+    while j < k {
+      let seed = buffer(34);
+      let t = 0;
+      while t < 32 {
+        seed[t] = rho[t];
+        t = t + 1;
+      }
+      seed[32] = j;
+      seed[33] = i;
+      let poly = ml_zeros(256);
+      ml_sample_ntt(seed, ref poly);
+      let c = 0;
+      while c < 256 {
+        set(ref amat, (i * k + j) * 256 + c, get(ref poly, c));
+        c = c + 1;
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+}
+
+fn ml_keygen_internal(seed64: bytes, k: int, ref pk: bytes, ref sk: bytes) {
+  let dlen = 64 * ml_eta1(k);
+  let d = seed64[0..32];
+  let z = seed64[32..64];
+  let seedb = buffer(33);
+  let si = 0;
+  while si < 32 {
+    seedb[si] = d[si];
+    si = si + 1;
+  }
+  seedb[32] = k;
+  let g = mlkem_sha3_512(seedb);
+  let rho = g[0..32];
+  let sigma = g[32..64];
+  let amat = ml_zeros(k * k * 256);
+  ml_gen_a(rho, k, ref amat);
+  let shat = ml_zeros(k * 256);
+  let ehat = ml_zeros(k * 256);
+  let i = 0;
+  while i < k {
+    let sp = ml_zeros(256);
+    ml_prf(sigma, i, ml_eta1(k), ref sp);
+    ml_ntt(ref sp);
+    let c = 0;
+    while c < 256 {
+      set(ref shat, i * 256 + c, get(ref sp, c));
+      c = c + 1;
+    }
+    let ep = ml_zeros(256);
+    ml_prf(sigma, k + i, ml_eta1(k), ref ep);
+    ml_ntt(ref ep);
+    let c2 = 0;
+    while c2 < 256 {
+      set(ref ehat, i * 256 + c2, get(ref ep, c2));
+      c2 = c2 + 1;
+    }
+    i = i + 1;
+  }
+  let zetas = ml_zetas();
+  let that = ml_zeros(k * 256);
+  let ii = 0;
+  while ii < k {
+    let acc = ml_zeros(256);
+    let j = 0;
+    while j < k {
+      let aij = ml_zeros(256);
+      let sjhat = ml_zeros(256);
+      let prod = ml_zeros(256);
+      let c3 = 0;
+      while c3 < 256 {
+        set(ref aij, c3, get(ref amat, (ii * k + j) * 256 + c3));
+        set(ref sjhat, c3, get(ref shat, j * 256 + c3));
+        c3 = c3 + 1;
+      }
+      ml_poly_mul_ntt(ref aij, ref sjhat, ref prod, ref zetas);
+      let c4 = 0;
+      while c4 < 256 {
+        set(ref acc, c4, ml_modadd(get(ref acc, c4), get(ref prod, c4)));
+        c4 = c4 + 1;
+      }
+      j = j + 1;
+    }
+    let c5 = 0;
+    while c5 < 256 {
+      set(ref that, ii * 256 + c5,
+          ml_modadd(get(ref acc, c5), get(ref ehat, ii * 256 + c5)));
+      c5 = c5 + 1;
+    }
+    ii = ii + 1;
+  }
+  // pk = ByteEncode12(t-hat) || rho ; sk = ByteEncode12(s-hat) || pk || H(pk) || z
+  let pk_s = ml_zeros(256);
+  let si2 = 0;
+  while si2 < k {
+    let c6 = 0;
+    while c6 < 256 {
+      set(ref pk_s, c6, get(ref that, si2 * 256 + c6));
+      c6 = c6 + 1;
+    }
+    ml_byte_encode(12, ref pk_s, ref pk, si2 * 384);
+    si2 = si2 + 1;
+  }
+  let r = 0;
+  while r < 32 {
+    pk[384 * k + r] = rho[r];
+    r = r + 1;
+  }
+  let sdec = ml_zeros(256);
+  let si3 = 0;
+  while si3 < k {
+    let sh2 = ml_zeros(256);
+    let c7 = 0;
+    while c7 < 256 {
+      set(ref sh2, c7, get(ref shat, si3 * 256 + c7));
+      c7 = c7 + 1;
+    }
+    // FIPS 203 secret key encodes s-hat (NTT domain), not s.
+    let c8 = 0;
+    while c8 < 256 {
+      set(ref sdec, c8, get(ref sh2, c8));
+      c8 = c8 + 1;
+    }
+    ml_byte_encode(12, ref sdec, ref sk, si3 * 384);
+    si3 = si3 + 1;
+  }
+  let pklen = 384 * k + 32;
+  let o = 0;
+  while o < pklen {
+    sk[384 * k + o] = pk[o];
+    o = o + 1;
+  }
+  let pk_view = clone(pk[0..pklen]);
+  let hpk = mlkem_sha3_256(pk_view);
+  let h2 = 0;
+  while h2 < 32 {
+    sk[384 * k + pklen + h2] = hpk[h2];
+    sk[384 * k + pklen + 32 + h2] = z[h2];
+    h2 = h2 + 1;
+  }
+}
+
+fn ml_encrypt_internal(pk: bytes, msg: bytes, coins: bytes, k: int,
+                       ref ct: bytes) {
+  let pklen = 384 * k + 32;
+  let rho = pk[pklen - 32 .. pklen];
+  let amat = ml_zeros(k * k * 256);
+  ml_gen_a(rho, k, ref amat);
+  let zetas = ml_zetas();
+  let that = ml_zeros(k * 256);
+  let i = 0;
+  while i < k {
+    // pk stores t-hat already in the NTT domain: no transform here.
+    let tp = ml_zeros(256);
+    ml_byte_decode(12, pk, i * 384, ref tp);
+    let c = 0;
+    while c < 256 {
+      set(ref that, i * 256 + c, get(ref tp, c));
+      c = c + 1;
+    }
+    i = i + 1;
+  }
+  let yhat = ml_zeros(k * 256);
+  let e1hat = ml_zeros(k * 256);
+  let ii = 0;
+  while ii < k {
+    let yp = ml_zeros(256);
+    ml_prf(coins, ii, ml_eta1(k), ref yp);
+    ml_ntt(ref yp);
+    let c2 = 0;
+    while c2 < 256 {
+      set(ref yhat, ii * 256 + c2, get(ref yp, c2));
+      c2 = c2 + 1;
+    }
+    let ep = ml_zeros(256);
+    ml_prf(coins, k + ii, ml_eta1(k), ref ep);
+    ml_ntt(ref ep);
+    let c3 = 0;
+    while c3 < 256 {
+      set(ref e1hat, ii * 256 + c3, get(ref ep, c3));
+      c3 = c3 + 1;
+    }
+    ii = ii + 1;
+  }
+  let e2p = ml_zeros(256);
+  ml_prf(coins, 2 * k, 2, ref e2p);
+  // u = INTT(A^T yhat) + e1 ; v = INTT(t^T yhat) + e2 + msg*1665
+  let u = ml_zeros(k * 256);
+  let ui = 0;
+  while ui < k {
+    let acc = ml_zeros(256);
+    let j = 0;
+    while j < k {
+      let aji = ml_zeros(256);
+      let yjhat = ml_zeros(256);
+      let prod = ml_zeros(256);
+      let c4 = 0;
+      while c4 < 256 {
+        set(ref aji, c4, get(ref amat, (j * k + ui) * 256 + c4));
+        set(ref yjhat, c4, get(ref yhat, j * 256 + c4));
+        c4 = c4 + 1;
+      }
+      ml_poly_mul_ntt(ref aji, ref yjhat, ref prod, ref zetas);
+      let c5 = 0;
+      while c5 < 256 {
+        set(ref acc, c5, ml_modadd(get(ref acc, c5), get(ref prod, c5)));
+        c5 = c5 + 1;
+      }
+      j = j + 1;
+    }
+    let e1p = ml_zeros(256);
+    let c6 = 0;
+    while c6 < 256 {
+      set(ref e1p, c6, get(ref e1hat, ui * 256 + c6));
+      c6 = c6 + 1;
+    }
+    ml_intt(ref e1p);
+    ml_intt(ref acc);
+    let c7 = 0;
+    while c7 < 256 {
+      set(ref u, ui * 256 + c7,
+          ml_modadd(get(ref acc, c7), get(ref e1p, c7)));
+      c7 = c7 + 1;
+    }
+    ui = ui + 1;
+  }
+  let du = ml_du(k);
+  let dv = ml_dv(k);
+  let ui2 = 0;
+  while ui2 < k {
+    let up = ml_zeros(256);
+    let c8 = 0;
+    while c8 < 256 {
+      set(ref up, c8, get(ref u, ui2 * 256 + c8));
+      c8 = c8 + 1;
+    }
+    let comp = ml_zeros(256);
+    let c9 = 0;
+    while c9 < 256 {
+      set(ref comp, c9, ml_compress(du, get(ref up, c9)));
+      c9 = c9 + 1;
+    }
+    ml_byte_encode(du, ref comp, ref ct, ui2 * (du * 32));
+    ui2 = ui2 + 1;
+  }
+  let vacc = ml_zeros(256);
+  let vi = 0;
+  while vi < k {
+    let tj = ml_zeros(256);
+    let yj = ml_zeros(256);
+    let prod2 = ml_zeros(256);
+    let c10 = 0;
+    while c10 < 256 {
+      set(ref tj, c10, get(ref that, vi * 256 + c10));
+      set(ref yj, c10, get(ref yhat, vi * 256 + c10));
+      c10 = c10 + 1;
+    }
+    ml_poly_mul_ntt(ref tj, ref yj, ref prod2, ref zetas);
+    let c11 = 0;
+    while c11 < 256 {
+      set(ref vacc, c11, ml_modadd(get(ref vacc, c11), get(ref prod2, c11)));
+      c11 = c11 + 1;
+    }
+    vi = vi + 1;
+  }
+  ml_intt(ref vacc);
+  let msgp = ml_zeros(256);
+  let mi = 0;
+  while mi < 256 {
+    let bit = (msg[mi / 8] >> (mi % 8)) & 1;
+    set(ref msgp, mi, bit * 1665);
+    mi = mi + 1;
+  }
+  let vfin = ml_zeros(256);
+  let c12 = 0;
+  while c12 < 256 {
+    let ev = ml_modadd(ml_modadd(get(ref vacc, c12), get(ref msgp, c12)),
+                       get(ref e2p, c12));
+    set(ref vfin, c12, ev);
+    c12 = c12 + 1;
+  }
+  let vcomp = ml_zeros(256);
+  let c13 = 0;
+  while c13 < 256 {
+    set(ref vcomp, c13, ml_compress(dv, get(ref vfin, c13)));
+    c13 = c13 + 1;
+  }
+  ml_byte_encode(dv, ref vcomp, ref ct, k * du * 32);
+}
+
+fn ml_decrypt_internal(sk: bytes, ct: bytes, k: int, ref msg: bytes) {
+  let du = ml_du(k);
+  let dv = ml_dv(k);
+  let shat = ml_zeros(k * 256);
+  let i = 0;
+  while i < k {
+    // sk stores s-hat already in the NTT domain: no transform here.
+    let sp = ml_zeros(256);
+    ml_byte_decode(12, sk, i * 384, ref sp);
+    let c = 0;
+    while c < 256 {
+      set(ref shat, i * 256 + c, get(ref sp, c));
+      c = c + 1;
+    }
+    i = i + 1;
+  }
+  let vacc = ml_zeros(256);
+  let vi = 0;
+  while vi < k {
+    let up = ml_zeros(256);
+    ml_byte_decode(du, ct, vi * (du * 32), ref up);
+    let decomp = ml_zeros(256);
+    let c2 = 0;
+    while c2 < 256 {
+      set(ref decomp, c2, ml_decompress(du, get(ref up, c2)));
+      c2 = c2 + 1;
+    }
+    ml_ntt(ref decomp);
+    let sp2 = ml_zeros(256);
+    let c3 = 0;
+    while c3 < 256 {
+      set(ref sp2, c3, get(ref shat, vi * 256 + c3));
+      c3 = c3 + 1;
+    }
+    let zetas = ml_zetas();
+    let prod = ml_zeros(256);
+    ml_poly_mul_ntt(ref sp2, ref decomp, ref prod, ref zetas);
+    let c4 = 0;
+    while c4 < 256 {
+      set(ref vacc, c4, ml_modadd(get(ref vacc, c4), get(ref prod, c4)));
+      c4 = c4 + 1;
+    }
+    vi = vi + 1;
+  }
+  ml_intt(ref vacc);
+  let vp = ml_zeros(256);
+  ml_byte_decode(dv, ct, k * du * 32, ref vp);
+  let mi = 0;
+  while mi < 256 {
+    let w = ml_mod(ml_decompress(dv, get(ref vp, mi)) - get(ref vacc, mi));
+    let bit = 0;
+    // compress(w) == 1 iff w is in the upper half near q/2.
+    let cw = ml_compress(1, w);
+    bit = cw;
+    msg[mi / 8] = msg[mi / 8] | (bit << (mi % 8));
+    mi = mi + 1;
+  }
+}
+
+// ------------------------------------------------------------------ KEM API
+pub fn mlkem_keygen_seeded(seed64: bytes, k: int, ref pk: bytes,
+                           ref sk: bytes) -> bool {
+  if len(seed64) != 64 { return false; }
+  if len(pk) < mlkem_pk_len(k) || len(sk) < mlkem_sk_len(k) { return false; }
+  ml_keygen_internal(seed64, k, ref pk, ref sk);
+  return true;
+}
+
+pub fn mlkem_keygen(k: int, ref pk: bytes, ref sk: bytes) -> bool {
+  let seed = buffer(64);
+  io_random(ref seed);
+  return mlkem_keygen_seeded(seed, k, ref pk, ref sk);
+}
+
+pub fn mlkem_encaps_seeded(pk: bytes, m32: bytes, k: int, ref ct: bytes,
+                           ref ss: bytes) -> bool {
+  if len(m32) != 32 || len(pk) < mlkem_pk_len(k) ||
+     len(ct) < mlkem_ct_len(k) || len(ss) < 32 {
+    return false;
+  }
+  let pklen = mlkem_pk_len(k);
+  let pk_view = clone(pk[0..pklen]);
+  let hpk = mlkem_sha3_256(pk_view);
+  let gin = buffer(64);
+  let i = 0;
+  while i < 32 {
+    gin[i] = m32[i];
+    gin[32 + i] = hpk[i];
+    i = i + 1;
+  }
+  let g = mlkem_sha3_512(gin);
+  let sslice = g[0..32];
+  let j = 0;
+  while j < 32 {
+    ss[j] = sslice[j];
+    j = j + 1;
+  }
+  let coins = g[32..64];
+  ml_encrypt_internal(pk, m32, coins, k, ref ct);
+  return true;
+}
+
+pub fn mlkem_encaps(pk: bytes, k: int, ref ct: bytes,
+                    ref ss: bytes) -> bool {
+  let m = buffer(32);
+  io_random(ref m);
+  return mlkem_encaps_seeded(pk, m, k, ref ct, ref ss);
+}
+
+pub fn mlkem_decaps(sk: bytes, ct: bytes, k: int, ref ss: bytes) -> bool {
+  if len(sk) < mlkem_sk_len(k) || len(ct) < mlkem_ct_len(k) ||
+     len(ss) < 32 {
+    return false;
+  }
+  let pklen = 384 * k + 32;
+  let sklen = mlkem_sk_len(k);
+  let pk = clone(sk[384 * k .. 384 * k + pklen]);
+  let hpk = sk[384 * k + pklen .. 384 * k + pklen + 32];
+  let z = sk[sklen - 32 .. sklen];
+  let msg = buffer(32);
+  ml_decrypt_internal(sk, ct, k, ref msg);
+  let gin = buffer(64);
+  let i = 0;
+  while i < 32 {
+    gin[i] = msg[i];
+    gin[32 + i] = hpk[i];
+    i = i + 1;
+  }
+  let g = mlkem_sha3_512(gin);
+  let kbar = g[0..32];
+  let coins = g[32..64];
+  let ct2 = buffer(mlkem_ct_len(k));
+  ml_encrypt_internal(pk, msg, coins, k, ref ct2);
+  let diff = 0;
+  let ci = 0;
+  while ci < mlkem_ct_len(k) {
+    diff = diff | (ct[ci] ^ ct2[ci]);
+    ci = ci + 1;
+  }
+  let j = buffer(64 + mlkem_ct_len(k));
+  let ji = 0;
+  while ji < 32 {
+    j[ji] = z[ji];
+    ji = ji + 1;
+  }
+  let cj = 0;
+  while cj < mlkem_ct_len(k) {
+    j[32 + cj] = ct[cj];
+    cj = cj + 1;
+  }
+  let kbar2 = ml_sponge(j, 31, 136, 32);
+  let nz = ((diff | (0 - diff)) >> 63) & 1;
+  let fail_mask = 0 - nz;
+  let si = 0;
+  while si < 32 {
+    ss[si] = (kbar[si] & (fail_mask ^ -1)) | (kbar2[si] & fail_mask);
+    si = si + 1;
+  }
+  return true;
+}
+
+pub fn mlkem768_keygen(ref pk: bytes, ref sk: bytes) -> bool {
+  return mlkem_keygen(3, ref pk, ref sk);
+}
+
+pub fn mlkem768_encaps(pk: bytes, ref ct: bytes, ref ss: bytes) -> bool {
+  return mlkem_encaps(pk, 3, ref ct, ref ss);
+}
+
+pub fn mlkem768_decaps(sk: bytes, ct: bytes, ref ss: bytes) -> bool {
+  return mlkem_decaps(sk, ct, 3, ref ss);
+}
