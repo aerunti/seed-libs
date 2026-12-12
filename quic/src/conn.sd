@@ -356,6 +356,14 @@ fn conn_build_server_tp(ref conn: QuicConn,
   return r;
 }
 
+// Fills out[] (caller-owned, reused across calls) with the cached
+// GCM context for key, rebuilding via gcm_key only when the key
+// changed. The cache lives as int lists on the connection because
+// structs cannot hold bytes fields in this subset; rx selects the
+// receiving cache. gcm_key rebuilds tables + schedule (+~9KiB of
+// transient arena) per call — unaffordable per packet in a
+// long-lived task, hence the cache.
+
 // ------------------------------------------------------------ tls pump glue
 
 
@@ -1118,7 +1126,7 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
                       ref tls: bytes, ref crypto_pool: bytes,
                       ref recv_pool: bytes, ref pkt: bytes,
                       total: int, now_ms: int, ref scratch: bytes,
-                      ref plain: bytes) -> int {
+                      ref plain: bytes, ref rxctx: bytes) -> int {
   conn.err = "";
   let off = 0;
   while off < total {
@@ -1374,7 +1382,7 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         let hp2 = buffer(32);
         if conn_keys(nsec, ref k2, ref iv2, ref hp2) &&
            quic_open_short(ref scratch, remain, dcid_len,
-                           sp_app.largest_recv, ref k2,
+                         sp_app.largest_recv, ref k2,
                                ref iv2, ref hp2,
                                ref plain, ref pn_out, ref hdr_out) {
           if conn.is_server {
@@ -1394,7 +1402,7 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         let hp3 = buffer(32);
         if conn_keys(sec_prev, ref k3, ref iv3, ref hp3) &&
            quic_open_short(ref scratch, remain, dcid_len,
-                           sp_app.largest_recv, ref k3,
+                         sp_app.largest_recv, ref k3,
                                ref iv3, ref hp3,
                                ref plain, ref pn_out, ref hdr_out) {
           opened_ok = true;
@@ -1505,7 +1513,7 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
                       ref streams: QuicStreams, ref cc: QuicCC,
                       ref tls: bytes, ref crypto_pool: bytes,
                       ref send_pool: bytes, ref pkt: bytes,
-                      now_ms: int) -> int {
+                      now_ms: int, ref txctx: bytes) -> int {
   if conn.closed { return 0; }
   // Cheap idle exit: with nothing staged, queued, due, or probe-
   // ripe, skip the pump/loss-detect/clone churn entirely. Polling
@@ -1658,43 +1666,44 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
   }
   if conn.ack_due_app && conn.app_keys_ready {
     return conn_send_ack(ref conn, ref sp_app, ref pkt, 2, now_ms,
-                         ref cc);
+                         ref cc, ref txctx);
   }
   if conn.ack_due_hs && conn.hs_keys_ready {
-    return conn_send_ack(ref conn, ref sp_hs, ref pkt, 1, now_ms, ref cc);
+    return conn_send_ack(ref conn, ref sp_hs, ref pkt, 1, now_ms, ref cc, ref txctx);
   }
   if conn.ack_due_init &&
      (!conn.retry_enabled || conn.retry_validated) {
     return conn_send_ack(ref conn, ref sp_init, ref pkt, 0, now_ms,
-                         ref cc);
+                         ref cc, ref txctx);
   }
   if conn.app_keys_ready {
     let built = conn_try_stream_packet(ref conn, ref sp_app, ref streams,
                                        ref cc, ref send_pool, ref pkt,
-                                       budget, now_ms);
+                                       budget, now_ms, ref txctx);
     if built != 0 { return built; }
   }
   if quic_space_pto_expired(ref sp_app, now_ms) && conn.app_keys_ready {
     quic_space_on_probe(ref sp_app, now_ms);
     return conn_send_ping(ref conn, ref sp_app, ref pkt, 2, now_ms,
-                          ref cc);
+                          ref cc, ref txctx);
   }
   if quic_space_pto_expired(ref sp_hs, now_ms) && conn.hs_keys_ready {
     quic_space_on_probe(ref sp_hs, now_ms);
     return conn_send_ping(ref conn, ref sp_hs, ref pkt, 1, now_ms,
-                          ref cc);
+                          ref cc, ref txctx);
   }
   if quic_space_pto_expired(ref sp_init, now_ms) &&
      (!conn.retry_enabled || conn.retry_validated) {
     quic_space_on_probe(ref sp_init, now_ms);
     return conn_send_ping(ref conn, ref sp_init, ref pkt, 0, now_ms,
-                          ref cc);
+                          ref cc, ref txctx);
   }
   return 0;
 }
 
 fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
-                 level: int, now_ms: int, ref cc: QuicCC) -> int {
+                 level: int, now_ms: int, ref cc: QuicCC,
+                 ref txctx: bytes) -> int {
   let ackbuf = buffer(512);
   let ackw = quic_ack_frame_put_ex(ref sp, ref ackbuf, 0, 0,
                                    conn.peer_ack_exp);
@@ -1761,7 +1770,8 @@ fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
 }
 
 fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
-                  level: int, now_ms: int, ref cc: QuicCC) -> int {
+                  level: int, now_ms: int, ref cc: QuicCC,
+                  ref txctx: bytes) -> int {
   let pn = sp.next_pn;
   let pn_len = conn_pick_pn_len(pn);
   let dcid_b = conn_i2b(conn.dcid_c);
@@ -1837,7 +1847,8 @@ fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
 fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
                           ref streams: QuicStreams, ref cc: QuicCC,
                           ref send_pool: bytes, ref pkt: bytes,
-                          budget: int, now_ms: int) -> int {
+                          budget: int, now_ms: int,
+                          ref txctx: bytes) -> int {
   let idx = 0;
   while idx < len(conn.sq_sid) {
     let sid = get(ref conn.sq_sid, idx);
