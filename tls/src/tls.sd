@@ -2984,20 +2984,35 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
     if etype == 16 && elen >= 2 {
       if seen_alpn { return fail(ref s, "tls: duplicate ALPN"); }
       seen_alpn = true;
+      // Server preference: h2 when offered, else http/1.1. The chosen
+      // protocol is remembered at A_NAME (length S_KEXLEN) exactly as
+      // the http/1.1-only selection was before h2 existed.
       let q = pos + 2;
       let aend = pos + elen;
+      let has_h2 = false;
+      let has_h11 = false;
       while q + 1 <= aend {
         let plen = ch[q];
         q = q + 1;
         if q + plen > aend { q = aend; }
         else {
+          if plen == 2 && const_eq(ch[q .. q + plen], bytes("h2")) {
+            has_h2 = true;
+          }
           if plen == 8 && const_eq(ch[q .. q + plen], bytes("http/1.1")) {
-            si(ref s, S_KEXLEN, plen);
-            let ap = 0;
-            while ap < plen { s[A_NAME + ap] = ch[q + ap]; ap = ap + 1; }
+            has_h11 = true;
           }
           q = q + plen;
         }
+      }
+      let chosen = "";
+      if has_h2 { chosen = "h2"; }
+      else if has_h11 { chosen = "http/1.1"; }
+      if chosen != "" {
+        let cb = bytes(chosen);
+        si(ref s, S_KEXLEN, len(cb));
+        let ap = 0;
+        while ap < len(cb) { s[A_NAME + ap] = cb[ap]; ap = ap + 1; }
       }
     }
     pos = pos + elen;
@@ -3137,6 +3152,17 @@ pub fn tls_server_handshake(ref s: bytes, fd: int, cert_der: bytes,
   io_set_nonblock(fd);
   let dl = deadline_for(ref s, timeout_ms);
   return tls_srv_run(ref s, cert_der, secret, dl);
+}
+
+// The ALPN protocol this server session selected during the handshake
+// ("h2" preferred over "http/1.1"), or "" when the client offered
+// neither. Valid only for server sessions after tls_server_handshake.
+pub fn tls_server_alpn(ref s: bytes) -> string {
+  let n = gi(ref s, S_KEXLEN);
+  if n <= 0 || n > 64 { return ""; }
+  let b = clone(s[A_NAME .. A_NAME + n]);
+  let r = str(b);
+  return r;
 }
 
 fn tls_srv_run(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {

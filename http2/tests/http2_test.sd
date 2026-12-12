@@ -1,0 +1,491 @@
+// http2_test.sd - HPACK vectors (RFC 7541 Appendix C) + frame-level
+// integration over a loopback pair with a translated HTTP/1.1 backend.
+import "../src/http2.sd";
+import "../../io/src/io.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("http2 test failed");
+  }
+}
+
+fn hex_val(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  return 0 - 1;
+}
+
+fn from_hex(s: string) -> bytes {
+  let clean = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c != 32 && c != 10 { clean = clean + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  let out = buffer(len(clean) / 2);
+  let j = 0;
+  while j < len(clean) {
+    out[j / 2] = hex_val(byte_at(clean, j)) * 16 +
+                 hex_val(byte_at(clean, j + 1));
+    j = j + 2;
+  }
+  return out;
+}
+
+fn hdr_at(names: List[string], values: List[string], idx: int) -> string {
+  return get(ref names, idx) + ": " + get(ref values, idx);
+}
+
+fn check_headers(names: List[string], values: List[string],
+                 want: string, label: string) {
+  let got = "";
+  let i = 0;
+  while i < len(names) {
+    if i > 0 { got = got + "\n"; }
+    got = got + hdr_at(names, values, i);
+    i = i + 1;
+  }
+  check(got == want, label + " got:\n" + got + "\nwant:\n" + want);
+}
+
+fn hpack_checks() {
+  // RFC 7541 C.3 (no Huffman), one decoding context across requests.
+  let dyn = hpack_dyn_new(4096);
+  let names = List[string]();
+  let values = List[string]();
+  check(hpack_decode(ref dyn, from_hex("828684410f7777772e6578616d706c652e636f6d"),
+                     ref names, ref values), "C.3.1 decode");
+  check_headers(names, values,
+    ":method: GET\n:scheme: http\n:path: /\n:authority: www.example.com",
+    "C.3.1");
+  let n2 = List[string]();
+  let v2 = List[string]();
+  check(hpack_decode(ref dyn, from_hex("828684be58086e6f2d6361636865"),
+                     ref n2, ref v2), "C.3.2 decode");
+  check_headers(n2, v2,
+    ":method: GET\n:scheme: http\n:path: /\n:authority: www.example.com\ncache-control: no-cache",
+    "C.3.2");
+  let n3 = List[string]();
+  let v3 = List[string]();
+  check(hpack_decode(ref dyn, from_hex("828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"),
+                     ref n3, ref v3), "C.3.3 decode");
+  check_headers(n3, v3,
+    ":method: GET\n:scheme: https\n:path: /index.html\n:authority: www.example.com\ncustom-key: custom-value",
+    "C.3.3");
+  check(dyn.size == 57 + 53 + 54, "dyn size after C.3, got " + str(dyn.size));
+
+  // RFC 7541 C.4 (Huffman), fresh context.
+  let dyn4 = hpack_dyn_new(4096);
+  let hn = List[string]();
+  let hv = List[string]();
+  check(hpack_decode(ref dyn4, from_hex("828684418cf1e3c2e5f23a6ba0ab90f4ff"),
+                     ref hn, ref hv), "C.4.1 decode");
+  check_headers(hn, hv,
+    ":method: GET\n:scheme: http\n:path: /\n:authority: www.example.com",
+    "C.4.1");
+  let hn2 = List[string]();
+  let hv2 = List[string]();
+  check(hpack_decode(ref dyn4, from_hex("828684be5886a8eb10649cbf"),
+                     ref hn2, ref hv2), "C.4.2 decode");
+  check(hdr_at(hn2, hv2, 4) == "cache-control: no-cache", "C.4.2 cache-control");
+
+  // Table size update to 0 evicts; index 62 then fails.
+  let dn = List[string]();
+  let dv = List[string]();
+  check(hpack_decode(ref dyn, from_hex("20be"), ref dn, ref dv) == false,
+        "index after evict-to-zero fails");
+
+  // Our encoder round-trips through a fresh decoder context.
+  let block = hpack_encode_headers(200,
+    "Content-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\nX-Test: yes\r\n");
+  let cdyn = hpack_dyn_new(4096);
+  let cn = List[string]();
+  let cv = List[string]();
+  check(hpack_decode(ref cdyn, block, ref cn, ref cv), "encode decode");
+  check_headers(cn, cv,
+    ":status: 200\ncontent-type: text/plain\ncontent-length: 5\nx-test: yes",
+    "encode roundtrip");
+  // Last header line without trailing CRLF keeps its final character.
+  let blockNT = hpack_encode_headers(200,
+    "Content-Type: text/plain\r\nContent-Length: 18");
+  let cnn = List[string]();
+  let cnv = List[string]();
+  check(hpack_decode(ref cdyn, blockNT, ref cnn, ref cnv), "encode no-trailing decode");
+  check(hdr_at(cnn, cnv, 2) == "content-length: 18", "no-trailing last line intact");
+  let block404 = hpack_encode_headers(404, "");
+  let cn4 = List[string]();
+  let cv4 = List[string]();
+  check(hpack_decode(ref cdyn, block404, ref cn4, ref cv4), "encode 404 decode");
+  check(hdr_at(cn4, cv4, 0) == ":status: 404", "encode 404 status");
+  print("hpack ok\n");
+}
+
+// ------------------------------------------------------------ integration
+fn responder(c: file) -> int {
+  let conn = c;
+  while true {
+    let req = http_read_request_with_limits(ref conn, 65536, 65536, 10000);
+    if req.method == "" { return 0; }
+    let body = "";
+    if req.target == "/big" {
+      let bb = buffer(100000);
+      let i = 0;
+      while i < 100000 {
+        bb[i] = 97;
+        i = i + 1;
+      }
+      body = str(bb);
+    } else {
+      body = "echo:" + req.target + ":" + req.body;
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" +
+               "Content-Length: " + str(len(body)) + "\r\n\r\n";
+    match http_write_all(ref conn, head + body) {
+      Result.Ok(w) => { }
+      Result.Err(e) => { return 1; }
+    }
+  }
+  return 0;
+}
+
+fn h2_server_task(listener: file, pair: file) -> int {
+  let l = listener;
+  let p = pair;
+  let conns = 0;
+  while conns < 2 {
+    match net_accept(l) {
+      Result.Ok(conn) => {
+        let fd = 0;
+        unsafe { fd = file_fd(conn); }
+        http2_serve_plain(fd, ref p, 1048576);
+        close(conn);
+      }
+      Result.Err(error) => { return 1; }
+    }
+    conns = conns + 1;
+  }
+  return 0;
+}
+
+fn client_connect(ref keep: List[file], port: int, ref fd_out: int) {
+  let local = buffer(4);
+  local[0] = 127;
+  local[3] = 1;
+  match net_connect(local, port) {
+    Result.Ok(f) => {
+      unsafe { fd_out = file_fd(f); }
+      push(ref keep, f);
+    }
+    Result.Err(error) => { check(false, "client connect: " + error); }
+  }
+}
+
+fn client_next_headers(ref sess: bytes, fd: int, ref buf: bytes,
+                       ref pos: int, ref buf_len: int, ref mem: bytes,
+                       ref mem_pos: int, ref eof: bool, ref ftype: int,
+                       ref payload: bytes, ref payload_len: int) {
+  while true {
+    let flags = 0;
+    let sid = 0;
+    let raw = 0;
+    let rc = h2_read_frame(1, ref sess, fd, ref buf, ref pos, ref buf_len,
+                           ref mem, ref mem_pos, ref eof, ref ftype,
+                           ref flags, ref sid, ref raw, ref payload,
+                           ref payload_len);
+    check(rc == 1, "expected frame");
+    if ftype == H2_FRAME_HEADERS { return; }
+    if ftype == H2_FRAME_SETTINGS && (flags & 1) == 0 {
+      check(h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, 1, 0,
+                           buffer(0), 0), "settings ack");
+    }
+  }
+}
+
+fn client_headers_block(items: List[string]) -> bytes {
+  let out = buffer(4096);
+  let olen = 0;
+  let i = 0;
+  while i < len(items) {
+    let item = get(ref items, i);
+    if len(item) >= 2 && byte_at(item, 0) == 73 && byte_at(item, 1) >= 48 &&
+       byte_at(item, 1) <= 57 {
+      out[olen] = 128 | (byte_at(item, 1) - 48);
+      olen = olen + 1;
+    } else {
+      let enc = hpack_encode_literal_noindex(0, item, get(ref items, i + 1));
+      let j = 0;
+      while j < len(enc) {
+        out[olen] = enc[j];
+        olen = olen + 1;
+        j = j + 1;
+      }
+      i = i + 1;
+    }
+    i = i + 1;
+  }
+  let r = out[0..olen];
+  return r;
+}
+
+fn client_read_response(ref sess: bytes, fd: int, ref buf: bytes,
+                        ref pos: int, ref buf_len: int, ref mem: bytes,
+                        ref mem_pos: int, ref eof: bool,
+                        ref dyn: HpackDyn, ref payload: bytes,
+                        ref body_out: string) -> int {
+  let ftype = 0;
+  let plen = 0;
+  client_next_headers(ref sess, fd, ref buf, ref pos, ref buf_len,
+                      ref mem, ref mem_pos, ref eof, ref ftype,
+                      ref payload, ref plen);
+  let block = clone(payload[0..plen]);
+  let names = List[string]();
+  let values = List[string]();
+  check(hpack_decode(ref dyn, block, ref names, ref values),
+        "response hpack decode");
+  check(get(ref names, 0) == ":status", "response status pseudo");
+  let body = "";
+  // END_STREAM lives in the HEADERS flags, which the helper above does
+  // not surface; a bodyless response is followed by DATA only when the
+  // responder had a body, and our responder always sends CL>0 except
+  // for /big which is handled separately. Track via a second read only
+  // when the frame flags say more is coming: we recover flags here by
+  // peeking at the fact that DATA follows iff CL>0 in headers.
+  let clen = 0;
+  let hi = 0;
+  while hi < len(names) {
+    if get(ref names, hi) == "content-length" {
+      clen = int(get(ref values, hi));
+    }
+    hi = hi + 1;
+  }
+  while len(body) < clen {
+    let dt = 0;
+    let dflags = 0;
+    let dsid = 0;
+    let draw = 0;
+    let dlen = 0;
+    let rc = h2_read_frame(1, ref sess, fd, ref buf, ref pos, ref buf_len,
+                           ref mem, ref mem_pos, ref eof, ref dt,
+                           ref dflags, ref dsid, ref draw, ref payload,
+                           ref dlen);
+    check(rc == 1, "response data frame");
+    if dt == H2_FRAME_DATA {
+      let seg = clone(payload[0..dlen]);
+      body = body + str(seg);
+    }
+  }
+  body_out = body;
+  return int(get(ref values, 0));
+}
+
+fn integration_checks() {
+  if file_exists("/usr/bin/sw_vers") {
+    print("integration skipped on macOS\n");
+    return;
+  }
+  let port = 49000 + io_random_below(8000);
+  let local = buffer(4);
+  local[0] = 127;
+  local[3] = 1;
+  match net_listen(local, port) {
+    Result.Ok(listener) => {
+      match net_listen(local, 0) {
+        Result.Ok(pl) => {
+          let pfd = 0;
+          unsafe { pfd = file_fd(pl); }
+          match net_connect(local, io_listen_port(pfd)) {
+            Result.Ok(pair_serve) => {
+              match net_accept(pl) {
+                Result.Ok(pair_pump) => {
+                  close(pl);
+                  spawn responder(pair_serve);
+                  spawn h2_server_task(listener, pair_pump);
+                  sleep_ms(300);
+                  let keep = List[file]();
+                  let payload_buf = buffer(81920);
+                  let sess = buffer(0);
+                  let fd = 0;
+                  client_connect(ref keep, port, ref fd);
+                  let buf = buffer(262144);
+                  let pos = 0;
+                  let buf_len = 0;
+                  let mem = buffer(0);
+                  let mem_pos = 0;
+                  let eof = false;
+                  let pre_s = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+                  let pre = buffer(24);
+                  let pi = 0;
+                  while pi < 24 {
+                    pre[pi] = byte_at(pre_s, pi);
+                    pi = pi + 1;
+                  }
+                  check(io_write_from(fd, ref pre, 0, 24) == 24, "preface");
+                  check(h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, 0, 0,
+                                       buffer(0), 0), "client settings");
+                  let sf_type = 0;
+                  let sf_flags = 0;
+                  let sf_sid = 0;
+                  let sf_raw = 0;
+                  let sf_payload = payload_buf;
+                  let sf_len = 0;
+                  let src = h2_read_frame(1, ref sess, fd, ref buf, ref pos,
+                                          ref buf_len, ref mem, ref mem_pos,
+                                          ref eof, ref sf_type, ref sf_flags,
+                                          ref sf_sid, ref sf_raw,
+                                          ref sf_payload, ref sf_len);
+                  check(src == 1 && sf_type == H2_FRAME_SETTINGS && sf_sid == 0 &&
+                        (sf_flags & 1) == 0, "server settings frame");
+                  check(h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, 1, 0,
+                                       buffer(0), 0), "client settings ack");
+                  let dyn = hpack_dyn_new(4096);
+
+                  let items1 = List[string]();
+                  push(ref items1, "I2");
+                  push(ref items1, "I6");
+                  push(ref items1, ":path");
+                  push(ref items1, "/hello");
+                  push(ref items1, ":authority");
+                  push(ref items1, "example.test");
+                  push(ref items1, "x-test");
+                  push(ref items1, "yes");
+                  let b1 = client_headers_block(items1);
+                  check(h2_write_frame(1, ref sess, fd, H2_FRAME_HEADERS, 5, 1,
+                                       b1, len(b1)), "stream1 headers");
+                  let body1 = "";
+                  let st1 = client_read_response(ref sess, fd, ref buf, ref pos,
+                                                 ref buf_len, ref mem,
+                                                 ref mem_pos, ref eof, ref dyn,
+                                                 ref payload_buf, ref body1);
+                  check(st1 == 200, "stream1 status");
+                  check(body1 == "echo:/hello:", "stream1 body got: " + body1);
+
+                  let items3 = List[string]();
+                  push(ref items3, "I3");
+                  push(ref items3, "I6");
+                  push(ref items3, ":path");
+                  push(ref items3, "/echo");
+                  push(ref items3, ":authority");
+                  push(ref items3, "example.test");
+                  let b3 = client_headers_block(items3);
+                  check(h2_write_frame(1, ref sess, fd, H2_FRAME_HEADERS, 4, 3,
+                                       b3, len(b3)), "stream3 headers");
+                  check(h2_write_frame(1, ref sess, fd, H2_FRAME_DATA, 1, 3,
+                                       bytes("payload-body"), 12),
+                        "stream3 data");
+                  let body3 = "";
+                  let st3 = client_read_response(ref sess, fd, ref buf, ref pos,
+                                                 ref buf_len, ref mem,
+                                                 ref mem_pos, ref eof, ref dyn,
+                                                 ref payload_buf, ref body3);
+                  check(st3 == 200, "stream3 status");
+                  check(body3 == "echo:/echo:payload-body",
+                        "stream3 body got: " + body3);
+
+                  let items5 = List[string]();
+                  push(ref items5, "I2");
+                  push(ref items5, "I6");
+                  push(ref items5, ":path");
+                  push(ref items5, "/big");
+                  push(ref items5, ":authority");
+                  push(ref items5, "example.test");
+                  let b5 = client_headers_block(items5);
+                  check(h2_write_frame(1, ref sess, fd, H2_FRAME_HEADERS, 5, 5,
+                                       b5, len(b5)), "stream5 headers");
+                  let f5_type = 0;
+                  let f5_payload = payload_buf;
+                  let f5_len = 0;
+                  client_next_headers(ref sess, fd, ref buf, ref pos,
+                                      ref buf_len, ref mem, ref mem_pos,
+                                      ref eof, ref f5_type, ref f5_payload,
+                                      ref f5_len);
+                  let rn = List[string]();
+                  let rv = List[string]();
+                  let block5 = clone(f5_payload[0..f5_len]);
+                  check(hpack_decode(ref dyn, block5, ref rn, ref rv),
+                        "stream5 hpack");
+                  let got = 0;
+                  let granted = false;
+                  let ended = false;
+                  while !ended {
+                    let dt = 0;
+                    let dflags = 0;
+                    let dsid = 0;
+                    let draw = 0;
+                    let dlen = 0;
+                    let rc = h2_read_frame(1, ref sess, fd, ref buf, ref pos,
+                                           ref buf_len, ref mem, ref mem_pos,
+                                           ref eof, ref dt, ref dflags,
+                                           ref dsid, ref draw, ref f5_payload,
+                                           ref dlen);
+                    check(rc == 1, "stream5 frame");
+                    if dt == H2_FRAME_DATA {
+                      got = got + dlen;
+                      if got >= 65000 && !granted {
+                        granted = true;
+                        let upd = buffer(4);
+                        let inc = 200000;
+                        upd[0] = (inc >> 24) & 255;
+                        upd[1] = (inc >> 16) & 255;
+                        upd[2] = (inc >> 8) & 255;
+                        upd[3] = inc & 255;
+                        check(h2_write_frame(1, ref sess, fd, H2_FRAME_WINDOW, 0, 0,
+                                             upd, 4), "stream5 conn window update");
+                        check(h2_write_frame(1, ref sess, fd, H2_FRAME_WINDOW, 0, 5,
+                                             upd, 4), "stream5 window update");
+                      }
+                      if (dflags & 1) != 0 { ended = true; }
+                    }
+                  }
+                  check(got == 100000, "stream5 total bytes got " + str(got));
+
+                  // Half-close the first connection so the server task
+                  // moves on to accept the bad-preface probe.
+                  io_shutdown_write(fd);
+                  // Bad preface on a second connection: server closes.
+                  let bad_fd = 0;
+                  client_connect(ref keep, port, ref bad_fd);
+                  let junk = buffer(24);
+                  let ji = 0;
+                  while ji < 24 {
+                    junk[ji] = 88;
+                    ji = ji + 1;
+                  }
+                  io_write_from(bad_fd, ref junk, 0, 24);
+                  let bt = 0;
+                  let bf = 0;
+                  let bs = 0;
+                  let br2 = 0;
+                  let bp = buffer(4096);
+                  let bl = 0;
+                  let bbuf = buffer(65536);
+                  let bpos = 0;
+                  let blen2 = 0;
+                  let bmem = buffer(0);
+                  let bmpos = 0;
+                  let beof = false;
+                  let brc = h2_read_frame(1, ref sess, bad_fd, ref bbuf, ref bpos,
+                                          ref blen2, ref bmem, ref bmpos,
+                                          ref beof, ref bt, ref bf, ref bs,
+                                          ref br2, ref bp, ref bl);
+                  check(brc != 1, "bad preface rejected");
+                }
+                Result.Err(e) => { check(false, "pair accept: " + e); }
+              }
+            }
+            Result.Err(e) => { check(false, "pair connect: " + e); }
+          }
+        }
+        Result.Err(e) => { check(false, "pair listen: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "h2 listen: " + e); }
+  }
+}
+
+fn main() {
+  hpack_checks();
+  integration_checks();
+  print("all http2 tests passed\n");
+}

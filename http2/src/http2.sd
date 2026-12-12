@@ -1,0 +1,1464 @@
+//! HTTP/2 server (RFC 7540) with HPACK (RFC 7541), for TLS connections.
+//!
+//! Scope: server only, prior-knowledge and ALPN h2 over the `tls` lib
+//! (the caller owns the handshake and hands over the session). Streams
+//! are processed in END_STREAM order over a translated HTTP/1.1
+//! exchange with a plaintext peer file: the caller spawns its usual
+//! HTTP/1.1 connection handler on the other end of a loopback pair and
+//! this loop synthesizes requests onto it and re-frames the responses,
+//! so routing/proxy/statics/websockets keep working unchanged.
+//! Sequential response processing (other streams buffer while one
+//! response stalls on flow control), no server push, no trailers
+//! translation, header strings must be valid UTF-8 (the str() boundary
+//! the HTTP/1.1 stack already has), HEAD is translated as GET with the
+//! body suppressed. Flow control is honoured both ways with eager
+//! WINDOW_UPDATE replenishment on the receive side.
+
+import "std.os";
+import "../../http/src/http.sd";
+import "../../tls/src/tls.sd";
+import "../../io/src/io.sd";
+import "hpack_data.sd";
+
+// ------------------------------------------------------------------ constants
+pub const H2_FRAME_DATA = 0;
+pub const H2_FRAME_HEADERS = 1;
+pub const H2_FRAME_PRIORITY = 2;
+pub const H2_FRAME_RST = 3;
+pub const H2_FRAME_SETTINGS = 4;
+pub const H2_FRAME_PUSH = 5;
+pub const H2_FRAME_PING = 6;
+pub const H2_FRAME_GOAWAY = 7;
+pub const H2_FRAME_WINDOW = 8;
+pub const H2_FRAME_CONTINUATION = 9;
+
+const H2_FLAG_END_STREAM = 1;
+const H2_FLAG_END_HEADERS = 4;
+const H2_FLAG_PADDED = 8;
+const H2_FLAG_PRIORITY = 32;
+const H2_FLAG_ACK = 1;
+
+const H2_ERR_NO_ERROR = 0;
+const H2_ERR_PROTOCOL = 1;
+const H2_ERR_FLOW = 3;
+const H2_ERR_FRAME_SIZE = 6;
+const H2_ERR_REFUSED = 7;
+const H2_ERR_COMPRESSION = 9;
+
+const H2_SET_TABLE_SIZE = 1;
+const H2_SET_ENABLE_PUSH = 2;
+const H2_SET_MAX_STREAMS = 3;
+const H2_SET_INITIAL_WINDOW = 4;
+const H2_SET_MAX_FRAME = 5;
+const H2_SET_MAX_HEADER_LIST = 6;
+
+const H2_OUR_TABLE_SIZE = 4096;
+const H2_OUR_INITIAL_WINDOW = 1048576;
+const H2_OUR_MAX_FRAME = 65536;
+const H2_OUR_MAX_CONCURRENT = 100;
+const H2_MAX_HEADER_BLOCK = 1048576;
+const H2_MAX_BODY_HARD = 67108864;
+
+// ------------------------------------------------------------------ HPACK ints
+fn hpack_int_read(data: bytes, ref pos: int, prefix: int) -> int {
+  if pos >= len(data) { return 0 - 1; }
+  let mask = (1 << prefix) - 1;
+  let v = data[pos] & mask;
+  pos = pos + 1;
+  if v < mask { return v; }
+  let shift = 0;
+  while shift <= 28 {
+    if pos >= len(data) { return 0 - 1; }
+    let b = data[pos];
+    pos = pos + 1;
+    v = v + (b & 127) * (1 << shift);
+    shift = shift + 7;
+    if (b & 128) == 0 { return v; }
+    if v > 1073741823 { return 0 - 1; }
+  }
+  return 0 - 1;
+}
+
+fn hpack_int_write(ref out: bytes, ref olen: int, prefix: int,
+                   pattern: int, value: int) {
+  let mask = (1 << prefix) - 1;
+  if value < mask {
+    out[olen] = pattern | value;
+    olen = olen + 1;
+    return;
+  }
+  out[olen] = pattern | mask;
+  olen = olen + 1;
+  let v = value - mask;
+  while v >= 128 {
+    out[olen] = (v % 128) + 128;
+    olen = olen + 1;
+    v = v / 128;
+  }
+  out[olen] = v;
+  olen = olen + 1;
+}
+
+fn hpack_buf_grow(out: bytes, olen: int, need: int) -> bytes {
+  let cur = out;
+  while olen + need > len(cur) {
+    let bigger = buffer(len(cur) * 2 + 1024);
+    let i = 0;
+    while i < olen {
+      bigger[i] = cur[i];
+      i = i + 1;
+    }
+    cur = bigger;
+  }
+  return cur;
+}
+
+
+// ------------------------------------------------------------------ Huffman
+fn hpack_huff_decode(data: bytes, ref codes: List[int], ref lens: List[int],
+                     ref out: bytes, ref olen: int) -> bool {
+  let code = 0;
+  let clen = 0;
+  let last_end = 0;
+  let bitpos = 0;
+  let total = len(data) * 8;
+  while bitpos < total {
+    let bit = (data[bitpos / 8] >> (7 - bitpos % 8)) & 1;
+    code = (code << 1) | bit;
+    clen = clen + 1;
+    bitpos = bitpos + 1;
+    let sym = 0;
+    let found = 0 - 1;
+    while sym <= 256 {
+      if get(ref lens, sym) == clen && get(ref codes, sym) == code {
+        found = sym;
+        sym = 257;
+      } else {
+        sym = sym + 1;
+      }
+    }
+    if found >= 0 {
+      if found == 256 { return false; }
+      if olen + 1 > len(out) { return false; }
+      out[olen] = found;
+      olen = olen + 1;
+      code = 0;
+      clen = 0;
+      last_end = bitpos;
+    } else if clen > 30 {
+      return false;
+    }
+  }
+  if clen > 0 {
+    // Padding: fewer than 8 bits, all ones (EOS prefix).
+    if clen > 7 { return false; }
+    if code != (1 << clen) - 1 { return false; }
+    if last_end == 0 && olen > 0 { return false; }
+  }
+  return true;
+}
+
+// ------------------------------------------------------------------ HPACK
+pub struct HpackDyn {
+  names: List[string];
+  values: List[string];
+  static_names: List[string];
+  static_values: List[string];
+  size: int;
+  max_size: int;
+  limit: int;
+  err: string;
+}
+
+pub fn hpack_dyn_new(max_size: int) -> HpackDyn {
+  let names = List[string]();
+  let values = List[string]();
+  let snames = List[string]();
+  let svalues = List[string]();
+  let packed = hpack_static_packed();
+  let cur = "";
+  let field = 0;
+  let i = 0;
+  while i <= len(packed) {
+    if i == len(packed) || packed[i] == 0 {
+      if field % 2 == 0 {
+        push(ref snames, cur);
+      } else {
+        push(ref svalues, cur);
+      }
+      field = field + 1;
+      cur = "";
+    } else {
+      let b = buffer(1);
+      b[0] = packed[i];
+      cur = cur + str(b);
+    }
+    i = i + 1;
+  }
+  return HpackDyn { names: names, values: values, static_names: snames,
+                    static_values: svalues, size: 0, max_size: max_size,
+                    limit: max_size, err: "" };
+}
+
+fn hpack_static_lookup(ref dyn: HpackDyn, idx: int, ref name: string,
+                       ref value: string) -> bool {
+  if idx < 1 || idx > len(dyn.static_names) { return false; }
+  name = get(ref dyn.static_names, idx - 1);
+  value = get(ref dyn.static_values, idx - 1);
+  return true;
+}
+
+fn hpack_lookup(ref dyn: HpackDyn, idx: int, ref name: string,
+                ref value: string) -> bool {
+  if idx <= 61 { return hpack_static_lookup(ref dyn, idx, ref name, ref value); }
+  let di = idx - 62;
+  if di < 0 || di >= len(dyn.names) { return false; }
+  name = get(ref dyn.names, di);
+  value = get(ref dyn.values, di);
+  return true;
+}
+
+fn hpack_evict(ref dyn: HpackDyn) {
+  while dyn.size > dyn.max_size && len(dyn.names) > 0 {
+    let last = len(dyn.names) - 1;
+    dyn.size = dyn.size - len(get(ref dyn.names, last)) -
+               len(get(ref dyn.values, last)) - 32;
+    // Pop from the tail: rebuild without the oldest entry.
+    let nn = List[string]();
+    let nv = List[string]();
+    let i = 0;
+    while i < last {
+      push(ref nn, get(ref dyn.names, i));
+      push(ref nv, get(ref dyn.values, i));
+      i = i + 1;
+    }
+    dyn.names = nn;
+    dyn.values = nv;
+  }
+}
+
+fn hpack_insert(ref dyn: HpackDyn, name: string, value: string) {
+  let entry = len(name) + len(value) + 32;
+  if entry > dyn.max_size {
+    dyn.names = List[string]();
+    dyn.values = List[string]();
+    dyn.size = 0;
+    return;
+  }
+  while dyn.size + entry > dyn.max_size && len(dyn.names) > 0 {
+    let last = len(dyn.names) - 1;
+    dyn.size = dyn.size - len(get(ref dyn.names, last)) -
+               len(get(ref dyn.values, last)) - 32;
+    let nn = List[string]();
+    let nv = List[string]();
+    let i = 0;
+    while i < last {
+      push(ref nn, get(ref dyn.names, i));
+      push(ref nv, get(ref dyn.values, i));
+      i = i + 1;
+    }
+    dyn.names = nn;
+    dyn.values = nv;
+  }
+  let nn2 = List[string]();
+  let nv2 = List[string]();
+  push(ref nn2, name);
+  push(ref nv2, value);
+  let j = 0;
+  while j < len(dyn.names) {
+    push(ref nn2, get(ref dyn.names, j));
+    push(ref nv2, get(ref dyn.values, j));
+    j = j + 1;
+  }
+  dyn.names = nn2;
+  dyn.values = nv2;
+  dyn.size = dyn.size + entry;
+}
+
+fn hpack_read_string(data: bytes, ref pos: int, ref codes: List[int],
+                     ref lens: List[int], ref out: string) -> bool {
+  if pos >= len(data) { return false; }
+  let first = data[pos];
+  let huff = (first & 128) != 0;
+  let n = hpack_int_read(data, ref pos, 7);
+  if n < 0 || n > 65536 { return false; }
+  if pos + n > len(data) { return false; }
+  let seg = data[pos .. pos + n];
+  pos = pos + n;
+  if huff {
+    let dec = buffer(n * 2 + 16);
+    let dlen = 0;
+    if !hpack_huff_decode(seg, ref codes, ref lens, ref dec, ref dlen) {
+      return false;
+    }
+    let b = dec[0..dlen];
+    out = str(b);
+    return true;
+  }
+  out = str(seg);
+  return true;
+}
+
+pub fn hpack_decode(ref dyn: HpackDyn, data: bytes,
+                    ref names: List[string], ref values: List[string]) -> bool {
+  let codes = List[int]();
+  let lens = List[int]();
+  hpack_huff_codes(ref codes);
+  hpack_huff_lens(ref lens);
+  let pos = 0;
+  while pos < len(data) {
+    let b = data[pos];
+    if (b & 128) != 0 {
+      let idx = hpack_int_read(data, ref pos, 7);
+      if idx <= 0 {
+        dyn.err = "hpack: bad indexed index";
+        return false;
+      }
+      let name = "";
+      let value = "";
+      if !hpack_lookup(ref dyn, idx, ref name, ref value) {
+        dyn.err = "hpack: index out of range";
+        return false;
+      }
+      push(ref names, name);
+      push(ref values, value);
+    } else if (b & 192) == 64 {
+      let name = "";
+      let value = "";
+      if !hpack_literal(data, ref pos, 6, ref dyn, ref codes, ref lens,
+                        ref name, ref value) { return false; }
+      push(ref names, name);
+      push(ref values, value);
+      hpack_insert(ref dyn, name, value);
+    } else if (b & 224) == 32 {
+      let v = hpack_int_read(data, ref pos, 5);
+      if v < 0 || v > dyn.limit {
+        dyn.err = "hpack: table size update above limit";
+        return false;
+      }
+      dyn.max_size = v;
+      hpack_evict(ref dyn);
+    } else {
+      let name = "";
+      let value = "";
+      if !hpack_literal(data, ref pos, 4, ref dyn, ref codes, ref lens,
+                        ref name, ref value) { return false; }
+      push(ref names, name);
+      push(ref values, value);
+    }
+  }
+  return true;
+}
+
+fn hpack_literal(data: bytes, ref pos: int, prefix: int, ref dyn: HpackDyn,
+                 ref codes: List[int], ref lens: List[int],
+                 ref name: string, ref value: string) -> bool {
+  let idx = hpack_int_read(data, ref pos, prefix);
+  if idx < 0 {
+    dyn.err = "hpack: bad literal index";
+    return false;
+  }
+  if idx == 0 {
+    if !hpack_read_string(data, ref pos, ref codes, ref lens, ref name) {
+      dyn.err = "hpack: bad name string";
+      return false;
+    }
+  } else {
+    let dummy = "";
+    if !hpack_lookup(ref dyn, idx, ref name, ref dummy) {
+      dyn.err = "hpack: name index out of range";
+      return false;
+    }
+  }
+  if !hpack_read_string(data, ref pos, ref codes, ref lens, ref value) {
+    dyn.err = "hpack: bad value string";
+    return false;
+  }
+  return true;
+}
+
+// ------------------------------------------------------------------ encode
+fn hpack_write_string(out: bytes, ref olen: int, s: string) -> bytes {
+  let b = bytes(s);
+  out = hpack_buf_grow(out, olen, len(b) + 6);
+  hpack_int_write(ref out, ref olen, 7, 0, len(b));
+  let i = 0;
+  while i < len(b) {
+    out[olen] = b[i];
+    olen = olen + 1;
+    i = i + 1;
+  }  return out;
+
+}
+
+pub fn hpack_encode_literal_noindex(name_idx: int, name: string,
+                                    value: string) -> bytes {
+  let out = buffer(len(name) + len(value) + 16);
+  let olen = 0;
+  hpack_int_write(ref out, ref olen, 4, 0, name_idx);
+  if name_idx == 0 {
+    out = hpack_write_string(out, ref olen, name);
+  }
+  out = hpack_write_string(out, ref olen, value);
+  let r = out[0..olen];
+  return r;
+}
+
+fn hpack_status_index(status: int) -> int {
+  if status == 200 { return 8; }
+  if status == 204 { return 9; }
+  if status == 206 { return 10; }
+  if status == 304 { return 11; }
+  if status == 400 { return 12; }
+  if status == 404 { return 13; }
+  if status == 500 { return 14; }
+  return 0 - 1;
+}
+
+fn h2_lower(text: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c >= 65 && c <= 90 { out = out + str(rune(c + 32)); }
+    else { out = out + str(rune(c)); }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn hpack_skip_header(lname: string) -> bool {
+  return lname == "connection" || lname == "keep-alive" ||
+         lname == "transfer-encoding" || lname == "upgrade" ||
+         lname == "proxy-connection" || lname == "te";
+}
+
+// head is an HTTP/1.1 header block ("Name: value\r\n" lines). Emits an
+// HPACK block: :status indexed when known, everything else literal
+// without indexing in raw (unhuffmaned) form, hop-by-hop dropped,
+// names lowercased.
+pub fn hpack_encode_headers(status: int, head: string) -> bytes {
+  let out = buffer(4096);
+  let olen = 0;
+  let sidx = hpack_status_index(status);
+  if sidx >= 0 {
+    out[olen] = 128 | sidx;
+    olen = olen + 1;
+  } else {
+    hpack_int_write(ref out, ref olen, 4, 0, 8);
+    out = hpack_write_string(out, ref olen, str(status));
+  }
+  let pos = 0;
+  while pos < len(head) {
+    let eol = pos;
+    let found = false;
+    while eol + 1 < len(head) && !found {
+      if byte_at(head, eol) == 13 && byte_at(head, eol + 1) == 10 {
+        found = true;
+      } else {
+        eol = eol + 1;
+      }
+    }
+    if !found { eol = len(head); }
+    let line = head[pos..eol];
+    if found { pos = eol + 2; } else { pos = len(head); }
+    if len(line) > 0 {
+      let colon = 0 - 1;
+      let ci = 0;
+      while ci < len(line) {
+        if colon < 0 && byte_at(line, ci) == 58 { colon = ci; }
+        ci = ci + 1;
+      }
+      if colon > 0 {
+        let name = h2_lower(line[0..colon]);
+        let value = line[colon + 1 .. len(line)];
+        let vi = 0;
+        while vi < len(value) &&
+              (byte_at(value, vi) == 32 || byte_at(value, vi) == 9) {
+          vi = vi + 1;
+        }
+        value = value[vi .. len(value)];
+        if !hpack_skip_header(name) {
+          out = hpack_buf_grow(out, olen, len(name) + len(value) + 16);
+          hpack_int_write(ref out, ref olen, 4, 0, 0);
+          out = hpack_write_string(out, ref olen, name);
+          out = hpack_write_string(out, ref olen, value);
+        }
+      }
+    }
+  }
+  let r = out[0..olen];
+  return r;
+}
+
+// ------------------------------------------------------------------ transport
+// Connection state lives in caller-owned locals (buffers are preallocated
+// and never reassigned: this subset refuses bytes-ref reassignment and
+// bytes-field assignment, so growth happens by index into fixed buffers).
+// Modes: 0 = TLS session (sess + fd), 1 = plain fd, 2 = memory source.
+
+fn h2_compact(ref buf: bytes, ref pos: int, ref buf_len: int) {
+  if pos > 0 {
+    let keep = buf_len - pos;
+    let i = 0;
+    while i < keep {
+      buf[i] = buf[pos + i];
+      i = i + 1;
+    }
+    buf_len = keep;
+    pos = 0;
+  }
+}
+
+fn h2_fill(mode: int, ref sess: bytes, fd: int, ref buf: bytes,
+           ref pos: int, ref buf_len: int, ref mem: bytes,
+           ref mem_pos: int, ref eof: bool) -> bool {
+  if eof { return false; }
+  h2_compact(ref buf, ref pos, ref buf_len);
+  if mode == 2 {
+    if mem_pos >= len(mem) {
+      eof = true;
+      return false;
+    }
+    let take = len(mem) - mem_pos;
+    if take > 16384 { take = 16384; }
+    if buf_len + take > len(buf) { take = len(buf) - buf_len; }
+    if take <= 0 { return true; }
+    let i = 0;
+    while i < take {
+      buf[buf_len + i] = mem[mem_pos + i];
+      i = i + 1;
+    }
+    mem_pos = mem_pos + take;
+    buf_len = buf_len + take;
+    return true;
+  }
+  if mode == 0 {
+    let chunk = tls_read(ref sess, 60000);
+    if len(chunk) == 0 {
+      eof = true;
+      return false;
+    }
+    if buf_len + len(chunk) > len(buf) { return false; }
+    let i = 0;
+    while i < len(chunk) {
+      buf[buf_len + i] = chunk[i];
+      i = i + 1;
+    }
+    buf_len = buf_len + len(chunk);
+    return true;
+  }
+  if buf_len >= len(buf) { return true; }
+  let n = io_read_into(fd, ref buf, buf_len, len(buf) - buf_len);
+  if n > 0 {
+    buf_len = buf_len + n;
+    return true;
+  }
+  if n == 0 {
+    eof = true;
+    return false;
+  }
+  if io_would_block(n) { return true; }
+  eof = true;
+  return false;
+}
+
+fn h2_read_exact(mode: int, ref sess: bytes, fd: int, ref buf: bytes,
+                 ref pos: int, ref buf_len: int, ref mem: bytes,
+                 ref mem_pos: int, ref eof: bool, ref dst: bytes,
+                 need: int) -> bool {
+  let got = 0;
+  while got < need {
+    let avail = buf_len - pos;
+    if avail > 0 {
+      let take = avail;
+      if take > need - got { take = need - got; }
+      let i = 0;
+      while i < take {
+        dst[got + i] = buf[pos + i];
+        i = i + 1;
+      }
+      pos = pos + take;
+      got = got + take;
+    } else if !h2_fill(mode, ref sess, fd, ref buf, ref pos, ref buf_len,
+                       ref mem, ref mem_pos, ref eof) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn h2_read_one(mode: int, ref sess: bytes, fd: int, ref buf: bytes,
+               ref pos: int, ref buf_len: int, ref mem: bytes,
+               ref mem_pos: int, ref eof: bool, ref ftype: int,
+               ref flags: int, ref sid: int, ref raw_len: int,
+               ref payload: bytes, ref payload_len: int) -> int {
+  while buf_len - pos == 0 {
+    if !h2_fill(mode, ref sess, fd, ref buf, ref pos, ref buf_len,
+                ref mem, ref mem_pos, ref eof) {
+      if eof { return 0; }
+      return 0 - 1;
+    }
+  }
+  let hdr = buffer(9);
+  if !h2_read_exact(mode, ref sess, fd, ref buf, ref pos, ref buf_len,
+                    ref mem, ref mem_pos, ref eof, ref hdr, 9) {
+    return 0 - 1;
+  }
+  let plen = hdr[0] * 65536 + hdr[1] * 256 + hdr[2];
+  ftype = hdr[3];
+  flags = hdr[4];
+  sid = ((hdr[5] & 127) << 24) | (hdr[6] << 16) | (hdr[7] << 8) | hdr[8];
+  raw_len = plen;
+  if plen > len(payload) { return 0 - 1; }
+  if plen > 0 && !h2_read_exact(mode, ref sess, fd, ref buf, ref pos,
+                                ref buf_len, ref mem, ref mem_pos, ref eof,
+                                ref payload, plen) {
+    return 0 - 1;
+  }
+  let off = 0;
+  let pad = 0;
+  let is_data = ftype == H2_FRAME_DATA;
+  let is_headers = ftype == H2_FRAME_HEADERS;
+  let is_push = ftype == H2_FRAME_PUSH;
+  if (is_data || is_headers || is_push) && (flags & H2_FLAG_PADDED) != 0 {
+    if plen < 1 { return 0 - 1; }
+    pad = payload[0];
+    off = 1;
+    if pad > plen - off { return 0 - 1; }
+  }
+  if is_headers && (flags & H2_FLAG_PRIORITY) != 0 {
+    if plen - off - pad < 5 { return 0 - 1; }
+    off = off + 5;
+  }
+  if is_push {
+    if plen - off - pad < 4 { return 0 - 1; }
+    off = off + 4;
+  }
+  // Compact the fragment to payload[0..payload_len].
+  let flen = plen - off - pad;
+  let i = 0;
+  while i < flen {
+    payload[i] = payload[off + i];
+    i = i + 1;
+  }
+  payload_len = flen;
+  return 1;
+}
+
+// Reads one frame, assembling CONTINUATIONs onto HEADERS/PUSH_PROMISE.
+// Returns 1 frame read, 0 clean EOF at a frame boundary, -1 error.
+// payload must hold at least H2_MAX_HEADER_BLOCK + 16384 bytes.
+pub fn h2_read_frame(mode: int, ref sess: bytes, fd: int, ref buf: bytes,
+                     ref pos: int, ref buf_len: int, ref mem: bytes,
+                     ref mem_pos: int, ref eof: bool, ref ftype: int,
+                     ref flags: int, ref sid: int, ref raw_len: int,
+                     ref payload: bytes, ref payload_len: int) -> int {
+  let rc = h2_read_one(mode, ref sess, fd, ref buf, ref pos, ref buf_len,
+                       ref mem, ref mem_pos, ref eof, ref ftype, ref flags,
+                       ref sid, ref raw_len, ref payload, ref payload_len);
+  if rc != 1 { return rc; }
+  if (ftype == H2_FRAME_HEADERS || ftype == H2_FRAME_PUSH) &&
+     (flags & H2_FLAG_END_HEADERS) == 0 {
+    let total = payload_len;
+    let done = false;
+    while !done {
+      let ntype = 0;
+      let nflags = 0;
+      let nsid = 0;
+      let nraw = 0;
+      // Continuation payloads append after the first fragment: read
+      // into a scratch tail of the same buffer via a fresh read_one
+      // into payload, then move. Simpler: read into a second buffer
+      // sized like payload and append.
+      let scratch = buffer(len(payload));
+      let slen = 0;
+      let rc2 = h2_read_one(mode, ref sess, fd, ref buf, ref pos, ref buf_len,
+                            ref mem, ref mem_pos, ref eof, ref ntype,
+                            ref nflags, ref nsid, ref nraw, ref scratch,
+                            ref slen);
+      if rc2 != 1 { return 0 - 1; }
+      if ntype != H2_FRAME_CONTINUATION || nsid != sid { return 0 - 1; }
+      if total + slen > len(payload) { return 0 - 1; }
+      let j = 0;
+      while j < slen {
+        payload[total + j] = scratch[j];
+        j = j + 1;
+      }
+      total = total + slen;
+      raw_len = raw_len + nraw;
+      if total > H2_MAX_HEADER_BLOCK { return 0 - 1; }
+      if (nflags & H2_FLAG_END_HEADERS) != 0 { done = true; }
+    }
+    payload_len = total;
+    flags = flags | H2_FLAG_END_HEADERS;
+  }
+  return 1;
+}
+
+pub fn h2_write_frame(mode: int, ref sess: bytes, fd: int, ftype: int,
+                      flags: int, sid: int, payload: bytes,
+                      payload_len: int) -> bool {
+  let total = 9 + payload_len;
+  let buf = buffer(total);
+  buf[0] = (payload_len >> 16) & 255;
+  buf[1] = (payload_len >> 8) & 255;
+  buf[2] = payload_len & 255;
+  buf[3] = ftype;
+  buf[4] = flags;
+  buf[5] = (sid >> 24) & 127;
+  buf[6] = (sid >> 16) & 255;
+  buf[7] = (sid >> 8) & 255;
+  buf[8] = sid & 255;
+  let i = 0;
+  while i < payload_len {
+    buf[9 + i] = payload[i];
+    i = i + 1;
+  }
+  if mode == 0 {
+    let w = tls_write(ref sess, buf, 15000);
+    return w == total;
+  }
+  if mode == 2 { return true; }
+  let off = 0;
+  while off < total {
+    let w = io_write_from(fd, ref buf, off, total - off);
+    if w > 0 {
+      off = off + w;
+    } else if w == 0 || io_would_block(w) {
+      sleep_ms(1);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn h2_cat(a: bytes, b: bytes) -> bytes {
+  let out = buffer(len(a) + len(b));
+  let i = 0;
+  while i < len(a) {
+    out[i] = a[i];
+    i = i + 1;
+  }
+  let j = 0;
+  while j < len(b) {
+    out[len(a) + j] = b[j];
+    j = j + 1;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ serve state
+fn h2_flag(flags: int, bit: int) -> int {
+  if (flags & bit) != 0 { return 1; }
+  return 0;
+}
+
+fn h2_bool_int(b: bool) -> int {
+  if b { return 1; }
+  return 0;
+}
+
+pub struct H2State {
+  peer_initial: int;
+  peer_max_frame: int;
+  conn_send_win: int;
+  conn_recv_win: int;
+  max_client_sid: int;
+  goaway: bool;
+  sids: List[int];
+  methods: List[string];
+  paths: List[string];
+  auths: List[string];
+  hdrs: List[string];
+  ends: List[int];
+  dead: List[int];
+  send_wins: List[int];
+  body_offs: List[int];
+  body_lens: List[int];
+  ready: List[int];
+  err: string;
+}
+
+fn h2_slot_find(ref st: H2State, sid: int) -> int {
+  let i = 0;
+  while i < len(st.sids) {
+    if get(ref st.sids, i) == sid { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn h2_slot_remove(ref st: H2State, idx: int) {
+  let sids = List[int]();
+  let methods = List[string]();
+  let paths = List[string]();
+  let auths = List[string]();
+  let hdrs = List[string]();
+  let ends = List[int]();
+  let dead = List[int]();
+  let send_wins = List[int]();
+  let offs = List[int]();
+  let lens = List[int]();
+  let i = 0;
+  while i < len(st.sids) {
+    if i != idx {
+      push(ref sids, get(ref st.sids, i));
+      push(ref methods, get(ref st.methods, i));
+      push(ref paths, get(ref st.paths, i));
+      push(ref auths, get(ref st.auths, i));
+      push(ref hdrs, get(ref st.hdrs, i));
+      push(ref ends, get(ref st.ends, i));
+      push(ref dead, get(ref st.dead, i));
+      push(ref send_wins, get(ref st.send_wins, i));
+      push(ref offs, get(ref st.body_offs, i));
+      push(ref lens, get(ref st.body_lens, i));
+    }
+    i = i + 1;
+  }
+  st.sids = sids;
+  st.methods = methods;
+  st.paths = paths;
+  st.auths = auths;
+  st.hdrs = hdrs;
+  st.ends = ends;
+  st.dead = dead;
+  st.send_wins = send_wins;
+  st.body_offs = offs;
+  st.body_lens = lens;
+}
+
+fn h2_ready_remove(ref st: H2State, sid: int) {
+  let nr = List[int]();
+  let i = 0;
+  while i < len(st.ready) {
+    if get(ref st.ready, i) != sid { push(ref nr, get(ref st.ready, i)); }
+    i = i + 1;
+  }
+  st.ready = nr;
+}
+
+fn h2_send_rst(ref st: H2State, mode: int, ref sess: bytes, fd: int,
+               sid: int, code: int) {
+  let p = buffer(4);
+  p[0] = (code >> 24) & 255;
+  p[1] = (code >> 16) & 255;
+  p[2] = (code >> 8) & 255;
+  p[3] = code & 255;
+  h2_write_frame(mode, ref sess, fd, H2_FRAME_RST, 0, sid, p, 4);
+}
+
+fn h2_goaway(ref st: H2State, mode: int, ref sess: bytes, fd: int,
+             code: int) {
+  let p = buffer(8);
+  let last = st.max_client_sid;
+  p[0] = (last >> 24) & 255;
+  p[1] = (last >> 16) & 255;
+  p[2] = (last >> 8) & 255;
+  p[3] = last & 255;
+  p[4] = (code >> 24) & 255;
+  p[5] = (code >> 16) & 255;
+  p[6] = (code >> 8) & 255;
+  p[7] = code & 255;
+  h2_write_frame(mode, ref sess, fd, H2_FRAME_GOAWAY, 0, 0, p, 8);
+  st.goaway = true;
+}
+
+fn h2_has_upper(s: string) -> bool {
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// Frame dispatch shared by the main loop and the flow-control stall
+// loop. Returns 1 when the connection should close.
+fn h2_dispatch(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, fd: int,
+               ref pool: bytes, ref pool_len: int,
+               ftype: int, flags: int, sid: int, raw_len: int,
+               payload: bytes, payload_len: int, max_body: int) -> int {
+  if ftype == H2_FRAME_SETTINGS {
+    if sid != 0 {
+      h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+      return 1;
+    }
+    if (flags & H2_FLAG_ACK) != 0 {
+      if payload_len != 0 {
+        h2_goaway(ref st, mode, ref sess, fd, H2_ERR_FRAME_SIZE);
+        return 1;
+      }
+      return 0;
+    }
+    if payload_len % 6 != 0 {
+      h2_goaway(ref st, mode, ref sess, fd, H2_ERR_FRAME_SIZE);
+      return 1;
+    }
+    let i = 0;
+    while i + 6 <= payload_len {
+      let id = payload[i] * 256 + payload[i + 1];
+      let v = payload[i + 2] * 16777216 + payload[i + 3] * 65536 +
+              payload[i + 4] * 256 + payload[i + 5];
+      if id == H2_SET_TABLE_SIZE {
+        dyn.limit = v;
+      } else if id == H2_SET_ENABLE_PUSH {
+        if v > 1 {
+          h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+          return 1;
+        }
+      } else if id == H2_SET_INITIAL_WINDOW {
+        if v > 2147483647 {
+          h2_goaway(ref st, mode, ref sess, fd, H2_ERR_FLOW);
+          return 1;
+        }
+        let delta = v - st.peer_initial;
+        st.peer_initial = v;
+        let j = 0;
+        while j < len(st.send_wins) {
+          set(ref st.send_wins, j, get(ref st.send_wins, j) + delta);
+          j = j + 1;
+        }
+      } else if id == H2_SET_MAX_FRAME {
+        if v < 16384 || v > 16777215 {
+          h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+          return 1;
+        }
+        st.peer_max_frame = v;
+      }
+      i = i + 6;
+    }
+    h2_write_frame(mode, ref sess, fd, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0,
+                   buffer(0), 0);
+    return 0;
+  }
+  if ftype == H2_FRAME_PING {
+    if sid != 0 {
+      h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+      return 1;
+    }
+    if payload_len != 8 {
+      h2_goaway(ref st, mode, ref sess, fd, H2_ERR_FRAME_SIZE);
+      return 1;
+    }
+    if (flags & H2_FLAG_ACK) == 0 {
+      h2_write_frame(mode, ref sess, fd, H2_FRAME_PING, H2_FLAG_ACK, 0,
+                     payload, payload_len);
+    }
+    return 0;
+  }
+  if ftype == H2_FRAME_WINDOW {
+    if payload_len != 4 {
+      if sid == 0 {
+        h2_goaway(ref st, mode, ref sess, fd, H2_ERR_FRAME_SIZE);
+        return 1;
+      }
+      h2_send_rst(ref st, mode, ref sess, fd, sid, H2_ERR_FRAME_SIZE);
+      return 0;
+    }
+    let inc = ((payload[0] & 127) << 24) | (payload[1] << 16) |
+              (payload[2] << 8) | payload[3];
+    if inc == 0 {
+      if sid == 0 {
+        h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+        return 1;
+      }
+      h2_send_rst(ref st, mode, ref sess, fd, sid, H2_ERR_PROTOCOL);
+      let idx = h2_slot_find(ref st, sid);
+      if idx >= 0 { set(ref st.dead, idx, 1); }
+      return 0;
+    }
+    if sid == 0 {
+      st.conn_send_win = st.conn_send_win + inc;
+      if st.conn_send_win > 2147483647 {
+        h2_goaway(ref st, mode, ref sess, fd, H2_ERR_FLOW);
+        return 1;
+      }
+    } else {
+      let idx = h2_slot_find(ref st, sid);
+      if idx >= 0 {
+        let nw = get(ref st.send_wins, idx) + inc;
+        if nw > 2147483647 {
+          h2_goaway(ref st, mode, ref sess, fd, H2_ERR_FLOW);
+          return 1;
+        }
+        set(ref st.send_wins, idx, nw);
+      }
+    }
+    return 0;
+  }
+  if ftype == H2_FRAME_GOAWAY {
+    return 1;
+  }
+  if ftype == H2_FRAME_RST {
+    if sid == 0 {
+      h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+      return 1;
+    }
+    let idx = h2_slot_find(ref st, sid);
+    if idx >= 0 {
+      h2_slot_remove(ref st, idx);
+      h2_ready_remove(ref st, sid);
+    }
+    return 0;
+  }
+  if ftype == H2_FRAME_PRIORITY {
+    if sid == 0 {
+      h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+      return 1;
+    }
+    return 0;
+  }
+  if ftype == H2_FRAME_PUSH {
+    h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+    return 1;
+  }
+  if ftype == H2_FRAME_CONTINUATION {
+    h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+    return 1;
+  }
+  if ftype == H2_FRAME_HEADERS {
+    return h2_on_headers(ref st, ref dyn, mode, ref sess, fd, pool_len, flags, sid, payload,
+                         payload_len);
+  }
+  if ftype == H2_FRAME_DATA {
+    return h2_on_data(ref st, mode, ref sess, fd, ref pool, ref pool_len,
+                      flags, sid, raw_len, payload, payload_len, max_body);
+  }
+  return 0;
+}
+
+fn h2_on_headers(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, fd: int,
+                 pool_len: int, flags: int, sid: int, payload: bytes,
+                 payload_len: int) -> int {
+  if sid == 0 || (sid & 1) == 0 {
+    h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+    return 1;
+  }
+  let idx = h2_slot_find(ref st, sid);
+  let names = List[string]();
+  let values = List[string]();
+  let block = payload[0..payload_len];
+  if !hpack_decode(ref dyn, block, ref names, ref values) {
+    h2_goaway(ref st, mode, ref sess, fd, H2_ERR_COMPRESSION);
+    return 1;
+  }
+  if idx >= 0 {
+    if (flags & H2_FLAG_END_STREAM) != 0 && get(ref st.dead, idx) == 0 &&
+       get(ref st.ends, idx) == 0 {
+      set(ref st.ends, idx, 1);
+      push(ref st.ready, sid);
+    }
+    return 0;
+  }
+  if sid <= st.max_client_sid {
+    h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+    return 1;
+  }
+  st.max_client_sid = sid;
+  let method = "";
+  let path = "";
+  let scheme = "";
+  let auth = "";
+  let n_method = 0;
+  let n_path = 0;
+  let n_scheme = 0;
+  let bad = false;
+  let hdrs = "";
+  let i = 0;
+  while i < len(names) {
+    let nm = get(ref names, i);
+    let vl = get(ref values, i);
+    if nm == ":method" {
+      method = vl;
+      n_method = n_method + 1;
+    } else if nm == ":path" {
+      path = vl;
+      n_path = n_path + 1;
+    } else if nm == ":scheme" {
+      scheme = vl;
+      n_scheme = n_scheme + 1;
+    } else if nm == ":authority" {
+      auth = vl;
+    } else if len(nm) == 0 {
+      bad = true;
+    } else if byte_at(nm, 0) == 58 {
+      bad = true;
+    } else {
+      if h2_has_upper(nm) { bad = true; }
+      if nm == "te" && vl != "trailers" { bad = true; }
+      if nm == "content-length" {
+        // The synthesized HTTP/1.1 request carries its own
+        // Content-Length from the buffered body; a second one from
+        // the client would trip the strict parser.
+      } else if nm != "host" {
+        hdrs = hdrs + nm + ": " + vl + "\r\n";
+      } else if auth == "" {
+        auth = vl;
+      }
+    }
+    i = i + 1;
+  }
+  if n_method != 1 || n_path != 1 || n_scheme != 1 || len(method) == 0 ||
+     len(path) == 0 {
+    bad = true;
+  }
+  push(ref st.sids, sid);
+  push(ref st.methods, method);
+  push(ref st.paths, path);
+  push(ref st.auths, auth);
+  push(ref st.hdrs, hdrs);
+  push(ref st.ends, h2_flag(flags, H2_FLAG_END_STREAM));
+  push(ref st.dead, h2_bool_int(bad));
+  push(ref st.send_wins, st.peer_initial);
+  push(ref st.body_offs, pool_len);
+  push(ref st.body_lens, 0);
+  let nidx = len(st.sids) - 1;
+  if bad {
+    h2_send_rst(ref st, mode, ref sess, fd, sid, H2_ERR_PROTOCOL);
+  } else if len(st.sids) > H2_OUR_MAX_CONCURRENT {
+    set(ref st.dead, nidx, 1);
+    h2_send_rst(ref st, mode, ref sess, fd, sid, H2_ERR_REFUSED);
+  } else if (flags & H2_FLAG_END_STREAM) != 0 {
+    push(ref st.ready, sid);
+  }
+  return 0;
+}
+
+fn h2_pool_put(ref pool: bytes, ref pool_len: int, data: bytes,
+               data_len: int) {
+  let j = 0;
+  while j < data_len {
+    pool[pool_len + j] = data[j];
+    j = j + 1;
+  }
+  pool_len = pool_len + data_len;
+}
+
+fn h2_on_data(ref st: H2State, mode: int, ref sess: bytes, fd: int,
+              ref pool: bytes, ref pool_len: int,
+              flags: int, sid: int, raw_len: int, payload: bytes,
+              payload_len: int, max_body: int) -> int {
+  if sid == 0 {
+    h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+    return 1;
+  }
+  st.conn_recv_win = st.conn_recv_win - raw_len;
+  if st.conn_recv_win < 0 {
+    h2_goaway(ref st, mode, ref sess, fd, H2_ERR_FLOW);
+    return 1;
+  }
+  let upd = buffer(4);
+  upd[0] = (raw_len >> 24) & 255;
+  upd[1] = (raw_len >> 16) & 255;
+  upd[2] = (raw_len >> 8) & 255;
+  upd[3] = raw_len & 255;
+  let idx = h2_slot_find(ref st, sid);
+  if idx < 0 {
+    h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, 0, upd, 4);
+    st.conn_recv_win = st.conn_recv_win + raw_len;
+    return 0;
+  }
+  let dead = get(ref st.dead, idx) == 1;
+  if !dead {
+    if pool_len + payload_len > len(pool) {
+      set(ref st.dead, idx, 1);
+      dead = true;
+      h2_send_rst(ref st, mode, ref sess, fd, sid, H2_ERR_REFUSED);
+    } else {
+      h2_pool_put(ref pool, ref pool_len, payload, payload_len);
+      set(ref st.body_lens, idx, get(ref st.body_lens, idx) + payload_len);
+      if get(ref st.body_lens, idx) > max_body {
+        set(ref st.dead, idx, 1);
+        dead = true;
+        h2_send_rst(ref st, mode, ref sess, fd, sid, H2_ERR_REFUSED);
+      }
+    }
+  }
+  if !dead {
+    h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, 0, upd, 4);
+    st.conn_recv_win = st.conn_recv_win + raw_len;
+    h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, sid, upd, 4);
+  }
+  if (flags & H2_FLAG_END_STREAM) != 0 && get(ref st.dead, idx) == 0 &&
+     get(ref st.ends, idx) == 0 {
+    set(ref st.ends, idx, 1);
+    push(ref st.ready, sid);
+  }
+  return 0;
+}
+
+fn h2_write_all_pair(ref pair: file, data: bytes) -> bool {
+  let off = 0;
+  while off < len(data) {
+    let w = write(pair, data[off .. len(data)]);
+    if w <= 0 { return false; }
+    off = off + w;
+  }
+  return true;
+}
+
+// Processes one ready stream: synthesize the HTTP/1.1 request onto the
+// pair, read the HTTP/1.1 response, re-frame it. Returns 1 when the
+// connection should close.
+fn h2_process(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, fd: int,
+              ref pair: file, ref buf: bytes, ref pos: int,
+              ref buf_len: int, ref mem: bytes, ref mem_pos: int,
+              ref eof: bool, ref pool: bytes, ref pool_len: int,
+              ref scratch: bytes, sid: int,
+              max_body: int) -> int {
+  let idx = h2_slot_find(ref st, sid);
+  if idx < 0 { return 0; }
+  if get(ref st.dead, idx) == 1 {
+    h2_slot_remove(ref st, idx);
+    return 0;
+  }
+  let method = get(ref st.methods, idx);
+  let path = get(ref st.paths, idx);
+  let auth = get(ref st.auths, idx);
+  let hdrs = get(ref st.hdrs, idx);
+  let boff = get(ref st.body_offs, idx);
+  let blen = get(ref st.body_lens, idx);
+  let is_head = method == "HEAD";
+  let wire_method = method;
+  if is_head { wire_method = "GET"; }
+  let host = auth;
+  if host == "" { host = "localhost"; }
+  let head = wire_method + " " + path + " HTTP/1.1\r\nHost: " + host +
+             "\r\n" + hdrs + "Content-Length: " + str(blen) + "\r\n\r\n";
+  match http_write_all(ref pair, head) {
+    Result.Ok(w) => { }
+    Result.Err(e) => {
+      h2_slot_remove(ref st, idx);
+      return 1;
+    }
+  }
+  if blen > 0 {
+    let body = clone(pool[boff .. boff + blen]);
+    if !h2_write_all_pair(ref pair, body) {
+      h2_slot_remove(ref st, idx);
+      return 1;
+    }
+  }
+  let resp = http_read_response_keep(ref pair);
+  let status = 502;
+  let rhead = "";
+  let rbody = buffer(0);
+  if resp.error == "" {
+    status = resp.status;
+    rhead = resp.headers;
+    let rb = bytes(resp.body);
+    rbody = rb;
+  }
+  if is_head {
+    rbody = buffer(0);
+  }
+  let block = hpack_encode_headers(status, rhead);
+  let hflags = H2_FLAG_END_HEADERS;
+  if len(rbody) == 0 { hflags = hflags | H2_FLAG_END_STREAM; }
+  if !h2_write_frame(mode, ref sess, fd, H2_FRAME_HEADERS, hflags, sid,
+                    block, len(block)) {
+    return 1;
+  }
+  let sent = 0;
+  let stalls = 0;
+  while sent < len(rbody) {
+    let cidx = h2_slot_find(ref st, sid);
+    let swin = 0;
+    let cwin = st.conn_send_win;
+    if cidx >= 0 { swin = get(ref st.send_wins, cidx); }
+    let chunk = len(rbody) - sent;
+    if chunk > st.peer_max_frame { chunk = st.peer_max_frame; }
+    if chunk > cwin { chunk = cwin; }
+    if chunk > swin { chunk = swin; }
+    if chunk <= 0 {
+      stalls = stalls + 1;
+      if stalls > 20 { return 1; }
+      let ftype = 0;
+      let fflags = 0;
+      let fsid = 0;
+      let fraw = 0;
+      let fplen = 0;
+      let rc = h2_read_frame(mode, ref sess, fd, ref buf, ref pos,
+                             ref buf_len, ref mem, ref mem_pos, ref eof,
+                             ref ftype, ref fflags, ref fsid, ref fraw,
+                             ref scratch, ref fplen);
+      if rc != 1 { return 1; }
+      if h2_dispatch(ref st, ref dyn, mode, ref sess, fd, ref pool, ref pool_len, ftype, fflags, fsid, fraw,
+                     scratch, fplen, max_body) != 0 { return 1; }
+      if h2_slot_find(ref st, sid) < 0 { return 0; }
+      continue;
+    }
+    stalls = 0;
+    let piece = rbody[sent .. sent + chunk];
+    let dflags = 0;
+    if sent + chunk >= len(rbody) { dflags = H2_FLAG_END_STREAM; }
+    if !h2_write_frame(mode, ref sess, fd, H2_FRAME_DATA, dflags, sid,
+                       piece, chunk) {
+      return 1;
+    }
+    st.conn_send_win = st.conn_send_win - chunk;
+    let cidx2 = h2_slot_find(ref st, sid);
+    if cidx2 >= 0 {
+      set(ref st.send_wins, cidx2, get(ref st.send_wins, cidx2) - chunk);
+    }
+    sent = sent + chunk;
+  }
+  let fidx = h2_slot_find(ref st, sid);
+  if fidx >= 0 { h2_slot_remove(ref st, fidx); }
+  return 0;
+}
+
+fn h2_serve_conn(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, fd: int,
+                 ref pair: file, ref buf: bytes, ref pos: int,
+                 ref buf_len: int, ref mem: bytes, ref mem_pos: int,
+                 ref eof: bool, max_body: int) -> int {
+  let want = bytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+  let got = buffer(24);
+  if !h2_read_exact(mode, ref sess, fd, ref buf, ref pos, ref buf_len,
+                    ref mem, ref mem_pos, ref eof, ref got, 24) {
+    return 1;
+  }
+  let i = 0;
+  let match_ok = true;
+  while i < 24 {
+    if got[i] != want[i] { match_ok = false; }
+    i = i + 1;
+  }
+  if !match_ok { return 1; }
+  let sp = buffer(36);
+  let sets = List[int]();
+  push(ref sets, H2_SET_TABLE_SIZE);
+  push(ref sets, H2_OUR_TABLE_SIZE);
+  push(ref sets, H2_SET_ENABLE_PUSH);
+  push(ref sets, 0);
+  push(ref sets, H2_SET_MAX_STREAMS);
+  push(ref sets, H2_OUR_MAX_CONCURRENT);
+  push(ref sets, H2_SET_INITIAL_WINDOW);
+  push(ref sets, H2_OUR_INITIAL_WINDOW);
+  push(ref sets, H2_SET_MAX_FRAME);
+  push(ref sets, H2_OUR_MAX_FRAME);
+  push(ref sets, H2_SET_MAX_HEADER_LIST);
+  push(ref sets, H2_MAX_HEADER_BLOCK);
+  let si = 0;
+  while si < 6 {
+    let v = get(ref sets, si * 2 + 1);
+    sp[si * 6] = (get(ref sets, si * 2) >> 8) & 255;
+    sp[si * 6 + 1] = get(ref sets, si * 2) & 255;
+    sp[si * 6 + 2] = (v >> 24) & 255;
+    sp[si * 6 + 3] = (v >> 16) & 255;
+    sp[si * 6 + 4] = (v >> 8) & 255;
+    sp[si * 6 + 5] = v & 255;
+    si = si + 1;
+  }
+  if !h2_write_frame(mode, ref sess, fd, H2_FRAME_SETTINGS, 0, 0, sp, 36) {
+    return 1;
+  }
+  let wu = buffer(4);
+  let big = 67108864;
+  wu[0] = (big >> 24) & 255;
+  wu[1] = (big >> 16) & 255;
+  wu[2] = (big >> 8) & 255;
+  wu[3] = big & 255;
+  if !h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, 0, wu, 4) {
+    return 1;
+  }
+  st.conn_recv_win = st.conn_recv_win + big;
+  let pool = buffer(max_body + 65536);
+  let pool_len = 0;
+  let done = false;
+  let first_frame = true;
+  let fpayload = buffer(81920);
+  while !done {
+    if len(st.sids) == 0 && len(st.ready) == 0 {
+      pool_len = 0;
+    }
+    if len(st.ready) > 0 {
+      let sid = get(ref st.ready, 0);
+      let nr = List[int]();
+      let ri = 1;
+      while ri < len(st.ready) {
+        push(ref nr, get(ref st.ready, ri));
+        ri = ri + 1;
+      }
+      st.ready = nr;
+      if h2_process(ref st, ref dyn, mode, ref sess, fd, ref pair, ref buf, ref pos,
+                    ref buf_len, ref mem, ref mem_pos, ref eof, ref pool,
+                    ref pool_len, ref fpayload, sid, max_body) != 0 {
+        done = true;
+      }
+    } else {
+      let ftype = 0;
+      let fflags = 0;
+      let fsid = 0;
+      let fraw = 0;
+      let fplen = 0;
+      let rc = h2_read_frame(mode, ref sess, fd, ref buf, ref pos,
+                             ref buf_len, ref mem, ref mem_pos, ref eof,
+                             ref ftype, ref fflags, ref fsid, ref fraw,
+                             ref fpayload, ref fplen);
+      if rc != 1 {
+        done = true;
+      } else if first_frame && ftype != H2_FRAME_SETTINGS {
+        h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
+        done = true;
+      } else if h2_dispatch(ref st, ref dyn, mode, ref sess, fd, ref pool,
+                            ref pool_len, ftype, fflags, fsid,
+                            fraw, fpayload, fplen, max_body) != 0 {
+        done = true;
+      }
+      first_frame = false;
+    }
+  }
+  return 0;
+}
+
+// Serves one HTTP/2 connection over a TLS session (fd-mode), translating
+// streams onto the plaintext pair file (the peer runs the HTTP/1.1
+// handler). Returns when the connection ends; the caller closes both.
+pub fn http2_serve_tls(ref sess: bytes, fd: int, ref pair: file,
+                       max_body: int) -> int {
+  let st = H2State {   peer_initial: 65535, peer_max_frame: 16384,
+                     conn_send_win: 65535, conn_recv_win: 65535,
+                     max_client_sid: 0, goaway: false,
+                     sids: List[int](), methods: List[string](),
+                     paths: List[string](), auths: List[string](),
+                     hdrs: List[string](), ends: List[int](),
+                     dead: List[int](), send_wins: List[int](),
+                     body_offs: List[int](), body_lens: List[int](),
+                       ready: List[int](), err: "" };
+  let dyn = hpack_dyn_new(H2_OUR_TABLE_SIZE);
+  let buf = buffer(262144);
+  let pos = 0;
+  let buf_len = 0;
+  let mem = buffer(0);
+  let mem_pos = 0;
+  let eof = false;
+  return h2_serve_conn(ref st, ref dyn, 0, ref sess, fd, ref pair, ref buf, ref pos,
+                       ref buf_len, ref mem, ref mem_pos, ref eof, max_body);
+}
+
+// Plaintext variant (tests over loopback TCP).
+pub fn http2_serve_plain(fd: int, ref pair: file, max_body: int) -> int {
+  let st = H2State {   peer_initial: 65535, peer_max_frame: 16384,
+                     conn_send_win: 65535, conn_recv_win: 65535,
+                     max_client_sid: 0, goaway: false,
+                     sids: List[int](), methods: List[string](),
+                     paths: List[string](), auths: List[string](),
+                     hdrs: List[string](), ends: List[int](),
+                     dead: List[int](), send_wins: List[int](),
+                     body_offs: List[int](), body_lens: List[int](),
+                       ready: List[int](), err: "" };
+  let dyn = hpack_dyn_new(H2_OUR_TABLE_SIZE);
+  let sess = buffer(0);
+  let buf = buffer(262144);
+  let pos = 0;
+  let buf_len = 0;
+  let mem = buffer(0);
+  let mem_pos = 0;
+  let eof = false;
+  return h2_serve_conn(ref st, ref dyn, 1, ref sess, fd, ref pair, ref buf, ref pos,
+                       ref buf_len, ref mem, ref mem_pos, ref eof, max_body);
+}
