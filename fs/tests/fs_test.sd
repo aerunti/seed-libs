@@ -165,6 +165,58 @@ fn main() {
     check(fs_exists("."), "exists directory");
   }
 
+  // kind, listing, paths, mkdir/remove/rename (G7)
+  {
+    check(fs_kind("seed_lib_crlf.txt") == FS_KIND_FILE, "kind file");
+    check(fs_is_file("seed_lib_crlf.txt"), "is_file");
+    check(fs_kind(".") == FS_KIND_DIR, "kind dir");
+    check(fs_is_dir("."), "is_dir");
+    check(fs_kind("/no/such/path-xyz") == FS_KIND_MISSING, "kind missing");
+    check(!fs_is_file("/no/such/path-xyz"), "missing is not file");
+    match fs_list(".") {
+      Result.Ok(names) => {
+        check(len(names) >= 1, "list non-empty");
+        let found = false;
+        let i = 0;
+        while i < len(names) {
+          if names[i] == "seed_lib_crlf.txt" { found = true; }
+          check(names[i] != "." && names[i] != "..", "list has no dot entries");
+          i = i + 1;
+        }
+        check(found, "list contains written file");
+      }
+      Result.Err(e) => { check(false, "list failed: " + e); }
+    }
+    match fs_list("/no/such/dir-xyz") {
+      Result.Ok(names) => { check(false, "list of missing dir accepted"); }
+      Result.Err(e) => { check(len(e) > 0, "list missing dir error"); }
+    }
+    check(fs_join("a", "b") == "a/b", "join plain");
+    check(fs_join("a/", "b") == "a/b", "join trailing slash");
+    check(fs_join("a", "/b") == "/b", "join absolute b");
+    check(fs_join("", "b") == "b", "join empty a");
+    check(fs_name("a/b/c.txt") == "c.txt", "name nested");
+    check(fs_name("file") == "file", "name plain");
+    check(fs_name("a/b/") == "b", "name trailing slash");
+    check(fs_parent("a/b/c") == "a/b", "parent nested");
+    check(fs_parent("file") == "", "parent none");
+    check(fs_parent("/file") == "/", "parent root");
+    check(fs_ext("a/b/c.txt") == "txt", "ext simple");
+    check(fs_ext("a/b/c") == "", "ext none");
+    check(fs_ext("a/.hidden") == "", "ext dotfile");
+    check(fs_ext("archive.tar.gz") == "gz", "ext last dot");
+    let mp = "seed_lib_newdir";
+    check(fs_mkdir(mp) == 0, "mkdir ok");
+    check(fs_is_dir(mp), "mkdir made dir");
+    check(fs_remove(mp) == 0, "remove dir");
+    check(fs_kind(mp) == FS_KIND_MISSING, "removed dir missing");
+    let rp = "seed_lib_renamed.txt";
+    check(fs_rename("seed_lib_crlf.txt", rp) == 0, "rename ok");
+    check(fs_exists(rp), "renamed exists");
+    check(!fs_exists("seed_lib_crlf.txt"), "old path gone");
+    check(fs_remove(rp) == 0, "cleanup renamed");
+  }
+
   check(mem_live() == 0, "resource leak");
   print("ok");
 }

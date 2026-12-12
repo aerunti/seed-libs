@@ -3,6 +3,7 @@
 // Writing is recoverable: `try_open`/`try_close` carry the failure and the
 // handle is closed on every path. Reading uses `read_file`, which is still
 // fatal; recoverable reading waits for a `read(f, n)`/`try_read_file` builtin.
+import "std.os";
 
 // A scope-owned output file: the generated drop closes it.
 resource FsOut {
@@ -135,4 +136,119 @@ pub fn fs_try_out_open_with(path: string, line: string) -> Result[FsOut, string]
   let o = fs_try_out_open(path)?;
   write(o.f, line);
   return Result.Ok(o);
+}
+
+// ---------- kind, listing and path helpers (over std.os builtins) ----------
+//
+// stat() reports only a kind: -1 missing, 0 regular file, 1 directory,
+// 2 anything else (FS_KIND_* below). It exposes no mode bits, so there is
+// deliberately no fs_is_executable: callers learn at exec time (exit 126).
+
+const FS_KIND_MISSING = 0 - 1;
+const FS_KIND_FILE = 0;
+const FS_KIND_DIR = 1;
+const FS_KIND_OTHER = 2;
+
+pub fn fs_kind(path: string) -> int {
+  return stat(path);
+}
+
+pub fn fs_is_file(path: string) -> bool {
+  return stat(path) == FS_KIND_FILE;
+}
+
+pub fn fs_is_dir(path: string) -> bool {
+  return stat(path) == FS_KIND_DIR;
+}
+
+// Entry names of a directory (no "." / ".."), in read_dir order. The
+// std.os read_dir payload is one "name<TAB>size<TAB>kind" line per entry;
+// only the name field is surfaced here.
+pub fn fs_list(dir: string) -> Result[List[string], string] {
+  match read_dir(dir) {
+    Result.Ok(text) => {
+      let out = List[string]();
+      let lines = fs_split_lines(text);
+      let i = 0;
+      while i < len(lines) {
+        let line = lines[i];
+        let tab = 0;
+        while tab < len(line) && byte_at(line, tab) != 9 {
+          tab = tab + 1;
+        }
+        if len(line) > 0 {
+          push(ref out, line[0..tab]);
+        }
+        i = i + 1;
+      }
+      return Result.Ok(out);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+pub fn fs_mkdir(path: string) -> int {
+  return mkdir(path);
+}
+
+pub fn fs_remove(path: string) -> int {
+  return remove(path);
+}
+
+pub fn fs_rename(old_path: string, new_path: string) -> int {
+  return rename(old_path, new_path);
+}
+
+// Pure path string helpers. Separator is always '/'; the runtime accepts
+// it on Windows too. These are lexical only — no filesystem access.
+
+pub fn fs_join(a: string, b: string) -> string {
+  if len(a) == 0 { return b; }
+  if len(b) > 0 && byte_at(b, 0) == 47 { return b; }
+  if byte_at(a, len(a) - 1) == 47 { return a + b; }
+  return a + "/" + b;
+}
+
+fn fs_last_sep(s: string) -> int {
+  let last = 0 - 1;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 47 { last = i; }
+    i = i + 1;
+  }
+  return last;
+}
+
+pub fn fs_name(path: string) -> string {
+  let end = len(path);
+  while end > 0 && byte_at(path, end - 1) == 47 {
+    end = end - 1;
+  }
+  if end == 0 { return ""; }
+  let sep = fs_last_sep(path[0..end]);
+  return path[sep + 1..end];
+}
+
+pub fn fs_parent(path: string) -> string {
+  let end = len(path);
+  while end > 1 && byte_at(path, end - 1) == 47 {
+    end = end - 1;
+  }
+  let trimmed = path[0..end];
+  let sep = fs_last_sep(trimmed);
+  if sep < 0 { return ""; }
+  if sep == 0 { return "/"; }
+  return trimmed[0..sep];
+}
+
+pub fn fs_ext(path: string) -> string {
+  let base = fs_name(path);
+  let dot = 0 - 1;
+  let i = 0;
+  while i < len(base) {
+    if byte_at(base, i) == 46 { dot = i; }
+    i = i + 1;
+  }
+  if dot <= 0 { return ""; }
+  return base[dot + 1..len(base)];
 }
