@@ -242,6 +242,15 @@
             ],
             "notes": "Server only (no push, no trailers translation, no h2c). Streams translate to HTTP/1.1 over a caller-owned plaintext pair file; sequential END_STREAM-order processing. HPACK Huffman/static tables generated from RFC 7541 Appendix A/B (Kraft-verified)."
         },
+        "httpcache": {
+            "summary": "Bounded in-memory response cache: FIFO byte eviction, TTL from max-age/s-maxage/Expires, Vary secondary keys, Age/X-Cache marking.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+            ],
+            "notes": "GET-only, no revalidation in v1; state is caller-held per connection."
+        },
         "i18n": {
             "summary": "Message catalogs and locale lookup for small applications.",
             "status": "experimental",
@@ -388,6 +397,15 @@
             ],
             "notes": ""
         },
+        "proxy": {
+            "summary": "HTTP/1.1 reverse-proxy core: config v2 parse (routes/upstreams/static/ws, headers, JWT/CORS, rate, health, cache, TLS/ACME/admin directives), routing, hop-by-hop/XFF reframing, br/zstd/gzip negotiation, health-aware selection over caller sockets.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+            ],
+            "notes": "Bodies are buffered strings (binary proxied bodies are a known limitation). Limiter/health/cache state is caller-held per connection by design."
+        },
         "random": {
             "summary": "xoshiro256** PRNG with ranges, bytes, fill and Fisher-Yates shuffle.",
             "status": "starter",
@@ -398,6 +416,15 @@
                 "windows-x86_64"
             ],
             "notes": "Deterministic per seed; not cryptographic."
+        },
+        "ratelimit": {
+            "summary": "Token-bucket rate limiter with injectable clock and a bounded key table with eviction.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+            ],
+            "notes": "State is caller-held; cross-connection sharing needs a supervisor pattern that does not exist yet."
         },
         "rsa": {
             "summary": "RSAPublicKey DER reader with PKCS#1 v1.5 and PSS SHA-256 signature verification.",
@@ -613,6 +640,15 @@
                 "windows-x86_64"
             ],
             "notes": "Trusted templates use {{key}} placeholders."
+        },
+        "ws": {
+            "summary": "WebSocket (RFC 6455): opening-handshake validation/accept, frame codec with masking and control rules, epoll raw-splice tunnel, proxy handshake forward+verify.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+            ],
+            "notes": "Tunnel is a single-attempt splice with no output queueing under backpressure (documented v1 limit)."
         },
         "x509": {
             "summary": "X.509 certificate fields, validity window and RFC 6125 name matching over caller-provided DER.",

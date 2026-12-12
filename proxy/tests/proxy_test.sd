@@ -745,6 +745,14 @@ fn config_case() {
         "acme email without @ refused");
   check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000\nacme example.test a@b.test c.pem k.pem\n").valid,
         "acme needs v2");
+  let adm = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nadmin 2019\n");
+  check(adm.valid && adm.admin_port == 2019, "admin port parsed");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nadmin 2019\nadmin 2020\n").valid,
+        "second admin refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nadmin 70000\n").valid,
+        "admin port range refused");
+  check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000\nadmin 2019\n").valid,
+        "admin needs v2");
 
   // v2 header ops + rates parse.
   let ops = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nreq_header set X-One 1\nreq_header add X-Two 2\nreq_header del X-Three\nresp_header set X-Frame DENY\nrate 100 200\nrate_route /api 5 9\n");

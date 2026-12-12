@@ -1125,6 +1125,7 @@ struct ProxyConfig {
   acme_cert: string;
   acme_key: string;
   acme_dir: string;
+  admin_port: int;
   valid: bool;
   error: string;
 }
@@ -1145,7 +1146,7 @@ pub fn proxy_config_default() -> ProxyConfig {
                        cors_max_age: 0, cache_capacity: 0,
                        tls_port: 0, tls_cert: "", tls_key: "",
                        acme_domain: "", acme_email: "", acme_cert: "",
-                       acme_key: "", acme_dir: "",
+                       acme_key: "", acme_dir: "", admin_port: 0,
                        valid: false, error: "no config was loaded" };
 }
 
@@ -1163,7 +1164,7 @@ fn proxy_bad(message: string) -> ProxyConfig {
                        cors_max_age: 0, cache_capacity: 0,
                        tls_port: 0, tls_cert: "", tls_key: "",
                        acme_domain: "", acme_email: "", acme_cert: "",
-                       acme_key: "", acme_dir: "",
+                       acme_key: "", acme_dir: "", admin_port: 0,
                        valid: false, error: message };
 }
 
@@ -1244,6 +1245,8 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
   let acme_key = "";
   let acme_dir = "";
   let acme_seen = 0;
+  let admin_port = 0;
+  let admin_seen = 0;
   let ver = 0;
   let vi = 0;
   while vi < len(lines) {
@@ -1506,6 +1509,15 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         acme_cert = get(ref f, 3);
         acme_key = get(ref f, 4);
         if len(f) == 6 { acme_dir = get(ref f, 5); }
+      } else if ver == 2 && get(ref f, 0) == "admin" {
+        if len(f) != 2 { return proxy_bad(where + "admin takes one port"); }
+        if admin_seen != 0 { return proxy_bad(where + "admin appears twice"); }
+        let ap = proxy_decimal(get(ref f, 1));
+        if ap < 1 || ap > 65535 {
+          return proxy_bad(where + "admin port must be 1..65535");
+        }
+        admin_seen = 1;
+        admin_port = ap;
       } else if ver == 2 && get(ref f, 0) == "read_ms" {
         if len(f) != 2 { return proxy_bad(where + "read_ms takes one number"); }
         let r = proxy_decimal(get(ref f, 1));
@@ -1550,6 +1562,7 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
                        tls_key: tls_key, acme_domain: acme_domain,
                        acme_email: acme_email, acme_cert: acme_cert,
                        acme_key: acme_key, acme_dir: acme_dir,
+                       admin_port: admin_port,
                        valid: true, error: "" };
 }
 
