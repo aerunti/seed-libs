@@ -56,6 +56,68 @@ fn read_until(ref f: file, marker: string) -> string {
   return out;
 }
 
+fn header_ops_case() {
+  let address = loopback();
+  let base = 50000 + io_random_below(10000);
+  match net_listen(address, base) {
+    Result.Ok(up_l) => {
+      match net_connect(address, base) {
+        Result.Ok(up) => {
+          match net_accept(up_l) {
+            Result.Ok(up_peer) => {
+              match net_listen(address, base + 1) {
+                Result.Ok(cl_l) => {
+                  match net_connect(address, base + 1) {
+                    Result.Ok(cl) => {
+                      match net_accept(cl_l) {
+                        Result.Ok(cl_srv) => {
+                          write_all(ref up_peer,
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Secret: gone\r\nConnection: keep-alive\r\n\r\nok");
+                          let req = http_parse_request(
+                            "GET /x HTTP/1.1\r\nHost: h\r\nX-Remove: 1\r\nX-Keep: yes\r\nX-Set: old\r\n\r\n");
+                          let cfg = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nreq_header del X-Remove\nreq_header set X-Set new\nreq_header add X-Added yes\nresp_header del X-Secret\nresp_header add X-Frame DENY\n");
+                          check(cfg.valid, "ops live config: " + cfg.error);
+                          let r = proxy_serve_parsed(ref cl_srv, ref up, req,
+                                                       "10.0.0.7", "http",
+                                                       cfg.req_ops, cfg.resp_ops);
+                          check(r.status == 200, "ops exchange");
+                          let forwarded = read_until(ref up_peer, "\r\n\r\n");
+                          check(!has(forwarded, "X-Remove"), "del applied: " + forwarded);
+                          check(has(forwarded, "X-Keep: yes"), "keep header kept");
+                          check(has(forwarded, "X-Set: new"), "set applied");
+                          check(!has(forwarded, "X-Set: old"), "set replaced old");
+                          check(has(forwarded, "X-Added: yes"), "add applied");
+                          let all = read_http(ref cl, 4096);
+                          let at = at_of(all, "\r\n\r\n");
+                          check(at >= 0, "ops answer head");
+                          let head = all[0 .. at];
+                          check(has(head, "X-Frame: DENY"), "resp add applied");
+                          check(!has(head, "X-Secret"), "resp del applied");
+                          close(cl_srv);
+                        }
+                        Result.Err(e) => { check(false, "ops client accept: " + e); }
+                      }
+                      close(cl);
+                    }
+                    Result.Err(e) => { check(false, "ops client connect: " + e); }
+                  }
+                  close(cl_l);
+                }
+                Result.Err(e) => { check(false, "ops client listen: " + e); }
+              }
+              close(up_peer);
+            }
+            Result.Err(e) => { check(false, "ops upstream accept: " + e); }
+          }
+        }
+        Result.Err(e) => { check(false, "ops upstream connect: " + e); }
+      }
+      close(up_l);
+    }
+    Result.Err(e) => { check(false, "ops upstream listen: " + e); }
+  }
+}
+
 fn main() {
   // --- routing: longest prefix wins, -1 when nothing matches
   let table = proxy_table_new();
@@ -156,6 +218,7 @@ fn main() {
   pool_case();
   config_case();
   gzip_case();
+  header_ops_case();
   observe_case();
   print("ok");
 }
@@ -281,6 +344,23 @@ fn config_case() {
   check(!proxy_config_parse("version 1\nstatic /a /srv\n").valid,
         "static needs v2");
 
+  // v2 header ops + rates parse.
+  let ops = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nreq_header set X-One 1\nreq_header add X-Two 2\nreq_header del X-Three\nresp_header set X-Frame DENY\nrate 100 200\nrate_route /api 5 9\n");
+  check(ops.valid, "ops config: " + ops.error);
+  check(len(ops.req_ops) == 3 && len(ops.resp_ops) == 1, "ops parsed");
+  check(ops.rate_per_sec == 100 && ops.rate_burst == 200, "rate parsed");
+  check(len(ops.route_rates) == 1, "route rate parsed");
+  let orate = get(ref ops.route_rates, 0);
+  check(orate.per_sec == 5 && orate.burst == 9, "route rate values");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nreq_header bogus X 1\n").valid,
+        "bad header op refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nreq_header del X-Too-Many 1\n").valid,
+        "del arity refused");
+  check(!proxy_config_parse("version 1\nreq_header set X 1\nroute / 127.0.0.1 9000\n").valid,
+        "header ops need v2");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nrate 0 5\n").valid,
+        "zero rate refused");
+
   let bads = List[string]();
   push(ref bads, "");
   push(ref bads, "version 3\nroute / 1.2.3.4 80\n");
@@ -395,8 +475,10 @@ fn gzip_case() {
                             "\r\nConnection: keep-alive\r\n\r\n" + body);
                           let req = http_parse_request(
                             "GET /gz HTTP/1.1\r\nHost: h\r\nAccept-Encoding: gzip\r\n\r\n");
+                          let empty_ops = List[HeaderOp]();
                           let r = proxy_serve_parsed(ref cl_srv, ref up, req,
-                                                     "10.0.0.7", "http");
+                                                     "10.0.0.7", "http",
+                                                     empty_ops, empty_ops);
                           check(r.status == 200, "gzip exchange");
                           let all = read_http(ref cl, 4096);
                           let at = at_of(all, "\r\n\r\n");

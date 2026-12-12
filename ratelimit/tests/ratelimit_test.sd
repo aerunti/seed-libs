@@ -1,0 +1,63 @@
+import "../src/ratelimit.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("ratelimit test failed");
+  }
+}
+
+fn main() {
+  // Burst allowance, then refusal until refill (fake clock).
+  let lim = ratelimit_new(16);
+  check(ratelimit_take(ref lim, "a", 10, 3, 1000), "new key starts full: 1");
+  check(ratelimit_take(ref lim, "a", 10, 3, 1000), "burst: 2");
+  check(ratelimit_take(ref lim, "a", 10, 3, 1000), "burst: 3");
+  check(!ratelimit_take(ref lim, "a", 10, 3, 1000), "burst exhausted");
+  check(ratelimit_retry_after_ms(ref lim, "a", 10, 3, 1000) == 100,
+        "retry after one token at 10/s is 100ms");
+  check(!ratelimit_take(ref lim, "a", 10, 3, 1050), "half a token is none");
+  check(ratelimit_take(ref lim, "a", 10, 3, 1100), "one token refilled by 1100");
+  check(ratelimit_retry_after_ms(ref lim, "a", 10, 3, 1100) == 100,
+        "retry recomputed after spend");
+
+  // Keys are independent.
+  check(ratelimit_take(ref lim, "b", 10, 3, 1100), "other key unaffected");
+
+  // Long idle refills only to the burst cap, never beyond.
+  check(ratelimit_take(ref lim, "a", 10, 3, 100000), "idle refill 1");
+  check(ratelimit_take(ref lim, "a", 10, 3, 100000), "idle refill 2");
+  check(ratelimit_take(ref lim, "a", 10, 3, 100000), "idle refill 3 (cap)");
+  check(!ratelimit_take(ref lim, "a", 10, 3, 100000), "cap is the burst");
+
+  // Backwards clock never drains or invents tokens.
+  check(!ratelimit_take(ref lim, "a", 10, 3, 50000), "backwards clock: still dry");
+  check(ratelimit_take(ref lim, "a", 10, 3, 100100), "forward again refills");
+
+  // Degenerate configuration fails closed.
+  check(!ratelimit_take(ref lim, "c", 0, 3, 200000), "zero rate refuses");
+  check(!ratelimit_take(ref lim, "c", 10, 0, 200000), "zero burst refuses");
+
+  // Bounded table: inserting past capacity evicts the least recently
+  // touched key, which then restarts with a full burst.
+  let small = ratelimit_new(16);
+  let i = 0;
+  while i < 16 {
+    check(ratelimit_take(ref small, "k" + str(i), 1, 1, 1000 + i), "fill");
+    i = i + 1;
+  }
+  // k0 is the oldest; touch k1 so k0 stays the eviction victim.
+  check(ratelimit_take(ref small, "k1", 1000, 1, 2000), "k1 touched later");
+  check(ratelimit_take(ref small, "new", 1, 1, 2001), "insert past capacity");
+  check(ratelimit_len(ref small) == 16, "table stays at capacity");
+  check(!ratelimit_take(ref small, "k0", 1, 2, 2001) == false, "k0 evicted");
+  // k0 was evicted, so with burst 2 it now affords two in a row; k15 (not
+  // evicted) has spent its only token at t=1015 and refills 1/s.
+  check(ratelimit_take(ref small, "k0", 1, 2, 2001), "evicted key restarts full");
+
+  // Default capacity floor.
+  let dflt = ratelimit_new(0);
+  check(dflt.capacity == 1024, "capacity floor is 1024");
+
+  print("ok");
+}

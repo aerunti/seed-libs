@@ -1,0 +1,124 @@
+//! Token-bucket rate limiting over string keys, with an injectable clock.
+//!
+//! One call site pattern serves every caller: `ratelimit_take` refills the
+//! key's bucket from the elapsed time, spends one token when available and
+//! answers whether the call may proceed. Time is always supplied by the
+//! caller (`now_ms`), so tests drive a fake clock and production passes
+//! `ratelimit_now_ms()`. Amounts are fixed-point milli-tokens (rate × 1000)
+//! so refill arithmetic is exact integer math with no floats.
+//!
+//! The table is bounded: at capacity, inserting a new key evicts the
+//! least-recently-touched bucket, so an attacker spraying fresh keys can
+//! churn the table but cannot grow it without bound. Eviction losing an
+//! attacker's history is acceptable - the alternative (unbounded growth)
+//! is a memory vector, which is worse.
+
+import "std.os";
+
+pub struct RateBucket {
+  key: string;
+  tokens_milli: int;
+  last_ms: int;
+}
+
+pub struct RateLimiter {
+  capacity: int;
+  buckets: List[RateBucket];
+}
+
+pub fn ratelimit_new(capacity: int) -> RateLimiter {
+  let cap = capacity;
+  if cap < 16 { cap = 1024; }
+  return RateLimiter { capacity: cap, buckets: List[RateBucket]() };
+}
+
+pub fn ratelimit_now_ms() -> int {
+  return clock_monotonic_ms();
+}
+
+pub fn ratelimit_len(ref lim: RateLimiter) -> int {
+  return len(lim.buckets);
+}
+
+fn ratelimit_find(ref lim: RateLimiter, key: string) -> int {
+  let i = 0;
+  while i < len(lim.buckets) {
+    if get(ref lim.buckets, i).key == key { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+// Refills bucket `at` to `now` in place (via copy-back, since list elements
+// are values here) and returns the updated bucket.
+fn ratelimit_refilled(ref lim: RateLimiter, at: int, rate_per_sec: int,
+                      burst: int, now_ms: int) -> RateBucket {
+  let b = get(ref lim.buckets, at);
+  let elapsed = now_ms - b.last_ms;
+  if elapsed > 0 {
+    b.tokens_milli = b.tokens_milli + elapsed * rate_per_sec;
+    let cap = burst * 1000;
+    if b.tokens_milli > cap { b.tokens_milli = cap; }
+    b.last_ms = now_ms;
+  }
+  set(ref lim.buckets, at, b);
+  return b;
+}
+
+fn ratelimit_evict_oldest(ref lim: RateLimiter) {
+  let oldest = 0;
+  let oldest_ms = get(ref lim.buckets, 0).last_ms;
+  let i = 1;
+  while i < len(lim.buckets) {
+    let t = get(ref lim.buckets, i).last_ms;
+    if t < oldest_ms {
+      oldest_ms = t;
+      oldest = i;
+    }
+    i = i + 1;
+  }
+  let kept = List[RateBucket]();
+  let j = 0;
+  while j < len(lim.buckets) {
+    if j != oldest { push(ref kept, get(ref lim.buckets, j)); }
+    j = j + 1;
+  }
+  lim.buckets = kept;
+}
+
+// Spends one token for `key` when the bucket allows it. A new key starts
+// with a full burst. Non-positive rate or burst always refuses (fail
+// closed: a misconfigured limit must not become "unlimited").
+pub fn ratelimit_take(ref lim: RateLimiter, key: string,
+                      rate_per_sec: int, burst: int, now_ms: int) -> bool {
+  if rate_per_sec < 1 || burst < 1 { return false; }
+  let at = ratelimit_find(ref lim, key);
+  if at < 0 {
+    if len(lim.buckets) >= lim.capacity {
+      ratelimit_evict_oldest(ref lim);
+    }
+    push(ref lim.buckets, RateBucket { key: key,
+                                       tokens_milli: burst * 1000 - 1000,
+                                       last_ms: now_ms });
+    return true;
+  }
+  let b = ratelimit_refilled(ref lim, at, rate_per_sec, burst, now_ms);
+  if b.tokens_milli < 1000 { return false; }
+  b.tokens_milli = b.tokens_milli - 1000;
+  set(ref lim.buckets, at, b);
+  return true;
+}
+
+// Milliseconds until `key` next affords one token (0 when it already can).
+// Refills as a side effect, like a refused take would.
+pub fn ratelimit_retry_after_ms(ref lim: RateLimiter, key: string,
+                                rate_per_sec: int, burst: int,
+                                now_ms: int) -> int {
+  if rate_per_sec < 1 || burst < 1 { return 0; }
+  let at = ratelimit_find(ref lim, key);
+  if at < 0 { return 0; }
+  let b = ratelimit_refilled(ref lim, at, rate_per_sec, burst, now_ms);
+  if b.tokens_milli >= 1000 { return 0; }
+  let missing = 1000 - b.tokens_milli;
+  return (missing + rate_per_sec - 1) / rate_per_sec;
+}

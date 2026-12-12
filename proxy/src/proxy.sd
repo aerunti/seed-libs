@@ -333,6 +333,50 @@ pub fn proxy_request_head(req: HttpRequest, client_ip: string,
   return str(bytes(out));
 }
 
+// Applies configured header edits in file order: del removes every line
+// with the name (case-insensitive), set removes then appends, add appends.
+// Applied before the head builders run, so hop-by-hop filtering, the
+// X-Forwarded-* stamps and Content-Length reframing still win over ops:
+// a config cannot smuggle a second XFF or a lying length past the proxy.
+fn proxy_apply_header_ops(headers: string,
+                          ops: List[HeaderOp]) -> string {
+  let out_lines = List[string]();
+  let lines = lines_of(headers);
+  let i = 0;
+  while i < len(lines) {
+    push(ref out_lines, get(ref lines, i));
+    i = i + 1;
+  }
+  let oi = 0;
+  while oi < len(ops) {
+    let op = get(ref ops, oi);
+    if op.op == "del" || op.op == "set" {
+      let kept = List[string]();
+      let j = 0;
+      while j < len(out_lines) {
+        let line = get(ref out_lines, j);
+        let colon = find_from(line, ":", 0);
+        let lname = "";
+        if colon > 0 { lname = lower(trim_spaces(line[0 .. colon])); }
+        if lname != lower(op.name) { push(ref kept, line); }
+        j = j + 1;
+      }
+      out_lines = kept;
+    }
+    if op.op == "set" || op.op == "add" {
+      push(ref out_lines, op.name + ": " + op.value);
+    }
+    oi = oi + 1;
+  }
+  let out = "";
+  let k = 0;
+  while k < len(out_lines) {
+    out = out + get(ref out_lines, k) + "\r\n";
+    k = k + 1;
+  }
+  return out;
+}
+
 // The response head the client sees: the same filtering, a length the proxy
 // can vouch for (the body is already decoded) and, when the body was
 // compressed, the encoding that says so. The body is written by the caller.
@@ -405,13 +449,18 @@ pub fn proxy_serve_one(ref client: file, ref upstream: file, client_ip: string,
     return ProxyResult { status: 400, error: req.target, keep_client: false,
                          keep_upstream: true, bytes_out: 0 };
   }
-  return proxy_serve_parsed(ref client, ref upstream, req, client_ip, scheme);
+  let no_ops = List[HeaderOp]();
+  return proxy_serve_parsed(ref client, ref upstream, req, client_ip, scheme,
+                            no_ops, no_ops);
 }
 
 // The same exchange for a caller that already read the request (it had to, to
 // choose the route): the parsed request is forwarded, not re-read.
 pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest,
-                          client_ip: string, scheme: string) -> ProxyResult {
+                          client_ip: string, scheme: string,
+                          req_ops: List[HeaderOp],
+                          resp_ops: List[HeaderOp]) -> ProxyResult {
+  req.headers = proxy_apply_header_ops(req.headers, req_ops);
   let head = proxy_request_head(req, client_ip, scheme);
   match http_write_all(ref upstream, head) {
     Result.Ok(wrote) => { }
@@ -427,6 +476,7 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
     return ProxyResult { status: 502, error: resp.error, keep_client: false,
                          keep_upstream: false, bytes_out: 0 };
   }
+  resp.headers = proxy_apply_header_ops(resp.headers, resp_ops);
   let keep_upstream = stays_open("HTTP/1.1", resp.headers);
   let keep_client = stays_open(req.version, req.headers);
   let head = proxy_response_head(resp, len(resp.body), "");
@@ -527,24 +577,48 @@ pub fn proxy_pool_opens(ref pool: ProxyUpstreamPool) -> int {
 // or missing version refuses the whole document. A reload returns the effective
 // config - the new one when it parsed, the current one when it did not - so the
 // caller swaps by one assignment and a reader never sees half of a config.
+pub struct HeaderOp {
+  op: string;
+  name: string;
+  value: string;
+}
+
+pub struct RateRule {
+  prefix: string;
+  per_sec: int;
+  burst: int;
+}
+
 struct ProxyConfig {
   version: int;
   table: ProxyTable;
   max_body: int;
   read_ms: int;
+  req_ops: List[HeaderOp];
+  resp_ops: List[HeaderOp];
+  rate_per_sec: int;
+  rate_burst: int;
+  route_rates: List[RateRule];
   valid: bool;
   error: string;
 }
 
 pub fn proxy_config_default() -> ProxyConfig {
   return ProxyConfig { version: 0, table: proxy_table_new(),
-                       max_body: 1048576, read_ms: 5000, valid: false,
-                       error: "no config was loaded" };
+                       max_body: 1048576, read_ms: 5000,
+                       req_ops: List[HeaderOp](),
+                       resp_ops: List[HeaderOp](),
+                       rate_per_sec: 0, rate_burst: 0,
+                       route_rates: List[RateRule](),
+                       valid: false, error: "no config was loaded" };
 }
 
 fn proxy_bad(message: string) -> ProxyConfig {
   return ProxyConfig { version: 0, table: proxy_table_new(), max_body: 0,
-                       read_ms: 5000, valid: false, error: message };
+                       read_ms: 5000, req_ops: List[HeaderOp](),
+                       resp_ops: List[HeaderOp](), rate_per_sec: 0,
+                       rate_burst: 0, route_rates: List[RateRule](),
+                       valid: false, error: message };
 }
 
 fn proxy_decimal(s: string) -> int {
@@ -586,6 +660,12 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
   let seen_lb = 0;
   let seen_read = 0;
   let read_ms = 5000;
+  let req_ops = List[HeaderOp]();
+  let resp_ops = List[HeaderOp]();
+  let rate_per_sec = 0;
+  let rate_burst = 0;
+  let rate_seen = 0;
+  let route_rates = List[RateRule]();
   let ver = 0;
   let vi = 0;
   while vi < len(lines) {
@@ -646,6 +726,66 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
           return proxy_bad(where + "static prefix already routed '" + sprefix + "'");
         }
         proxy_static_add(ref table, sprefix, get(ref f, 2));
+      } else if ver == 2 && (get(ref f, 0) == "req_header" ||
+                             get(ref f, 0) == "resp_header") {
+        let is_req = get(ref f, 0) == "req_header";
+        let label = "req_header";
+        if !is_req { label = "resp_header"; }
+        if len(f) < 3 {
+          return proxy_bad(where + label + " takes <set|add|del> <name> [value]");
+        }
+        let opn = get(ref f, 1);
+        if opn != "set" && opn != "add" && opn != "del" {
+          return proxy_bad(where + "unknown header op '" + opn + "'");
+        }
+        if opn == "del" && len(f) != 3 {
+          return proxy_bad(where + label + " del takes no value");
+        }
+        if opn != "del" && len(f) != 4 {
+          return proxy_bad(where + label + " " + opn + " takes a value");
+        }
+        let val = "";
+        if len(f) == 4 { val = get(ref f, 3); }
+        if is_req {
+          push(ref req_ops, HeaderOp { op: opn, name: get(ref f, 2), value: val });
+        } else {
+          push(ref resp_ops, HeaderOp { op: opn, name: get(ref f, 2), value: val });
+        }
+      } else if ver == 2 && get(ref f, 0) == "rate" {
+        if len(f) != 3 { return proxy_bad(where + "rate takes <per_second> <burst>"); }
+        if rate_seen != 0 { return proxy_bad(where + "rate appears twice"); }
+        let rp = proxy_decimal(get(ref f, 1));
+        let rb = proxy_decimal(get(ref f, 2));
+        if rp < 1 || rb < 1 {
+          return proxy_bad(where + "rate values must be positive");
+        }
+        rate_seen = 1;
+        rate_per_sec = rp;
+        rate_burst = rb;
+      } else if ver == 2 && get(ref f, 0) == "rate_route" {
+        if len(f) != 4 {
+          return proxy_bad(where + "rate_route takes <prefix> <per_second> <burst>");
+        }
+        let rprefix = get(ref f, 1);
+        if len(rprefix) == 0 || byte_at(rprefix, 0) != 47 {
+          return proxy_bad(where + "rate_route prefix must start with '/'");
+        }
+        let rp2 = proxy_decimal(get(ref f, 2));
+        let rb2 = proxy_decimal(get(ref f, 3));
+        if rp2 < 1 || rb2 < 1 {
+          return proxy_bad(where + "rate_route values must be positive");
+        }
+        let dup = false;
+        let ri = 0;
+        while ri < len(route_rates) {
+          if get(ref route_rates, ri).prefix == rprefix { dup = true; }
+          ri = ri + 1;
+        }
+        if dup {
+          return proxy_bad(where + "duplicate rate_route '" + rprefix + "'");
+        }
+        push(ref route_rates, RateRule { prefix: rprefix, per_sec: rp2,
+                                         burst: rb2 });
       } else if ver == 2 && get(ref f, 0) == "lb" {
         if len(f) != 2 { return proxy_bad(where + "lb takes one method"); }
         if seen_lb != 0 { return proxy_bad(where + "lb appears twice"); }
@@ -677,7 +817,10 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
   if seen_version == 0 { return proxy_bad("missing 'version'"); }
   if len(table.routes) == 0 { return proxy_bad("no route is configured"); }
   return ProxyConfig { version: ver, table: table, max_body: max_body,
-                       read_ms: read_ms, valid: true, error: "" };
+                       read_ms: read_ms, req_ops: req_ops,
+                       resp_ops: resp_ops, rate_per_sec: rate_per_sec,
+                       rate_burst: rate_burst, route_rates: route_rates,
+                       valid: true, error: "" };
 }
 
 pub fn proxy_config_load(path: string) -> ProxyConfig {
