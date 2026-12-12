@@ -445,11 +445,14 @@ pub fn h3_send_request(ref ep: H3Endpoint, ref qenc: QpackState,
                       0, len(bb));
 }
 
-pub fn h3_send_response(ref ep: H3Endpoint, ref qenc: QpackState,
-                        ref out_pool: bytes, sid: int, status: int,
-                        ref names: List[string],
-                        ref values: List[string],
-                        body: string) -> bool {
+// Response HEADERS only. For bodies larger than the caller's out
+// pool, send the head first, then stream DATA via
+// h3_send_data_chunk as the pool drains; the FIN lives at the QUIC
+// layer on the last chunk's segment.
+pub fn h3_send_response_head(ref ep: H3Endpoint, ref qenc: QpackState,
+                             ref out_pool: bytes, sid: int, status: int,
+                             ref names: List[string],
+                             ref values: List[string]) -> bool {
   let all_names = List[string]();
   let all_values = List[string]();
   push(ref all_names, ":status");
@@ -460,14 +463,32 @@ pub fn h3_send_response(ref ep: H3Endpoint, ref qenc: QpackState,
     push(ref all_values, get(ref values, i));
     i = i + 1;
   }
-  if !h3_send_headers_block(ref ep, ref qenc, ref out_pool, sid,
-                            ref all_names, ref all_values) {
+  return h3_send_headers_block(ref ep, ref qenc, ref out_pool, sid,
+                               ref all_names, ref all_values);
+}
+
+// Appends one DATA frame chunk from data[off..off+len]. False when
+// the out pool cannot hold it right now (drain and retry).
+pub fn h3_send_data_chunk(ref ep: H3Endpoint, ref out_pool: bytes,
+                          sid: int, ref data: bytes, off: int,
+                          len: int) -> bool {
+  return h3_out_frame(ref ep, ref out_pool, sid, H3_FRAME_DATA,
+                      ref data, off, len);
+}
+
+pub fn h3_send_response(ref ep: H3Endpoint, ref qenc: QpackState,
+                        ref out_pool: bytes, sid: int, status: int,
+                        ref names: List[string],
+                        ref values: List[string],
+                        body: string) -> bool {
+  if !h3_send_response_head(ref ep, ref qenc, ref out_pool, sid, status,
+                            ref names, ref values) {
     return false;
   }
   if len(body) == 0 { return true; }
   let bb = bytes(body);
-  return h3_out_frame(ref ep, ref out_pool, sid, H3_FRAME_DATA, ref bb,
-                      0, len(bb));
+  return h3_send_data_chunk(ref ep, ref out_pool, sid, ref bb, 0,
+                            len(bb));
 }
 
 // ------------------------------------------------------------ feeding

@@ -1547,6 +1547,8 @@ fn main() {
     let cli_rpool = buffer(quic_stream_pool_size(1048576));
     let srv_rpool = buffer(quic_stream_pool_size(1048576));
     let cli_pkt = buffer(4096);
+    let feed_scratch = buffer(4096);
+    let feed_plain = buffer(4096);
     let srv_pkt = buffer(4096);
     let now_ms = 1797200000000;
     let rounds = 0;
@@ -1562,7 +1564,7 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             n1, now_ms) == 0,
+                             n1, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv srv feed: " + srv_conn.err);
       }
       let n2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
@@ -1574,7 +1576,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             n2, now_ms) == 0,
+                             n2, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv cli feed: " + cli_conn.err);
       }
     }
@@ -1619,7 +1621,7 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             n1, now_ms) == 0,
+                             n1, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv srv stream feed: " + srv_conn.err);
       }
       got_len = got_len + quic_conn_take_stream(ref srv_conn, ref srv_st,
@@ -1634,7 +1636,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             n2, now_ms) == 0,
+                             n2, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv cli stream feed: " + cli_conn.err);
       }
     }
@@ -1660,7 +1662,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             n2, now_ms) == 0,
+                             n2, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv cli reply feed: " + cli_conn.err);
       }
       got2_len = got2_len + quic_conn_take_stream(ref cli_conn, ref cli_st,
@@ -1675,7 +1677,7 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             n1, now_ms) == 0,
+                             n1, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv srv ack feed: " + srv_conn.err);
       }
     }
@@ -1706,7 +1708,7 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             na, now_ms) == 0,
+                             na, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv phase2 srv feed: " + srv_conn.err);
         got_a_len = got_a_len +
           quic_conn_take_stream(ref srv_conn, ref srv_st, ref srv_rpool, 4,
@@ -1721,7 +1723,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             nb, now_ms) == 0,
+                             nb, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv phase2 cli feed: " + cli_conn.err);
       }
     }
@@ -1748,7 +1750,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             nb2, now_ms) == 0,
+                             nb2, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv phase2 cli feed2: " + cli_conn.err);
         got_b_len = got_b_len +
           quic_conn_take_stream(ref cli_conn, ref cli_st, ref cli_rpool, 4,
@@ -1763,7 +1765,7 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             na2, now_ms) == 0,
+                             na2, now_ms, ref feed_scratch, ref feed_plain) == 0,
               "drv phase2 srv feed2: " + srv_conn.err);
       }
     }

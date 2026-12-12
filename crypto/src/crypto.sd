@@ -1018,10 +1018,28 @@ pub fn gcm_key(key: bytes) -> bytes {
   let rk = aes_expand(key, ref tb);
   let h = buffer(16);
   aes_block(ref h, ref rk, ref tb);
-  let head = buffer(1);
-  head[0] = len(key) / 4;          // key words: 4, 6 or 8
-  let ctx = cat(cat(head, rk), tb);
-  return cat(ctx, ghash_table(h));
+  let gt = ghash_table(h);
+  // Single allocation filled in place: the cat() chain copied the
+  // growing context several times per call, which is pure arena
+  // churn on per-packet callers (QUIC protect/open).
+  let ctx = buffer(1 + len(rk) + len(tb) + len(gt));
+  ctx[0] = len(key) / 4;          // key words: 4, 6 or 8
+  let i = 0;
+  while i < len(rk) {
+    ctx[1 + i] = rk[i];
+    i = i + 1;
+  }
+  let j = 0;
+  while j < len(tb) {
+    ctx[1 + len(rk) + j] = tb[j];
+    j = j + 1;
+  }
+  let k = 0;
+  while k < len(gt) {
+    ctx[1 + len(rk) + len(tb) + k] = gt[k];
+    k = k + 1;
+  }
+  return ctx;
 }
 
 fn ctx_tab_off(ref ctx: bytes) -> int {

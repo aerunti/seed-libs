@@ -188,6 +188,17 @@ pub fn quic_protect(ref pkt: bytes, header_len: int, plain_end: int,
                     pn: int, pn_len: int, long_header: bool,
                     ref key: bytes, ref iv: bytes,
                     ref hp: bytes) -> bool {
+  let ctx = gcm_key(key);
+  return quic_protect_ctx(ref pkt, header_len, plain_end, pn, pn_len,
+                          long_header, ref ctx, ref iv, ref hp);
+}
+
+// Same, with a caller-cached GCM context so hot paths do not
+// rebuild the key schedule (gcm_key) for every packet.
+pub fn quic_protect_ctx(ref pkt: bytes, header_len: int, plain_end: int,
+                        pn: int, pn_len: int, long_header: bool,
+                        ref ctx: bytes, ref iv: bytes,
+                        ref hp: bytes) -> bool {
   if pn_len < 1 || pn_len > 4 || header_len < 1 + pn_len {
     return false;
   }
@@ -197,7 +208,6 @@ pub fn quic_protect(ref pkt: bytes, header_len: int, plain_end: int,
   let nonce = buffer(12);
   quic_nonce(ref iv, pn, ref nonce);
   let aad = clone(pkt[0..header_len]);
-  let ctx = gcm_key(key);
   let sealed = buffer(plain_end - header_len + 16);
   if !gcm_seal_at(ref ctx, nonce, ref aad, ref pkt, header_len,
                   plain_end - header_len, ref sealed, 0) {
@@ -235,6 +245,16 @@ pub fn quic_unprotect(ref pkt: bytes, header_len: int, total_len: int,
                       pn: int, pn_len: int, long_header: bool,
                       ref key: bytes, ref iv: bytes, ref hp: bytes,
                       ref plain: bytes) -> bool {
+  let ctx = gcm_key(key);
+  return quic_unprotect_ctx(ref pkt, header_len, total_len, pn, pn_len,
+                            long_header, ref ctx, ref iv, ref hp,
+                            ref plain);
+}
+
+pub fn quic_unprotect_ctx(ref pkt: bytes, header_len: int, total_len: int,
+                      pn: int, pn_len: int, long_header: bool,
+                      ref ctx: bytes, ref iv: bytes, ref hp: bytes,
+                      ref plain: bytes) -> bool {
   if pn_len < 1 || pn_len > 4 || header_len < 1 + pn_len {
     return false;
   }
@@ -259,7 +279,6 @@ pub fn quic_unprotect(ref pkt: bytes, header_len: int, total_len: int,
   }
   let nonce = buffer(12);
   quic_nonce(ref iv, pn, ref nonce);
-  let ctx = gcm_key(key);
   return gcm_open_at(ref ctx, nonce, ref aad, ref pkt, header_len,
                      total_len - header_len, ref plain, 0);
 }
@@ -412,9 +431,9 @@ pub fn quic_parse_initial_header(ref pkt: bytes, off: int, total: int,
 // decrypts into plain. The keys belong to the connection's Initial
 // secrets (derived from the client's chosen DCID — see
 // quic_initial_keys). False if no candidate verifies.
-fn quic_open_long(ref pkt: bytes, total: int, largest_pn: int,
+fn quic_open_long_ctx(ref pkt: bytes, total: int, largest_pn: int,
                   initial: bool,
-                  ref key: bytes, ref iv: bytes, ref hp: bytes,
+                  ref ctx: bytes, ref iv: bytes, ref hp: bytes,
                   ref plain: bytes, ref pn_out: int,
                   ref hdr_len_out: int) -> bool {
   let d_off = 0;
@@ -453,8 +472,8 @@ fn quic_open_long(ref pkt: bytes, total: int, largest_pn: int,
         i = i + 1;
       }
       let pn = quic_decode_pn(largest_pn, trunc, pn_len);
-      if quic_unprotect(ref pkt, header_len, total, pn, pn_len, true,
-                        ref key, ref iv, ref hp, ref plain) {
+      if quic_unprotect_ctx(ref pkt, header_len, total, pn, pn_len, true,
+                            ref ctx, ref iv, ref hp, ref plain) {
         pn_out = pn;
         hdr_len_out = header_len;
         return true;
@@ -469,18 +488,40 @@ pub fn quic_open_initial(ref pkt: bytes, total: int, largest_pn: int,
                          ref key: bytes, ref iv: bytes, ref hp: bytes,
                          ref plain: bytes, ref pn_out: int,
                          ref hdr_len_out: int) -> bool {
-  return quic_open_long(ref pkt, total, largest_pn, true, ref key,
-                        ref iv, ref hp, ref plain, ref pn_out,
-                        ref hdr_len_out);
+  let ctx = gcm_key(key);
+  return quic_open_long_ctx(ref pkt, total, largest_pn, true, ref ctx,
+                            ref iv, ref hp, ref plain, ref pn_out,
+                            ref hdr_len_out);
 }
 
 pub fn quic_open_handshake(ref pkt: bytes, total: int, largest_pn: int,
                            ref key: bytes, ref iv: bytes, ref hp: bytes,
                            ref plain: bytes, ref pn_out: int,
                            ref hdr_len_out: int) -> bool {
-  return quic_open_long(ref pkt, total, largest_pn, false, ref key,
-                        ref iv, ref hp, ref plain, ref pn_out,
-                        ref hdr_len_out);
+  let ctx = gcm_key(key);
+  return quic_open_long_ctx(ref pkt, total, largest_pn, false, ref ctx,
+                            ref iv, ref hp, ref plain, ref pn_out,
+                            ref hdr_len_out);
+}
+
+pub fn quic_open_initial_ctx(ref pkt: bytes, total: int, largest_pn: int,
+                             ref ctx: bytes, ref iv: bytes,
+                             ref hp: bytes, ref plain: bytes,
+                             ref pn_out: int,
+                             ref hdr_len_out: int) -> bool {
+  return quic_open_long_ctx(ref pkt, total, largest_pn, true, ref ctx,
+                            ref iv, ref hp, ref plain, ref pn_out,
+                            ref hdr_len_out);
+}
+
+pub fn quic_open_handshake_ctx(ref pkt: bytes, total: int,
+                               largest_pn: int, ref ctx: bytes,
+                               ref iv: bytes, ref hp: bytes,
+                               ref plain: bytes, ref pn_out: int,
+                               ref hdr_len_out: int) -> bool {
+  return quic_open_long_ctx(ref pkt, total, largest_pn, false, ref ctx,
+                            ref iv, ref hp, ref plain, ref pn_out,
+                            ref hdr_len_out);
 }
 
 // The Handshake packet (§17.2.4): like Initial without the token
@@ -739,6 +780,16 @@ pub fn quic_open_short(ref pkt: bytes, total: int, dcid_len: int,
                        largest_pn: int, ref key: bytes, ref iv: bytes,
                        ref hp: bytes, ref plain: bytes,
                        ref pn_out: int, ref hdr_len_out: int) -> bool {
+  let ctx = gcm_key(key);
+  return quic_open_short_ctx(ref pkt, total, dcid_len, largest_pn,
+                             ref ctx, ref iv, ref hp, ref plain,
+                             ref pn_out, ref hdr_len_out);
+}
+
+pub fn quic_open_short_ctx(ref pkt: bytes, total: int, dcid_len: int,
+                       largest_pn: int, ref ctx: bytes, ref iv: bytes,
+                       ref hp: bytes, ref plain: bytes,
+                       ref pn_out: int, ref hdr_len_out: int) -> bool {
   if total > len(pkt) || dcid_len < 0 { return false; }
   let pn_off = 1 + dcid_len;
   if pn_off + 20 > total { return false; }
@@ -756,8 +807,8 @@ pub fn quic_open_short(ref pkt: bytes, total: int, dcid_len: int,
         i = i + 1;
       }
       let pn = quic_decode_pn(largest_pn, trunc, pn_len);
-      if quic_unprotect(ref pkt, header_len, total, pn, pn_len, false,
-                        ref key, ref iv, ref hp, ref plain) {
+      if quic_unprotect_ctx(ref pkt, header_len, total, pn, pn_len, false,
+                            ref ctx, ref iv, ref hp, ref plain) {
         pn_out = pn;
         hdr_len_out = header_len;
         return true;

@@ -420,6 +420,18 @@ pub fn io_is_hup(bits: int) -> bool {
 }
 
 // -------------------------------------------------------------------- sockets
+// Raises SO_SNDBUF/SO_RCVBUF on a socket (kernel caps apply).
+// Used by the HTTP/3 edge's loopback pair: the sequential
+// translate writes the whole proxied response into the pair
+// before reading it back, so the pair buffers must hold it.
+pub fn io_set_sock_buffers(fd: int, snd_bytes: int,
+                           rcv_bytes: int) -> int {
+  let r1 = sock_set_int(fd, 7, snd_bytes);
+  let r2 = sock_set_int(fd, 8, rcv_bytes);
+  if r1 == 0 && r2 == 0 { return 0; }
+  return 0 - 1;
+}
+
 fn sock_set_int(fd: int, opt: int, value: int) -> int {
   let word = buffer(4);
   put_u32(ref word, 0, value);

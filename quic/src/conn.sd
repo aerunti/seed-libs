@@ -691,6 +691,9 @@ fn conn_apply_records(ref conn: QuicConn, ref streams: QuicStreams,
     conn.sq_sent = nt;
     conn.sq_acked = na;
     conn.sq_fin = nf;
+    // The send pool is bump-allocated per connection; when every
+    // queued segment has been acked away it is fully reusable.
+    if len(conn.sq_sid) == 0 { conn.sq_used = 0; }
   }
 }
 
@@ -897,17 +900,18 @@ fn conn_walk_frames(ref conn: QuicConn, ref sp: QuicSpace,
       eliciting_out = true;
       let sid = 0;
       let v = 0;
-      let used = 0;
-      if !quic_varint_get(ref plain, p + 1, ref sid, ref used) {
+      let used1 = 0;
+      let used2 = 0;
+      if !quic_varint_get(ref plain, p + 1, ref sid, ref used1) {
         conn.err = "quic: bad max_stream_data";
         return 0 - 1;
       }
-      if !quic_varint_get(ref plain, p + 1 + used, ref v, ref used) {
+      if !quic_varint_get(ref plain, p + 1 + used1, ref v, ref used2) {
         conn.err = "quic: bad max_stream_data";
         return 0 - 1;
       }
       quic_stream_apply_max_stream_data(ref streams, sid, v);
-      p = p + 1 + used;
+      p = p + 1 + used1 + used2;
       continue;
     }
     if ft == 18 || ft == 19 {
@@ -1113,9 +1117,9 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
                       ref streams: QuicStreams, ref cc: QuicCC,
                       ref tls: bytes, ref crypto_pool: bytes,
                       ref recv_pool: bytes, ref pkt: bytes,
-                      total: int, now_ms: int) -> int {
+                      total: int, now_ms: int, ref scratch: bytes,
+                      ref plain: bytes) -> int {
   conn.err = "";
-  let scratch = buffer(4096);
   let off = 0;
   while off < total {
     let b0 = pkt[off];
@@ -1199,10 +1203,12 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         i = i + 1;
       }
       if len(conn.peer_scid) == 0 {
-        conn.peer_scid = conn_b2i(scratch[s_off..s_off + s_len]);
+        let pscid = clone(scratch[s_off..s_off + s_len]);
+        conn.peer_scid = conn_b2i(pscid);
       }
       if conn.is_server && len(conn.dcid_c) == 0 && ptype == 0 {
-        conn.dcid_c = conn_b2i(scratch[d_off..d_off + d_len]);
+        let pdcid = clone(scratch[d_off..d_off + d_len]);
+        conn.dcid_c = conn_b2i(pdcid);
         let dcid_b = conn_i2b(conn.dcid_c);
         let init_sec = quic_initial_secret(dcid_b);
         conn.sec_init_c = conn_b2i(quic_expand_secret(
@@ -1250,7 +1256,6 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
           conn.retry_pending = true;
         }
       }
-      let plain = buffer(pkt_len);
       let pn_out = 0;
       let hdr_out = 0;
       let opened = false;
@@ -1264,8 +1269,8 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         if conn_keys(sec, ref key, ref iv, ref hp) {
           opened = quic_open_initial(ref scratch, pkt_len,
                                      sp_init.largest_recv, ref key,
-                                     ref iv, ref hp, ref plain, ref pn_out,
-                                     ref hdr_out);
+                                         ref iv, ref hp, ref plain,
+                                         ref pn_out, ref hdr_out);
         }
         if opened {
           let rc = conn_walk_frames(ref conn, ref sp_init, ref streams,
@@ -1297,9 +1302,9 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         if conn.is_server { sec = conn.sec_hs_c; }
         if conn.hs_keys_ready && conn_keys(sec, ref key, ref iv, ref hp) {
           opened = quic_open_handshake(ref scratch, pkt_len,
-                                       sp_hs.largest_recv, ref key,
-                                       ref iv, ref hp, ref plain,
-                                       ref pn_out, ref hdr_out);
+                                   sp_hs.largest_recv, ref key,
+                                           ref iv, ref hp, ref plain,
+                                           ref pn_out, ref hdr_out);
         }
         if opened {
           let rc = conn_walk_frames(ref conn, ref sp_hs, ref streams,
@@ -1342,7 +1347,6 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         i = i + 1;
       }
       let dcid_len = len(conn.our_scid);
-      let plain = buffer(remain);
       let pn_out = 0;
       let hdr_out = 0;
       let key = buffer(32);
@@ -1355,11 +1359,13 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         sec_prev = conn.sec_app_c_prev;
       }
       let opened_ok = false;
-      if conn.app_keys_ready && conn_keys(sec, ref key, ref iv, ref hp) &&
-         quic_open_short(ref scratch, remain, dcid_len,
-                         sp_app.largest_recv, ref key, ref iv, ref hp,
-                         ref plain, ref pn_out, ref hdr_out) {
-        opened_ok = true;
+      if conn.app_keys_ready && conn_keys(sec, ref key, ref iv, ref hp) {
+        if quic_open_short(ref scratch, remain, dcid_len,
+                         sp_app.largest_recv, ref key,
+                               ref iv, ref hp, ref plain, ref pn_out,
+                               ref hdr_out) {
+          opened_ok = true;
+        }
       }
       if !opened_ok && conn.app_keys_ready {
         let nsec = quic_conn_key_next(sec);
@@ -1368,8 +1374,9 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         let hp2 = buffer(32);
         if conn_keys(nsec, ref k2, ref iv2, ref hp2) &&
            quic_open_short(ref scratch, remain, dcid_len,
-                           sp_app.largest_recv, ref k2, ref iv2, ref hp2,
-                           ref plain, ref pn_out, ref hdr_out) {
+                           sp_app.largest_recv, ref k2,
+                               ref iv2, ref hp2,
+                               ref plain, ref pn_out, ref hdr_out) {
           if conn.is_server {
             conn.sec_app_c_prev = sec;
             conn.sec_app_c = nsec;
@@ -1387,8 +1394,9 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         let hp3 = buffer(32);
         if conn_keys(sec_prev, ref k3, ref iv3, ref hp3) &&
            quic_open_short(ref scratch, remain, dcid_len,
-                           sp_app.largest_recv, ref k3, ref iv3, ref hp3,
-                           ref plain, ref pn_out, ref hdr_out) {
+                           sp_app.largest_recv, ref k3,
+                               ref iv3, ref hp3,
+                               ref plain, ref pn_out, ref hdr_out) {
           opened_ok = true;
         }
       }
@@ -1499,6 +1507,32 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
                       ref send_pool: bytes, ref pkt: bytes,
                       now_ms: int) -> int {
   if conn.closed { return 0; }
+  // Cheap idle exit: with nothing staged, queued, due, or probe-
+  // ripe, skip the pump/loss-detect/clone churn entirely. Polling
+  // callers spin on this path between packets; every allocation
+  // here accumulates in the calling task's arena for the whole
+  // connection (measured OOM on long streaming responses).
+  let has_work = conn.pump_dirty || conn.retry_pending ||
+    conn.crypto_init_sent < conn.crypto_init_len ||
+    (conn.crypto_hs_sent < conn.crypto_hs_len &&
+     conn.hs_keys_ready) ||
+    conn.ack_due_app || conn.ack_due_hs || conn.ack_due_init;
+  if !has_work {
+    let qi = 0;
+    while qi < len(conn.sq_sid) {
+      if get(ref conn.sq_sent, qi) < get(ref conn.sq_len, qi) {
+        has_work = true;
+        break;
+      }
+      qi = qi + 1;
+    }
+  }
+  if !has_work &&
+     !quic_space_pto_expired(ref sp_app, now_ms) &&
+     !quic_space_pto_expired(ref sp_hs, now_ms) &&
+     !quic_space_pto_expired(ref sp_init, now_ms) {
+    return 0;
+  }
   if conn_pump(ref conn, ref tls, ref crypto_pool, ref streams,
                now_ms) < 0 {
     return 0 - 1;
@@ -1823,9 +1857,13 @@ fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
         if chunk > frame_room - 8 { chunk = frame_room - 8; }
         if chunk <= 0 { return 0; }
         let total_est = hdr_len + 8 + chunk + 16;
-        if !quic_cc_can_send(ref cc, total_est) { return 0; }
+        if !quic_cc_can_send(ref cc, total_est) {
+          return 0;
+        }
         if quic_conn_pacing_blocked(ref conn, ref cc, ref sp_app,
-                                   total_est, now_ms) { return 0; }
+                                   total_est, now_ms) {
+          return 0;
+        }
         let seg_fin = get(ref conn.sq_fin, idx) == 1 &&
                       get(ref conn.sq_sent, idx) + chunk >=
                         get(ref conn.sq_len, idx);
