@@ -77,10 +77,11 @@ fn header_ops_case() {
                             "GET /x HTTP/1.1\r\nHost: h\r\nX-Remove: 1\r\nX-Keep: yes\r\nX-Set: old\r\n\r\n");
                           let cfg = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nreq_header del X-Remove\nreq_header set X-Set new\nreq_header add X-Added yes\nresp_header del X-Secret\nresp_header add X-Frame DENY\n");
                           check(cfg.valid, "ops live config: " + cfg.error);
+                          let nocache2 = httpcache_new(65536);
                           let r = proxy_serve_parsed(ref cl_srv, ref up, req,
                                                        "10.0.0.7", "http",
                                                        cfg.req_ops, cfg.resp_ops,
-                                                       proxy_empty_cors());
+                                                       proxy_empty_cors(), ref nocache2, false);
                           check(r.status == 200, "ops exchange");
                           let forwarded = read_until(ref up_peer, "\r\n\r\n");
                           check(!has(forwarded, "X-Remove"), "del applied: " + forwarded);
@@ -226,6 +227,85 @@ fn cors_case() {
         "actual headers carry acao");
 }
 
+fn cache_case() {
+  let address = loopback();
+  let base = 55000 + io_random_below(10000);
+  match net_listen(address, base) {
+    Result.Ok(up_l) => {
+      match net_connect(address, base) {
+        Result.Ok(up) => {
+          match net_accept(up_l) {
+            Result.Ok(up_peer) => {
+              match net_listen(address, base + 1) {
+                Result.Ok(cl_l) => {
+                  match net_connect(address, base + 1) {
+                    Result.Ok(cl) => {
+                      match net_accept(cl_l) {
+                        Result.Ok(cl_srv) => {
+                          let cache = httpcache_new(1048576);
+                          let empty_ops = List[HeaderOp]();
+                          let no_cors = proxy_empty_cors();
+                          write_all(ref up_peer,
+                            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nCache-Control: max-age=60\r\nConnection: keep-alive\r\n\r\none");
+                          let req1 = http_parse_request(
+                            "GET /c HTTP/1.1\r\nHost: h\r\n\r\n");
+                          let r1 = proxy_serve_parsed(ref cl_srv, ref up, req1,
+                                                      "10.0.0.7", "http",
+                                                      empty_ops, empty_ops,
+                                                      no_cors, ref cache, true);
+                          check(r1.status == 200, "cache miss exchange");
+                          let a1 = read_http(ref cl, 4096);
+                          check(has(a1, "one") && has(a1, "X-Cache: MISS"),
+                                "first is miss: " + a1);
+                          write_all(ref up_peer,
+                            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nCache-Control: max-age=60\r\nConnection: keep-alive\r\n\r\ntwo");
+                          let req2 = http_parse_request(
+                            "GET /c HTTP/1.1\r\nHost: h\r\n\r\n");
+                          let r2 = proxy_serve_parsed(ref cl_srv, ref up, req2,
+                                                      "10.0.0.7", "http",
+                                                      empty_ops, empty_ops,
+                                                      no_cors, ref cache, true);
+                          check(r2.status == 200, "cache hit exchange");
+                          let a2 = read_http(ref cl, 4096);
+                          check(has(a2, "one") && has(a2, "X-Cache: HIT") &&
+                                has(a2, "Age:"),
+                                "hit serves stored body: " + a2);
+                          check(!has(a2, "two"), "upstream not consulted on hit");
+                          let req3 = http_parse_request(
+                            "GET /c HTTP/1.1\r\nHost: h\r\nCache-Control: no-cache\r\n\r\n");
+                          let r3 = proxy_serve_parsed(ref cl_srv, ref up, req3,
+                                                      "10.0.0.7", "http",
+                                                      empty_ops, empty_ops,
+                                                      no_cors, ref cache, true);
+                          check(r3.status == 200, "bypass exchange");
+                          let a3 = read_http(ref cl, 4096);
+                          check(has(a3, "two") && has(a3, "X-Cache: BYPASS"),
+                                "bypass goes upstream: " + a3);
+                          close(cl_srv);
+                        }
+                        Result.Err(e) => { check(false, "cache client accept: " + e); }
+                      }
+                      close(cl);
+                    }
+                    Result.Err(e) => { check(false, "cache client connect: " + e); }
+                  }
+                  close(cl_l);
+                }
+                Result.Err(e) => { check(false, "cache client listen: " + e); }
+              }
+              close(up_peer);
+            }
+            Result.Err(e) => { check(false, "cache upstream accept: " + e); }
+          }
+        }
+        Result.Err(e) => { check(false, "cache upstream connect: " + e); }
+      }
+      close(up_l);
+    }
+    Result.Err(e) => { check(false, "cache upstream listen: " + e); }
+  }
+}
+
 fn main() {
   // --- routing: longest prefix wins, -1 when nothing matches
   let table = proxy_table_new();
@@ -330,6 +410,7 @@ fn main() {
   health_case();
   jwt_case();
   cors_case();
+  cache_case();
   observe_case();
   print("ok");
 }
@@ -599,14 +680,12 @@ fn gzip_case() {
                           let req = http_parse_request(
                             "GET /gz HTTP/1.1\r\nHost: h\r\nAccept-Encoding: gzip\r\n\r\n");
                           let empty_ops = List[HeaderOp]();
-                          let no_cors = CorsConfig { origins: List[string](),
-                                                       methods: "", headers: "",
-                                                       credentials: false,
-                                                       max_age: 0 };
+                          let no_cors = proxy_empty_cors();
+                          let nocache = httpcache_new(65536);
                           let r = proxy_serve_parsed(ref cl_srv, ref up, req,
                                                      "10.0.0.7", "http",
                                                      empty_ops, empty_ops,
-                                                     no_cors);
+                                                     no_cors, ref nocache, false);
                           check(r.status == 200, "gzip exchange");
                           let all = read_http(ref cl, 4096);
                           let at = at_of(all, "\r\n\r\n");

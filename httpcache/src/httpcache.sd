@@ -1,0 +1,360 @@
+//! Bounded in-memory HTTP response cache for shared (proxy) caches.
+//!
+//! Storage policy v1, deliberately narrow:
+//! - Only status 200 responses are stored, and only when the response
+//!   itself allows it: `Cache-Control` max-age/s-maxage (s-maxage wins, as
+//!   befits a shared cache) or a future `Expires`; `no-store`, `no-cache`
+//!   and `private` directives, any `Set-Cookie`, and `Vary: *` refuse.
+//! - Freshness is age-based only (no revalidation): an entry is a hit
+//!   while `now_ms - stored_ms < ttl_ms`, then it is dropped on sight.
+//! - Vary: the response's Vary header names request headers whose values
+//!   form the secondary key; lookups recompute them from the new request.
+//! - Eviction is FIFO by stored time against a byte capacity (headers +
+//!   body); a single entry larger than capacity is never stored.
+//!
+//! Time is always supplied by the caller (`now_ms`, monotonic), so tests
+//! drive a fake clock. The caller owns eligibility beyond the response
+//! rules above (method, Authorization, request no-cache/no-store) - this
+//! lib answers "may this response be kept, and may this request reuse it".
+
+import "std.os";
+import "../../http/src/http.sd";
+
+pub struct CacheEntry {
+  key: string;
+  vary_names: List[string];
+  vary_values: List[string];
+  status: int;
+  reason: string;
+  headers: string;
+  body: string;
+  stored_ms: int;
+  ttl_ms: int;
+  size: int;
+}
+
+pub struct HttpCache {
+  capacity_bytes: int;
+  total_bytes: int;
+  hits: int;
+  misses: int;
+  entries: List[CacheEntry];
+}
+
+pub struct HttpCacheHit {
+  hit: bool;
+  status: int;
+  reason: string;
+  headers: string;
+  body: string;
+  age_ms: int;
+}
+
+pub fn httpcache_new(capacity_bytes: int) -> HttpCache {
+  let cap = capacity_bytes;
+  if cap < 65536 { cap = 8388608; }
+  return HttpCache { capacity_bytes: cap, total_bytes: 0, hits: 0,
+                     misses: 0, entries: List[CacheEntry]() };
+}
+
+fn httpcache_trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9) { a = a + 1; }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9) { b = b - 1; }
+  return s[a .. b];
+}
+
+fn httpcache_lower(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 {
+      out = out + str(rune(c + 32));
+    } else {
+      out = out + s[i .. i + 1];
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn httpcache_num(s: string) -> int {
+  let t = httpcache_trim(s);
+  if len(t) == 0 { return 0 - 1; }
+  let n = 0;
+  let i = 0;
+  while i < len(t) {
+    let c = byte_at(t, i);
+    if c < 48 || c > 57 { return 0 - 1; }
+    n = n * 10 + (c - 48);
+    i = i + 1;
+  }
+  return n;
+}
+
+// The value of a Cache-Control directive, or "" when absent. A bare
+// directive (no '=') yields the sentinel "!" so presence is testable.
+fn httpcache_directive(headers: string, name: string) -> string {
+  let cc = http_header_value(headers, "cache-control");
+  if cc == "" { return ""; }
+  let want = httpcache_lower(name);
+  let start = 0;
+  let i = 0;
+  while i <= len(cc) {
+    if i == len(cc) || byte_at(cc, i) == 44 {
+      let part = httpcache_trim(cc[start..i]);
+      let eq = httpcache_find(part, "=");
+      if eq < 0 {
+        if httpcache_lower(part) == want { return "!"; }
+      } else if httpcache_lower(httpcache_trim(part[0..eq])) == want {
+        return httpcache_trim(part[eq + 1..len(part)]);
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn httpcache_find(s: string, needle: string) -> int {
+  let i = 0;
+  while i + len(needle) <= len(s) {
+    if s[i..i + len(needle)] == needle { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn httpcache_month(name: string) -> int {
+  let m = httpcache_lower(name);
+  if m == "jan" { return 1; }
+  if m == "feb" { return 2; }
+  if m == "mar" { return 3; }
+  if m == "apr" { return 4; }
+  if m == "may" { return 5; }
+  if m == "jun" { return 6; }
+  if m == "jul" { return 7; }
+  if m == "aug" { return 8; }
+  if m == "sep" { return 9; }
+  if m == "oct" { return 10; }
+  if m == "nov" { return 11; }
+  if m == "dec" { return 12; }
+  return 0;
+}
+
+// Days since 1970-01-01 for a civil date (Hinnant's algorithm).
+fn httpcache_days(y_in: int, m: int, d: int) -> int {
+  let y = y_in;
+  if m <= 2 { y = y - 1; }
+  let era = y / 400;
+  let yoe = y - era * 400;
+  let mp = m + 9;
+  if m > 2 { mp = m - 3; }
+  let doy = (153 * mp + 2) / 5 + d - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+// IMF-fixdate ("Wed, 21 Oct 2015 07:28:00 GMT") to epoch seconds, or -1.
+fn httpcache_http_date_sec(s: string) -> int {
+  if len(s) != 29 { return 0 - 1; }
+  if byte_at(s, 3) != 44 || byte_at(s, 4) != 32 || byte_at(s, 7) != 32 ||
+     byte_at(s, 11) != 32 || byte_at(s, 16) != 32 ||
+     byte_at(s, 19) != 58 || byte_at(s, 22) != 58 ||
+     byte_at(s, 25) != 32 {
+    return 0 - 1;
+  }
+  let day = httpcache_num(s[5..7]);
+  let mon = httpcache_month(s[8..11]);
+  let year = httpcache_num(s[12..16]);
+  let hh = httpcache_num(s[17..19]);
+  let mi = httpcache_num(s[20..22]);
+  let ss = httpcache_num(s[23..25]);
+  if day < 1 || day > 31 || mon < 1 || mon > 12 || year < 1970 ||
+     hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 60 {
+    return 0 - 1;
+  }
+  return httpcache_days(year, mon, day) * 86400 + hh * 3600 + mi * 60 + ss;
+}
+
+fn httpcache_ttl_ms(resp_headers: string, now_ms: int) -> int {
+  if httpcache_directive(resp_headers, "no-store") != "" { return 0; }
+  if httpcache_directive(resp_headers, "no-cache") != "" { return 0; }
+  if httpcache_directive(resp_headers, "private") != "" { return 0; }
+  let smax = httpcache_directive(resp_headers, "s-maxage");
+  if smax != "" {
+    let n = httpcache_num(smax);
+    if n < 0 { return 0; }
+    return n * 1000;
+  }
+  let maxage = httpcache_directive(resp_headers, "max-age");
+  if maxage != "" {
+    let n2 = httpcache_num(maxage);
+    if n2 < 0 { return 0; }
+    return n2 * 1000;
+  }
+  let expires = http_header_value(resp_headers, "expires");
+  if expires != "" {
+    let when = httpcache_http_date_sec(httpcache_trim(expires));
+    if when < 0 { return 0; }
+    let left = when * 1000 - now_ms;
+    if left < 0 { return 0; }
+    return left;
+  }
+  return 0;
+}
+
+fn httpcache_vary_names(resp_headers: string) -> List[string] {
+  let names = List[string]();
+  let vary = http_header_value(resp_headers, "vary");
+  if vary == "" { return names; }
+  let start = 0;
+  let i = 0;
+  while i <= len(vary) {
+    if i == len(vary) || byte_at(vary, i) == 44 {
+      let part = httpcache_lower(httpcache_trim(vary[start..i]));
+      if part == "*" {
+        let star = List[string]();
+        push(ref star, "*");
+        return star;
+      }
+      if len(part) > 0 { push(ref names, part); }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return names;
+}
+
+fn httpcache_vary_values(req_headers: string,
+                         names: List[string]) -> List[string] {
+  let values = List[string]();
+  let i = 0;
+  while i < len(names) {
+    push(ref values, httpcache_trim(http_header_value(req_headers,
+                                                      get(ref names, i))));
+    i = i + 1;
+  }
+  return values;
+}
+
+fn httpcache_remove_at(ref c: HttpCache, at: int) {
+  let kept = List[CacheEntry]();
+  let i = 0;
+  while i < len(c.entries) {
+    if i != at {
+      push(ref kept, get(ref c.entries, i));
+    } else {
+      c.total_bytes = c.total_bytes - get(ref c.entries, i).size;
+    }
+    i = i + 1;
+  }
+  c.entries = kept;
+}
+
+// Stores a response when the response-visible rules allow it; returns
+// whether it was stored. `key` is the caller's primary key (typically
+// method + host + target); Vary handling is internal.
+pub fn httpcache_put(ref c: HttpCache, key: string, req_headers: string,
+                     status: int, reason: string, resp_headers: string,
+                     body: string, now_ms: int) -> bool {
+  if status != 200 { return false; }
+  if http_header_value(resp_headers, "set-cookie") != "" { return false; }
+  let ttl = httpcache_ttl_ms(resp_headers, now_ms);
+  if ttl <= 0 { return false; }
+  let names = httpcache_vary_names(resp_headers);
+  if len(names) == 1 && get(ref names, 0) == "*" { return false; }
+  let size = len(resp_headers) + len(body);
+  if size > c.capacity_bytes { return false; }
+  let values = httpcache_vary_values(req_headers, names);
+  // Replace any existing entry with the same key+vary values.
+  let i = 0;
+  while i < len(c.entries) {
+    let e = get(ref c.entries, i);
+    if e.key == key {
+      let same = len(e.vary_values) == len(values);
+      if same {
+        let j = 0;
+        while j < len(values) {
+          if get(ref e.vary_values, j) != get(ref values, j) { same = false; }
+          j = j + 1;
+        }
+      }
+      if same {
+        httpcache_remove_at(ref c, i);
+        break;
+      }
+    }
+    i = i + 1;
+  }
+  // FIFO eviction by stored time until the new entry fits.
+  while c.total_bytes + size > c.capacity_bytes && len(c.entries) > 0 {
+    let oldest = 0;
+    let oldest_ms = get(ref c.entries, 0).stored_ms;
+    let j = 1;
+    while j < len(c.entries) {
+      let t = get(ref c.entries, j).stored_ms;
+      if t < oldest_ms {
+        oldest_ms = t;
+        oldest = j;
+      }
+      j = j + 1;
+    }
+    httpcache_remove_at(ref c, oldest);
+  }
+  push(ref c.entries, CacheEntry { key: key, vary_names: names,
+                                   vary_values: values, status: status,
+                                   reason: reason, headers: resp_headers,
+                                   body: body, stored_ms: now_ms,
+                                   ttl_ms: ttl, size: size });
+  c.total_bytes = c.total_bytes + size;
+  return true;
+}
+
+// Looks up `key` for a request with `req_headers` at `now_ms`. A hit
+// requires an unexpired entry whose Vary values match this request; the
+// Vary list lives on the entry, as it must in a shared cache.
+pub fn httpcache_get(ref c: HttpCache, key: string, req_headers: string,
+                     now_ms: int) -> HttpCacheHit {
+  let miss = HttpCacheHit { hit: false, status: 0, reason: "",
+                            headers: "", body: "", age_ms: 0 };
+  let i = 0;
+  while i < len(c.entries) {
+    let e = get(ref c.entries, i);
+    if e.key == key {
+      if now_ms - e.stored_ms >= e.ttl_ms {
+        httpcache_remove_at(ref c, i);
+        c.misses = c.misses + 1;
+        return miss;
+      }
+      let values = httpcache_vary_values(req_headers, e.vary_names);
+      let same = len(values) == len(e.vary_values);
+      if same {
+        let j = 0;
+        while j < len(values) {
+          if get(ref values, j) != get(ref e.vary_values, j) { same = false; }
+          j = j + 1;
+        }
+      }
+      if same {
+        c.hits = c.hits + 1;
+        return HttpCacheHit { hit: true, status: e.status,
+                              reason: e.reason, headers: e.headers,
+                              body: e.body, age_ms: now_ms - e.stored_ms };
+      }
+    }
+    i = i + 1;
+  }
+  c.misses = c.misses + 1;
+  return miss;
+}
+
+pub fn httpcache_stats(ref c: HttpCache, ref hits: int, ref misses: int,
+                       ref entries: int, ref total_bytes: int) {
+  hits = c.hits;
+  misses = c.misses;
+  entries = len(c.entries);
+  total_bytes = c.total_bytes;
+}

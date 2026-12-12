@@ -1,0 +1,101 @@
+import "../src/httpcache.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("httpcache test failed");
+  }
+}
+
+fn big_body(n: int, ch: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < n {
+    out = out + ch;
+    i = i + 1;
+  }
+  return out;
+}
+
+fn main() {
+  let c = httpcache_new(1048576);
+  let rh = "Cache-Control: max-age=60\r\nContent-Type: text/plain\r\n";
+  check(httpcache_put(ref c, "GET\n\nhost\n/x", "", 200, "OK", rh, "hello", 1000),
+        "put max-age stored");
+  let hit = httpcache_get(ref c, "GET\n\nhost\n/x", "", 2000);
+  check(hit.hit && hit.body == "hello" && hit.age_ms == 1000, "hit with age");
+  check(!httpcache_get(ref c, "GET\n\nhost\n/x", "", 62000).hit, "expired is miss");
+
+  // s-maxage beats max-age (shared cache).
+  let c2 = httpcache_new(1048576);
+  let rh2 = "Cache-Control: max-age=5, s-maxage=120\r\n";
+  check(httpcache_put(ref c2, "k", "", 200, "OK", rh2, "v", 0), "put s-maxage");
+  check(httpcache_get(ref c2, "k", "", 60000).hit, "s-maxage governs");
+
+  // Expires fallback: 2015-10-21T07:28:00Z == 1445412480s.
+  let c3 = httpcache_new(1048576);
+  let rh3 = "Expires: Wed, 21 Oct 2015 07:28:00 GMT\r\n";
+  check(httpcache_put(ref c3, "k", "", 200, "OK", rh3, "v", 1445412400000),
+        "put expires");
+  check(httpcache_get(ref c3, "k", "", 1445412479000).hit, "before expires hit");
+  check(!httpcache_get(ref c3, "k", "", 1445412481000).hit, "after expires miss");
+
+  // Refusals.
+  let c4 = httpcache_new(1048576);
+  check(!httpcache_put(ref c4, "k", "", 200, "OK",
+                       "Cache-Control: no-store, max-age=60\r\n", "v", 0),
+        "no-store refused");
+  check(!httpcache_put(ref c4, "k", "", 200, "OK",
+                       "Cache-Control: private, max-age=60\r\n", "v", 0),
+        "private refused");
+  check(!httpcache_put(ref c4, "k", "", 200, "OK",
+                       "Cache-Control: max-age=60\r\nSet-Cookie: a=b\r\n", "v", 0),
+        "set-cookie refused");
+  check(!httpcache_put(ref c4, "k", "", 201, "Created",
+                       "Cache-Control: max-age=60\r\n", "v", 0),
+        "non-200 refused");
+  check(!httpcache_put(ref c4, "k", "", 200, "OK",
+                       "Content-Type: text/plain\r\n", "v", 0),
+        "no freshness info refused");
+  check(!httpcache_put(ref c4, "k", "", 200, "OK",
+                       "Cache-Control: max-age=60\r\nVary: *\r\n", "v", 0),
+        "vary star refused");
+
+  // Vary matching.
+  let c5 = httpcache_new(1048576);
+  let rh5 = "Cache-Control: max-age=60\r\nVary: X-Mode\r\n";
+  check(httpcache_put(ref c5, "k", "X-Mode: a\r\n", 200, "OK", rh5, "va", 0),
+        "put vary");
+  check(httpcache_get(ref c5, "k", "X-Mode: a\r\n", 100).hit, "vary match hit");
+  check(!httpcache_get(ref c5, "k", "X-Mode: b\r\n", 100).hit, "vary mismatch miss");
+  check(!httpcache_get(ref c5, "k", "", 100).hit, "vary absent miss");
+
+  // Replace same key+vary: one entry, latest body, totals consistent.
+  let c6 = httpcache_new(1048576);
+  check(httpcache_put(ref c6, "k", "", 200, "OK", rh, "first", 0), "put 1");
+  check(httpcache_put(ref c6, "k", "", 200, "OK", rh, "second!", 100), "put 2");
+  let hits = 0;
+  let misses = 0;
+  let entries = 0;
+  let total = 0;
+  httpcache_stats(ref c6, ref hits, ref misses, ref entries, ref total);
+  check(entries == 1, "replace keeps one entry");
+  let hit6 = httpcache_get(ref c6, "k", "", 200);
+  check(hit6.hit && hit6.body == "second!", "latest body wins");
+
+  // FIFO eviction by byte capacity (floor is 65536).
+  let c7 = httpcache_new(65536);
+  let a = big_body(40000, "a");
+  let b = big_body(40000, "b");
+  check(httpcache_put(ref c7, "A", "", 200, "OK", rh, a, 1000), "put A");
+  check(httpcache_put(ref c7, "B", "", 200, "OK", rh, b, 2000), "put B evicts A");
+  check(!httpcache_get(ref c7, "A", "", 3000).hit, "A evicted");
+  check(httpcache_get(ref c7, "B", "", 3000).hit, "B kept");
+
+  // Oversize single entry is never stored.
+  let c8 = httpcache_new(65536);
+  check(!httpcache_put(ref c8, "big", "", 200, "OK", rh, big_body(70000, "z"), 0),
+        "oversize refused");
+
+  print("ok");
+}

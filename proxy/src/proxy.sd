@@ -18,6 +18,7 @@ import "std.os";
 import "../../http/src/http.sd";
 import "../../json/src/json.sd";
 import "gzip.sd";
+import "../../httpcache/src/httpcache.sd";
 import "../../crypto/src/crypto.sd";
 import "../../ecdsa/src/ecdsa.sd";
 import "../../rsa/src/rsa.sd";
@@ -566,17 +567,49 @@ pub fn proxy_serve_one(ref client: file, ref upstream: file, client_ip: string,
   }
   let no_ops = List[HeaderOp]();
   let no_cors = proxy_empty_cors();
+  let no_cache = httpcache_new(65536);
   return proxy_serve_parsed(ref client, ref upstream, req, client_ip, scheme,
-                            no_ops, no_ops, no_cors);
+                            no_ops, no_ops, no_cors, ref no_cache, false);
 }
 
 // The same exchange for a caller that already read the request (it had to, to
 // choose the route): the parsed request is forwarded, not re-read.
+fn proxy_fake_response(status: int, reason: string, headers: string,
+                       body: string) -> HttpResponse {
+  return HttpResponse { status: status, reason: reason, headers: headers,
+                        body: body, error: "" };
+}
+
 pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest,
                           client_ip: string, scheme: string,
                           req_ops: List[HeaderOp],
                           resp_ops: List[HeaderOp],
-                          cors: CorsConfig) -> ProxyResult {
+                          cors: CorsConfig,
+                          ref cache: HttpCache,
+                          cache_on: bool) -> ProxyResult {
+  let cacheable = cache_on && req.method == "GET" &&
+                  http_header_value(req.headers, "authorization") == "";
+  let req_cc = lower(http_header_value(req.headers, "cache-control"));
+  let bypass = contains(req_cc, "no-cache") || contains(req_cc, "no-store");
+  let ckey = "";
+  if cacheable && !bypass {
+    ckey = req.method + "\n" + http_header_value(req.headers, "host") +
+           "\n" + origin_form(req.target);
+    let hit = httpcache_get(ref cache, ckey, req.headers,
+                            clock_monotonic_ms());
+    if hit.hit {
+      let fake = proxy_fake_response(hit.status, hit.reason,
+          hit.headers + "Age: " + str(hit.age_ms / 1000) + "\r\nX-Cache: HIT\r\n",
+          hit.body);
+      let head = proxy_response_head(fake, len(hit.body), "");
+      let send_error = proxy_write(ref client, head + hit.body);
+      return ProxyResult { status: hit.status, error: send_error,
+                           keep_client: stays_open(req.version, req.headers),
+                           keep_upstream: false,
+                           bytes_out: len(head) + len(hit.body) };
+    }
+  }
+  let orig_headers = req.headers;
   req.headers = proxy_apply_header_ops(req.headers, req_ops);
   let head = proxy_request_head(req, client_ip, scheme);
   match http_write_all(ref upstream, head) {
@@ -597,6 +630,13 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
   let cors_h = proxy_cors_actual_headers(req, cors);
   if cors_h != "" {
     resp.headers = resp.headers + cors_h;
+  }
+  if cacheable && !bypass {
+    httpcache_put(ref cache, ckey, orig_headers, resp.status, resp.reason,
+                  resp.headers, resp.body, clock_monotonic_ms());
+    resp.headers = resp.headers + "X-Cache: MISS\r\n";
+  } else if cache_on {
+    resp.headers = resp.headers + "X-Cache: BYPASS\r\n";
   }
   let keep_upstream = stays_open("HTTP/1.1", resp.headers);
   let keep_client = stays_open(req.version, req.headers);
@@ -970,6 +1010,7 @@ struct ProxyConfig {
   cors_headers: string;
   cors_credentials: bool;
   cors_max_age: int;
+  cache_capacity: int;
   valid: bool;
   error: string;
 }
@@ -987,7 +1028,7 @@ pub fn proxy_config_default() -> ProxyConfig {
                        auth_audience: "", auth_exempt: List[string](),
                        cors_origins: List[string](), cors_methods: "",
                        cors_headers: "", cors_credentials: false,
-                       cors_max_age: 0,
+                       cors_max_age: 0, cache_capacity: 0,
                        valid: false, error: "no config was loaded" };
 }
 
@@ -1002,7 +1043,7 @@ fn proxy_bad(message: string) -> ProxyConfig {
                        auth_audience: "", auth_exempt: List[string](),
                        cors_origins: List[string](), cors_methods: "",
                        cors_headers: "", cors_credentials: false,
-                       cors_max_age: 0,
+                       cors_max_age: 0, cache_capacity: 0,
                        valid: false, error: message };
 }
 
@@ -1071,6 +1112,8 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
   let cors_headers_seen = 0;
   let cors_credentials_seen = 0;
   let cors_max_age_seen = 0;
+  let cache_capacity = 0;
+  let cache_seen = 0;
   let ver = 0;
   let vi = 0;
   while vi < len(lines) {
@@ -1282,6 +1325,15 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
           return proxy_bad(where + "duplicate ws upstream '" + wprefix + "'");
         }
         proxy_ws_add(ref table, wprefix, get(ref f, 2), wport);
+      } else if ver == 2 && get(ref f, 0) == "cache" {
+        if len(f) != 2 { return proxy_bad(where + "cache takes <capacity_bytes>"); }
+        if cache_seen != 0 { return proxy_bad(where + "cache appears twice"); }
+        let cap = proxy_decimal(get(ref f, 1));
+        if cap < 65536 {
+          return proxy_bad(where + "cache capacity must be at least 65536");
+        }
+        cache_seen = 1;
+        cache_capacity = cap;
       } else if ver == 2 && get(ref f, 0) == "lb" {
         if len(f) != 2 { return proxy_bad(where + "lb takes one method"); }
         if seen_lb != 0 { return proxy_bad(where + "lb appears twice"); }
@@ -1329,6 +1381,7 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
                        cors_headers: cors_headers,
                        cors_credentials: cors_credentials,
                        cors_max_age: cors_max_age,
+                       cache_capacity: cache_capacity,
                        valid: true, error: "" };
 }
 
