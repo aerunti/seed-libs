@@ -81,6 +81,56 @@ pub fn quic_initial_keys(dcid: bytes, server: bool, ref key: bytes,
   return quic_packet_keys(secret, ref key, ref iv, ref hp);
 }
 
+// ------------------------------------------------------------ varints
+// RFC 9000 §16: the two most significant bits of the first byte give
+// the base-2 logarithm of the length (1/2/4/8 bytes, 6/14/30/62
+// usable bits). Length 0 means the value does not fit (negative, or
+// at least 2^62). Non-minimal encodings decode fine; the encoder
+// always picks the smallest form.
+
+pub fn quic_varint_len(v: int) -> int {
+  if v < 0 { return 0; }
+  if v < 64 { return 1; }
+  if v < 16384 { return 2; }
+  if v < 1073741824 { return 4; }
+  if v < 4611686018427387904 { return 8; }
+  return 0;
+}
+
+pub fn quic_varint_put(v: int, ref out: bytes, off: int) -> int {
+  let n = quic_varint_len(v);
+  if n == 0 || off < 0 || off + n > len(out) { return 0; }
+  let prefix = 0;
+  if n == 2 { prefix = 64; }
+  if n == 4 { prefix = 128; }
+  if n == 8 { prefix = 192; }
+  let i = n - 1;
+  let x = v;
+  while i >= 1 {
+    out[off + i] = x & 255;
+    x = x >> 8;
+    i = i - 1;
+  }
+  out[off] = (x & 63) | prefix;
+  return n;
+}
+
+pub fn quic_varint_get(ref data: bytes, off: int, ref value: int,
+                       ref used: int) -> bool {
+  if off < 0 || off >= len(data) { return false; }
+  let n = 1 << (data[off] >> 6);
+  if off + n > len(data) { return false; }
+  let v = data[off] & 63;
+  let i = 1;
+  while i < n {
+    v = (v << 8) | data[off + i];
+    i = i + 1;
+  }
+  value = v;
+  used = n;
+  return true;
+}
+
 // nonce = iv XOR packet number (RFC 9001 §5.3, 62-bit number in the
 // low 8 bytes). The nonce buffer is caller-owned, at least 12 bytes.
 fn quic_nonce(ref iv: bytes, pn: int, ref nonce: bytes) {

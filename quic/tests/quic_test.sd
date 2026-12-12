@@ -168,6 +168,48 @@ fn main() {
   check(!quic_unprotect(ref tampered, 22, 1200, 2, 4, true,
                         ref ckey, ref civ, ref chp, ref plain2),
         "a2 tamper rejected");
+
+  // RFC 9000 Appendix A.1 varint examples, both directions.
+  let vcases = buffer(8);
+  let vval = 0;
+  let vused = 0;
+  fill_at(ref vcases, unhex("c2197c5eff14e88c"), 0);
+  check(quic_varint_get(ref vcases, 0, ref vval, ref vused) &&
+        vval == 151288809941952652 && vused == 8, "varint 8-byte example");
+  fill_at(ref vcases, unhex("9d7f3e7d"), 0);
+  check(quic_varint_get(ref vcases, 0, ref vval, ref vused) &&
+        vval == 494878333 && vused == 4, "varint 4-byte example");
+  fill_at(ref vcases, unhex("7bbd"), 0);
+  check(quic_varint_get(ref vcases, 0, ref vval, ref vused) &&
+        vval == 15293 && vused == 2, "varint 2-byte example");
+  fill_at(ref vcases, unhex("25"), 0);
+  check(quic_varint_get(ref vcases, 0, ref vval, ref vused) &&
+        vval == 37 && vused == 1, "varint 1-byte example");
+  fill_at(ref vcases, unhex("4025"), 0);
+  check(quic_varint_get(ref vcases, 0, ref vval, ref vused) &&
+        vval == 37 && vused == 2, "varint non-minimal decodes");
+  check(!quic_varint_get(ref vcases, 7, ref vval, ref vused),
+        "varint truncated refused");
+  let enc = buffer(8);
+  check(quic_varint_len(37) == 1 && quic_varint_put(37, ref enc, 0) == 1 &&
+        enc[0] == 37, "varint encode 37");
+  check(quic_varint_put(15293, ref enc, 0) == 2 &&
+        enc[0] == 123 && enc[1] == 189, "varint encode 15293");
+  check(quic_varint_put(494878333, ref enc, 0) == 4 &&
+        enc[0] == 157 && enc[3] == 125, "varint encode 4-byte");
+  check(quic_varint_len(63) == 1 && quic_varint_len(64) == 2 &&
+        quic_varint_len(16383) == 2 && quic_varint_len(16384) == 4 &&
+        quic_varint_len(1073741823) == 4 &&
+        quic_varint_len(1073741824) == 8 &&
+        quic_varint_len(4611686018427387903) == 8 &&
+        quic_varint_len(4611686018427387904) == 0 &&
+        quic_varint_len(0 - 1) == 0, "varint length boundaries");
+  check(quic_varint_put(151288809941952652, ref enc, 0) == 8 &&
+        enc[0] == 194 && enc[7] == 140, "varint encode 8-byte");
+  let rval = 0;
+  let rused = 0;
+  check(quic_varint_get(ref enc, 0, ref rval, ref rused) &&
+        rval == 151288809941952652, "varint 8-byte roundtrip");
   if file_exists("/usr/bin/sw_vers") {
     print("udp loopback skipped on macOS (net_udp_send_to errors there)\n");
     print("all quic tests passed\n");
