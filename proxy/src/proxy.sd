@@ -17,7 +17,6 @@
 import "std.os";
 import "../../http/src/http.sd";
 import "../../json/src/json.sd";
-import "../../io/src/io.sd";
 import "gzip.sd";
 
 struct ProxyRoute {
@@ -266,29 +265,30 @@ pub fn proxy_route_record(ref table: ProxyTable, index: int, ok: bool,
   set(ref table.routes, index, r);
 }
 
-// TCP-connect probe with a deadline (epoll wait on a nonblocking connect):
-// true when the peer completes the handshake inside timeout_ms. Connect
-// refused (dead process) is immediate on loopback/LAN paths.
+// TCP-connect probe through the net_connect builtin (portable across the
+// Linux/macOS backends, unlike raw io syscalls by path import): true when
+// the handshake completes. `timeout_ms` is accepted for the call-site
+// contract but the builtin connect is blocking - on loopback/LAN paths a
+// dead peer refuses instantly; a dead routable host can stall until the OS
+// connect timeout. A deadline-bounded variant joins the pool work.
 pub fn proxy_probe_upstream(host: string, port: int, timeout_ms: int) -> bool {
   let packed = 0;
   match net_ipv4_parse(host) {
     Result.Ok(p) => { packed = p; }
     Result.Err(e) => { return false; }
   }
-  let fd = io_connect_tcp(packed, port);
-  if fd < 0 { return false; }
-  if io_peer_port(fd) >= 0 {
-    io_close(fd);
-    return true;
+  let address = buffer(4);
+  address[0] = packed / 16777216 % 256;
+  address[1] = packed / 65536 % 256;
+  address[2] = packed / 256 % 256;
+  address[3] = packed % 256;
+  match net_connect(address, port) {
+    Result.Ok(f) => {
+      close(f);
+      return true;
+    }
+    Result.Err(e) => { return false; }
   }
-  let ep = io_epoll_new();
-  io_epoll_add(ep, fd, false, true, 1);
-  let evs = buffer(48);
-  let n = io_epoll_wait(ep, ref evs, 1, timeout_ms);
-  let ok = false;
-  if n > 0 && io_peer_port(fd) >= 0 { ok = true; }
-  io_close(fd);
-  return ok;
 }
 
 // Lazy active probing, called by the serving loop before picking: any
