@@ -24,7 +24,8 @@
 // Foundation limits, stated plainly: coalesced datagrams are
 // walked by length and each packet copied to a scratch buffer,
 // 0-RTT packets are refused, Retry is supported with a
-// connection-bound token (not stateless across restarts), key updates are not done,
+// connection-bound token (not stateless across restarts), 1-RTT
+// key-phase updates are supported (initiate + receive-rotate),
 // sender flow control is enforced by refusing to packetize beyond
 // QuicStreams/CC windows at send time, and pacing is the
 // burst-window lite form in quic_conn_pacing_blocked below (no
@@ -49,6 +50,11 @@ pub struct QuicConn {
   sec_hs_s: List[int];
   sec_app_c: List[int];
   sec_app_s: List[int];
+  sec_app_c_prev: List[int];  // previous generation (in-flight tolerance)
+  sec_app_s_prev: List[int];
+  tx_phase: int;              // key phase of our sending generation
+  rx_phase: int;              // key phase of the peer generation we accept as current
+  key_update_pending: bool;
   hs_keys_ready: bool;
   app_keys_ready: bool;
   hs_done: bool;
@@ -152,7 +158,9 @@ pub fn quic_conn_new(is_server: bool, our_scid: bytes,
     cert_s: cert_i, secret_s: secret_i,
     sec_init_c: sec_c, sec_init_s: sec_s, sec_hs_c: List[int](),
     sec_hs_s: List[int](), sec_app_c: List[int](),
-    sec_app_s: List[int](),
+    sec_app_s: List[int](), sec_app_c_prev: List[int](),
+    sec_app_s_prev: List[int](), tx_phase: 0, rx_phase: 0,
+    key_update_pending: false,
     hs_keys_ready: false, app_keys_ready: false, hs_done: false,
     closed: false, sent_split_done: false, crypto_init_len: 0,
     crypto_hs_len: 0, crypto_init_sent: 0, crypto_hs_sent: 0,
@@ -1341,12 +1349,50 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
       let iv = buffer(12);
       let hp = buffer(32);
       let sec = conn.sec_app_s;
-      if conn.is_server { sec = conn.sec_app_c; }
-      if !conn.app_keys_ready ||
-         !conn_keys(sec, ref key, ref iv, ref hp) ||
-         !quic_open_short(ref scratch, remain, dcid_len,
-                          sp_app.largest_recv, ref key, ref iv, ref hp,
-                          ref plain, ref pn_out, ref hdr_out) {
+      let sec_prev = conn.sec_app_s_prev;
+      if conn.is_server {
+        sec = conn.sec_app_c;
+        sec_prev = conn.sec_app_c_prev;
+      }
+      let opened_ok = false;
+      if conn.app_keys_ready && conn_keys(sec, ref key, ref iv, ref hp) &&
+         quic_open_short(ref scratch, remain, dcid_len,
+                         sp_app.largest_recv, ref key, ref iv, ref hp,
+                         ref plain, ref pn_out, ref hdr_out) {
+        opened_ok = true;
+      }
+      if !opened_ok && conn.app_keys_ready {
+        let nsec = quic_conn_key_next(sec);
+        let k2 = buffer(32);
+        let iv2 = buffer(12);
+        let hp2 = buffer(32);
+        if conn_keys(nsec, ref k2, ref iv2, ref hp2) &&
+           quic_open_short(ref scratch, remain, dcid_len,
+                           sp_app.largest_recv, ref k2, ref iv2, ref hp2,
+                           ref plain, ref pn_out, ref hdr_out) {
+          if conn.is_server {
+            conn.sec_app_c_prev = sec;
+            conn.sec_app_c = nsec;
+          } else {
+            conn.sec_app_s_prev = sec;
+            conn.sec_app_s = nsec;
+          }
+          conn.rx_phase = 1 - conn.rx_phase;
+          opened_ok = true;
+        }
+      }
+      if !opened_ok && conn.app_keys_ready && len(sec_prev) > 0 {
+        let k3 = buffer(32);
+        let iv3 = buffer(12);
+        let hp3 = buffer(32);
+        if conn_keys(sec_prev, ref k3, ref iv3, ref hp3) &&
+           quic_open_short(ref scratch, remain, dcid_len,
+                           sp_app.largest_recv, ref k3, ref iv3, ref hp3,
+                           ref plain, ref pn_out, ref hdr_out) {
+          opened_ok = true;
+        }
+      }
+      if !opened_ok {
         conn.err = "quic: short packet failed authentication";
         return 0 - 1;
       }
@@ -1418,6 +1464,32 @@ pub fn quic_conn_pacing_after_send(ref conn: QuicConn,
   conn.pace_win_bytes = conn.pace_win_bytes + total;
 }
 
+// 1-RTT key update (RFC 9001 §6.1): next-generation secret =
+// HKDF-Expand-Label(current, "quic ap traffic", "", 48) under
+// SHA-384. TX and RX generations advance independently: initiate
+// flips our sending generation (and the key-phase bit on short
+// headers); receiving tries current, then next (peer rotated
+// first), then previous (in-flight from before our rotation).
+pub fn quic_conn_key_next(secret: List[int]) -> List[int] {
+  let sb = conn_i2b(secret);
+  return conn_b2i(quic_expand_secret384(sb, "quic ap traffic", 48));
+}
+
+pub fn quic_conn_initiate_key_update(ref conn: QuicConn) {
+  conn.key_update_pending = true;
+}
+
+fn conn_rotate_tx(ref conn: QuicConn) {
+  if conn.is_server {
+    conn.sec_app_s_prev = conn.sec_app_s;
+    conn.sec_app_s = quic_conn_key_next(conn.sec_app_s);
+  } else {
+    conn.sec_app_c_prev = conn.sec_app_c;
+    conn.sec_app_c = quic_conn_key_next(conn.sec_app_c);
+  }
+  conn.tx_phase = 1 - conn.tx_phase;
+}
+
 // Builds the next datagram into pkt and returns its length, or 0
 // when nothing is sendable right now, or -1 on error (closed).
 pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
@@ -1433,6 +1505,10 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
   }
   conn_detect_loss_all(ref conn, ref sp_init, ref sp_hs, ref sp_app,
                        ref streams, ref cc, now_ms);
+  if conn.key_update_pending && conn.app_keys_ready {
+    conn.key_update_pending = false;
+    conn_rotate_tx(ref conn);
+  }
   let budget = conn_effective_dgram(ref conn);
   let dcid_b = conn_i2b(conn.dcid_c);
   let peer_scid_b = conn_i2b(conn.peer_scid);
@@ -1600,7 +1676,7 @@ fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
   }
   let hdr_len = 0;
   if level == 2 {
-    hdr_len = quic_build_short_header(ref pkt, 0, dcid_send, pn, pn_len);
+    hdr_len = quic_build_short_header_ph(ref pkt, 0, dcid_send, pn, pn_len, conn.tx_phase);
   } else if level == 1 {
     hdr_len = quic_build_handshake_header(ref pkt, 0, dcid_send,
                                           our_scid_b, ackw, pn, pn_len);
@@ -1674,7 +1750,7 @@ fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
   }
   let hdr_len = 0;
   if level == 2 {
-    hdr_len = quic_build_short_header(ref pkt, 0, dcid_send, pn, pn_len);
+    hdr_len = quic_build_short_header_ph(ref pkt, 0, dcid_send, pn, pn_len, conn.tx_phase);
   } else if level == 1 {
     hdr_len = quic_build_handshake_header(ref pkt, 0, dcid_send,
                                           our_scid_b, payload_len, pn,
@@ -1761,8 +1837,9 @@ fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
                                          get(ref conn.sq_sent, idx),
                                        chunk, seg_fin);
         if fw <= 0 { return 0 - 1; }
-        let real_hdr = quic_build_short_header(ref pkt, 0, dcid_send, pn,
-                                               pn_len);
+        let real_hdr = quic_build_short_header_ph(ref pkt, 0, dcid_send,
+                                                  pn, pn_len,
+                                                  conn.tx_phase);
         if real_hdr != hdr_len { return 0 - 1; }
         let key = buffer(32);
         let iv = buffer(12);

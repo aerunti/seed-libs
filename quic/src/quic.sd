@@ -706,11 +706,20 @@ pub fn quic_retry_tag_ok(ref pkt: bytes, off: int, total: int,
 
 pub fn quic_build_short_header(ref pkt: bytes, off: int, dcid: bytes,
                                pn: int, pn_len: int) -> int {
+  return quic_build_short_header_ph(ref pkt, off, dcid, pn, pn_len, 0);
+}
+
+// Same, with the key-phase bit (bit 2) set from `phase` (0/1):
+// after a 1-RTT key update the sender flips it on every packet
+// protected with the next key generation (RFC 9001 §6.1).
+pub fn quic_build_short_header_ph(ref pkt: bytes, off: int, dcid: bytes,
+                                  pn: int, pn_len: int,
+                                  phase: int) -> int {
   let code = quic_pn_code(pn_len);
   if code < 0 || off < 0 || pn < 0 { return 0; }
   let total = 1 + len(dcid) + pn_len;
   if off + total > len(pkt) { return 0; }
-  pkt[off] = 64 | code;
+  pkt[off] = 64 | code | ((phase & 1) << 2);
   let i = 0;
   while i < len(dcid) {
     pkt[off + 1 + i] = dcid[i];

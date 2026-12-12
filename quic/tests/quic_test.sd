@@ -1682,6 +1682,94 @@ fn main() {
     check(got2_len == 10 && eq_at(got2[0..10], reply),
           "drv client received reply bytes");
     check(ss_a.largest_acked >= 0, "drv server stream acked");
+    // Key-phase updates both ways: client initiates, sends chunk A
+    // (server rotates its receive generation); server initiates,
+    // sends chunk B (client rotates); client sends chunk C on the
+    // new generation (server accepts as current).
+    quic_conn_initiate_key_update(ref cli_conn);
+    let chunk_a = bytes("phase2-cli");
+    check(quic_conn_queue_stream(ref cli_conn, ref cli_spool, 4,
+                                 ref chunk_a, 0, len(chunk_a)),
+          "drv queue phase2 cli chunk");
+    let got_a = buffer(64);
+    let got_a_len = 0;
+    let rounds3 = 0;
+    while rounds3 < 500 && got_a_len < 10 {
+      rounds3 = rounds3 + 1;
+      now_ms = now_ms + 10;
+      let na = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                              ref cli_st, ref cli_cc, ref cli_tls,
+                              ref cli_crypto, ref cli_spool, ref cli_pkt,
+                              now_ms);
+      check(na >= 0, "drv phase2 cli send: " + cli_conn.err);
+      if na > 0 {
+        check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                             ref srv_st, ref srv_cc, ref srv_tls,
+                             ref srv_crypto, ref srv_rpool, ref cli_pkt,
+                             na, now_ms) == 0,
+              "drv phase2 srv feed: " + srv_conn.err);
+        got_a_len = got_a_len +
+          quic_conn_take_stream(ref srv_conn, ref srv_st, ref srv_rpool, 4,
+                                ref got_a, got_a_len, 64 - got_a_len);
+      }
+      let nb = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                              ref srv_st, ref srv_cc, ref srv_tls,
+                              ref srv_crypto, ref srv_spool, ref srv_pkt,
+                              now_ms);
+      check(nb >= 0, "drv phase2 srv send: " + srv_conn.err);
+      if nb > 0 {
+        check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                             ref cli_st, ref cli_cc, ref cli_tls,
+                             ref cli_crypto, ref cli_rpool, ref srv_pkt,
+                             nb, now_ms) == 0,
+              "drv phase2 cli feed: " + cli_conn.err);
+      }
+    }
+    check(got_a_len == 10 && eq_at(got_a[0..10], chunk_a) &&
+          cli_conn.tx_phase == 1 && srv_conn.rx_phase == 1,
+          "drv phase2 client->server after cli key update");
+    quic_conn_initiate_key_update(ref srv_conn);
+    let chunk_b = bytes("phase2-srv");
+    check(quic_conn_queue_stream(ref srv_conn, ref srv_spool, 4,
+                                 ref chunk_b, 0, len(chunk_b)),
+          "drv queue phase2 srv chunk");
+    let got_b = buffer(64);
+    let got_b_len = 0;
+    let rounds4 = 0;
+    while rounds4 < 500 && got_b_len < 10 {
+      rounds4 = rounds4 + 1;
+      now_ms = now_ms + 10;
+      let nb2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                               ref srv_st, ref srv_cc, ref srv_tls,
+                               ref srv_crypto, ref srv_spool, ref srv_pkt,
+                               now_ms);
+      check(nb2 >= 0, "drv phase2 srv send2: " + srv_conn.err);
+      if nb2 > 0 {
+        check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                             ref cli_st, ref cli_cc, ref cli_tls,
+                             ref cli_crypto, ref cli_rpool, ref srv_pkt,
+                             nb2, now_ms) == 0,
+              "drv phase2 cli feed2: " + cli_conn.err);
+        got_b_len = got_b_len +
+          quic_conn_take_stream(ref cli_conn, ref cli_st, ref cli_rpool, 4,
+                                ref got_b, got_b_len, 64 - got_b_len);
+      }
+      let na2 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                               ref cli_st, ref cli_cc, ref cli_tls,
+                               ref cli_crypto, ref cli_spool, ref cli_pkt,
+                               now_ms);
+      check(na2 >= 0, "drv phase2 cli send2: " + cli_conn.err);
+      if na2 > 0 {
+        check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                             ref srv_st, ref srv_cc, ref srv_tls,
+                             ref srv_crypto, ref srv_rpool, ref cli_pkt,
+                             na2, now_ms) == 0,
+              "drv phase2 srv feed2: " + srv_conn.err);
+      }
+    }
+    check(got_b_len == 10 && eq_at(got_b[0..10], chunk_b) &&
+          srv_conn.tx_phase == 1 && cli_conn.rx_phase == 1,
+          "drv phase2 server->client after srv key update");
   } else {
     print("conn driver loopback skipped: no AES-NI\n");
   }
