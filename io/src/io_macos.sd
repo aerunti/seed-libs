@@ -604,6 +604,15 @@ fn sock_set_int(fd: int, opt: int, value: int) -> int {
   return rc;
 }
 
+// SO_SNDBUF/SO_RCVBUF are 7/8 on Linux; Darwin uses 0x1001/0x1002.
+pub fn io_set_sock_buffers(fd: int, snd_bytes: int,
+                           rcv_bytes: int) -> int {
+  let r1 = sock_set_int(fd, 4097, snd_bytes);
+  let r2 = sock_set_int(fd, 4098, rcv_bytes);
+  if r1 == 0 && r2 == 0 { return 0; }
+  return 0 - 1;
+}
+
 pub fn io_listen_tcp(port: int, backlog: int, share_port: bool) -> int {
   return io_listen_tcp_at(0, port, backlog, share_port);
 }
