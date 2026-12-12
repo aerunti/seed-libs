@@ -751,6 +751,53 @@ pub fn aes_encrypt_block_tb(key: bytes, block: bytes,
   return io;
 }
 
+// aes_expand writing into a caller-owned buffer (rk must hold
+// 4*(nk+7) words), so per-packet callers (QUIC header protection)
+// allocate nothing.
+pub fn aes_expand_into(key: bytes, ref tb: bytes, ref rk: bytes) -> bool {
+  let nk = len(key) / 4;
+  let total = 4 * (nk + 7) * 4;
+  if len(rk) < total { return false; }
+  let i = 0;
+  while i < len(key) { rk[i] = key[i]; i = i + 1; }
+  let rcon = 1;
+  i = len(key);
+  while i < total {
+    let w = i / 4;
+    let a = rk[i - 4]; let b = rk[i - 3]; let c = rk[i - 2]; let d = rk[i - 1];
+    if w % nk == 0 {
+      rk[i] = tb[b] ^ rcon;
+      rk[i + 1] = tb[c];
+      rk[i + 2] = tb[d];
+      rk[i + 3] = tb[a];
+      rcon = ((rcon << 1) ^ ((rcon >> 7) & 1) * 0x11b) & 255;
+    } else if w % 4 == 0 && nk == 8 {
+      rk[i] = tb[a]; rk[i + 1] = tb[b]; rk[i + 2] = tb[c]; rk[i + 3] = tb[d];
+    } else {
+      rk[i] = a; rk[i + 1] = b; rk[i + 2] = c; rk[i + 3] = d;
+    }
+    let p = i - 4 * nk;
+    rk[i] = rk[i] ^ rk[p];
+    rk[i + 1] = rk[i + 1] ^ rk[p + 1];
+    rk[i + 2] = rk[i + 2] ^ rk[p + 2];
+    rk[i + 3] = rk[i + 3] ^ rk[p + 3];
+    i = i + 4;
+  }
+  return true;
+}
+
+// Encrypts src[0..16) into io[0..16) with caller-owned round-key
+// and block scratch (rk >= 240 bytes, io >= 16): no allocation.
+pub fn aes_encrypt_into(key: bytes, ref src: bytes, ref tb: bytes,
+                        ref rk: bytes, ref io: bytes) -> bool {
+  if len(src) < 16 || len(io) < 16 { return false; }
+  if !aes_expand_into(key, ref tb, ref rk) { return false; }
+  let i = 0;
+  while i < 16 { io[i] = src[i]; i = i + 1; }
+  aes_block(ref io, ref rk, ref tb);
+  return true;
+}
+
 fn aes_block_soft(ref io: bytes, ref rk: bytes, ref tb: bytes) {
   let rounds = len(rk) / 16 - 1;
   let i = 0;
@@ -1078,6 +1125,36 @@ pub fn gcm_seal_at(ref ctx: bytes, nonce: bytes, ref aad: bytes,
   return true;
 }
 
+// gcm_seal_at_r with caller-owned keystream storage (see
+// gcm_stream_s): zero allocation on the seal path.
+pub fn gcm_seal_at_rs(ref ctx: bytes, ref nonce: bytes, ref aad: bytes,
+                      ref src: bytes, src_off: int, src_len: int,
+                      ref dst: bytes, dst_off: int,
+                      ref states: bytes) -> bool {
+  if src_off < 0 || src_len < 0 || dst_off < 0 { return false; }
+  if src_off + src_len > len(src) { return false; }
+  if dst_off + src_len + 16 > len(dst) { return false; }
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  return gcm_seal_views_s(ref ctx, ref ctx[1..key_end],
+                          ref ctx[key_end..key_end + 768],
+                          nonce, ref aad, ref src, src_off, src_len,
+                          ref dst, dst_off, ref states);
+}
+
+// gcm_seal_at with the nonce by reference, so callers can pass a
+// view into a reused buffer (views cannot cross by-value params).
+pub fn gcm_seal_at_r(ref ctx: bytes, ref nonce: bytes, ref aad: bytes,
+                     ref src: bytes, src_off: int, src_len: int,
+                     ref dst: bytes, dst_off: int) -> bool {
+  if src_off < 0 || src_len < 0 || dst_off < 0 { return false; }
+  if src_off + src_len > len(src) { return false; }
+  if dst_off + src_len + 16 > len(dst) { return false; }
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  gcm_seal_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768],
+                 nonce, ref aad, ref src, src_off, src_len, ref dst, dst_off);
+  return true;
+}
+
 fn gcm_seal_views(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
                   nonce: bytes, ref aad: bytes,
                   ref src: bytes, src_off: int, src_len: int,
@@ -1090,12 +1167,114 @@ fn gcm_seal_views(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
   while i < 16 { dst[dst_off + src_len + i] = tag[i]; i = i + 1; }
 }
 
+// gcm_stream with caller-owned counter-block storage (states must
+// hold ceil(count/16)*16 bytes): the allocating form buffers the
+// whole keystream per record, pure arena churn on per-packet
+// callers in long-lived tasks.
+fn gcm_stream_s(ref out: bytes, ref rk: bytes, ref tb: bytes,
+                nonce: bytes, ref src: bytes, count: int,
+                ref states: bytes) -> bool {
+  if len(out) < count { die("gcm_stream: output too short"); }
+  if count == 0 { return true; }
+  let block_count = (count + 15) / 16;
+  if len(states) < block_count * 16 { return false; }
+  let n = 0;
+  if !gcm_counter_blocks(ref states, ref nonce, 2) {
+    while n < block_count {
+      let j = 0;
+      while j < 12 { states[n * 16 + j] = nonce[j]; j = j + 1; }
+      let c = n + 2;
+      states[n * 16 + 12] = (c >> 24) & 255;
+      states[n * 16 + 13] = (c >> 16) & 255;
+      states[n * 16 + 14] = (c >> 8) & 255;
+      states[n * 16 + 15] = c & 255;
+      n = n + 1;
+    }
+  }
+  if !aesni_encrypt_blocks(ref states, ref rk) {
+    let blk = buffer(16);
+    n = 0;
+    while n < block_count {
+      let i = 0;
+      while i < 16 { blk[i] = states[n * 16 + i]; i = i + 1; }
+      aes_block_soft(ref blk, ref rk, ref tb);
+      i = 0;
+      while i < 16 { states[n * 16 + i] = blk[i]; i = i + 1; }
+      n = n + 1;
+    }
+  }
+  if !xor_bytes3(ref out, ref src, ref states, count) {
+    let i = 0;
+    while i < count { out[i] = src[i] ^ states[i]; i = i + 1; }
+  }
+  return true;
+}
+
+fn gcm_seal_views_s(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
+                    nonce: bytes, ref aad: bytes,
+                    ref src: bytes, src_off: int, src_len: int,
+                    ref dst: bytes, dst_off: int,
+                    ref states: bytes) -> bool {
+  if !gcm_stream_s(ref dst[dst_off .. dst_off + src_len], ref rk, ref tb,
+                   nonce, ref src[src_off .. src_off + src_len], src_len,
+                   ref states) {
+    return false;
+  }
+  let tag = gcm_tag(ref rk, ref tb, ref ctx, ctx_tab_off(ref ctx),
+                    nonce, ref aad, ref dst, dst_off, src_len);
+  let i = 0;
+  while i < 16 { dst[dst_off + src_len + i] = tag[i]; i = i + 1; }
+  return true;
+}
+
+fn gcm_open_views_s(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
+                    nonce: bytes, ref aad: bytes,
+                    ref src: bytes, src_off: int, src_len: int,
+                    ref dst: bytes, dst_off: int,
+                    ref states: bytes) -> bool {
+  let ct_len = src_len - 16;
+  let tag = gcm_tag(ref rk, ref tb, ref ctx, ctx_tab_off(ref ctx),
+                    nonce, ref aad, ref src, src_off, ct_len);
+  if !const_eq_at(ref tag, 0, ref src, src_off + ct_len, 16) { return false; }
+  return gcm_stream_s(ref dst[dst_off .. dst_off + ct_len], ref rk, ref tb,
+                      nonce, ref src[src_off .. src_off + ct_len], ct_len,
+                      ref states);
+}
+
 // Opens src[src_off .. src_off + src_len) (ciphertext then tag) into dst at
 // dst_off. The tag is verified before a plaintext byte is written, so a false
 // result leaves dst exactly as it was.
 pub fn gcm_open_at(ref ctx: bytes, nonce: bytes, ref aad: bytes,
                    ref src: bytes, src_off: int, src_len: int,
                    ref dst: bytes, dst_off: int) -> bool {
+  if src_off < 0 || src_len < 16 || dst_off < 0 { return false; }
+  if src_off + src_len > len(src) { return false; }
+  if dst_off + src_len - 16 > len(dst) { return false; }
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  let ok = gcm_open_views(ref ctx, ref ctx[1..key_end], ref ctx[key_end..key_end + 768],
+                          nonce, ref aad, ref src, src_off, src_len, ref dst, dst_off);
+  return ok;
+}
+
+// gcm_open_at_r with caller-owned keystream storage.
+pub fn gcm_open_at_rs(ref ctx: bytes, ref nonce: bytes, ref aad: bytes,
+                      ref src: bytes, src_off: int, src_len: int,
+                      ref dst: bytes, dst_off: int,
+                      ref states: bytes) -> bool {
+  if src_off < 0 || src_len < 16 || dst_off < 0 { return false; }
+  if src_off + src_len > len(src) { return false; }
+  if dst_off + src_len - 16 > len(dst) { return false; }
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  return gcm_open_views_s(ref ctx, ref ctx[1..key_end],
+                          ref ctx[key_end..key_end + 768],
+                          nonce, ref aad, ref src, src_off, src_len,
+                          ref dst, dst_off, ref states);
+}
+
+// gcm_open_at with the nonce by reference (see gcm_seal_at_r).
+pub fn gcm_open_at_r(ref ctx: bytes, ref nonce: bytes, ref aad: bytes,
+                     ref src: bytes, src_off: int, src_len: int,
+                     ref dst: bytes, dst_off: int) -> bool {
   if src_off < 0 || src_len < 16 || dst_off < 0 { return false; }
   if src_off + src_len > len(src) { return false; }
   if dst_off + src_len - 16 > len(dst) { return false; }

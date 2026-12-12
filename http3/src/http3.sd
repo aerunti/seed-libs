@@ -225,18 +225,18 @@ pub fn h3_endpoint_new(is_server: bool, max_table_capacity: int,
     is_server: is_server, ctrl_sid: base, qenc_sid: base + 4,
     qdec_sid: base + 8, peer_ctrl_sid: peer_base,
     peer_qenc_sid: peer_base + 4, peer_qdec_sid: peer_base + 8,
-    our_ids: our_ids, our_vals: our_vals, peer_ids: List[int](),
-    peer_vals: List[int](), settings_sent: false,
+    our_ids: our_ids, our_vals: our_vals, peer_ids: List[int](16),
+    peer_vals: List[int](16), settings_sent: false,
     ctrl_settings_seen: false, enc_cap_sent: false, goaway_recv: 0 - 1,
     goaway_sent: 0 - 1, max_push_id_recv: 0 - 1,
-    in_sid: List[int](), in_kind: List[int](), in_typed: List[int](),
-    in_state: List[int](),
-    in_start: List[int](), in_len: List[int](), in_used: 0,
-    out_sid: List[int](), out_start: List[int](), out_len: List[int](),
-    out_typed: List[int](),
+    in_sid: List[int](64), in_kind: List[int](64), in_typed: List[int](64),
+    in_state: List[int](64),
+    in_start: List[int](64), in_len: List[int](64), in_used: 0,
+    out_sid: List[int](64), out_start: List[int](64), out_len: List[int](64),
+    out_typed: List[int](64),
     out_used: 0, pend_sid: 0 - 1, pend_method: "", pend_scheme: "",
-    pend_authority: "", pend_path: "", pend_names: List[string](),
-    pend_values: List[string](), pend_trailers: List[string](),
+    pend_authority: "", pend_path: "", pend_names: List[string](32),
+    pend_values: List[string](32), pend_trailers: List[string](32),
     pend_ready: false, pend_body: "", resp_body: "",
     resp_sid: 0 - 1, resp_status: 0,
     resp_names: List[string](), resp_values: List[string](),
@@ -364,26 +364,58 @@ pub fn h3_take(ref ep: H3Endpoint, ref pool: bytes, sid: int,
     k = k + 1;
   }
   if take == avail {
-    let ns = List[int]();
-    let nt = List[int]();
-    let nl = List[int]();
+    // Remove the consumed segment in place: fresh lists escaping
+    // into the endpoint per chunk pin the task arena (see the
+    // pre-sized capacities in h3_endpoint_new).
+    let sn = len(ep.out_sid);
+    let w = 0;
     let j = 0;
-    while j < len(ep.out_sid) {
+    while j < sn {
       if j != idx {
-        push(ref ns, get(ref ep.out_sid, j));
-        push(ref nt, get(ref ep.out_start, j));
-        push(ref nl, get(ref ep.out_len, j));
+        if w != j {
+          set(ref ep.out_sid, w, get(ref ep.out_sid, j));
+          set(ref ep.out_start, w, get(ref ep.out_start, j));
+          set(ref ep.out_len, w, get(ref ep.out_len, j));
+        }
+        w = w + 1;
       }
       j = j + 1;
     }
-    ep.out_sid = ns;
-    ep.out_start = nt;
-    ep.out_len = nl;
+    while len(ep.out_sid) > w {
+      pop(ref ep.out_sid);
+      pop(ref ep.out_start);
+      pop(ref ep.out_len);
+    }
   } else {
     set(ref ep.out_start, idx, start + take);
     set(ref ep.out_len, idx, avail - take);
   }
   return take;
+}
+
+// Would n more bytes (plus a possible stream-type byte) fit in
+// the outbound pool, compacting first if needed? Frame writers
+// check header+payload atomically through this: appending the
+// header and then failing on the payload would leave an orphan
+// header in the stream, and a caller retry would duplicate it
+// (measured: repeated DATA headers corrupting a 128KiB body).
+fn h3_out_space(ref ep: H3Endpoint, ref pool: bytes, sid: int,
+                n: int) -> bool {
+  let extra = 0;
+  if sid == ep.ctrl_sid || sid == ep.qenc_sid || sid == ep.qdec_sid {
+    let seen = false;
+    let ti = 0;
+    while ti < len(ep.out_typed) {
+      if get(ref ep.out_typed, ti) == sid { seen = true; }
+      ti = ti + 1;
+    }
+    if !seen { extra = 1; }
+  }
+  if ep.out_used + n + extra > len(pool) {
+    h3_out_compact(ref ep, ref pool);
+    if ep.out_used + n + extra > len(pool) { return false; }
+  }
+  return true;
 }
 
 fn h3_out_frame(ref ep: H3Endpoint, ref pool: bytes, sid: int,
@@ -393,6 +425,9 @@ fn h3_out_frame(ref ep: H3Endpoint, ref pool: bytes, sid: int,
   let hlen = 0;
   h3_put_varint(ref hdr, ref hlen, ftype);
   h3_put_varint(ref hdr, ref hlen, plen);
+  if !h3_out_space(ref ep, ref pool, sid, hlen + plen) {
+    return false;
+  }
   if !h3_out_append(ref ep, ref pool, sid, ref hdr, 0, hlen) {
     return false;
   }

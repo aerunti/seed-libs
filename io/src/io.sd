@@ -617,6 +617,27 @@ pub fn io_write_from(fd: int, ref arena: bytes, off: int, have: int) -> int {
   return rc;
 }
 
+// Connects a UDP socket to a peer so plain read/write paths
+// (io_read_into / io_write_from) work on it and the kernel drops
+// datagrams from anyone else. addr is 4-byte IPv4 network order.
+// Returns the syscall rc (0 on success).
+pub fn io_udp_connect(fd: int, addr: bytes, port: int) -> int {
+  if len(addr) < 4 { return 0 - 22; }
+  let sa = buffer(16);
+  sa[0] = AF_INET % 256;
+  sa[1] = AF_INET / 256;
+  put_port(ref sa, 2, port);
+  sa[4] = addr[0];
+  sa[5] = addr[1];
+  sa[6] = addr[2];
+  sa[7] = addr[3];
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CONNECT, fd, bytes_ptr(sa), 16, 0, 0, 0);
+  }
+  return rc;
+}
+
 // --------------------------------------------------------------------- signals
 // Block SIGTERM and SIGHUP in every thread, so the only place they can be
 // delivered is the signalfd: a handler that runs in the middle of a drain

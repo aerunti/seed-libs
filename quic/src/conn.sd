@@ -184,11 +184,11 @@ pub fn quic_conn_new(is_server: bool, our_scid: bytes,
     keys_tx_sec: List[int](), keys_tx_out: List[int](),
     last_detect_ms: 0 - 1,
     keys_rx_sec: List[int](), keys_rx_out: List[int](),
-    sq_sid: List[int](), sq_off: List[int](), sq_len: List[int](),
-    sq_pos: List[int](), sq_sent: List[int](), sq_acked: List[int](),
-    sq_fin: List[int](),
-    sq_used: 0, rec_pn: List[int](), rec_kind: List[int](),
-    rec_sid: List[int](), rec_off: List[int](), rec_len: List[int](),
+    sq_sid: List[int](128), sq_off: List[int](128), sq_len: List[int](128),
+    sq_pos: List[int](128), sq_sent: List[int](128), sq_acked: List[int](128),
+    sq_fin: List[int](128),
+    sq_used: 0, rec_pn: List[int](512), rec_kind: List[int](512),
+    rec_sid: List[int](512), rec_off: List[int](512), rec_len: List[int](512),
     err: "" };
 }
 
@@ -418,6 +418,13 @@ fn conn_build_server_tp(ref conn: QuicConn,
   return r;
 }
 
+// Scratch layout inside the caller ctx buffers (txctx/rxctx,
+// 16KiB): GCM context 0..9201, seal scratch 9216..10432, packet
+// key material 11000..11076 (key 11000+32, iv 11032+12, hp
+// 11044+32), header-protection round keys/mask/nonce at
+// 11200..11468 (see quic_protect_ctx). Key material lives in
+// views into these tails so packetize paths allocate no
+// key/iv/hp buffers per packet.
 // Fills out[] (caller-owned, reused across calls) with the cached
 // GCM context for key, rebuilding via gcm_key only when the key
 // changed. The cache lives as int lists on the connection because
@@ -611,7 +618,12 @@ fn conn_pump(ref conn: QuicConn, ref tls: bytes,
     conn.err = "quic: crypto retention overflow";
     return 0 - 1;
   }
-  conn_refresh_keys(ref conn, ref tls);
+  // NOTE: conn_refresh_keys is deliberately NOT called here.
+  // Its sec_* assignments escape allocations into the connection
+  // in this scope, which aborts the scope scan and pins every
+  // discard of the turn (ML-KEM/ECDSA handshake work included)
+  // in the task arena. Callers refresh after pump returns, in
+  // their own scopes (conn_send / quic_conn_feed).
   if rc == 0 { conn.hs_done = true; }
   if rc == 0 ||
      conn.crypto_init_len + conn.crypto_hs_len == before {
@@ -728,14 +740,14 @@ fn conn_apply_records(ref conn: QuicConn, ref streams: QuicStreams,
     }
     i = i + 1;
   }
-  // Drop records for pns just processed; drop fully-acked segments.
-  let rp = List[int]();
-  let rk = List[int]();
-  let rs = List[int]();
-  let ro = List[int]();
-  let rl = List[int]();
+  // Drop records for pns just processed; drop fully-acked
+  // segments. Survivors compact in place (set + pop truncation):
+  // rebuilding five/seven fresh lists per ACK frame was pure
+  // allocation churn in the task arena on bulk transfers.
+  let rec_n = len(conn.rec_pn);
+  let w = 0;
   let j = 0;
-  while j < len(conn.rec_pn) {
+  while j < rec_n {
     let pn = get(ref conn.rec_pn, j);
     let drop = false;
     let i2 = 0;
@@ -744,49 +756,54 @@ fn conn_apply_records(ref conn: QuicConn, ref streams: QuicStreams,
       i2 = i2 + 1;
     }
     if !drop {
-      push(ref rp, pn);
-      push(ref rk, get(ref conn.rec_kind, j));
-      push(ref rs, get(ref conn.rec_sid, j));
-      push(ref ro, get(ref conn.rec_off, j));
-      push(ref rl, get(ref conn.rec_len, j));
+      if w != j {
+        set(ref conn.rec_pn, w, pn);
+        set(ref conn.rec_kind, w, get(ref conn.rec_kind, j));
+        set(ref conn.rec_sid, w, get(ref conn.rec_sid, j));
+        set(ref conn.rec_off, w, get(ref conn.rec_off, j));
+        set(ref conn.rec_len, w, get(ref conn.rec_len, j));
+      }
+      w = w + 1;
     }
     j = j + 1;
   }
-  conn.rec_pn = rp;
-  conn.rec_kind = rk;
-  conn.rec_sid = rs;
-  conn.rec_off = ro;
-  conn.rec_len = rl;
+  while len(conn.rec_pn) > w {
+    pop(ref conn.rec_pn);
+    pop(ref conn.rec_kind);
+    pop(ref conn.rec_sid);
+    pop(ref conn.rec_off);
+    pop(ref conn.rec_len);
+  }
   if !lost {
-    let ns = List[int]();
-    let no = List[int]();
-    let nl = List[int]();
-    let np = List[int]();
-    let nt = List[int]();
-    let na = List[int]();
-    let nf = List[int]();
+    let sq_n = len(conn.sq_sid);
+    let w2 = 0;
     let m = 0;
-    while m < len(conn.sq_sid) {
+    while m < sq_n {
       let done = get(ref conn.sq_sent, m) >= get(ref conn.sq_len, m) &&
                  get(ref conn.sq_acked, m) >= get(ref conn.sq_len, m);
       if !done {
-        push(ref ns, get(ref conn.sq_sid, m));
-        push(ref no, get(ref conn.sq_off, m));
-        push(ref nl, get(ref conn.sq_len, m));
-        push(ref np, get(ref conn.sq_pos, m));
-        push(ref nt, get(ref conn.sq_sent, m));
-        push(ref na, get(ref conn.sq_acked, m));
-        push(ref nf, get(ref conn.sq_fin, m));
+        if w2 != m {
+          set(ref conn.sq_sid, w2, get(ref conn.sq_sid, m));
+          set(ref conn.sq_off, w2, get(ref conn.sq_off, m));
+          set(ref conn.sq_len, w2, get(ref conn.sq_len, m));
+          set(ref conn.sq_pos, w2, get(ref conn.sq_pos, m));
+          set(ref conn.sq_sent, w2, get(ref conn.sq_sent, m));
+          set(ref conn.sq_acked, w2, get(ref conn.sq_acked, m));
+          set(ref conn.sq_fin, w2, get(ref conn.sq_fin, m));
+        }
+        w2 = w2 + 1;
       }
       m = m + 1;
     }
-    conn.sq_sid = ns;
-    conn.sq_off = no;
-    conn.sq_len = nl;
-    conn.sq_pos = np;
-    conn.sq_sent = nt;
-    conn.sq_acked = na;
-    conn.sq_fin = nf;
+    while len(conn.sq_sid) > w2 {
+      pop(ref conn.sq_sid);
+      pop(ref conn.sq_off);
+      pop(ref conn.sq_len);
+      pop(ref conn.sq_pos);
+      pop(ref conn.sq_sent);
+      pop(ref conn.sq_acked);
+      pop(ref conn.sq_fin);
+    }
     // The send pool is bump-allocated per connection; when every
     // queued segment has been acked away it is fully reusable.
     if len(conn.sq_sid) == 0 { conn.sq_used = 0; }
@@ -1216,7 +1233,6 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
                       total: int, now_ms: int, ref scratch: bytes,
                       ref plain: bytes, ref rxctx: bytes,
                       ref tb: bytes) -> int {
-  conn.err = "";
   let off = 0;
   while off < total {
     let b0 = pkt[off];
@@ -1358,15 +1374,13 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
       let opened = false;
       let eliciting = false;
       if ptype == 0 {
-        let key = buffer(16);
-        let iv = buffer(12);
-        let hp = buffer(16);
         let sec = conn.sec_init_s;
         if conn.is_server { sec = conn.sec_init_c; }
-        if conn_keys(ref conn, true, sec, ref key, ref iv, ref hp) {
+        if conn_keys(ref conn, true, sec, ref rxctx[11000..11016],
+                     ref rxctx[11032..11044], ref rxctx[11044..11060]) {
           opened = quic_open_initial(ref scratch, pkt_len,
-                                     sp_init.largest_recv, ref key,
-                                     ref iv, ref hp, ref plain, ref pn_out,
+                                     sp_init.largest_recv, ref rxctx[11000..11016],
+                                     ref rxctx[11032..11044], ref rxctx[11044..11060], ref plain, ref pn_out,
                                      ref hdr_out);
         }
         if opened {
@@ -1390,17 +1404,15 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
                        now_ms) < 0 {
             return 0 - 1;
           }
+          conn_refresh_keys(ref conn, ref tls);
         }
       } else {
-        let key = buffer(32);
-        let iv = buffer(12);
-        let hp = buffer(32);
         let sec = conn.sec_hs_s;
         if conn.is_server { sec = conn.sec_hs_c; }
-        if conn.hs_keys_ready && conn_keys(ref conn, true, sec, ref key, ref iv, ref hp) {
+        if conn.hs_keys_ready && conn_keys(ref conn, true, sec, ref rxctx[11000..11032], ref rxctx[11032..11044], ref rxctx[11044..11076]) {
           opened = quic_open_handshake(ref scratch, pkt_len,
-                                     sp_hs.largest_recv, ref key,
-                                     ref iv, ref hp, ref plain,
+                                     sp_hs.largest_recv, ref rxctx[11000..11032],
+                                     ref rxctx[11032..11044], ref rxctx[11044..11076], ref plain,
                                      ref pn_out, ref hdr_out);
         }
         if opened {
@@ -1424,6 +1436,7 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
                        now_ms) < 0 {
             return 0 - 1;
           }
+          conn_refresh_keys(ref conn, ref tls);
         }
       }
       if !opened {
@@ -1446,9 +1459,6 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
       let dcid_len = len(conn.our_scid);
       let pn_out = 0;
       let hdr_out = 0;
-      let key = buffer(32);
-      let iv = buffer(12);
-      let hp = buffer(32);
       let sec = conn.sec_app_s;
       let sec_prev = conn.sec_app_s_prev;
       if conn.is_server {
@@ -1456,27 +1466,24 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         sec_prev = conn.sec_app_c_prev;
       }
       let opened_ok = false;
-      if conn.app_keys_ready && conn_keys(ref conn, true, sec, ref key, ref iv, ref hp) {
-        conn_ctx_cached(ref conn, true, ref key, ref rxctx);
+      if conn.app_keys_ready && conn_keys(ref conn, true, sec, ref rxctx[11000..11032], ref rxctx[11032..11044], ref rxctx[11044..11076]) {
+        conn_ctx_cached(ref conn, true, ref rxctx[11000..11032], ref rxctx);
         if quic_open_short_ctx(ref scratch, remain, dcid_len,
                                sp_app.largest_recv, ref rxctx,
-                               ref iv, ref hp, ref plain, ref pn_out,
+                               ref rxctx[11032..11044], ref rxctx[11044..11076], ref plain, ref pn_out,
                                ref hdr_out, ref tb) {
           opened_ok = true;
         }
       }
       if !opened_ok && conn.app_keys_ready {
         let nsec = quic_conn_key_next(sec);
-        let k2 = buffer(32);
-        let iv2 = buffer(12);
-        let hp2 = buffer(32);
-        if conn_keys(ref conn, true, nsec, ref k2, ref iv2, ref hp2) {
-          conn_ctx_cached(ref conn, true, ref k2, ref rxctx);
+        if conn_keys(ref conn, true, nsec, ref rxctx[11000..11032], ref rxctx[11032..11044], ref rxctx[11044..11076]) {
+          conn_ctx_cached(ref conn, true, ref rxctx[11000..11032], ref rxctx);
         }
-        if conn_keys(ref conn, true, nsec, ref k2, ref iv2, ref hp2) &&
+        if conn_keys(ref conn, true, nsec, ref rxctx[11000..11032], ref rxctx[11032..11044], ref rxctx[11044..11076]) &&
            quic_open_short_ctx(ref scratch, remain, dcid_len,
                                sp_app.largest_recv, ref rxctx,
-                               ref iv2, ref hp2,
+                               ref rxctx[11032..11044], ref rxctx[11044..11076],
                                ref plain, ref pn_out, ref hdr_out, ref tb) {
           if conn.is_server {
             conn.sec_app_c_prev = sec;
@@ -1490,16 +1497,13 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
         }
       }
       if !opened_ok && conn.app_keys_ready && len(sec_prev) > 0 {
-        let k3 = buffer(32);
-        let iv3 = buffer(12);
-        let hp3 = buffer(32);
-        if conn_keys(ref conn, true, sec_prev, ref k3, ref iv3, ref hp3) {
-          conn_ctx_cached(ref conn, true, ref k3, ref rxctx);
+        if conn_keys(ref conn, true, sec_prev, ref rxctx[11000..11032], ref rxctx[11032..11044], ref rxctx[11044..11076]) {
+          conn_ctx_cached(ref conn, true, ref rxctx[11000..11032], ref rxctx);
         }
-        if conn_keys(ref conn, true, sec_prev, ref k3, ref iv3, ref hp3) &&
+        if conn_keys(ref conn, true, sec_prev, ref rxctx[11000..11032], ref rxctx[11032..11044], ref rxctx[11044..11076]) &&
            quic_open_short_ctx(ref scratch, remain, dcid_len,
                                sp_app.largest_recv, ref rxctx,
-                               ref iv3, ref hp3,
+                               ref rxctx[11032..11044], ref rxctx[11044..11076],
                                ref plain, ref pn_out, ref hdr_out, ref tb) {
           opened_ok = true;
         }
@@ -1621,7 +1625,8 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
     conn.crypto_init_sent < conn.crypto_init_len ||
     (conn.crypto_hs_sent < conn.crypto_hs_len &&
      conn.hs_keys_ready) ||
-    conn.ack_due_app || conn.ack_due_hs || conn.ack_due_init;
+    conn.ack_due_app || conn.ack_due_hs || conn.ack_due_init ||
+    (conn.app_keys_ready && conn_flow_due(ref streams) != 0 - 1);
   if !has_work {
     let qi = 0;
     while qi < len(conn.sq_sid) {
@@ -1642,10 +1647,12 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
                now_ms) < 0 {
     return 0 - 1;
   }
+  conn_refresh_keys(ref conn, ref tls);
   // Loss sweeps allocate result lists per space; callers flush in
-  // a loop with the same now_ms, so sweep at most once per
-  // millisecond value (loss timing is RTT-scale, not sub-ms).
-  if now_ms != conn.last_detect_ms {
+  // a loop with the same now_ms (and polling callers every few
+  // ms), so sweep at most once per 25 ms of connection time
+  // (loss timing is RTT-scale; PTO still fires on its own path).
+  if now_ms - conn.last_detect_ms >= 25 {
     conn.last_detect_ms = now_ms;
     conn_detect_loss_all(ref conn, ref sp_init, ref sp_hs, ref sp_app,
                          ref streams, ref cc, now_ms);
@@ -1708,15 +1715,12 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
       pkt[hdr_len + fw + z] = 0;
       z = z + 1;
     }
-    let key = buffer(16);
-    let iv = buffer(12);
-    let hp = buffer(16);
     let sec = conn.sec_init_c;
     if conn.is_server { sec = conn.sec_init_s; }
-    if !conn_keys(ref conn, false, sec, ref key, ref iv, ref hp) { return 0 - 1; }
+    if !conn_keys(ref conn, false, sec, ref txctx[11000..11016], ref txctx[11032..11044], ref txctx[11044..11060]) { return 0 - 1; }
     let total = hdr_len + fw + pad + 16;
     if !quic_protect(ref pkt, hdr_len, hdr_len + fw + pad, pn, pn_len,
-                     true, ref key, ref iv, ref hp) {
+                     true, ref txctx[11000..11016], ref txctx[11032..11044], ref txctx[11044..11060]) {
       return 0 - 1;
     }
     quic_space_on_sent(ref sp_init, now_ms, true, total);
@@ -1749,15 +1753,12 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
                                     conn.crypto_hs_sent, ref crypto_pool,
                                     CONN_SLOT + conn.crypto_hs_sent, chunk);
     if fw2 != fw { return 0 - 1; }
-    let key = buffer(32);
-    let iv = buffer(12);
-    let hp = buffer(32);
     let sec = conn.sec_hs_c;
     if conn.is_server { sec = conn.sec_hs_s; }
-    if !conn_keys(ref conn, false, sec, ref key, ref iv, ref hp) { return 0 - 1; }
+    if !conn_keys(ref conn, false, sec, ref txctx[11000..11032], ref txctx[11032..11044], ref txctx[11044..11076]) { return 0 - 1; }
     let total = hdr_len + fw + 16;
     if !quic_protect(ref pkt, hdr_len, hdr_len + fw, pn, pn_len, true,
-                     ref key, ref iv, ref hp) {
+                     ref txctx[11000..11032], ref txctx[11032..11044], ref txctx[11044..11076]) {
       return 0 - 1;
     }
     quic_space_on_sent(ref sp_hs, now_ms, true, total);
@@ -1770,6 +1771,12 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
   if conn.ack_due_app && conn.app_keys_ready {
     return conn_send_ack(ref conn, ref sp_app, ref pkt, 2, now_ms,
                          ref cc, ref txctx, ref tb);
+  }
+  if conn.app_keys_ready {
+    let flow_built = conn_send_flow(ref conn, ref sp_app, ref streams,
+                                    ref pkt, ref cc, ref txctx, ref tb,
+                                    now_ms);
+    if flow_built != 0 { return flow_built; }
   }
   if conn.ack_due_hs && conn.hs_keys_ready {
     return conn_send_ack(ref conn, ref sp_hs, ref pkt, 1, now_ms, ref cc, ref txctx, ref tb);
@@ -1802,6 +1809,96 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
                           ref cc, ref txctx, ref tb);
   }
   return 0;
+}
+
+// Flow-control replenishment due? A stream (or the connection)
+// whose consumed bytes (recv_off) have eaten more than half the
+// advertised window needs a MAX_STREAM_DATA / MAX_DATA raise so
+// the peer can keep sending. Without this, downloads stall at
+// ~3x the peer's initial window (measured: nghttp3 cuts the
+// stream at exactly 98304 bytes against a 32768 window).
+fn conn_flow_due(ref streams: QuicStreams) -> int {
+  // Returns stream index to raise, -2 for connection-level, -1 none.
+  if streams.def_recv_max > 0 {
+    let i = 0;
+    while i < len(streams.ids) {
+      let fin = get(ref streams.fin_off, i);
+      let consumed = get(ref streams.recv_off, i);
+      if !(fin >= 0 && consumed >= fin) &&
+         get(ref streams.recv_max, i) - consumed < streams.def_recv_max / 2 {
+        return i;
+      }
+      i = i + 1;
+    }
+  }
+  if streams.conn_recv_init > 0 {
+    let consumed_all = 0;
+    let i = 0;
+    while i < len(streams.ids) {
+      consumed_all = consumed_all + get(ref streams.recv_off, i);
+      i = i + 1;
+    }
+    if streams.conn_recv_max - consumed_all < streams.conn_recv_init / 2 {
+      return 0 - 2;
+    }
+  }
+  return 0 - 1;
+}
+
+fn conn_send_flow(ref conn: QuicConn, ref sp_app: QuicSpace,
+                  ref streams: QuicStreams, ref pkt: bytes,
+                  ref cc: QuicCC, ref txctx: bytes, ref tb: bytes,
+                  now_ms: int) -> int {
+  if !conn.app_keys_ready { return 0; }
+  let due = conn_flow_due(ref streams);
+  if due == 0 - 1 { return 0; }
+  let pn = sp_app.next_pn;
+  let pn_len = conn_pick_pn_len(pn);
+  let peer_scid_b = conn_i2b(conn.peer_scid);
+  let dcid_send = peer_scid_b;
+  let hdr_len = quic_build_short_header_ph(ref pkt, 0, dcid_send, pn,
+                                           pn_len, conn.tx_phase);
+  if hdr_len == 0 { return 0 - 1; }
+  let fw = 0;
+  let new_limit = 0;
+  if due == 0 - 2 {
+    let consumed_all = 0;
+    let i = 0;
+    while i < len(streams.ids) {
+      consumed_all = consumed_all + get(ref streams.recv_off, i);
+      i = i + 1;
+    }
+    new_limit = consumed_all + streams.conn_recv_init;
+    fw = quic_max_data_frame_put(ref pkt, hdr_len, new_limit);
+  } else {
+    new_limit = get(ref streams.recv_off, due) + streams.def_recv_max;
+    fw = quic_max_stream_data_frame_put(ref pkt, hdr_len,
+                                        get(ref streams.ids, due),
+                                        new_limit);
+  }
+  if fw <= 0 { return 0 - 1; }
+  let sec = conn.sec_app_c;
+  if conn.is_server { sec = conn.sec_app_s; }
+  if !conn_keys(ref conn, false, sec, ref txctx[11000..11032],
+                ref txctx[11032..11044], ref txctx[11044..11076]) {
+    return 0 - 1;
+  }
+  conn_ctx_cached(ref conn, false, ref txctx[11000..11032], ref txctx);
+  let total = hdr_len + fw + 16;
+  if !quic_protect_ctx(ref pkt, hdr_len, hdr_len + fw, pn, pn_len,
+                       false, ref txctx, ref txctx[11032..11044],
+                       ref txctx[11044..11076], ref tb) {
+    return 0 - 1;
+  }
+  if due == 0 - 2 {
+    streams.conn_recv_max = new_limit;
+  } else {
+    set(ref streams.recv_max, due, new_limit);
+  }
+  quic_space_on_sent(ref sp_app, now_ms, true, total);
+  quic_cc_on_sent(ref cc, total);
+  conn_rec_add(ref conn, pn, 2, 0 - 1, 0, 0);
+  return total;
 }
 
 fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
@@ -1839,9 +1936,6 @@ fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
     pkt[hdr_len + i] = ackbuf[i];
     i = i + 1;
   }
-  let key = buffer(32);
-  let iv = buffer(12);
-  let hp = buffer(32);
   let sec = conn.sec_init_c;
   if level == 1 { sec = conn.sec_hs_c; }
   if level == 2 { sec = conn.sec_app_c; }
@@ -1850,28 +1944,27 @@ fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
     if level == 1 { sec = conn.sec_hs_s; }
     if level == 2 { sec = conn.sec_app_s; }
   }
-  if !conn_keys(ref conn, false, sec, ref key, ref iv, ref hp) { return 0 - 1; }
-  let key_use = key;
-  let hp_use = hp;
-  if level == 0 {
-    let k16 = clone(key[0..16]);
-    let h16 = clone(hp[0..16]);
-    key_use = k16;
-    hp_use = h16;
-  }
-  if level == 2 { conn_ctx_cached(ref conn, false, ref key_use, ref txctx); }
+  if !conn_keys(ref conn, false, sec, ref txctx[11000..11032], ref txctx[11032..11044], ref txctx[11044..11076]) { return 0 - 1; }
   let total = hdr_len + ackw + 16;
   if level == 2 {
+    conn_ctx_cached(ref conn, false, ref txctx[11000..11032], ref txctx);
     if !quic_protect_ctx(ref pkt, hdr_len, hdr_len + ackw, pn, pn_len,
-                         false, ref txctx, ref iv, ref hp_use, ref tb) {
+                         false, ref txctx, ref txctx[11032..11044], ref txctx[11044..11076], ref tb) {
+      return 0 - 1;
+    }
+  } else if level == 0 {
+    let k16 = clone(txctx[11000..11016]);
+    let h16 = clone(txctx[11044..11060]);
+    if !quic_protect(ref pkt, hdr_len, hdr_len + ackw, pn, pn_len,
+                   true, ref k16, ref txctx[11032..11044], ref h16) {
       return 0 - 1;
     }
   } else if !quic_protect(ref pkt, hdr_len, hdr_len + ackw, pn, pn_len,
-                   level != 2, ref key_use, ref iv, ref hp_use) {
+                   true, ref txctx[11000..11032], ref txctx[11032..11044], ref txctx[11044..11076]) {
     return 0 - 1;
   }
   quic_space_on_sent(ref sp, now_ms, false, total);
-  let _cc = cc;
+  let _cc_used = cc.cwnd;  // touch param without copying the struct
   if level == 0 { conn.ack_due_init = false; }
   if level == 1 { conn.ack_due_hs = false; }
   if level == 2 { conn.ack_due_app = false; }
@@ -1922,9 +2015,6 @@ fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
     pkt[hdr_len + z] = 0;
     z = z + 1;
   }
-  let key = buffer(32);
-  let iv = buffer(12);
-  let hp = buffer(32);
   let sec = conn.sec_init_c;
   if level == 1 { sec = conn.sec_hs_c; }
   if level == 2 { sec = conn.sec_app_c; }
@@ -1933,24 +2023,23 @@ fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
     if level == 1 { sec = conn.sec_hs_s; }
     if level == 2 { sec = conn.sec_app_s; }
   }
-  if !conn_keys(ref conn, false, sec, ref key, ref iv, ref hp) { return 0 - 1; }
-  let key_use = key;
-  let hp_use = hp;
-  if level == 0 {
-    let k16 = clone(key[0..16]);
-    let h16 = clone(hp[0..16]);
-    key_use = k16;
-    hp_use = h16;
-  }
-  if level == 2 { conn_ctx_cached(ref conn, false, ref key_use, ref txctx); }
+  if !conn_keys(ref conn, false, sec, ref txctx[11000..11032], ref txctx[11032..11044], ref txctx[11044..11076]) { return 0 - 1; }
   let total = hdr_len + payload_len + 16;
   if level == 2 {
+    conn_ctx_cached(ref conn, false, ref txctx[11000..11032], ref txctx);
     if !quic_protect_ctx(ref pkt, hdr_len, hdr_len + payload_len, pn, pn_len,
-                         false, ref txctx, ref iv, ref hp_use, ref tb) {
+                         false, ref txctx, ref txctx[11032..11044], ref txctx[11044..11076], ref tb) {
+      return 0 - 1;
+    }
+  } else if level == 0 {
+    let k16 = clone(txctx[11000..11016]);
+    let h16 = clone(txctx[11044..11060]);
+    if !quic_protect(ref pkt, hdr_len, hdr_len + payload_len, pn, pn_len,
+                   true, ref k16, ref txctx[11032..11044], ref h16) {
       return 0 - 1;
     }
   } else if !quic_protect(ref pkt, hdr_len, hdr_len + payload_len, pn, pn_len,
-                   level != 2, ref key_use, ref iv, ref hp_use) {
+                   true, ref txctx[11000..11032], ref txctx[11032..11044], ref txctx[11044..11076]) {
     return 0 - 1;
   }
   quic_space_on_sent(ref sp, now_ms, true, total);
@@ -2005,16 +2094,13 @@ fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
                                                   pn, pn_len,
                                                   conn.tx_phase);
         if real_hdr != hdr_len { return 0 - 1; }
-        let key = buffer(32);
-        let iv = buffer(12);
-        let hp = buffer(32);
         let sec = conn.sec_app_c;
         if conn.is_server { sec = conn.sec_app_s; }
-        if !conn_keys(ref conn, false, sec, ref key, ref iv, ref hp) { return 0 - 1; }
-        conn_ctx_cached(ref conn, false, ref key, ref txctx);
+        if !conn_keys(ref conn, false, sec, ref txctx[11000..11032], ref txctx[11032..11044], ref txctx[11044..11076]) { return 0 - 1; }
+        conn_ctx_cached(ref conn, false, ref txctx[11000..11032], ref txctx);
         let total = hdr_len + fw + 16;
         if !quic_protect_ctx(ref pkt, hdr_len, hdr_len + fw, pn, pn_len,
-                             false, ref txctx, ref iv, ref hp, ref tb) {
+                             false, ref txctx, ref txctx[11032..11044], ref txctx[11044..11076], ref tb) {
           return 0 - 1;
         }
         quic_space_on_sent(ref sp_app, now_ms, true, total);
@@ -2121,7 +2207,7 @@ pub fn quic_conn_take_stream(ref conn: QuicConn, ref streams: QuicStreams,
                              ref recv_pool: bytes, sid: int,
                              ref out: bytes, out_off: int,
                              max: int) -> int {
-  let _c = conn;
+  let _c_used = conn.sq_used;  // touch param without copying the struct
   return quic_stream_read(ref streams, ref recv_pool, sid, ref out,
                           out_off, max);
 }
@@ -2129,11 +2215,11 @@ pub fn quic_conn_take_stream(ref conn: QuicConn, ref streams: QuicStreams,
 pub fn quic_conn_stream_ready(ref conn: QuicConn,
                               ref streams: QuicStreams,
                               sid: int) -> int {
-  let _c = conn;
+  let _c_used = conn.sq_used;  // touch param without copying the struct
   return quic_stream_recv_ready(ref streams, sid);
 }
 
 pub fn quic_conn_negotiated_alpn(ref conn: QuicConn, ref tls: bytes) -> string {
-  let _c = conn;
+  let _c_used = conn.sq_used;  // touch param without copying the struct
   return tls_server_alpn(ref tls);
 }

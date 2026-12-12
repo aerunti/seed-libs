@@ -206,17 +206,31 @@ pub fn quic_protect_ctx(ref pkt: bytes, header_len: int, plain_end: int,
   if plain_end + 16 > len(pkt) || header_len > plain_end {
     return false;
   }
-  let nonce = buffer(12);
-  quic_nonce(ref iv, pn, ref nonce);
-  let aad = clone(pkt[0..header_len]);
-  let sealed = buffer(plain_end - header_len + 16);
-  if len(ctx) >= 9216 + plain_end - header_len + 16 {
-    // Caller-owned context buffer with tail room (the conn cache
-    // buffers are 16KiB): seal into the tail scratch instead of
-    // allocating a fresh sealed buffer per packet.
-    if !gcm_seal_at(ref ctx, nonce, ref aad, ref pkt, header_len,
-                    plain_end - header_len,
-                    ref ctx[9216..9216 + plain_end - header_len + 16], 0) {
+  // Tail-scratch layout in a caller-owned ctx buffer with room
+  // (the conn cache buffers are 16KiB): seal output at 9216..,
+  // round keys 11200..11440, mask block 11440..11456, nonce
+  // 11456..11468. The header passes as an AAD view (sealing
+  // writes at/after header_len, never into the header), so the
+  // whole per-packet protection allocates nothing on this path.
+  if len(ctx) >= 11468 && len(ctx) >= 9216 + plain_end - header_len + 16 {
+    quic_nonce(ref iv, pn, ref ctx[11456..11468]);
+    let need_states = ((plain_end - header_len + 15) / 16) * 16;
+    let sealed_ok = false;
+    if len(ctx) >= 11500 + need_states {
+      sealed_ok = gcm_seal_at_rs(ref ctx, ref ctx[11456..11468],
+                                 ref pkt[0..header_len],
+                                 ref pkt, header_len,
+                                 plain_end - header_len,
+                                 ref ctx[9216..9216 + plain_end - header_len + 16], 0,
+                                 ref ctx[11500..11500 + need_states]);
+    } else {
+      sealed_ok = gcm_seal_at_r(ref ctx, ref ctx[11456..11468],
+                                ref pkt[0..header_len],
+                                ref pkt, header_len,
+                                plain_end - header_len,
+                                ref ctx[9216..9216 + plain_end - header_len + 16], 0);
+    }
+    if !sealed_ok {
       return false;
     }
     let ci = 0;
@@ -225,8 +239,11 @@ pub fn quic_protect_ctx(ref pkt: bytes, header_len: int, plain_end: int,
       ci = ci + 1;
     }
   } else {
-    if !gcm_seal_at(ref ctx, nonce, ref aad, ref pkt, header_len,
-                    plain_end - header_len, ref sealed, 0) {
+    let nonce = buffer(12);
+    quic_nonce(ref iv, pn, ref nonce);
+    let sealed = buffer(plain_end - header_len + 16);
+    if !gcm_seal_at(ref ctx, nonce, ref pkt[0..header_len], ref pkt,
+                    header_len, plain_end - header_len, ref sealed, 0) {
       return false;
     }
     let ci = 0;
@@ -237,6 +254,24 @@ pub fn quic_protect_ctx(ref pkt: bytes, header_len: int, plain_end: int,
   }
   let pn_off = header_len - pn_len;
   if pn_off + 4 + 16 > plain_end + 16 { return false; }
+  if len(ctx) >= 11456 {
+    if !aes_encrypt_into(hp, ref pkt[pn_off + 4..pn_off + 20],
+                         ref tb, ref ctx[11200..11440],
+                         ref ctx[11440..11456]) {
+      return false;
+    }
+    if long_header {
+      pkt[0] = pkt[0] ^ (ctx[11440] & 15);
+    } else {
+      pkt[0] = pkt[0] ^ (ctx[11440] & 31);
+    }
+    let i = 1;
+    while i <= pn_len {
+      pkt[pn_off + i - 1] = pkt[pn_off + i - 1] ^ ctx[11440 + i];
+      i = i + 1;
+    }
+    return true;
+  }
   let sample = clone(pkt[pn_off + 4..pn_off + 20]);
   let mask = aes_encrypt_block_tb(hp, sample, ref tb);
   if long_header {
@@ -282,6 +317,37 @@ pub fn quic_unprotect_ctx(ref pkt: bytes, header_len: int, total_len: int,
   if len(plain) < total_len - header_len - 16 { return false; }
   let pn_off = header_len - pn_len;
   if pn_off + 20 > total_len { return false; }
+  if len(ctx) >= 11468 {
+    // Caller-owned ctx buffer with tail room: mask, nonce and
+    // round keys live in the tail scratch (rk 11200..11440, mask
+    // 11440..11456, nonce 11456..11468) — zero allocation.
+    if !aes_encrypt_into(hp, ref pkt[pn_off + 4..pn_off + 20],
+                         ref tb, ref ctx[11200..11440],
+                         ref ctx[11440..11456]) {
+      return false;
+    }
+    let aad2 = clone(pkt[0..header_len]);
+    if long_header {
+      aad2[0] = aad2[0] ^ (ctx[11440] & 15);
+    } else {
+      aad2[0] = aad2[0] ^ (ctx[11440] & 31);
+    }
+    let k = 1;
+    while k <= pn_len {
+      aad2[pn_off + k - 1] = aad2[pn_off + k - 1] ^ ctx[11440 + k];
+      k = k + 1;
+    }
+    quic_nonce(ref iv, pn, ref ctx[11456..11468]);
+    let need_states2 = ((total_len - header_len - 16 + 15) / 16) * 16;
+    if len(ctx) >= 11500 + need_states2 {
+      return gcm_open_at_rs(ref ctx, ref ctx[11456..11468], ref aad2,
+                            ref pkt, header_len,
+                            total_len - header_len, ref plain, 0,
+                            ref ctx[11500..11500 + need_states2]);
+    }
+    return gcm_open_at_r(ref ctx, ref ctx[11456..11468], ref aad2, ref pkt,
+                       header_len, total_len - header_len, ref plain, 0);
+  }
   let sample = clone(pkt[pn_off + 4..pn_off + 20]);
   let mask = aes_encrypt_block_tb(hp, sample, ref tb);
   let aad = clone(pkt[0..header_len]);
@@ -923,10 +989,15 @@ pub struct QuicSpace {
 }
 
 pub fn quic_space_new(handshake_level: bool) -> QuicSpace {
+  // Pre-sized list capacities: a backing-array growth during a
+  // connection escapes a fresh allocation into the space, which
+  // pins that iteration's transient garbage in the task arena
+  // (scope scans abort on any live allocation in range) — bulk
+  // transfers died mid-stream from exactly those pins.
   return QuicSpace { next_pn: 0, largest_recv: 0 - 1,
-                     largest_acked: 0 - 1, intervals: List[int](),
-                     sent_pn: List[int](), sent_ms: List[int](),
-                     sent_sz: List[int](), acked_ms_hist: List[int](),
+                     largest_acked: 0 - 1, intervals: List[int](32),
+                     sent_pn: List[int](512), sent_ms: List[int](512),
+                     sent_sz: List[int](512), acked_ms_hist: List[int](4096),
                      since_ack: 0, pto_backoff: 0, pto_time: 0 - 1,
                      loss_time: 0 - 1, handshake_level: handshake_level,
                      max_ack_delay: 25, rtt_latest: 0, rtt_min: 0 - 1,
@@ -967,35 +1038,6 @@ pub fn quic_space_on_sent(ref sp: QuicSpace, now_ms: int,
   return pn;
 }
 
-fn quic_space_remove_sent(ref sp: QuicSpace, pn: int,
-                          ref sz_out: int) -> int {
-  let i = 0;
-  while i < len(sp.sent_pn) {
-    if get(ref sp.sent_pn, i) == pn {
-      let t = get(ref sp.sent_ms, i);
-      sz_out = get(ref sp.sent_sz, i);
-      let np = List[int]();
-      let nm = List[int]();
-      let nz = List[int]();
-      let j = 0;
-      while j < len(sp.sent_pn) {
-        if j != i {
-          push(ref np, get(ref sp.sent_pn, j));
-          push(ref nm, get(ref sp.sent_ms, j));
-          push(ref nz, get(ref sp.sent_sz, j));
-        }
-        j = j + 1;
-      }
-      sp.sent_pn = np;
-      sp.sent_ms = nm;
-      sp.sent_sz = nz;
-      return t;
-    }
-    i = i + 1;
-  }
-  sz_out = 0;
-  return 0 - 1;
-}
 
 // Merges one received packet number into the ACK ranges. Returns
 // whether an ACK is due now: every second ack-eliciting packet, and
@@ -1005,30 +1047,53 @@ pub fn quic_space_on_received(ref sp: QuicSpace, pn: int,
                               eliciting: bool) -> bool {
   let out_of_order = pn < sp.largest_recv;
   if pn > sp.largest_recv { sp.largest_recv = pn; }
-  let lo = pn;
-  let hi = pn;
-  let merged = List[int]();
+  // Insert/merge in place: rebuilding the ranges into a fresh
+  // list per packet escapes a new backing array into the space
+  // every time, pinning the task arena cursor (see conn cache
+  // notes) — the common cases (extend last range, fresh append)
+  // must not allocate at all.
+  let n = len(sp.intervals);
   let i = 0;
-  while i < len(sp.intervals) {
+  while i < n && get(ref sp.intervals, i + 1) < pn - 1 { i = i + 2; }
+  if i < n {
     let a = get(ref sp.intervals, i);
     let b = get(ref sp.intervals, i + 1);
-    if b + 1 < lo {
-      push(ref merged, a);
-      push(ref merged, b);
-    } else if hi + 1 < a {
-      push(ref merged, lo);
-      push(ref merged, hi);
-      lo = a;
-      hi = b;
+    if pn >= a && pn <= b {
+      // already ranged
+    } else if pn == b + 1 {
+      if i + 2 < n && get(ref sp.intervals, i + 2) == pn + 1 {
+        // bridge into the next range: absorb it, shift rest left
+        set(ref sp.intervals, i + 1, get(ref sp.intervals, i + 3));
+        let j = i + 2;
+        while j + 5 < len(sp.intervals) {
+          set(ref sp.intervals, j, get(ref sp.intervals, j + 4));
+          set(ref sp.intervals, j + 1, get(ref sp.intervals, j + 5));
+          j = j + 2;
+        }
+        pop(ref sp.intervals);
+        pop(ref sp.intervals);
+      } else {
+        set(ref sp.intervals, i + 1, pn);
+      }
+    } else if pn + 1 == a {
+      set(ref sp.intervals, i, pn);
     } else {
-      if a < lo { lo = a; }
-      if b > hi { hi = b; }
+      // brand-new range before range i: shift right by one pair
+      push(ref sp.intervals, 0);
+      push(ref sp.intervals, 0);
+      let j = len(sp.intervals) - 1;
+      while j > i + 1 {
+        set(ref sp.intervals, j, get(ref sp.intervals, j - 2));
+        set(ref sp.intervals, j - 1, get(ref sp.intervals, j - 3));
+        j = j - 2;
+      }
+      set(ref sp.intervals, i, pn);
+      set(ref sp.intervals, i + 1, pn);
     }
-    i = i + 2;
+  } else {
+    push(ref sp.intervals, pn);
+    push(ref sp.intervals, pn);
   }
-  push(ref merged, lo);
-  push(ref merged, hi);
-  sp.intervals = merged;
   if !eliciting { return false; }
   sp.since_ack = sp.since_ack + 1;
   if out_of_order { return true; }
@@ -1154,9 +1219,9 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
                          now_ms: int, ref acked_pn: List[int],
                          ref acked_ms: List[int],
                          ref acked_sz: List[int]) -> int {
-  acked_pn = List[int]();
-  acked_ms = List[int]();
-  acked_sz = List[int]();
+  acked_pn = List[int](len(sp.sent_pn));
+  acked_ms = List[int](len(sp.sent_pn));
+  acked_sz = List[int](len(sp.sent_pn));
   let newly = 0;
   let largest_sent = 0 - 1;
   let largest_was_eliciting = false;
@@ -1200,21 +1265,26 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
     ci = ci + 1;
   }
   if any_gone {
-    let np = List[int](len(sp.sent_pn));
-    let nm = List[int](len(sp.sent_ms));
-    let nz = List[int](len(sp.sent_sz));
+    // In-place compaction (no fresh lists per ACK).
+    let sn = len(sp.sent_pn);
+    let w = 0;
     let ki = 0;
-    while ki < len(sp.sent_pn) {
+    while ki < sn {
       if get(ref gone, ki) == 0 {
-        push(ref np, get(ref sp.sent_pn, ki));
-        push(ref nm, get(ref sp.sent_ms, ki));
-        push(ref nz, get(ref sp.sent_sz, ki));
+        if w != ki {
+          set(ref sp.sent_pn, w, get(ref sp.sent_pn, ki));
+          set(ref sp.sent_ms, w, get(ref sp.sent_ms, ki));
+          set(ref sp.sent_sz, w, get(ref sp.sent_sz, ki));
+        }
+        w = w + 1;
       }
       ki = ki + 1;
     }
-    sp.sent_pn = np;
-    sp.sent_ms = nm;
-    sp.sent_sz = nz;
+    while len(sp.sent_pn) > w {
+      pop(ref sp.sent_pn);
+      pop(ref sp.sent_ms);
+      pop(ref sp.sent_sz);
+    }
   }
   if largest > sp.largest_acked { sp.largest_acked = largest; }
   sp.pto_backoff = 0;
@@ -1254,19 +1324,19 @@ pub fn quic_space_detect_loss(ref sp: QuicSpace, now_ms: int,
                               ref lost_out: List[int],
                               ref lost_ms: List[int],
                               ref lost_sz: List[int]) -> int {
-  lost_out = List[int]();
-  lost_ms = List[int]();
-  lost_sz = List[int]();
+  lost_out = List[int](len(sp.sent_pn));
+  lost_ms = List[int](len(sp.sent_pn));
+  lost_sz = List[int](len(sp.sent_pn));
   let peak = sp.rtt_smoothed;
   if sp.rtt_latest > peak { peak = sp.rtt_latest; }
   let time_thr = 9 * peak / 8;
   if time_thr < 1 { time_thr = 1; }
-  let keep_pn = List[int]();
-  let keep_ms = List[int]();
-  let keep_sz = List[int]();
+  // Survivors compact in place; only the lost_* outputs allocate.
+  let sn = len(sp.sent_pn);
+  let w = 0;
   let i = 0;
   let next_loss = 0 - 1;
-  while i < len(sp.sent_pn) {
+  while i < sn {
     let pn = get(ref sp.sent_pn, i);
     let t = get(ref sp.sent_ms, i);
     let lost = false;
@@ -1282,19 +1352,24 @@ pub fn quic_space_detect_loss(ref sp: QuicSpace, now_ms: int,
       push(ref lost_ms, t);
       push(ref lost_sz, get(ref sp.sent_sz, i));
     } else {
-      push(ref keep_pn, pn);
-      push(ref keep_ms, t);
-      push(ref keep_sz, get(ref sp.sent_sz, i));
+      if w != i {
+        set(ref sp.sent_pn, w, pn);
+        set(ref sp.sent_ms, w, t);
+        set(ref sp.sent_sz, w, get(ref sp.sent_sz, i));
+      }
       if sp.largest_acked >= 0 && pn < sp.largest_acked {
         let expiry = t + time_thr;
         if next_loss < 0 || expiry < next_loss { next_loss = expiry; }
       }
+      w = w + 1;
     }
     i = i + 1;
   }
-  sp.sent_pn = keep_pn;
-  sp.sent_ms = keep_ms;
-  sp.sent_sz = keep_sz;
+  while len(sp.sent_pn) > w {
+    pop(ref sp.sent_pn);
+    pop(ref sp.sent_ms);
+    pop(ref sp.sent_sz);
+  }
   sp.loss_time = next_loss;
   return len(lost_out);
 }
@@ -1339,6 +1414,7 @@ pub struct QuicStreams {
   conn_send_max: int;
   conn_send_off: int;
   conn_recv_max: int;
+  conn_recv_init: int;          // initial conn window (MAX_DATA raises)
   conn_recv_off: int;
   def_send_max: int;
   def_recv_max: int;
@@ -1348,15 +1424,16 @@ pub struct QuicStreams {
 
 pub fn quic_streams_new(def_send_max: int, def_recv_max: int,
                         conn_send_max: int, conn_recv_max: int) -> QuicStreams {
-  return QuicStreams { ids: List[int](), send_max: List[int](),
-                       recv_max: List[int](), send_off: List[int](),
-                       recv_off: List[int](), recv_high: List[int](),
-                       fin_off: List[int](), pool_len: 0,
-                       seg_stream: List[int](),
-                       seg_off: List[int](), seg_len: List[int](),
-                       seg_pos: List[int](),
+  return QuicStreams { ids: List[int](64), send_max: List[int](64),
+                       recv_max: List[int](64), send_off: List[int](64),
+                       recv_off: List[int](64), recv_high: List[int](64),
+                       fin_off: List[int](64), pool_len: 0,
+                       seg_stream: List[int](128),
+                       seg_off: List[int](128), seg_len: List[int](128),
+                       seg_pos: List[int](128),
                        conn_send_max: conn_send_max, conn_send_off: 0,
-                       conn_recv_max: conn_recv_max, conn_recv_off: 0,
+                       conn_recv_max: conn_recv_max,
+                       conn_recv_init: conn_recv_max, conn_recv_off: 0,
                        def_send_max: def_send_max,
                        def_recv_max: def_recv_max,
                        peer_streams_max: 0 - 1, streams_opened: 0 };
@@ -1439,6 +1516,46 @@ pub fn quic_stream_rewind(ref st: QuicStreams, sid: int, to_off: int) {
   }
 }
 
+// Slides live segments' bytes to the front of the receive pool
+// in position order and resets the bump pointer. The pool is
+// append-only otherwise: consumed segments' bytes would waste
+// pool space forever and long receptions would exhaust it.
+fn quic_stream_pool_compact(ref st: QuicStreams, ref pool: bytes) {
+  let n = len(st.seg_stream);
+  let done = List[int](n);
+  let di = 0;
+  while di < n { push(ref done, 0); di = di + 1; }
+  let w = 0;
+  let rounds = 0;
+  while rounds < n {
+    let best = 0 - 1;
+    let best_pos = 0;
+    let m = 0;
+    while m < n {
+      if get(ref done, m) == 0 {
+        let p = get(ref st.seg_pos, m);
+        if best < 0 || p < best_pos { best = m; best_pos = p; }
+      }
+      m = m + 1;
+    }
+    if best >= 0 {
+      let ln = get(ref st.seg_len, best);
+      if best_pos != w {
+        let k = 0;
+        while k < ln {
+          pool[w + k] = pool[best_pos + k];
+          k = k + 1;
+        }
+        set(ref st.seg_pos, best, w);
+      }
+      set(ref done, best, 1);
+      w = w + ln;
+    }
+    rounds = rounds + 1;
+  }
+  st.pool_len = w;
+}
+
 pub fn quic_stream_on_data(ref st: QuicStreams, ref pool: bytes,
                            sid: int, offset: int, ref data: bytes,
                            data_off: int, n: int, fin: bool) -> bool {
@@ -1487,7 +1604,10 @@ pub fn quic_stream_on_data(ref st: QuicStreams, ref pool: bytes,
     i = i + 1;
   }
   let need = new_hi - new_lo;
-  if st.pool_len + need > len(pool) { return false; }
+  if st.pool_len + need > len(pool) {
+    quic_stream_pool_compact(ref st, ref pool);
+    if st.pool_len + need > len(pool) { return false; }
+  }
   let new_pos = st.pool_len;
   // Copy the merged range low to high: existing segments first (in
   // stream order), then the new data over the top — overlaps carry
@@ -1520,45 +1640,78 @@ pub fn quic_stream_on_data(ref st: QuicStreams, ref pool: bytes,
     k2 = k2 + 1;
   }
   st.pool_len = st.pool_len + need;
-  // Rebuild the segment tables: drop this stream's merged segments,
-  // keep everything else, insert the merged segment in (stream,
-  // offset) order.
-  let ns_stream = List[int]();
-  let ns_off = List[int]();
-  let ns_len = List[int]();
-  let ns_pos = List[int]();
-  let inserted = false;
+  // Update the segment tables in place: first compact out this
+  // stream's merged segments, then insert the merged segment in
+  // (stream, offset) order. Rebuilding fresh lists per STREAM
+  // packet escaped allocations into the streams state on every
+  // packet and pinned the task arena.
+  let sn = len(st.seg_stream);
+  let w = 0;
   let m = 0;
-  while m < len(st.seg_stream) {
+  while m < sn {
     let msid = get(ref st.seg_stream, m);
     let moff = get(ref st.seg_off, m);
     let mlen = get(ref st.seg_len, m);
+    let mpos = get(ref st.seg_pos, m);
     let merged = msid == sid && moff <= new_hi && moff + mlen >= new_lo;
     if !merged {
-      if !inserted && (msid > sid || (msid == sid && moff > new_lo)) {
-        push(ref ns_stream, sid);
-        push(ref ns_off, new_lo);
-        push(ref ns_len, need);
-        push(ref ns_pos, new_pos);
-        inserted = true;
+      if w != m {
+        set(ref st.seg_stream, w, msid);
+        set(ref st.seg_off, w, moff);
+        set(ref st.seg_len, w, mlen);
+        set(ref st.seg_pos, w, mpos);
       }
-      push(ref ns_stream, msid);
-      push(ref ns_off, moff);
-      push(ref ns_len, mlen);
-      push(ref ns_pos, get(ref st.seg_pos, m));
+      w = w + 1;
     }
     m = m + 1;
   }
-  if !inserted {
-    push(ref ns_stream, sid);
-    push(ref ns_off, new_lo);
-    push(ref ns_len, need);
-    push(ref ns_pos, new_pos);
+  let ip = 0;
+  while ip < w {
+    let psid = get(ref st.seg_stream, ip);
+    let poff = get(ref st.seg_off, ip);
+    if psid > sid || (psid == sid && poff > new_lo) { break; }
+    ip = ip + 1;
   }
-  st.seg_stream = ns_stream;
-  st.seg_off = ns_off;
-  st.seg_len = ns_len;
-  st.seg_pos = ns_pos;
+  if ip == w {
+    if w < sn {
+      set(ref st.seg_stream, w, sid);
+      set(ref st.seg_off, w, new_lo);
+      set(ref st.seg_len, w, need);
+      set(ref st.seg_pos, w, new_pos);
+    } else {
+      push(ref st.seg_stream, sid);
+      push(ref st.seg_off, new_lo);
+      push(ref st.seg_len, need);
+      push(ref st.seg_pos, new_pos);
+    }
+    w = w + 1;
+  } else {
+    if w == sn {
+      push(ref st.seg_stream, 0);
+      push(ref st.seg_off, 0);
+      push(ref st.seg_len, 0);
+      push(ref st.seg_pos, 0);
+    }
+    let j = w;
+    while j > ip {
+      set(ref st.seg_stream, j, get(ref st.seg_stream, j - 1));
+      set(ref st.seg_off, j, get(ref st.seg_off, j - 1));
+      set(ref st.seg_len, j, get(ref st.seg_len, j - 1));
+      set(ref st.seg_pos, j, get(ref st.seg_pos, j - 1));
+      j = j - 1;
+    }
+    set(ref st.seg_stream, ip, sid);
+    set(ref st.seg_off, ip, new_lo);
+    set(ref st.seg_len, ip, need);
+    set(ref st.seg_pos, ip, new_pos);
+    w = w + 1;
+  }
+  while len(st.seg_stream) > w {
+    pop(ref st.seg_stream);
+    pop(ref st.seg_off);
+    pop(ref st.seg_len);
+    pop(ref st.seg_pos);
+  }
   if end > old_high {
     set(ref st.recv_high, idx, end);
     st.conn_recv_off = st.conn_recv_off + delta;
@@ -1618,24 +1771,29 @@ pub fn quic_stream_read(ref st: QuicStreams, ref pool: bytes, sid: int,
     copied = copied + take;
     want = want + take;
     if take == avail {
-      let ns_stream = List[int]();
-      let ns_off = List[int]();
-      let ns_len = List[int]();
-      let ns_pos = List[int]();
+      // Remove the consumed segment in place (no fresh lists
+      // escaping into the streams state per read).
+      let sn = len(st.seg_stream);
+      let w = 0;
       let m = 0;
-      while m < len(st.seg_stream) {
+      while m < sn {
         if m != found {
-          push(ref ns_stream, get(ref st.seg_stream, m));
-          push(ref ns_off, get(ref st.seg_off, m));
-          push(ref ns_len, get(ref st.seg_len, m));
-          push(ref ns_pos, get(ref st.seg_pos, m));
+          if w != m {
+            set(ref st.seg_stream, w, get(ref st.seg_stream, m));
+            set(ref st.seg_off, w, get(ref st.seg_off, m));
+            set(ref st.seg_len, w, get(ref st.seg_len, m));
+            set(ref st.seg_pos, w, get(ref st.seg_pos, m));
+          }
+          w = w + 1;
         }
         m = m + 1;
       }
-      st.seg_stream = ns_stream;
-      st.seg_off = ns_off;
-      st.seg_len = ns_len;
-      st.seg_pos = ns_pos;
+      while len(st.seg_stream) > w {
+        pop(ref st.seg_stream);
+        pop(ref st.seg_off);
+        pop(ref st.seg_len);
+        pop(ref st.seg_pos);
+      }
     } else {
       set(ref st.seg_off, found, want);
       set(ref st.seg_len, found, avail - take);
