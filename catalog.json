@@ -234,13 +234,13 @@
             "notes": "Bounded HTTP/HTTPS pools; HTTP/2 absent."
         },
         "http2": {
-            "summary": "HTTP/2 server (RFC 7540): frames, settings, flow control, full HPACK decode (dynamic table + Huffman), raw-literal encoder.",
+            "summary": "HTTP/2 server and single-stream client (RFC 7540): frames, settings, flow control, full HPACK decode (dynamic table + Huffman), raw-literal encoder.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
                 "macos-arm64"
             ],
-            "notes": "Server only (no push, no trailers translation, no h2c). Streams translate to HTTP/1.1 over a caller-owned plaintext pair file; sequential END_STREAM-order processing. HPACK Huffman/static tables generated from RFC 7541 Appendix A/B (Kraft-verified)."
+            "notes": "Server: no push, no trailers translation, no h2c listener. Streams translate to HTTP/1.1 over a caller-owned plaintext pair file; sequential END_STREAM-order processing. Client (http2_client_exchange): prior-knowledge h2c, one stream per fresh connection, response capped by caller max_body (header blocks bounded by the frame buffer), PUSH_PROMISE refused. HPACK Huffman/static tables generated from RFC 7541 Appendix A/B (Kraft-verified). Client verified against nghttpd."
         },
         "httpcache": {
             "summary": "Bounded in-memory response cache: FIFO byte eviction, TTL from max-age/s-maxage/Expires, Vary secondary keys, Age/X-Cache marking.",

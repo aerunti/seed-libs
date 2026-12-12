@@ -11,9 +11,10 @@
 // origin's response allows it. A caller that gets keep_upstream = false must
 // close that connection instead of reusing it.
 //
-// Not here yet: connection pool ownership, TLS on either side, retries and
-// HTTP/2. Selection is first/ip_hash with passive ejection and lazy
-// connect probes (see proxy_health_maintain).
+// Not here yet: connection pool ownership, TLS on either side and retries.
+// An upstream route may speak HTTP/2 (prior-knowledge h2c) instead of
+// HTTP/1.1 — see proxy_serve_parsed_h2. Selection is first/ip_hash with
+// passive ejection and lazy connect probes (see proxy_health_maintain).
 import "std.os";
 import "../../http/src/http.sd";
 import "../../json/src/json.sd";
@@ -24,12 +25,14 @@ import "../../ecdsa/src/ecdsa.sd";
 import "../../rsa/src/rsa.sd";
 import "../../zstd/src/zstd.sd";
 import "../../brotli/src/brotli.sd";
+import "../../http2/src/http2.sd";
 
 struct ProxyRoute {
   prefix: string;
   host: string;
   port: int;
   kind: string;       // "proxy" or "static"
+  h2: bool;           // proxy only: speak HTTP/2 (h2c) to this upstream
   root: string;       // static only: document root
   fails: int;         // consecutive failures in the current window
   window_start_ms: int;
@@ -145,22 +148,34 @@ pub fn proxy_table_new() -> ProxyTable {
 pub fn proxy_route_add(ref table: ProxyTable, prefix: string, host: string,
                        port: int) {
   push(ref table.routes, ProxyRoute { prefix: prefix, host: host,
-                                      port: port, kind: "proxy", root: "",
+                                      port: port, kind: "proxy", h2: false,
+                                      root: "",
                                       fails: 0, window_start_ms: 0,
                                       eject_until_ms: 0, last_probe_ms: 0 });
+}
+
+pub fn proxy_route_add_h2(ref table: ProxyTable, prefix: string, host: string,
+                          port: int) {
+  proxy_route_add(ref table, prefix, host, port);
+  let idx = len(table.routes) - 1;
+  let r = get(ref table.routes, idx);
+  r.h2 = true;
+  set(ref table.routes, idx, r);
 }
 
 pub fn proxy_ws_add(ref table: ProxyTable, prefix: string, host: string,
                     port: int) {
   push(ref table.routes, ProxyRoute { prefix: prefix, host: host,
-                                      port: port, kind: "ws", root: "",
+                                      port: port, kind: "ws", h2: false,
+                                      root: "",
                                       fails: 0, window_start_ms: 0,
                                       eject_until_ms: 0, last_probe_ms: 0 });
 }
 
 pub fn proxy_static_add(ref table: ProxyTable, prefix: string, root: string) {
   push(ref table.routes, ProxyRoute { prefix: prefix, host: "", port: 0,
-                                      kind: "static", root: root, fails: 0,
+                                      kind: "static", h2: false, root: root,
+                                      fails: 0,
                                       window_start_ms: 0, eject_until_ms: 0,
                                       last_probe_ms: 0 });
 }
@@ -661,6 +676,41 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
                           cors: CorsConfig,
                           ref cache: HttpCache,
                           cache_on: bool) -> ProxyResult {
+  return proxy_serve_parsed_h2(ref client, ref upstream, req, client_ip,
+                               scheme, req_ops, resp_ops, cors, ref cache,
+                               cache_on, false);
+}
+
+// One HTTP/2 exchange against the upstream socket: the header block
+// is the same filtered head the HTTP/1.1 path would send (request
+// line dropped — the pseudo-headers replace it), the body is the
+// request body as DATA. Responses over the HTTP_MAX_BODY cap are
+// refused by the exchange; the connection is single-use.
+fn proxy_h2_exchange(ref upstream: file, req: HttpRequest, head: string,
+                     scheme: string) -> HttpResponse {
+  let fd = 0;
+  unsafe { fd = file_fd(upstream); }
+  let sep = find_from(head, "\r\n\r\n", 0);
+  let block = head;
+  if sep >= 0 { block = head[0..sep]; }
+  let eol = find_from(block, "\r\n", 0);
+  let lines = "";
+  if eol >= 0 { lines = block[eol + 2..len(block)] + "\r\n"; }
+  let authority = http_header_value(req.headers, "host");
+  return http2_client_exchange(fd, req.method, scheme,
+                               origin_form(req.target), authority, lines,
+                               req.body, 1048576);
+}
+
+pub fn proxy_serve_parsed_h2(ref client: file, ref upstream: file,
+                             req: HttpRequest,
+                             client_ip: string, scheme: string,
+                             req_ops: List[HeaderOp],
+                             resp_ops: List[HeaderOp],
+                             cors: CorsConfig,
+                             ref cache: HttpCache,
+                             cache_on: bool,
+                             h2_upstream: bool) -> ProxyResult {
   let cacheable = cache_on && req.method == "GET" &&
                   http_header_value(req.headers, "authorization") == "";
   let req_cc = lower(http_header_value(req.headers, "cache-control"));
@@ -686,15 +736,20 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
   let orig_headers = req.headers;
   req.headers = proxy_apply_header_ops(req.headers, req_ops);
   let head = proxy_request_head(req, client_ip, scheme);
-  match http_write_all(ref upstream, head) {
-    Result.Ok(wrote) => { }
-    Result.Err(error) => {
-      proxy_send_error(ref client, 502, "Bad Gateway", error);
-      return ProxyResult { status: 502, error: error, keep_client: false,
-                           keep_upstream: false, bytes_out: 0 };
+  let resp = proxy_fake_response(0, "", "", "");
+  if h2_upstream {
+    resp = proxy_h2_exchange(ref upstream, req, head, scheme);
+  } else {
+    match http_write_all(ref upstream, head) {
+      Result.Ok(wrote) => { }
+      Result.Err(error) => {
+        proxy_send_error(ref client, 502, "Bad Gateway", error);
+        return ProxyResult { status: 502, error: error, keep_client: false,
+                             keep_upstream: false, bytes_out: 0 };
+      }
     }
+    resp = http_read_response_keep(ref upstream);
   }
-  let resp = http_read_response_keep(ref upstream);
   if resp.error != "" {
     proxy_send_error(ref client, 502, "Bad Gateway", resp.error);
     return ProxyResult { status: 502, error: resp.error, keep_client: false,
@@ -713,6 +768,7 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
     resp.headers = resp.headers + "X-Cache: BYPASS\r\n";
   }
   let keep_upstream = stays_open("HTTP/1.1", resp.headers);
+  if h2_upstream { keep_upstream = false; }
   let keep_client = stays_open(req.version, req.headers);
   let head = proxy_response_head(resp, len(resp.body), "");
   let gz = buffer(0);
@@ -1272,8 +1328,17 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         seen_version = vn;
       } else if get(ref f, 0) == "route" ||
                 (ver == 2 && get(ref f, 0) == "upstream") {
-        if len(f) != 4 {
-          return proxy_bad(where + "route takes <prefix> <host> <port>");
+        if len(f) != 4 && len(f) != 5 {
+          return proxy_bad(where +
+                           "route takes <prefix> <host> <port> [h2]");
+        }
+        let use_h2 = false;
+        if len(f) == 5 {
+          if ver != 2 || get(ref f, 4) != "h2" {
+            return proxy_bad(where +
+                             "route takes <prefix> <host> <port> [h2]");
+          }
+          use_h2 = true;
         }
         let prefix = get(ref f, 1);
         if len(prefix) == 0 || byte_at(prefix, 0) != 47 {
@@ -1295,7 +1360,11 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         } else if proxy_route_has(ref table, prefix) {
           return proxy_bad(where + "duplicate route prefix '" + prefix + "'");
         }
-        proxy_route_add(ref table, prefix, get(ref f, 2), port);
+        if use_h2 {
+          proxy_route_add_h2(ref table, prefix, get(ref f, 2), port);
+        } else {
+          proxy_route_add(ref table, prefix, get(ref f, 2), port);
+        }
       } else if ver == 2 && get(ref f, 0) == "static" {
         if len(f) != 3 { return proxy_bad(where + "static takes <prefix> <root>"); }
         let sprefix = get(ref f, 1);

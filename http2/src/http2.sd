@@ -491,6 +491,75 @@ pub fn hpack_encode_headers(status: int, head: string) -> bytes {
   return r;
 }
 
+// The request twin of hpack_encode_headers: :method/:scheme/:path/
+// :authority as literals against their static name indexes (never
+// inserted into the dynamic table — a one-shot client has no second
+// request to amortize an entry over), then the regular headers from an
+// HTTP/1.1 header block, hop-by-hop dropped, names lowercased, host and
+// content-length dropped (authority and the DATA length carry both).
+fn hpack_encode_request(method: string, scheme: string, path: string,
+                        authority: string, head: string) -> bytes {
+  let out = buffer(4096);
+  let olen = 0;
+  out = hpack_buf_grow(out, olen, len(method) + 16);
+  hpack_int_write(ref out, ref olen, 4, 0, 2);
+  out = hpack_write_string(out, ref olen, method);
+  out = hpack_buf_grow(out, olen, len(scheme) + 16);
+  // Static index 6 is the first :scheme entry (2/3 are :method).
+  hpack_int_write(ref out, ref olen, 4, 0, 6);
+  out = hpack_write_string(out, ref olen, scheme);
+  out = hpack_buf_grow(out, olen, len(path) + 16);
+  hpack_int_write(ref out, ref olen, 4, 0, 4);
+  out = hpack_write_string(out, ref olen, path);
+  if len(authority) > 0 {
+    out = hpack_buf_grow(out, olen, len(authority) + 16);
+    hpack_int_write(ref out, ref olen, 4, 0, 1);
+    out = hpack_write_string(out, ref olen, authority);
+  }
+  let pos = 0;
+  while pos < len(head) {
+    let eol = pos;
+    let found = false;
+    while eol + 1 < len(head) && !found {
+      if byte_at(head, eol) == 13 && byte_at(head, eol + 1) == 10 {
+        found = true;
+      } else {
+        eol = eol + 1;
+      }
+    }
+    if !found { eol = len(head); }
+    let line = head[pos..eol];
+    if found { pos = eol + 2; } else { pos = len(head); }
+    if len(line) > 0 {
+      let colon = 0 - 1;
+      let ci = 0;
+      while ci < len(line) {
+        if colon < 0 && byte_at(line, ci) == 58 { colon = ci; }
+        ci = ci + 1;
+      }
+      if colon > 0 {
+        let name = h2_lower(line[0..colon]);
+        let value = line[colon + 1 .. len(line)];
+        let vi = 0;
+        while vi < len(value) &&
+              (byte_at(value, vi) == 32 || byte_at(value, vi) == 9) {
+          vi = vi + 1;
+        }
+        value = value[vi .. len(value)];
+        if !hpack_skip_header(name) && name != "content-length" &&
+           name != "host" {
+          out = hpack_buf_grow(out, olen, len(name) + len(value) + 16);
+          hpack_int_write(ref out, ref olen, 4, 0, 0);
+          out = hpack_write_string(out, ref olen, name);
+          out = hpack_write_string(out, ref olen, value);
+        }
+      }
+    }
+  }
+  let r = out[0..olen];
+  return r;
+}
+
 // ------------------------------------------------------------------ transport
 // Connection state lives in caller-owned locals (buffers are preallocated
 // and never reassigned: this subset refuses bytes-ref reassignment and
@@ -1418,6 +1487,327 @@ fn h2_serve_conn(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes,
 // Serves one HTTP/2 connection over a TLS session (fd-mode), translating
 // streams onto the plaintext pair file (the peer runs the HTTP/1.1
 // handler). Returns when the connection ends; the caller closes both.
+// ------------------------------------------------------------------ client
+// One request on stream 1 over a fresh plaintext connection (prior
+// knowledge h2c: the caller owns the socket, connected and cleartext).
+// The request body is sent as DATA paced by the peer's flow-control
+// windows; the response is collected whole (HEADERS + DATA to
+// END_STREAM) and handed back as an HttpResponse with HTTP/1.1-style
+// header lines, so a caller that already speaks 1.1 to its own peers
+// needs no second response path. Response bodies over max_body are
+// refused. PUSH_PROMISE is refused; trailers are ignored. The
+// connection is not reused: a GOAWAY is sent and the caller closes.
+
+fn h2_client_fail(msg: string) -> HttpResponse {
+  return HttpResponse { status: 0, reason: "", headers: "", body: "",
+                        error: msg };
+}
+
+fn h2_reason(status: int) -> string {
+  if status == 200 { return "OK"; }
+  if status == 201 { return "Created"; }
+  if status == 204 { return "No Content"; }
+  if status == 206 { return "Partial Content"; }
+  if status == 301 { return "Moved Permanently"; }
+  if status == 302 { return "Found"; }
+  if status == 304 { return "Not Modified"; }
+  if status == 400 { return "Bad Request"; }
+  if status == 401 { return "Unauthorized"; }
+  if status == 403 { return "Forbidden"; }
+  if status == 404 { return "Not Found"; }
+  if status == 405 { return "Method Not Allowed"; }
+  if status == 500 { return "Internal Server Error"; }
+  if status == 502 { return "Bad Gateway"; }
+  if status == 503 { return "Service Unavailable"; }
+  return "";
+}
+
+fn h2_parse_status(s: string) -> int {
+  if len(s) == 0 { return 0 - 1; }
+  let v = 0;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c < 48 || c > 57 { return 0 - 1; }
+    v = v * 10 + c - 48;
+    i = i + 1;
+  }
+  return v;
+}
+
+fn h2_write_all_plain(fd: int, data: bytes) -> bool {
+  let off = 0;
+  while off < len(data) {
+    let w = io_write_from(fd, ref data, off, len(data) - off);
+    if w > 0 {
+      off = off + w;
+    } else if w == 0 || io_would_block(w) {
+      sleep_ms(1);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn h2_client_window_update(ref sess: bytes, fd: int, sid: int, inc: int) -> bool {
+  let p = buffer(4);
+  p[0] = (inc >> 24) & 255;
+  p[1] = (inc >> 16) & 255;
+  p[2] = (inc >> 8) & 255;
+  p[3] = inc & 255;
+  return h2_write_frame(1, ref sess, fd, H2_FRAME_WINDOW, 0, sid, p, 4);
+}
+
+pub fn http2_client_exchange(fd: int, method: string, scheme: string,
+                             path: string, authority: string, head: string,
+                             body: string, max_body: int) -> HttpResponse {
+  let sess = buffer(0);
+  let buf = buffer(131072);
+  let pos = 0;
+  let buf_len = 0;
+  let mem = buffer(0);
+  let mem_pos = 0;
+  let eof = false;
+  let payload = buffer(81920);
+  if !h2_write_all_plain(fd, bytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")) {
+    return h2_client_fail("h2: cannot write the client preface");
+  }
+  // Our settings: a 1 MiB stream window and 64 KiB frames (the
+  // connection window still starts at the 65535 default and is
+  // replenished as DATA is consumed).
+  let sp = buffer(12);
+  sp[0] = 0;
+  sp[1] = H2_SET_INITIAL_WINDOW;
+  sp[2] = (H2_OUR_INITIAL_WINDOW >> 24) & 255;
+  sp[3] = (H2_OUR_INITIAL_WINDOW >> 16) & 255;
+  sp[4] = (H2_OUR_INITIAL_WINDOW >> 8) & 255;
+  sp[5] = H2_OUR_INITIAL_WINDOW & 255;
+  sp[6] = 0;
+  sp[7] = H2_SET_MAX_FRAME;
+  sp[8] = (H2_OUR_MAX_FRAME >> 24) & 255;
+  sp[9] = (H2_OUR_MAX_FRAME >> 16) & 255;
+  sp[10] = (H2_OUR_MAX_FRAME >> 8) & 255;
+  sp[11] = H2_OUR_MAX_FRAME & 255;
+  if !h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, 0, 0, sp, 12) {
+    return h2_client_fail("h2: cannot write SETTINGS");
+  }
+  let body_b = bytes(body);
+  let block = hpack_encode_request(method, scheme, path, authority, head);
+  let sent = 0;
+  let first = true;
+  while sent < len(block) || first {
+    let take = len(block) - sent;
+    if take > 16384 { take = 16384; }
+    let last = sent + take == len(block);
+    let flags = 0;
+    if first && last && len(body_b) == 0 { flags = flags | H2_FLAG_END_STREAM; }
+    if last { flags = flags | H2_FLAG_END_HEADERS; }
+    let frag = block[sent..sent + take];
+    let ftype = H2_FRAME_HEADERS;
+    if !first { ftype = H2_FRAME_CONTINUATION; }
+    if !h2_write_frame(1, ref sess, fd, ftype, flags, 1, frag, take) {
+      return h2_client_fail("h2: cannot write HEADERS");
+    }
+    sent = sent + take;
+    first = false;
+  }
+  let dyn = hpack_dyn_new(H2_OUR_TABLE_SIZE);
+  let peer_initial = 65535;
+  let peer_max_frame = 16384;
+  let stream_win = 65535;
+  let conn_win = 65535;
+  let body_sent = 0;
+  let body_done = len(body_b) == 0;
+  let status = 0;
+  let resp_headers = "";
+  let have_head = false;
+  let pool = buffer(max_body + 65536);
+  let pool_len = 0;
+  let ended = false;
+  while !ended {
+    if !body_done {
+      let room = stream_win;
+      if conn_win < room { room = conn_win; }
+      if peer_max_frame < room { room = peer_max_frame; }
+      if len(body_b) - body_sent < room { room = len(body_b) - body_sent; }
+      if room > 0 {
+        let last_data = body_sent + room == len(body_b);
+        let dflags = 0;
+        if last_data { dflags = H2_FLAG_END_STREAM; }
+        let chunk = body_b[body_sent..body_sent + room];
+        if !h2_write_frame(1, ref sess, fd, H2_FRAME_DATA, dflags, 1,
+                           chunk, room) {
+          return h2_client_fail("h2: cannot write DATA");
+        }
+        body_sent = body_sent + room;
+        stream_win = stream_win - room;
+        conn_win = conn_win - room;
+        if last_data { body_done = true; }
+      }
+    }
+    let ftype = 0;
+    let flags = 0;
+    let sid = 0;
+    let raw_len = 0;
+    let payload_len = 0;
+    let rc = h2_read_frame(1, ref sess, fd, ref buf, ref pos, ref buf_len,
+                           ref mem, ref mem_pos, ref eof, ref ftype,
+                           ref flags, ref sid, ref raw_len, ref payload,
+                           ref payload_len);
+    if rc != 1 {
+      return h2_client_fail("h2: connection closed before the response completed");
+    }
+    if ftype == H2_FRAME_SETTINGS {
+      if sid != 0 {
+        return h2_client_fail("h2: SETTINGS on a stream");
+      }
+      if (flags & H2_FLAG_ACK) != 0 {
+        if payload_len != 0 {
+          return h2_client_fail("h2: SETTINGS ack with a payload");
+        }
+      } else {
+        if payload_len % 6 != 0 {
+          return h2_client_fail("h2: SETTINGS length is not a multiple of 6");
+        }
+        let i = 0;
+        while i + 6 <= payload_len {
+          let id = payload[i] * 256 + payload[i + 1];
+          let v = payload[i + 2] * 16777216 + payload[i + 3] * 65536 +
+                  payload[i + 4] * 256 + payload[i + 5];
+          if id == H2_SET_INITIAL_WINDOW {
+            if v > 2147483647 {
+              return h2_client_fail("h2: INITIAL_WINDOW_SIZE too large");
+            }
+            stream_win = stream_win + (v - peer_initial);
+            peer_initial = v;
+          } else if id == H2_SET_MAX_FRAME {
+            if v < 16384 || v > 16777215 {
+              return h2_client_fail("h2: MAX_FRAME_SIZE out of range");
+            }
+            peer_max_frame = v;
+          }
+          i = i + 6;
+        }
+        if !h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, H2_FLAG_ACK,
+                           0, buffer(0), 0) {
+          return h2_client_fail("h2: cannot ack SETTINGS");
+        }
+      }
+    } else if ftype == H2_FRAME_PING {
+      if sid != 0 || payload_len != 8 {
+        return h2_client_fail("h2: malformed PING");
+      }
+      if (flags & H2_FLAG_ACK) == 0 &&
+         !h2_write_frame(1, ref sess, fd, H2_FRAME_PING, H2_FLAG_ACK, 0,
+                         payload, payload_len) {
+        return h2_client_fail("h2: cannot ack PING");
+      }
+    } else if ftype == H2_FRAME_WINDOW {
+      if payload_len != 4 {
+        return h2_client_fail("h2: malformed WINDOW_UPDATE");
+      }
+      let inc = ((payload[0] & 127) << 24) | (payload[1] << 16) |
+                (payload[2] << 8) | payload[3];
+      if inc == 0 {
+        return h2_client_fail("h2: WINDOW_UPDATE of zero");
+      }
+      if sid == 0 {
+        conn_win = conn_win + inc;
+        if conn_win > 2147483647 {
+          return h2_client_fail("h2: connection window overflow");
+        }
+      } else if sid == 1 {
+        stream_win = stream_win + inc;
+        if stream_win > 2147483647 {
+          return h2_client_fail("h2: stream window overflow");
+        }
+      }
+    } else if ftype == H2_FRAME_HEADERS {
+      if sid == 1 {
+        let names = List[string]();
+        let values = List[string]();
+        let rblock = payload[0..payload_len];
+        if !hpack_decode(ref dyn, rblock, ref names, ref values) {
+          return h2_client_fail("h2: response headers failed to decompress");
+        }
+        if !have_head {
+          have_head = true;
+          let hi = 0;
+          while hi < len(names) {
+            let nm = get(ref names, hi);
+            let vl = get(ref values, hi);
+            if nm == ":status" {
+              status = h2_parse_status(vl);
+              if status < 0 {
+                return h2_client_fail("h2: response status is not a number");
+              }
+            } else if len(nm) > 0 && byte_at(nm, 0) == 58 {
+              // Other pseudo-headers in a response: ignore.
+            } else if len(nm) > 0 {
+              let lname = h2_lower(nm);
+              if !hpack_skip_header(lname) && lname != "content-length" {
+                resp_headers = resp_headers + lname + ": " + vl + "\r\n";
+              }
+            }
+            hi = hi + 1;
+          }
+          if status == 0 {
+            return h2_client_fail("h2: response without :status");
+          }
+        }
+        if (flags & H2_FLAG_END_STREAM) != 0 { ended = true; }
+      }
+    } else if ftype == H2_FRAME_DATA {
+      if sid == 1 {
+        if !have_head {
+          return h2_client_fail("h2: DATA before response HEADERS");
+        }
+        if pool_len + payload_len > max_body {
+          return h2_client_fail("h2: response body too large");
+        }
+        let di = 0;
+        while di < payload_len {
+          pool[pool_len + di] = payload[di];
+          di = di + 1;
+        }
+        pool_len = pool_len + payload_len;
+        if raw_len > 0 {
+          if !h2_client_window_update(ref sess, fd, 0, raw_len) {
+            return h2_client_fail("h2: cannot replenish the connection window");
+          }
+          if (flags & H2_FLAG_END_STREAM) == 0 &&
+             !h2_client_window_update(ref sess, fd, 1, raw_len) {
+            return h2_client_fail("h2: cannot replenish the stream window");
+          }
+        }
+        if (flags & H2_FLAG_END_STREAM) != 0 { ended = true; }
+      }
+    } else if ftype == H2_FRAME_RST {
+      if sid == 1 {
+        return h2_client_fail("h2: the stream was reset");
+      }
+    } else if ftype == H2_FRAME_GOAWAY {
+      return h2_client_fail("h2: the peer went away");
+    } else if ftype == H2_FRAME_PUSH {
+      return h2_client_fail("h2: PUSH_PROMISE is not supported");
+    }
+    // PRIORITY, CONTINUATION leftovers and unknown types are ignored.
+  }
+  if !have_head {
+    return h2_client_fail("h2: response ended without HEADERS");
+  }
+  let gp = buffer(8);
+  gp[0] = 0;
+  gp[1] = 0;
+  gp[2] = 0;
+  gp[3] = 1;
+  h2_write_frame(1, ref sess, fd, H2_FRAME_GOAWAY, 0, 0, gp, 8);
+  let bb = pool[0..pool_len];
+  return HttpResponse { status: status, reason: h2_reason(status),
+                        headers: resp_headers, body: str(bb), error: "" };
+}
+
 pub fn http2_serve_tls(ref sess: bytes, fd: int, ref pair: file,
                        max_body: int) -> int {
   let st = H2State {   peer_initial: 65535, peer_max_frame: 16384,

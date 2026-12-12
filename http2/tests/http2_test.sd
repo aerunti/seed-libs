@@ -150,16 +150,16 @@ fn responder(c: file) -> int {
   return 0;
 }
 
-fn h2_server_task(listener: file, pair: file) -> int {
+fn h2_server_task(listener: file, pair: file, wanted: int) -> int {
   let l = listener;
   let p = pair;
   let conns = 0;
-  while conns < 2 {
+  while conns < wanted {
     match net_accept(l) {
       Result.Ok(conn) => {
         let fd = 0;
         unsafe { fd = file_fd(conn); }
-        http2_serve_plain(fd, ref p, 1048576);
+        http2_serve_plain(fd, ref p, 262144);
         close(conn);
       }
       Result.Err(error) => { return 1; }
@@ -280,6 +280,33 @@ fn client_read_response(ref sess: bytes, fd: int, ref buf: bytes,
   return int(get(ref values, 0));
 }
 
+fn client_exchange_big(ref keep: List[file], port: int) {
+  let fd = 0;
+  client_connect(ref keep, port, ref fd);
+  let big = http2_client_exchange(fd, "GET", "http", "/big",
+                                  "example.test", "", "", 262144);
+  check(big.error == "", "exchange /big: " + big.error);
+  check(big.status == 200, "exchange /big status");
+  check(len(big.body) == 100000,
+        "exchange /big bytes got " + str(len(big.body)));
+  io_shutdown_write(fd);
+}
+
+fn client_exchange_echo(ref keep: List[file], port: int) {
+  let fd = 0;
+  client_connect(ref keep, port, ref fd);
+  let echo = http2_client_exchange(fd, "POST", "http", "/echo",
+                                   "example.test", "X-Test: yes\r\n",
+                                   "payload-body", 262144);
+  check(echo.error == "", "exchange /echo: " + echo.error);
+  check(echo.status == 200, "exchange /echo status");
+  check(echo.body == "echo:/echo:payload-body",
+        "exchange /echo body got: " + echo.body);
+  check(echo.headers == "content-type: text/plain\r\n",
+        "exchange /echo headers got: " + echo.headers);
+  io_shutdown_write(fd);
+}
+
 fn integration_checks() {
   if file_exists("/usr/bin/sw_vers") {
     print("integration skipped on macOS\n");
@@ -301,7 +328,7 @@ fn integration_checks() {
                 Result.Ok(pair_pump) => {
                   close(pl);
                   spawn responder(pair_serve);
-                  spawn h2_server_task(listener, pair_pump);
+                  spawn h2_server_task(listener, pair_pump, 2);
                   sleep_ms(300);
                   let keep = List[file]();
                   let payload_buf = buffer(81920);
@@ -470,6 +497,71 @@ fn integration_checks() {
                                           ref beof, ref bt, ref bf, ref bs,
                                           ref br2, ref bp, ref bl);
                   check(brc != 1, "bad preface rejected");
+
+                  // The client exchange: one request per connection,
+                  // response collected whole. Each exchange runs in
+                  // its own scope so the arena rewinds between them.
+                  // Each exchange gets its own backend (listener,
+                  // pair, responder, server task): a server task's
+                  // arena is cumulative across connections, so one
+                  // task accepting every test connection runs out
+                  // where a fresh task — the production shape — does not.
+                  let big_port = 30000 + io_random_below(3000);
+                  match net_listen(local, big_port) {
+                    Result.Ok(big_listener) => {
+                      match net_listen(local, 0) {
+                        Result.Ok(bpl) => {
+                          let bpfd = 0;
+                          unsafe { bpfd = file_fd(bpl); }
+                          match net_connect(local, io_listen_port(bpfd)) {
+                            Result.Ok(big_serve) => {
+                              match net_accept(bpl) {
+                                Result.Ok(big_pump) => {
+                                  close(bpl);
+                                  spawn responder(big_serve);
+                                  spawn h2_server_task(big_listener, big_pump, 1);
+                                  sleep_ms(300);
+                                  client_exchange_big(ref keep, big_port);
+                                }
+                                Result.Err(e) => { check(false, "big pair accept: " + e); }
+                              }
+                            }
+                            Result.Err(e) => { check(false, "big pair connect: " + e); }
+                          }
+                        }
+                        Result.Err(e) => { check(false, "big pair listen: " + e); }
+                      }
+                    }
+                    Result.Err(e) => { check(false, "big listen: " + e); }
+                  }
+                  let echo_port = 36000 + io_random_below(3000);
+                  match net_listen(local, echo_port) {
+                    Result.Ok(echo_listener) => {
+                      match net_listen(local, 0) {
+                        Result.Ok(epl) => {
+                          let epfd = 0;
+                          unsafe { epfd = file_fd(epl); }
+                          match net_connect(local, io_listen_port(epfd)) {
+                            Result.Ok(echo_serve) => {
+                              match net_accept(epl) {
+                                Result.Ok(echo_pump) => {
+                                  close(epl);
+                                  spawn responder(echo_serve);
+                                  spawn h2_server_task(echo_listener, echo_pump, 1);
+                                  sleep_ms(300);
+                                  client_exchange_echo(ref keep, echo_port);
+                                }
+                                Result.Err(e) => { check(false, "echo pair accept: " + e); }
+                              }
+                            }
+                            Result.Err(e) => { check(false, "echo pair connect: " + e); }
+                          }
+                        }
+                        Result.Err(e) => { check(false, "echo pair listen: " + e); }
+                      }
+                    }
+                    Result.Err(e) => { check(false, "echo listen: " + e); }
+                  }
                 }
                 Result.Err(e) => { check(false, "pair accept: " + e); }
               }

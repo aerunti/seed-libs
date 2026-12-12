@@ -6,6 +6,7 @@
 // ends afterwards and say exactly what crossed.
 import "../src/proxy.sd";
 import "../../io/src/io.sd";
+import "../../http2/src/http2.sd";
 
 fn check(ok: bool, msg: string) {
   if !ok {
@@ -572,6 +573,7 @@ fn main() {
   gzip_case();
   header_ops_case();
   health_case();
+  h2_case();
   jwt_case();
   cors_case();
   cache_case();
@@ -583,6 +585,130 @@ fn main() {
 
 // Two requests on one upstream connection: the pool keeps the lease and the
 // second exchange reuses it instead of connecting again.
+// ------------------------------------------------------------ h2 upstream
+// The translated backend behind an h2 upstream: reads one translated
+// HTTP/1.1 request off the pair and answers with a fixed 201.
+fn h2_responder(c: file) -> int {
+  let conn = c;
+  while true {
+    let req = http_read_request_with_limits(ref conn, 65536, 65536, 10000);
+    if req.method == "" { return 0; }
+    let body = "echo:" + req.body;
+    let head = "HTTP/1.1 201 Created\r\nContent-Length: " +
+               str(len(body)) + "\r\nX-Up: h2backend\r\n\r\n";
+    match http_write_all(ref conn, head + body) {
+      Result.Ok(w) => { }
+      Result.Err(e) => { return 1; }
+    }
+  }
+  return 0;
+}
+
+fn h2_upstream_server(listener: file, pair: file) -> int {
+  let l = listener;
+  let p = pair;
+  match net_accept(l) {
+    Result.Ok(conn) => {
+      let fd = 0;
+      unsafe { fd = file_fd(conn); }
+      http2_serve_plain(fd, ref p, 1048576);
+      close(conn);
+    }
+    Result.Err(error) => { return 1; }
+  }
+  return 0;
+}
+
+fn h2_case() {
+  let cfg = proxy_config_parse("version 2\nupstream / 127.0.0.1 9000 h2\n");
+  check(cfg.valid, "h2 upstream config: " + cfg.error);
+  let ct = cfg.table;
+  check(proxy_route_at(ref ct, 0).h2, "h2 flag on the route");
+  check(!proxy_config_parse("version 2\nupstream / 127.0.0.1 9000 bogus\n").valid,
+        "unknown fifth upstream field refused");
+  check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000 h2\n").valid,
+        "h2 token needs v2");
+  let plain = proxy_config_parse("version 2\nupstream / 127.0.0.1 9000\n");
+  check(plain.valid, "plain upstream still parses: " + plain.error);
+  let pt = plain.table;
+  check(!proxy_route_at(ref pt, 0).h2, "plain upstream stays h1");
+  if file_exists("/usr/bin/sw_vers") {
+    print("h2 exchange skipped on macOS\n");
+    return;
+  }
+
+  let address = loopback();
+  let base = 44000 + io_random_below(8000);
+  match net_listen(address, base) {
+    Result.Ok(backend_l) => {
+      match net_listen(address, 0) {
+        Result.Ok(pair_l) => {
+          let pfd = 0;
+          unsafe { pfd = file_fd(pair_l); }
+          match net_connect(address, io_listen_port(pfd)) {
+            Result.Ok(pair_serve) => {
+              match net_accept(pair_l) {
+                Result.Ok(pair_pump) => {
+                  close(pair_l);
+                  match net_listen(address, base + 1) {
+                    Result.Ok(cl_l) => {
+                      match net_connect(address, base + 1) {
+                        Result.Ok(cl) => {
+                          match net_accept(cl_l) {
+                            Result.Ok(cl_srv) => {
+                              spawn h2_responder(pair_serve);
+                              spawn h2_upstream_server(backend_l, pair_pump);
+                              sleep_ms(300);
+                              match net_connect(address, base) {
+                                Result.Ok(up) => {
+                                  let req = http_parse_request(
+                                    "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
+                                  let nocache = httpcache_new(65536);
+                                  let no_ops = List[HeaderOp]();
+                                  let r = proxy_serve_parsed_h2(
+                                    ref cl_srv, ref up, req, "10.0.0.7",
+                                    "http", no_ops, no_ops,
+                                    proxy_empty_cors(), ref nocache, false,
+                                    true);
+                                  check(r.status == 201,
+                                        "h2 exchange status got " +
+                                        str(r.status) + " err " + r.error);
+                                  check(!r.keep_upstream,
+                                        "h2 upstream connection is single-use");
+                                  let all = read_http(ref cl, 4096);
+                                  check(has(all, "201"), "h2 answer status");
+                                  check(has(all, "x-up: h2backend"),
+                                        "h2 answer header: " + all);
+                                  check(has(all, "echo:hello"),
+                                        "h2 answer body: " + all);
+                                  close(up);
+                                  close(cl_srv);
+                                }
+                                Result.Err(e) => { check(false, "h2 upstream connect: " + e); }
+                              }
+                            }
+                            Result.Err(e) => { check(false, "h2 client accept: " + e); }
+                          }
+                        }
+                        Result.Err(e) => { check(false, "h2 client connect: " + e); }
+                      }
+                    }
+                    Result.Err(e) => { check(false, "h2 client listen: " + e); }
+                  }
+                }
+                Result.Err(e) => { check(false, "h2 pair accept: " + e); }
+              }
+            }
+            Result.Err(e) => { check(false, "h2 pair connect: " + e); }
+          }
+        }
+        Result.Err(e) => { check(false, "h2 pair listen: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "h2 backend listen: " + e); }
+  }
+}
+
 fn pool_case() {
   let address = loopback();
   let base = 30000 + io_random_below(20000);
