@@ -1,0 +1,49 @@
+// testing.sd — the testing pattern: cli_parse is pure, so argv behaviour
+// is asserted on plain data, no terminal and no subprocess. If this
+// program exits 0 and prints ok, the schema behaved as written.
+// Run: testing
+import "../src/cli.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    eprintln("FAIL: " + msg);
+    exit(1);
+  }
+}
+
+fn main() {
+  let app = cli_app_new("tool", "Test tool", "1.0");
+  let _ = cli_add_bool(ref app, "v", "verbose", "More diagnostics");
+  let _ = cli_add_int_range(ref app, "n", "count", "N", "Count", "1", 1, 10);
+  let _ = cli_add_positional(ref app, "FILE", CLI_KIND_TEXT, true, "");
+  let _ = cli_add_command(ref app, "build", "b", "Build", 1, CLI_ROOT_PARENT);
+
+  let good = List[string]();
+  push(ref good, "--verbose");
+  push(ref good, "--count=3");
+  push(ref good, "in.txt");
+  let p = cli_parse(ref app, good);
+  check(len(p.error) == 0, "valid argv parses: " + p.error);
+  check(cli_parsed_bool(ref p, "verbose"), "bool read back");
+  check(cli_parsed_int(ref p, "count", 0) == 3, "int read back");
+  check(p.handler_id == 0, "root handler");
+
+  let bad = List[string]();
+  push(ref bad, "--count=99");
+  push(ref bad, "in.txt");
+  let q = cli_parse(ref app, bad);
+  check(len(q.error) > 0, "out-of-range argv is an error");
+
+  let help = cli_help_text(ref app, 80, CLI_ROOT_HANDLER);
+  check(len(help) > 0, "help renders");
+  let h = cli_parse(ref app, list1("--help"));
+  check(cli_parsed_is_help(ref h), "help argv");
+
+  print("ok");
+}
+
+fn list1(s: string) -> List[string] {
+  let out = List[string]();
+  push(ref out, s);
+  return out;
+}

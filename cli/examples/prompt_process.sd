@@ -1,0 +1,38 @@
+// prompt_process.sd — interactive confirm + noecho password (term), then a
+// structured capture (process). Non-interactive stdin falls back to the
+// defaults, so CI can run it too. Exit 2 when the user declines.
+// Run: prompt_process
+import "../src/cli.sd";
+import "../../term/src/term.sd";
+import "../../process/src/process.sd";
+
+fn main() {
+  let app = cli_app_new("prompt_process", "Prompt and process example", "1.0");
+  let _ = cli_add_positional(ref app, "NAME", CLI_KIND_TEXT, false, "");
+  let p = cli_parse(ref app, args());
+  if len(p.error) > 0 {
+    eprintln(p.error);
+    exit(2);
+  }
+  if cli_parsed_is_help(ref p) {
+    print(cli_help_text(ref app, 80, p.help_handler));
+    exit(0);
+  }
+  let pos = cli_parsed_positionals(ref p);
+  let name = "world";
+  if len(pos) > 0 { name = pos[0]; }
+  if !term_prompt_confirm("Greet " + name + "?", true) {
+    eprintln("declined");
+    exit(2);
+  }
+  let secret = term_prompt_password("Password (hidden): ");
+  eprintln("password length: " + str(len(secret)));
+  let o = proc_options_new();
+  let a = List[string]();
+  push(ref a, "printf");
+  push(ref a, "hello %s");
+  push(ref a, name);
+  let r = proc_capture(a, ref o);
+  print(r.stdout);
+  exit(r.status);
+}

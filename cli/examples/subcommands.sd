@@ -1,0 +1,46 @@
+// subcommands.sd — commands with aliases, per-command options, choices and
+// a nested path (admin user add). Dispatch is a match on handler id.
+// Run: subcommands build --release app | subcommands admin user add alice
+import "../src/cli.sd";
+
+fn main() {
+  let app = cli_app_new("subcommands", "Example with subcommands", "1.0");
+  let _ = cli_add_bool(ref app, "v", "verbose", "More diagnostics");
+  let _ = cli_add_command(ref app, "build", "b", "Build the project", 1, CLI_ROOT_PARENT);
+  let _ = cli_cmd_add_bool(ref app, 1, "r", "release", "Optimised build");
+  let _ = cli_cmd_add_text_choices(ref app, 1, "f", "format", "FMT", "Output format", "text", "text|json");
+  let _ = cli_cmd_add_positional(ref app, 1, "NAME", CLI_KIND_TEXT, true, "");
+  let _ = cli_add_command(ref app, "admin", "", "Admin commands", 10, CLI_ROOT_PARENT);
+  let _ = cli_add_command(ref app, "user", "", "User commands", 11, 10);
+  let _ = cli_add_command(ref app, "add", "", "Add a user", 12, 11);
+  let _ = cli_cmd_add_positional(ref app, 12, "LOGIN", CLI_KIND_TEXT, true, "");
+
+  let p = cli_parse(ref app, args());
+  if len(p.error) > 0 {
+    eprintln(p.error);
+    eprintln("usage: subcommands [--verbose] [COMMAND]");
+    exit(2);
+  }
+  if cli_parsed_is_help(ref p) {
+    print(cli_help_text(ref app, 80, p.help_handler));
+    exit(0);
+  }
+  if cli_parsed_is_version(ref p) {
+    print(cli_version_text(ref app));
+    exit(0);
+  }
+  if p.handler_id == 1 {
+    let bpos = cli_parsed_positionals(ref p);
+    eprintln("building " + bpos[0] +
+             " format=" + cli_parsed_text(ref p, "format", "text") +
+             " release=" + str(cli_parsed_bool(ref p, "release")));
+    exit(0);
+  }
+  if p.handler_id == 12 {
+    let upos = cli_parsed_positionals(ref p);
+    eprintln("adding user " + upos[0]);
+    exit(0);
+  }
+  eprintln("subcommands: no command given");
+  exit(2);
+}

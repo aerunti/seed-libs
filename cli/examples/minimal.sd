@@ -1,0 +1,39 @@
+// minimal.sd — the smallest schema CLI: one bool, one text option with a
+// default, one required positional, plus help/version/completion handling.
+// Run: minimal --help | minimal -o out.txt input.txt | minimal completion bash
+import "../src/cli.sd";
+
+fn main() {
+  let app = cli_app_new("minimal", "Smallest schema CLI", "1.0");
+  let _ = cli_add_bool(ref app, "v", "verbose", "Report what was done");
+  let _ = cli_add_text(ref app, "o", "output", "PATH", "Output path", "out.txt");
+  let _ = cli_add_positional(ref app, "FILE", CLI_KIND_TEXT, true, "");
+  let _ = cli_add_command(ref app, "completion", "", "Print shell completion", 9, CLI_ROOT_PARENT);
+  let _ = cli_cmd_add_positional(ref app, 9, "SHELL", CLI_KIND_TEXT, true, "bash|zsh|fish");
+
+  let p = cli_parse(ref app, args());
+  if len(p.error) > 0 {
+    eprintln(p.error);
+    eprintln("usage: minimal [--verbose] [--output PATH] <FILE> [COMMAND]");
+    exit(2);
+  }
+  if cli_parsed_is_help(ref p) {
+    print(cli_help_text(ref app, 80, p.help_handler));
+    exit(0);
+  }
+  if cli_parsed_is_version(ref p) {
+    print(cli_version_text(ref app));
+    exit(0);
+  }
+  if p.handler_id == 9 {
+    let pos = cli_parsed_positionals(ref p);
+    print(cli_completion_script(ref app, pos[0]));
+    exit(0);
+  }
+  let pos = cli_parsed_positionals(ref p);
+  if cli_parsed_bool(ref p, "verbose") {
+    eprintln("minimal: writing " + cli_parsed_text(ref p, "output", "") +
+             " from " + pos[0]);
+  }
+  exit(0);
+}
