@@ -199,63 +199,28 @@ fn sort_list(ref xs: List[string]) -> List[string] {
   return out;
 }
 
-fn q(s: string) -> string {
-  let out = Buf();
-  append_u8(ref out, 39);
-  let i = 0;
-  while i < len(s) {
-    let b = byte_at(s, i);
-    if b == 39 {
-      append_u8(ref out, 39);
-      append_u8(ref out, 92);
-      append_u8(ref out, 39);
-      append_u8(ref out, 39);
-    } else {
-      append_u8(ref out, b);
-    }
-    i = i + 1;
-  }
-  append_u8(ref out, 39);
-  return str(bytes(out));
-}
-
-fn sh_line(args: List[string]) -> string {
-  let line = "";
-  let i = 0;
-  while i < len(args) {
-    line = line + q(get(ref args, i)) + " ";
-    i = i + 1;
-  }
-  return line;
-}
-
-fn sh_argv(args: List[string]) -> List[string] {
-  let a = List[string]();
-  push(ref a, "/bin/sh");
-  push(ref a, "-c");
-  push(ref a, sh_line(args));
-  return a;
-}
-
 fn cap(args: List[string]) -> string {
-  let out = proc_capture_shell(args);
-  if proc_status() != 0 { return ""; }
-  return out;
+  let o = proc_options_new();
+  let r = proc_capture(args, ref o);
+  if r.status != 0 { return ""; }
+  return r.stdout;
 }
 
 fn status_of(args: List[string]) -> int {
-  return proc_status_shell(args);
+  let o = proc_options_new();
+  let r = proc_capture(args, ref o);
+  return r.status;
 }
 
 fn run(args: List[string]) -> int {
-  return proc_run_shell(args);
+  return proc_run(args);
 }
 fn run_err(args: List[string]) -> int {
-  let a = List[string]();
-  push(ref a, "/bin/sh");
-  push(ref a, "-c");
-  push(ref a, sh_line(args) + " >&2");
-  return process_run(a);
+  let o = proc_options_new();
+  let r = proc_capture(args, ref o);
+  eprint(r.stdout);
+  eprint(r.stderr);
+  return r.status;
 }
 
 fn refuse(msg: string) {

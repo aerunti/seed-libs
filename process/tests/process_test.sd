@@ -7,33 +7,104 @@ fn check(ok: bool, msg: string) {
   }
 }
 
+fn contains(hay: string, needle: string) -> bool {
+  if len(needle) == 0 { return true; }
+  let i = 0;
+  while i + len(needle) <= len(hay) {
+    let j = 0;
+    let ok = true;
+    while j < len(needle) {
+      if byte_at(hay, i + j) != byte_at(needle, j) { ok = false; }
+      j = j + 1;
+    }
+    if ok { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn sh3(script: string) -> List[string] {
+  let a = List[string]();
+  push(ref a, "/bin/sh");
+  push(ref a, "-c");
+  push(ref a, script);
+  return a;
+}
+
 fn main() {
+  // structured capture: PATH-resolved printf, streams separated
+  let o = proc_options_new();
   let a = List[string]();
   push(ref a, "printf");
   push(ref a, "%s-%s");
   push(ref a, "a");
   push(ref a, "b");
-  let out = proc_capture_shell(a);
-  check(out == "a-b", "capture shell");
-  check(proc_status() == 0, "status");
+  let r1 = proc_capture(a, ref o);
+  check(r1.status == 0, "capture status");
+  check(r1.stdout == "a-b", "capture stdout");
+  check(r1.stderr == "", "capture stderr empty");
+  check(!r1.truncated, "capture not truncated");
 
+  // both streams + non-zero exit
+  let r2 = proc_capture(sh3("printf out; printf err >&2; exit 3"), ref o);
+  check(r2.status == 3, "exit status propagates");
+  check(r2.stdout == "out", "stdout separated");
+  check(r2.stderr == "err", "stderr separated");
+
+  // unicode passes through structured argv unchanged
   let u = List[string]();
   push(ref u, "printf");
   push(ref u, "%s");
   push(ref u, "coração");
-  check(proc_capture_shell(u) == "coração", "unicode shell quoting");
+  let r3 = proc_capture(u, ref o);
+  check(r3.stdout == "coração", "unicode capture");
 
+  // truncation at cap, flagged not silent
+  let small = proc_options_new();
+  small.cap = 100;
+  let r4 = proc_capture(sh3("dd if=/dev/zero bs=1000 count=5 2>/dev/null | tr '\\0' 'x'"), ref small);
+  check(r4.status == 0, "trunc run status");
+  check(len(r4.stdout) == 100, "trunc capped at 100");
+  check(r4.truncated, "truncation flagged");
+
+  // child working directory
+  let with_cwd = proc_options_new();
+  with_cwd.cwd = "/tmp";
+  let r5 = proc_capture(sh3("pwd"), ref with_cwd);
+  check(contains(r5.stdout, "/tmp"), "cwd applied in child");
+
+  // missing program: 127, no crash
+  let missing = List[string]();
+  push(ref missing, "definitely-not-a-program-xyz");
+  let r6 = proc_capture(missing, ref o);
+  check(r6.status == 127, "missing program is 127");
+  check(proc_run(missing) == 127, "run missing is 127");
+
+  // proc_which
+  check(len(proc_which("printf")) > 0, "which finds printf");
+  check(proc_which("definitely-not-a-program-xyz") == "", "which misses cleanly");
+  check(proc_which("/bin/sh") == "/bin/sh", "which keeps slashed path");
+
+  // direct run + status accessor
   let b = List[string]();
   push(ref b, "/bin/sh");
   push(ref b, "-c");
   push(ref b, "exit 7");
   check(proc_run(b) == 7, "run direct");
-  check(proc_status() == 7, "run status");
+  check(proc_status() == 7, "status accessor");
 
-  let c = List[string]();
-  push(ref c, "printf");
-  push(ref c, "to-stderr");
-  proc_run_redirect(c, 2);
-  check(proc_status() == 0, "redirect");
+  // timeout kills and reports 124
+  let slow = sh3("sleep 5");
+  check(proc_run_timeout(slow, 150) == 124, "timeout is 124");
+
+  // explicit shell escape hatch still works (quoted, /bin/sh -c)
+  let p = List[string]();
+  push(ref p, "printf");
+  push(ref p, "%s-%s");
+  push(ref p, "a");
+  push(ref p, "b");
+  check(proc_shell_capture(p) == "a-b", "shell capture");
+  check(proc_shell_run(p) == 0, "shell run");
+
   print("ok");
 }
