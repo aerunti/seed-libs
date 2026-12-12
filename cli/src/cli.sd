@@ -243,6 +243,15 @@ fn cli_command_index(ref app: CliApp, handler_id: int) -> int {
 pub fn cli_add_command(ref app: CliApp, name: string, alias: string,
                        description: string, handler_id: int,
                        parent_handler: int) -> bool {
+  // Handler ids identify commands (0 is the root, negatives are help and
+  // version), and a parent must already exist: registration order is
+  // top-down, so the parent chain can never cycle.
+  if handler_id <= 0 { return false; }
+  if parent_handler != CLI_ROOT_PARENT &&
+     (parent_handler == handler_id || cli_command_index(ref app, parent_handler) < 0) {
+    return false;
+  }
+  if cli_command_index(ref app, handler_id) >= 0 { return false; }
   let i = 0;
   while i < len(app.commands) {
     let c = app.commands[i];
@@ -486,7 +495,7 @@ fn cli_validate_positionals(ref app: CliApp, cmd_idx: int,
     choices = app.pos_choices;
   }
   let n = len(parsed.positionals);
-  if len(names) > 0 && n > len(names) {
+  if n > len(names) {
     return app.name + ": unexpected argument '" + parsed.positionals[len(names)] + "'";
   }
   let idx = 0;
