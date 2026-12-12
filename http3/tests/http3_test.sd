@@ -1,0 +1,266 @@
+// http3_test.sd - HTTP/3 endpoint loopback in memory: two endpoints
+// (client + server over the quic/qpack libs) shuttle stream bytes
+// directly — settings exchange, QPACK encoder streams, request
+// HEADERS/DATA, response, GOAWAY — plus frame-sequence violations.
+// Packet-level loopback over UDP is gated in seed-libs/quic's suite.
+import "../src/http3.sd";
+import "../../quic/src/qpack.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("http3 test failed");
+  }
+}
+
+fn eq_bytes(a: bytes, b: bytes) -> bool {
+  if len(a) != len(b) { return false; }
+  let i = 0;
+  while i < len(b) {
+    if a[i] != b[i] { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn hex_of(data: bytes) -> string {
+  let digits = "0123456789abcdef";
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    out = out + digits[(data[i] >> 4) .. (data[i] >> 4) + 1];
+    out = out + digits[(data[i] & 15) .. (data[i] & 15) + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn take_all(ref ep: H3Endpoint, ref pool: bytes, sid: int,
+            ref dst: bytes, ref dst_len: int) {
+  while true {
+    let n = h3_take(ref ep, ref pool, sid, ref dst, dst_len,
+                    len(dst) - dst_len);
+    if n <= 0 { return; }
+    dst_len = dst_len + n;
+  }
+}
+
+fn main() {
+  // Frame codec roundtrips.
+  let ids = List[int]();
+  push(ref ids, 1);
+  push(ref ids, 7);
+  push(ref ids, 6);
+  push(ref ids, 33);
+  let vals = List[int]();
+  push(ref vals, 4096);
+  push(ref vals, 16);
+  push(ref vals, 1048576);
+  push(ref vals, 0);
+  let sframe = buffer(64);
+  let slen = 0;
+  h3_settings_frame_put(ref sframe, ref slen, ref ids, ref vals);
+  let oids = List[int]();
+  let ovals = List[int]();
+  check(h3_settings_frame_get(ref sframe, 0, slen, ref oids, ref ovals) &&
+        len(oids) == 4 && get(ref oids, 0) == 1 &&
+        get(ref ovals, 0) == 4096 && get(ref oids, 1) == 7 &&
+        get(ref ovals, 1) == 16 && get(ref oids, 2) == 6 &&
+        get(ref ovals, 2) == 1048576 && get(ref oids, 3) == 33,
+        "settings frame roundtrip");
+  let gframe = buffer(16);
+  let glen = 0;
+  h3_goaway_frame_put(ref gframe, ref glen, 8);
+  let gid = 0;
+  check(h3_goaway_frame_get(ref gframe, 0, glen, ref gid) && gid == 8,
+        "goaway frame roundtrip");
+
+  // Endpoint loopback.
+  let cli = h3_endpoint_new(false, 4096, 16);
+  let srv = h3_endpoint_new(true, 4096, 16);
+  let cli_qenc = qpack_encoder_new(4096);
+  let cli_qdec = qpack_decoder_new(4096, 16);
+  let srv_qenc = qpack_encoder_new(4096);
+  let srv_qdec = qpack_decoder_new(4096, 16);
+  let cli_in = buffer(65536);
+  let cli_out = buffer(65536);
+  let srv_in = buffer(65536);
+  let srv_out = buffer(65536);
+  let wire = buffer(65536);
+
+  // Settings both ways (control streams: client 2, server 3).
+  check(h3_send_settings(ref cli, ref cli_out), "cli settings queued");
+  let wlen = 0;
+  take_all(ref cli, ref cli_out, 2, ref wire, ref wlen);
+  check(wlen > 0, "cli settings bytes");
+  check(h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                ref srv_out, 2, ref wire, 0, wlen),
+        "srv accepts cli settings: " + srv.err);
+  check(h3_peer_setting(ref srv, 1) == 4096 &&
+        h3_peer_setting(ref srv, 7) == 16 &&
+        h3_peer_setting(ref srv, 6) == 1048576, "srv peer settings");
+  check(h3_send_settings(ref srv, ref srv_out), "srv settings queued");
+  wlen = 0;
+  take_all(ref srv, ref srv_out, 3, ref wire, ref wlen);
+  check(h3_feed(ref cli, ref cli_qdec, ref cli_qenc, ref cli_in,
+                ref cli_out, 3, ref wire, 0, wlen),
+        "cli accepts srv settings: " + cli.err);
+  // The client's encoder capacity instruction (from the settings
+  // exchange) crosses to the server's decoder.
+  wlen = 0;
+  take_all(ref cli, ref cli_out, 6, ref wire, ref wlen);
+  check(wlen > 0, "cli qpack capacity instruction queued");
+  check(h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                ref srv_out, 6, ref wire, 0, wlen),
+        "srv applies cli encoder stream: " + srv.err);
+  check(srv_qdec.capacity == 4096, "srv decoder capacity set");
+  wlen = 0;
+  take_all(ref srv, ref srv_out, 7, ref wire, ref wlen);
+  check(h3_feed(ref cli, ref cli_qdec, ref cli_qenc, ref cli_in,
+                ref cli_out, 7, ref wire, 0, wlen),
+        "cli applies srv encoder stream: " + cli.err);
+
+  // GET request on stream 0.
+  let rnames = List[string]();
+  push(ref rnames, "x-a");
+  let rvalues = List[string]();
+  push(ref rvalues, "1");
+  check(h3_send_request(ref cli, ref cli_qenc, ref cli_out, 0, "GET",
+                        "https", "example.com", "/hello", ref rnames,
+                        ref rvalues, ""), "cli request queued");
+  wlen = 0;
+  take_all(ref cli, ref cli_out, 6, ref wire, ref wlen);
+  check(h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                ref srv_out, 6, ref wire, 0, wlen),
+        "srv takes cli encoder bytes: " + srv.err);
+  wlen = 0;
+  take_all(ref cli, ref cli_out, 0, ref wire, ref wlen);
+  check(h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                ref srv_out, 0, ref wire, 0, wlen),
+        "srv takes request: " + srv.err);
+  check(h3_feed_eof(ref srv, 0), "srv request eof");
+  check(srv.pend_ready && srv.pend_sid == 0 &&
+        srv.pend_method == "GET" && srv.pend_scheme == "https" &&
+        srv.pend_authority == "example.com" &&
+        srv.pend_path == "/hello" && len(srv.pend_names) == 1 &&
+        get(ref srv.pend_names, 0) == "x-a" &&
+        get(ref srv.pend_values, 0) == "1" &&
+        srv.pend_body == "", "srv request fields");
+
+  // POST with body on stream 4.
+  check(h3_send_request(ref cli, ref cli_qenc, ref cli_out, 4, "POST",
+                        "https", "example.com", "/echo", ref rnames,
+                        ref rvalues, "payload-body"),
+        "cli post queued");
+  wlen = 0;
+  take_all(ref cli, ref cli_out, 6, ref wire, ref wlen);
+  check(h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                ref srv_out, 6, ref wire, 0, wlen),
+        "srv takes post encoder bytes: " + srv.err);
+  wlen = 0;
+  take_all(ref cli, ref cli_out, 4, ref wire, ref wlen);
+  check(h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                ref srv_out, 4, ref wire, 0, wlen),
+        "srv takes post: " + srv.err);
+  check(h3_feed_eof(ref srv, 4), "srv post eof");
+  check(srv.pend_sid == 4 && srv.pend_method == "POST" &&
+        srv.pend_body == "payload-body", "srv post fields");
+
+  // Response on stream 4.
+  let snames = List[string]();
+  push(ref snames, "content-type");
+  let svalues = List[string]();
+  push(ref svalues, "text/plain");
+  check(h3_send_response(ref srv, ref srv_qenc, ref srv_out, 4, 200,
+                         ref snames, ref svalues, "hello"),
+        "srv response queued");
+  wlen = 0;
+  take_all(ref srv, ref srv_out, 7, ref wire, ref wlen);
+  check(h3_feed(ref cli, ref cli_qdec, ref cli_qenc, ref cli_in,
+                ref cli_out, 7, ref wire, 0, wlen),
+        "cli takes srv encoder bytes: " + cli.err);
+  wlen = 0;
+  take_all(ref srv, ref srv_out, 4, ref wire, ref wlen);
+  check(h3_feed(ref cli, ref cli_qdec, ref cli_qenc, ref cli_in,
+                ref cli_out, 4, ref wire, 0, wlen),
+        "cli takes response: " + cli.err);
+  check(cli.resp_ready && cli.resp_sid == 4 && cli.resp_status == 200 &&
+        cli.resp_body == "hello" && len(cli.resp_names) == 1 &&
+        get(ref cli.resp_names, 0) == "content-type",
+        "cli response fields");
+
+  // GOAWAY from the server.
+  check(h3_send_goaway(ref srv, ref srv_out, 8), "srv goaway queued");
+  wlen = 0;
+  take_all(ref srv, ref srv_out, 3, ref wire, ref wlen);
+  check(h3_feed(ref cli, ref cli_qdec, ref cli_qenc, ref cli_in,
+                ref cli_out, 3, ref wire, 0, wlen),
+        "cli takes goaway: " + cli.err);
+  check(cli.goaway_recv == 8, "cli goaway id");
+
+  // Violations on the server side.
+  let bad = buffer(16);
+  bad[0] = 0;
+  bad[1] = 3;
+  bad[2] = 97;
+  bad[3] = 98;
+  bad[4] = 99;
+  check(!h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                 ref srv_out, 8, ref bad, 0, 5),
+        "data before headers refused");
+  let bad2 = buffer(16);
+  bad2[0] = 4;
+  bad2[1] = 2;
+  bad2[2] = 1;
+  bad2[3] = 2;
+  check(!h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                 ref srv_out, 12, ref bad2, 0, 4),
+        "settings on request stream refused");
+  let bad3 = buffer(16);
+  bad3[0] = 4;
+  bad3[1] = 2;
+  bad3[2] = 1;
+  bad3[3] = 2;
+  check(!h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                 ref srv_out, 2, ref bad3, 0, 4),
+        "second settings refused");
+  // Trailers then DATA: complete a request on stream 16 manually:
+  // HEADERS via a fresh client request, trailers frame, then DATA.
+  check(h3_send_request(ref cli, ref cli_qenc, ref cli_out, 16, "POST",
+                        "https", "example.com", "/t", ref rnames,
+                        ref rvalues, "x"), "cli trailer-test request");
+  wlen = 0;
+  take_all(ref cli, ref cli_out, 6, ref wire, ref wlen);
+  check(h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                ref srv_out, 6, ref wire, 0, wlen),
+        "srv takes trailer-test encoder bytes: " + srv.err);
+  wlen = 0;
+  take_all(ref cli, ref cli_out, 16, ref wire, ref wlen);
+  check(h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                ref srv_out, 16, ref wire, 0, wlen),
+        "srv takes trailer-test request: " + srv.err);
+  let trailers = buffer(16);
+  trailers[0] = 1;
+  trailers[1] = 8;
+  trailers[2] = 0;
+  trailers[3] = 0;
+  trailers[4] = 35;
+  trailers[5] = 120;
+  trailers[6] = 45;
+  trailers[7] = 116;
+  trailers[8] = 1;
+  trailers[9] = 118;
+  check(h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                ref srv_out, 16, ref trailers, 0, 10),
+        "trailers accepted: " + srv.err);
+  check(len(srv.pend_trailers) == 2 &&
+        get(ref srv.pend_trailers, 0) == "x-t", "trailers stored");
+  let late_data = buffer(4);
+  late_data[0] = 0;
+  late_data[1] = 1;
+  late_data[2] = 33;
+  check(!h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
+                 ref srv_out, 16, ref late_data, 0, 3),
+        "data after trailers refused");
+  print("all http3 tests passed\n");
+}

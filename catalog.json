@@ -242,6 +242,15 @@
             ],
             "notes": "Server: no push, no trailers translation, no h2c listener. Streams translate to HTTP/1.1 over a caller-owned plaintext pair file; sequential END_STREAM-order processing. Client (http2_client_exchange): prior-knowledge h2c, one stream per fresh connection, response capped by caller max_body (header blocks bounded by the frame buffer), PUSH_PROMISE refused. HPACK Huffman/static tables generated from RFC 7541 Appendix A/B (Kraft-verified). Client verified against nghttpd."
         },
+        "http3": {
+            "summary": "HTTP/3 endpoints (RFC 9114) over the quic+qpack libs: frame codecs (DATA/HEADERS/SETTINGS/GOAWAY/CANCEL_PUSH/MAX_PUSH_ID), control/QPACK/request stream handling, SETTINGS exchange with QPACK capacity wiring, request/response assembly with pseudo-header validation. Foundation of the Phase 8 stack; the UDP connection driver and usher wiring are not yet implemented.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+            ],
+            "notes": "Transport-agnostic endpoint: caller feeds reassembled stream bytes (h3_feed) and takes outbound stream bytes (h3_take) from caller-owned pools (bump-allocated segments). One outstanding delivered message per role; push streams discarded, interim 1xx treated as final, trailers accepted once. QPACK encoder streams must be fed instruction-aligned in this foundation. Suite-tested with an in-memory two-endpoint loopback (settings exchange incl. capacity instruction flow, GET/POST requests, response, GOAWAY, frame-sequence violations) on linux-x86_64 and macos-arm64. Packet-level loopback lives in quic_test."
+        },
         "httpcache": {
             "summary": "Bounded in-memory response cache: FIFO byte eviction, TTL from max-age/s-maxage/Expires, Vary secondary keys, Age/X-Cache marking.",
             "status": "experimental",

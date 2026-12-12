@@ -1,0 +1,896 @@
+// http3.sd — HTTP/3 framing and endpoint state (RFC 9114) on top of
+// the quic + qpack libs: frame codecs, control/QPACK/request stream
+// handling, SETTINGS exchange, and message assembly.
+//
+// The endpoint is transport-agnostic: the caller (a QUIC connection
+// driver) moves stream bytes in and out. Inbound bytes are fed with
+// h3_feed (already reassembled in order by the QUIC layer), outbound
+// bytes are taken with h3_take per stream. Byte pools are
+// caller-owned buffers (the subset cannot reseat a ref bytes
+// parameter, and structs here hold no bytes fields for the same
+// reason): inbound partial frames accumulate in the caller's pool
+// segment per stream, outbound queues append into the caller's
+// pool. Both pools are bump-allocated in this foundation — size
+// them for the exchange you expect.
+//
+// One outstanding delivered message at a time per role is kept in
+// the endpoint (pend_* for requests at a server, resp_* for
+// responses at a client): a second completed message overwrites
+// the first. Server push is refused (push streams are discarded),
+// trailers are accepted once, and interim (1xx) responses are
+// treated as complete responses — all documented foundation
+// limits, to be lifted with the connection driver.
+
+import "../../quic/src/quic.sd";
+import "../../quic/src/qpack.sd";
+
+pub const H3_FRAME_DATA = 0;
+pub const H3_FRAME_HEADERS = 1;
+pub const H3_FRAME_CANCEL_PUSH = 3;
+pub const H3_FRAME_SETTINGS = 4;
+pub const H3_FRAME_PUSH_PROMISE = 5;
+pub const H3_FRAME_GOAWAY = 7;
+pub const H3_FRAME_MAX_PUSH_ID = 13;
+
+pub const H3_SET_QPACK_MAX_TABLE_CAPACITY = 1;
+pub const H3_SET_MAX_FIELD_SECTION_SIZE = 6;
+pub const H3_SET_QPACK_BLOCKED_STREAMS = 7;
+
+pub const H3_STREAM_CONTROL = 0;
+pub const H3_STREAM_PUSH = 1;
+pub const H3_STREAM_QPACK_ENCODER = 2;
+pub const H3_STREAM_QPACK_DECODER = 3;
+
+// ------------------------------------------------------------ frames
+
+fn h3_put_varint(ref out: bytes, ref olen: int, v: int) {
+  olen = olen + quic_varint_put(v, ref out, olen);
+}
+
+pub fn h3_frame_header_get(ref data: bytes, off: int, end: int,
+                           ref ftype_out: int,
+                           ref payload_off: int) -> bool {
+  let used = 0;
+  let ftype = 0;
+  if !quic_varint_get(ref data, off, ref ftype, ref used) {
+    return false;
+  }
+  let flen = 0;
+  let used2 = 0;
+  if !quic_varint_get(ref data, off + used, ref flen, ref used2) {
+    return false;
+  }
+  ftype_out = ftype;
+  payload_off = off + used + used2;
+  return true;
+}
+
+pub fn h3_frame_put(ref out: bytes, ref olen: int, ftype: int,
+                    ref payload: bytes, poff: int, plen: int) {
+  h3_put_varint(ref out, ref olen, ftype);
+  h3_put_varint(ref out, ref olen, plen);
+  let i = 0;
+  while i < plen {
+    out[olen + i] = payload[poff + i];
+    i = i + 1;
+  }
+  olen = olen + plen;
+}
+
+pub fn h3_settings_frame_put(ref out: bytes, ref olen: int,
+                             ref ids: List[int], ref vals: List[int]) {
+  let plen = 0;
+  let i = 0;
+  while i < len(ids) {
+    plen = plen + quic_varint_len(get(ref ids, i)) +
+           quic_varint_len(get(ref vals, i));
+    i = i + 1;
+  }
+  h3_put_varint(ref out, ref olen, H3_FRAME_SETTINGS);
+  h3_put_varint(ref out, ref olen, plen);
+  let j = 0;
+  while j < len(ids) {
+    h3_put_varint(ref out, ref olen, get(ref ids, j));
+    h3_put_varint(ref out, ref olen, get(ref vals, j));
+    j = j + 1;
+  }
+}
+
+pub fn h3_settings_frame_get(ref data: bytes, off: int, end: int,
+                             ref ids_out: List[int],
+                             ref vals_out: List[int]) -> bool {
+  let ftype = 0;
+  let poff = 0;
+  if !h3_frame_header_get(ref data, off, end, ref ftype, ref poff) {
+    return false;
+  }
+  if ftype != H3_FRAME_SETTINGS { return false; }
+  let used = 0;
+  let flen = 0;
+  let len_off = off;
+  let u1 = 0;
+  if !quic_varint_get(ref data, len_off, ref ftype, ref u1) { return false; }
+  if !quic_varint_get(ref data, len_off + u1, ref flen, ref used) {
+    return false;
+  }
+  if poff + flen > end { return false; }
+  ids_out = List[int]();
+  vals_out = List[int]();
+  let p = poff;
+  while p < poff + flen {
+    let id = 0;
+    let v = 0;
+    let u2 = 0;
+    if !quic_varint_get(ref data, p, ref id, ref used) { return false; }
+    p = p + used;
+    if !quic_varint_get(ref data, p, ref v, ref u2) { return false; }
+    p = p + u2;
+    push(ref ids_out, id);
+    push(ref vals_out, v);
+  }
+  return p == poff + flen;
+}
+
+pub fn h3_goaway_frame_put(ref out: bytes, ref olen: int, stream_id: int) {
+  h3_put_varint(ref out, ref olen, H3_FRAME_GOAWAY);
+  let len_at = olen;
+  olen = olen + 1;
+  let used = quic_varint_put(stream_id, ref out, len_at + 1);
+  olen = len_at + 1 + used;
+  quic_varint_put(used, ref out, len_at);
+}
+
+pub fn h3_goaway_frame_get(ref data: bytes, off: int, end: int,
+                           ref stream_id_out: int) -> bool {
+  let ftype = 0;
+  let poff = 0;
+  if !h3_frame_header_get(ref data, off, end, ref ftype, ref poff) {
+    return false;
+  }
+  if ftype != H3_FRAME_GOAWAY { return false; }
+  let used = 0;
+  return quic_varint_get(ref data, poff, ref stream_id_out, ref used);
+}
+
+// ------------------------------------------------------------ endpoint
+
+pub struct H3Endpoint {
+  is_server: bool;
+  ctrl_sid: int;
+  qenc_sid: int;
+  qdec_sid: int;
+  peer_ctrl_sid: int;
+  peer_qenc_sid: int;
+  peer_qdec_sid: int;
+  our_ids: List[int];
+  our_vals: List[int];
+  peer_ids: List[int];
+  peer_vals: List[int];
+  settings_sent: bool;
+  ctrl_settings_seen: bool;
+  enc_cap_sent: bool;
+  goaway_recv: int;
+  goaway_sent: int;
+  max_push_id_recv: int;
+  in_sid: List[int];
+  in_kind: List[int];       // 0 bidi, 1 control, 2 peer-qenc, 3 peer-qdec, 4 ignore
+  in_typed: List[int];      // uni stream-type varint consumed yet
+  in_state: List[int];      // bidi: 0 expect headers, 1 in data, 2 trailers done
+  in_start: List[int];
+  in_len: List[int];
+  in_used: int;
+  out_sid: List[int];
+  out_start: List[int];
+  out_len: List[int];
+  out_typed: List[int];       // uni streams whose type varint is out
+  out_used: int;
+  pend_sid: int;
+  pend_method: string;
+  pend_scheme: string;
+  pend_authority: string;
+  pend_path: string;
+  pend_names: List[string];
+  pend_values: List[string];
+  pend_trailers: List[string];
+  pend_ready: bool;
+  pend_body: string;
+  resp_body: string;
+  resp_sid: int;
+  resp_status: int;
+  resp_names: List[string];
+  resp_values: List[string];
+  resp_ready: bool;
+  err: string;
+}
+
+pub fn h3_endpoint_new(is_server: bool, max_table_capacity: int,
+                       max_blocked: int) -> H3Endpoint {
+  let base = 2;
+  let peer_base = 3;
+  if is_server {
+    base = 3;
+    peer_base = 2;
+  }
+  let our_ids = List[int]();
+  let our_vals = List[int]();
+  push(ref our_ids, H3_SET_QPACK_MAX_TABLE_CAPACITY);
+  push(ref our_vals, max_table_capacity);
+  push(ref our_ids, H3_SET_QPACK_BLOCKED_STREAMS);
+  push(ref our_vals, max_blocked);
+  push(ref our_ids, H3_SET_MAX_FIELD_SECTION_SIZE);
+  push(ref our_vals, 1048576);
+  push(ref our_ids, 33);
+  push(ref our_vals, 0);
+  return H3Endpoint {
+    is_server: is_server, ctrl_sid: base, qenc_sid: base + 4,
+    qdec_sid: base + 8, peer_ctrl_sid: peer_base,
+    peer_qenc_sid: peer_base + 4, peer_qdec_sid: peer_base + 8,
+    our_ids: our_ids, our_vals: our_vals, peer_ids: List[int](),
+    peer_vals: List[int](), settings_sent: false,
+    ctrl_settings_seen: false, enc_cap_sent: false, goaway_recv: 0 - 1,
+    goaway_sent: 0 - 1, max_push_id_recv: 0 - 1,
+    in_sid: List[int](), in_kind: List[int](), in_typed: List[int](),
+    in_state: List[int](),
+    in_start: List[int](), in_len: List[int](), in_used: 0,
+    out_sid: List[int](), out_start: List[int](), out_len: List[int](),
+    out_typed: List[int](),
+    out_used: 0, pend_sid: 0 - 1, pend_method: "", pend_scheme: "",
+    pend_authority: "", pend_path: "", pend_names: List[string](),
+    pend_values: List[string](), pend_trailers: List[string](),
+    pend_ready: false, pend_body: "", resp_body: "",
+    resp_sid: 0 - 1, resp_status: 0,
+    resp_names: List[string](), resp_values: List[string](),
+    resp_ready: false, err: "" };
+}
+
+pub fn h3_peer_setting(ref ep: H3Endpoint, id: int) -> int {
+  let i = 0;
+  while i < len(ep.peer_ids) {
+    if get(ref ep.peer_ids, i) == id { return get(ref ep.peer_vals, i); }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn h3_out_append(ref ep: H3Endpoint, ref pool: bytes, sid: int,
+                 ref src: bytes, src_off: int, n: int) -> bool {
+  if n < 0 || src_off + n > len(src) { return false; }
+  let want_type = 0 - 1;
+  if sid == ep.ctrl_sid { want_type = H3_STREAM_CONTROL; }
+  if sid == ep.qenc_sid { want_type = H3_STREAM_QPACK_ENCODER; }
+  if sid == ep.qdec_sid { want_type = H3_STREAM_QPACK_DECODER; }
+  let need_type = false;
+  if want_type >= 0 {
+    let seen = false;
+    let ti = 0;
+    while ti < len(ep.out_typed) {
+      if get(ref ep.out_typed, ti) == sid { seen = true; }
+      ti = ti + 1;
+    }
+    if !seen { need_type = true; }
+  }
+  let extra = 0;
+  if need_type { extra = 1; }
+  if ep.out_used + n + extra > len(pool) { return false; }
+  let seg_start = ep.out_used;
+  if need_type {
+    pool[ep.out_used] = want_type;
+    ep.out_used = ep.out_used + 1;
+    push(ref ep.out_typed, sid);
+  }
+  let last = len(ep.out_sid) - 1;
+  if last >= 0 && get(ref ep.out_sid, last) == sid &&
+     get(ref ep.out_start, last) + get(ref ep.out_len, last) ==
+       ep.out_used {
+    let i = 0;
+    while i < n {
+      pool[ep.out_used + i] = src[src_off + i];
+      i = i + 1;
+    }
+    set(ref ep.out_len, last, get(ref ep.out_len, last) + n);
+    ep.out_used = ep.out_used + n;
+    return true;
+  }
+  let start = ep.out_used;
+  let i = 0;
+  while i < n {
+    pool[start + i] = src[src_off + i];
+    i = i + 1;
+  }
+  push(ref ep.out_sid, sid);
+  push(ref ep.out_start, seg_start);
+  push(ref ep.out_len, n + extra);
+  ep.out_used = ep.out_used + n;
+  return true;
+}
+
+pub fn h3_take(ref ep: H3Endpoint, ref pool: bytes, sid: int,
+               ref dst: bytes, dst_off: int, max: int) -> int {
+  let idx = 0 - 1;
+  let i = 0;
+  while i < len(ep.out_sid) {
+    if get(ref ep.out_sid, i) == sid && idx < 0 { idx = i; }
+    i = i + 1;
+  }
+  if idx < 0 || max <= 0 { return 0; }
+  let avail = get(ref ep.out_len, idx);
+  let take = avail;
+  if take > max { take = max; }
+  let start = get(ref ep.out_start, idx);
+  let k = 0;
+  while k < take {
+    dst[dst_off + k] = pool[start + k];
+    k = k + 1;
+  }
+  if take == avail {
+    let ns = List[int]();
+    let nt = List[int]();
+    let nl = List[int]();
+    let j = 0;
+    while j < len(ep.out_sid) {
+      if j != idx {
+        push(ref ns, get(ref ep.out_sid, j));
+        push(ref nt, get(ref ep.out_start, j));
+        push(ref nl, get(ref ep.out_len, j));
+      }
+      j = j + 1;
+    }
+    ep.out_sid = ns;
+    ep.out_start = nt;
+    ep.out_len = nl;
+  } else {
+    set(ref ep.out_start, idx, start + take);
+    set(ref ep.out_len, idx, avail - take);
+  }
+  return take;
+}
+
+fn h3_out_frame(ref ep: H3Endpoint, ref pool: bytes, sid: int,
+                ftype: int, ref payload: bytes, poff: int,
+                plen: int) -> bool {
+  let hdr = buffer(16);
+  let hlen = 0;
+  h3_put_varint(ref hdr, ref hlen, ftype);
+  h3_put_varint(ref hdr, ref hlen, plen);
+  if !h3_out_append(ref ep, ref pool, sid, ref hdr, 0, hlen) {
+    return false;
+  }
+  return h3_out_append(ref ep, ref pool, sid, ref payload, poff, plen);
+}
+
+pub fn h3_send_settings(ref ep: H3Endpoint, ref out_pool: bytes) -> bool {
+  if ep.settings_sent { return false; }
+  let frame = buffer(256);
+  let flen = 0;
+  let our_ids = ep.our_ids;
+  let our_vals = ep.our_vals;
+  h3_settings_frame_put(ref frame, ref flen, ref our_ids, ref our_vals);
+  ep.settings_sent = true;
+  return h3_out_append(ref ep, ref out_pool, ep.ctrl_sid, ref frame, 0,
+                       flen);
+}
+
+pub fn h3_send_goaway(ref ep: H3Endpoint, ref out_pool: bytes,
+                      stream_id: int) -> bool {
+  let frame = buffer(16);
+  let flen = 0;
+  h3_goaway_frame_put(ref frame, ref flen, stream_id);
+  ep.goaway_sent = stream_id;
+  return h3_out_append(ref ep, ref out_pool, ep.ctrl_sid, ref frame, 0,
+                       flen);
+}
+
+fn h3_has_upper(s: string) -> bool {
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn h3_send_headers_block(ref ep: H3Endpoint, ref qenc: QpackState,
+                         ref out_pool: bytes, sid: int,
+                         ref names: List[string],
+                         ref values: List[string]) -> bool {
+  let enc_stream = buffer(65536);
+  let enc_used = 0;
+  let block = buffer(65536);
+  let block_used = 0;
+  if !qpack_encode_section(ref qenc, sid, ref names, ref values,
+                           ref enc_stream, ref enc_used, ref block,
+                           ref block_used) {
+    return false;
+  }
+  if enc_used > 0 &&
+     !h3_out_append(ref ep, ref out_pool, ep.qenc_sid, ref enc_stream, 0,
+                    enc_used) {
+    return false;
+  }
+  return h3_out_frame(ref ep, ref out_pool, sid, H3_FRAME_HEADERS,
+                      ref block, 0, block_used);
+}
+
+pub fn h3_send_request(ref ep: H3Endpoint, ref qenc: QpackState,
+                       ref out_pool: bytes, sid: int, method: string,
+                       scheme: string, authority: string, path: string,
+                       ref names: List[string], ref values: List[string],
+                       body: string) -> bool {
+  let all_names = List[string]();
+  let all_values = List[string]();
+  push(ref all_names, ":method");
+  push(ref all_values, method);
+  push(ref all_names, ":scheme");
+  push(ref all_values, scheme);
+  if len(authority) > 0 {
+    push(ref all_names, ":authority");
+    push(ref all_values, authority);
+  }
+  push(ref all_names, ":path");
+  push(ref all_values, path);
+  let i = 0;
+  while i < len(names) {
+    push(ref all_names, get(ref names, i));
+    push(ref all_values, get(ref values, i));
+    i = i + 1;
+  }
+  if !h3_send_headers_block(ref ep, ref qenc, ref out_pool, sid,
+                            ref all_names, ref all_values) {
+    return false;
+  }
+  if len(body) == 0 { return true; }
+  let bb = bytes(body);
+  return h3_out_frame(ref ep, ref out_pool, sid, H3_FRAME_DATA, ref bb,
+                      0, len(bb));
+}
+
+pub fn h3_send_response(ref ep: H3Endpoint, ref qenc: QpackState,
+                        ref out_pool: bytes, sid: int, status: int,
+                        ref names: List[string],
+                        ref values: List[string],
+                        body: string) -> bool {
+  let all_names = List[string]();
+  let all_values = List[string]();
+  push(ref all_names, ":status");
+  push(ref all_values, str(status));
+  let i = 0;
+  while i < len(names) {
+    push(ref all_names, get(ref names, i));
+    push(ref all_values, get(ref values, i));
+    i = i + 1;
+  }
+  if !h3_send_headers_block(ref ep, ref qenc, ref out_pool, sid,
+                            ref all_names, ref all_values) {
+    return false;
+  }
+  if len(body) == 0 { return true; }
+  let bb = bytes(body);
+  return h3_out_frame(ref ep, ref out_pool, sid, H3_FRAME_DATA, ref bb,
+                      0, len(bb));
+}
+
+// ------------------------------------------------------------ feeding
+
+fn h3_in_slot(ref ep: H3Endpoint, sid: int) -> int {
+  let i = 0;
+  while i < len(ep.in_sid) {
+    if get(ref ep.in_sid, i) == sid { return i; }
+    i = i + 1;
+  }
+  let kind = 0;
+  if sid == ep.peer_ctrl_sid {
+    kind = 1;
+  } else if sid == ep.peer_qenc_sid {
+    kind = 2;
+  } else if sid == ep.peer_qdec_sid {
+    kind = 3;
+  } else if (sid & 3) == 3 {
+    kind = 4;
+  }
+  push(ref ep.in_sid, sid);
+  push(ref ep.in_kind, kind);
+  push(ref ep.in_typed, 0);
+  push(ref ep.in_state, 0);
+  push(ref ep.in_start, ep.in_used);
+  push(ref ep.in_len, 0);
+  return len(ep.in_sid) - 1;
+}
+
+fn h3_in_consume(ref ep: H3Endpoint, ref pool: bytes, idx: int, n: int) {
+  let start = get(ref ep.in_start, idx);
+  let left = get(ref ep.in_len, idx) - n;
+  let i = 0;
+  while i < left {
+    pool[start + i] = pool[start + n + i];
+    i = i + 1;
+  }
+  set(ref ep.in_len, idx, left);
+}
+
+fn h3_is_conn_header(name: string) -> bool {
+  return name == "connection" || name == "keep-alive" ||
+         name == "proxy-connection" || name == "transfer-encoding" ||
+         name == "upgrade";
+}
+
+// Validates and stores a decoded header section. Server side fills
+// pend_* (request), client side resp_* (response). Trailers go to
+// pend_trailers only (requests); response trailers are dropped.
+fn h3_store_headers(ref ep: H3Endpoint, sid: int,
+                    ref names: List[string], ref values: List[string],
+                    trailers: bool) -> bool {
+  let seen_regular = false;
+  let n_method = 0;
+  let n_scheme = 0;
+  let n_path = 0;
+  let n_status = 0;
+  let i = 0;
+  while i < len(names) {
+    let nm = get(ref names, i);
+    let vl = get(ref values, i);
+    if h3_has_upper(nm) { ep.err = "h3: uppercase field name"; return false; }
+    if len(nm) > 0 && nm[0..1] == ":" {
+      if trailers || seen_regular {
+        ep.err = "h3: pseudo-header out of place";
+        return false;
+      }
+      if nm == ":method" {
+        n_method = n_method + 1;
+        ep.pend_method = vl;
+      } else if nm == ":scheme" {
+        n_scheme = n_scheme + 1;
+        ep.pend_scheme = vl;
+      } else if nm == ":authority" {
+        ep.pend_authority = vl;
+      } else if nm == ":path" {
+        n_path = n_path + 1;
+        ep.pend_path = vl;
+      } else if nm == ":status" {
+        n_status = n_status + 1;
+        let st = 0;
+        let ok = true;
+        let j = 0;
+        while j < len(vl) {
+          let c = byte_at(vl, j);
+          if c < 48 || c > 57 { ok = false; }
+          st = st * 10 + c - 48;
+          j = j + 1;
+        }
+        if !ok || len(vl) == 0 {
+          ep.err = "h3: bad :status";
+          return false;
+        }
+        ep.resp_status = st;
+      } else {
+        ep.err = "h3: unknown pseudo-header";
+        return false;
+      }
+    } else {
+      seen_regular = true;
+      if h3_is_conn_header(nm) {
+        ep.err = "h3: connection-specific field";
+        return false;
+      }
+      if nm == "te" && vl != "trailers" {
+        ep.err = "h3: bad te field";
+        return false;
+      }
+      if ep.is_server {
+        if trailers {
+          push(ref ep.pend_trailers, nm);
+          push(ref ep.pend_trailers, vl);
+        } else {
+          push(ref ep.pend_names, nm);
+          push(ref ep.pend_values, vl);
+        }
+      } else if !trailers {
+        push(ref ep.resp_names, nm);
+        push(ref ep.resp_values, vl);
+      }
+    }
+    i = i + 1;
+  }
+  if ep.is_server && !trailers {
+    if n_method != 1 || n_scheme != 1 || n_path != 1 {
+      ep.err = "h3: missing pseudo-headers";
+      return false;
+    }
+    ep.pend_sid = sid;
+    ep.pend_ready = true;
+  }
+  if !ep.is_server && !trailers {
+    if n_status != 1 {
+      ep.err = "h3: missing :status";
+      return false;
+    }
+    ep.resp_sid = sid;
+    ep.resp_ready = true;
+  }
+  return true;
+}
+
+// Processes complete frames from one inbound stream segment.
+// Returns false on a protocol error (ep.err set).
+fn h3_process(ref ep: H3Endpoint, ref qdec: QpackState,
+              ref qenc: QpackState, ref pool: bytes,
+              ref out_pool: bytes, idx: int) -> bool {
+  let sid = get(ref ep.in_sid, idx);
+  let kind = get(ref ep.in_kind, idx);
+  if kind == 4 { return true; }
+  if kind == 2 {
+    // Instruction-aligned feeds (foundation): a partial trailing
+    // instruction is an error here, not a wait.
+    if !qpack_decoder_apply_encoder(ref qdec, ref pool,
+                                    get(ref ep.in_start, idx),
+                                    get(ref ep.in_start, idx) +
+                                      get(ref ep.in_len, idx)) {
+      ep.err = qdec.err;
+      return false;
+    }
+    h3_in_consume(ref ep, ref pool, idx, get(ref ep.in_len, idx));
+    return true;
+  }
+  if kind == 3 {
+    if !qpack_encoder_apply_decoder(ref qenc, ref pool,
+                                    get(ref ep.in_start, idx),
+                                    get(ref ep.in_start, idx) +
+                                      get(ref ep.in_len, idx)) {
+      ep.err = "h3: decoder stream instruction failed";
+      return false;
+    }
+    h3_in_consume(ref ep, ref pool, idx, get(ref ep.in_len, idx));
+    return true;
+  }
+  while get(ref ep.in_len, idx) > 0 {
+    let start = get(ref ep.in_start, idx);
+    let seg_end = start + get(ref ep.in_len, idx);
+    let ftype = 0;
+    let poff = 0;
+    let used1 = 0;
+    let used2 = 0;
+    let flen = 0;
+    if !quic_varint_get(ref pool, start, ref ftype, ref used1) {
+      return true;
+    }
+    if !quic_varint_get(ref pool, start + used1, ref flen, ref used2) {
+      return true;
+    }
+    poff = start + used1 + used2;
+    if poff + flen > seg_end { return true; }
+    let frame_total = poff + flen - start;
+    if kind == 1 {
+      if !h3_on_control_frame(ref ep, ref qenc, ref pool,
+                              ref out_pool, ftype, start, poff, flen) {
+        return false;
+      }
+    } else {
+      let state = get(ref ep.in_state, idx);
+      if ftype == H3_FRAME_HEADERS {
+        let names = List[string]();
+        let values = List[string]();
+        let req = 0;
+        let rc = qpack_decode_block(ref qdec, sid, ref pool, poff,
+                                    poff + flen, ref names, ref values,
+                                    ref req);
+        if rc == 0 { return true; }
+        if rc < 0 {
+          ep.err = "h3: qpack decode failed";
+          return false;
+        }
+        if state == 0 {
+          if !h3_store_headers(ref ep, sid, ref names, ref values,
+                                false) {
+            return false;
+          }
+          set(ref ep.in_state, idx, 1);
+        } else if state == 1 {
+          if !h3_store_headers(ref ep, sid, ref names, ref values,
+                                true) {
+            return false;
+          }
+          set(ref ep.in_state, idx, 2);
+        } else {
+          ep.err = "h3: headers after trailers";
+          return false;
+        }
+      } else if ftype == H3_FRAME_DATA {
+        if state == 0 {
+          ep.err = "h3: data before headers";
+          return false;
+        }
+        if state == 2 {
+          ep.err = "h3: data after trailers";
+          return false;
+        }
+        if ep.is_server {
+          ep.pend_body = ep.pend_body + str(pool[poff..poff + flen]);
+        } else {
+          ep.resp_body = ep.resp_body + str(pool[poff..poff + flen]);
+        }
+      } else if ftype == H3_FRAME_SETTINGS ||
+                ftype == H3_FRAME_GOAWAY ||
+                ftype == H3_FRAME_MAX_PUSH_ID ||
+                ftype == H3_FRAME_CANCEL_PUSH {
+        ep.err = "h3: control frame on a request stream";
+        return false;
+      } else if ftype == H3_FRAME_PUSH_PROMISE {
+        // Pushed requests are not consumed by this foundation.
+      } else {
+        // Unknown frame types on request streams are skipped (§9).
+      }
+    }
+    h3_in_consume(ref ep, ref pool, idx, frame_total);
+  }
+  return true;
+}
+
+fn h3_on_control_frame(ref ep: H3Endpoint, ref qenc: QpackState,
+                       ref pool: bytes, ref out_pool: bytes, ftype: int,
+                       frame_start: int, poff: int, flen: int) -> bool {
+  if ftype == H3_FRAME_SETTINGS {
+    if ep.ctrl_settings_seen {
+      ep.err = "h3: second settings frame";
+      return false;
+    }
+    ep.ctrl_settings_seen = true;
+    let ids = List[int]();
+    let vals = List[int]();
+    if !h3_settings_frame_get(ref pool, frame_start, poff + flen,
+                              ref ids, ref vals) {
+      ep.err = "h3: bad settings frame";
+      return false;
+    }
+    ep.peer_ids = ids;
+    ep.peer_vals = vals;
+    if !ep.enc_cap_sent {
+      let cap = h3_peer_setting(ref ep, H3_SET_QPACK_MAX_TABLE_CAPACITY);
+      if cap > 0 {
+        let tmp = buffer(16);
+        let tused = 0;
+        if qpack_encoder_set_capacity(ref qenc, ref tmp, ref tused, cap) {
+          ep.enc_cap_sent = true;
+          if !h3_out_append(ref ep, ref out_pool, ep.qenc_sid, ref tmp, 0,
+                            tused) {
+            ep.err = "h3: encoder stream queue full";
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+  if !ep.ctrl_settings_seen {
+    ep.err = "h3: control stream did not start with settings";
+    return false;
+  }
+  if ftype == H3_FRAME_GOAWAY {
+    let gid = 0;
+    let used = 0;
+    if !quic_varint_get(ref pool, poff, ref gid, ref used) ||
+       used != flen {
+      ep.err = "h3: bad goaway";
+      return false;
+    }
+    ep.goaway_recv = gid;
+    return true;
+  }
+  if ftype == H3_FRAME_MAX_PUSH_ID {
+    let v = 0;
+    let used = 0;
+    if !quic_varint_get(ref pool, poff, ref v, ref used) {
+      ep.err = "h3: bad max push id";
+      return false;
+    }
+    ep.max_push_id_recv = v;
+    return true;
+  }
+  if ftype == H3_FRAME_DATA || ftype == H3_FRAME_HEADERS ||
+     ftype == H3_FRAME_PUSH_PROMISE {
+    ep.err = "h3: forbidden frame on control stream";
+    return false;
+  }
+  // CANCEL_PUSH and unknown types are ignored on control streams.
+  return true;
+}
+
+
+// Feeds arrived stream bytes (in order, as the QUIC layer delivers
+// them) for one stream. Returns false on a protocol error (ep.err).
+pub fn h3_feed(ref ep: H3Endpoint, ref qdec: QpackState,
+               ref qenc: QpackState, ref in_pool: bytes,
+               ref out_pool: bytes, sid: int, ref data: bytes,
+               off: int, len: int) -> bool {
+  ep.err = "";
+  if off < 0 || len < 0 || off + len > len(data) {
+    ep.err = "h3: feed out of range";
+    return false;
+  }
+  if (sid & 3) == 1 && !ep.is_server {
+    ep.err = "h3: server-initiated bidirectional stream";
+    return false;
+  }
+  let idx = h3_in_slot(ref ep, sid);
+  if idx < 0 {
+    ep.err = "h3: inbound pool exhausted";
+    return false;
+  }
+  if ep.in_used + len > len(in_pool) {
+    ep.err = "h3: inbound pool too small";
+    return false;
+  }
+  let base = ep.in_used;
+  if get(ref ep.in_len, idx) == 0 {
+    set(ref ep.in_start, idx, base);
+  }
+  let i = 0;
+  while i < len {
+    in_pool[base + i] = data[off + i];
+    i = i + 1;
+  }
+  set(ref ep.in_len, idx, get(ref ep.in_len, idx) + len);
+  ep.in_used = ep.in_used + len;
+  let kind = get(ref ep.in_kind, idx);
+  if kind == 4 { return true; }
+  if kind == 1 || kind == 2 || kind == 3 {
+    if get(ref ep.in_typed, idx) == 0 {
+      let used = 0;
+      let stype = 0;
+      if get(ref ep.in_len, idx) == 0 { return true; }
+      if !quic_varint_get(ref in_pool, get(ref ep.in_start, idx),
+                          ref stype, ref used) {
+        return true;
+      }
+      let want = 0;
+      if kind == 1 { want = H3_STREAM_CONTROL; }
+      if kind == 2 { want = H3_STREAM_QPACK_ENCODER; }
+      if kind == 3 { want = H3_STREAM_QPACK_DECODER; }
+      if stype != want {
+        ep.err = "h3: unexpected unidirectional stream type";
+        return false;
+      }
+      set(ref ep.in_typed, idx, 1);
+      h3_in_consume(ref ep, ref in_pool, idx, used);
+    }
+  }
+  return h3_process(ref ep, ref qdec, ref qenc, ref in_pool,
+                    ref out_pool, idx);
+}
+
+// Re-runs processing for one stream without new bytes (after QPACK
+// encoder bytes arrived elsewhere and unblocked a header section).
+pub fn h3_poll(ref ep: H3Endpoint, ref qdec: QpackState,
+               ref qenc: QpackState, ref in_pool: bytes,
+               ref out_pool: bytes, sid: int) -> bool {
+  let idx = h3_in_slot(ref ep, sid);
+  if idx < 0 { return false; }
+  if get(ref ep.in_kind, idx) == 4 { return true; }
+  return h3_process(ref ep, ref qdec, ref qenc, ref in_pool,
+                    ref out_pool, idx);
+}
+
+// Signals end-of-stream (FIN) on an inbound stream: partial frames
+// or a request that never got its HEADERS are errors; the critical
+// unidirectional streams must not close at all.
+pub fn h3_feed_eof(ref ep: H3Endpoint, sid: int) -> bool {
+  let idx = h3_in_slot(ref ep, sid);
+  if idx < 0 {
+    ep.err = "h3: eof on unknown stream";
+    return false;
+  }
+  let kind = get(ref ep.in_kind, idx);
+  if kind == 1 || kind == 2 || kind == 3 {
+    ep.err = "h3: critical stream closed";
+    return false;
+  }
+  if kind == 4 { return true; }
+  if get(ref ep.in_len, idx) > 0 {
+    ep.err = "h3: stream ended mid-frame";
+    return false;
+  }
+  if get(ref ep.in_state, idx) == 0 {
+    ep.err = "h3: stream ended before headers";
+    return false;
+  }
+  return true;
+}
