@@ -79,7 +79,8 @@ fn header_ops_case() {
                           check(cfg.valid, "ops live config: " + cfg.error);
                           let r = proxy_serve_parsed(ref cl_srv, ref up, req,
                                                        "10.0.0.7", "http",
-                                                       cfg.req_ops, cfg.resp_ops);
+                                                       cfg.req_ops, cfg.resp_ops,
+                                                       proxy_empty_cors());
                           check(r.status == 200, "ops exchange");
                           let forwarded = read_until(ref up_peer, "\r\n\r\n");
                           check(!has(forwarded, "X-Remove"), "del applied: " + forwarded);
@@ -172,6 +173,57 @@ fn health_case() {
         "zero probe interval refused");
   check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000\nhealth 1 1 1\n").valid,
         "health needs v2");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nauth_jwt HS999 k\n").valid,
+        "bad auth alg refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\ncors_methods GET\ncors_methods POST\n").valid,
+        "duplicate cors_methods refused");
+}
+
+fn jwt_case() {
+  let hs = proxy_jwt_config("HS256", "test-secret", "", "usher-test", "api");
+  check(proxy_jwt_validate("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6ImFwaSJ9.-Tck0q_X9vOEO5Dbt9OfAetZvPxYMwwSfnfgzPDtqEU", hs, 1700000000), "hs256 valid");
+  check(!proxy_jwt_validate("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MTAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6ImFwaSJ9.LKc2fIJfBGalTIYNc458cXYeXM99I4kiAPCfv-Wyf5c", hs, 1700000000), "hs256 expired refused");
+  check(!proxy_jwt_validate("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImlzcyI6InVzaGVyLXRlc3QiLCJhdWQiOiJhcGkifQ.QjZoRESaCQtz6Nc6PyRMc7ANknzbfJYk7Xy-KF7rSN4", hs, 1700000000), "missing exp refused");
+  check(proxy_jwt_validate("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6WyJvdGhlciIsImFwaSJdfQ.MK9a7cwHf015mu3H1EscOHKfAtj1QKF2TmoJ8j7gB_o", hs, 1700000000), "aud array member accepted");
+  check(!proxy_jwt_validate("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwibmJmIjoxOTAwMDAwMDAwLCJpc3MiOiJ1c2hlci10ZXN0IiwiYXVkIjoiYXBpIn0.gQ8SkLTnbZbiDDGWjtfihuJYQ3kHT7s3_uL6Ookirq8", hs, 1700000000), "nbf future refused");
+  check(!proxy_jwt_validate("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6ImFwaSJ9.-Tck0q_X9vOEO5Dbt9OfAetZvPxYMwwSfnfgzPDtqEU", hs, 2000000000), "exp boundary refused");
+  let wrong = proxy_jwt_config("HS256", "wrong-secret", "", "usher-test", "api");
+  check(!proxy_jwt_validate("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6ImFwaSJ9.-Tck0q_X9vOEO5Dbt9OfAetZvPxYMwwSfnfgzPDtqEU", wrong, 1700000000), "wrong secret refused");
+  let wrongiss = proxy_jwt_config("HS256", "test-secret", "", "other", "api");
+  check(!proxy_jwt_validate("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6ImFwaSJ9.-Tck0q_X9vOEO5Dbt9OfAetZvPxYMwwSfnfgzPDtqEU", wrongiss, 1700000000), "issuer mismatch refused");
+  let es = proxy_jwt_config("ES256", "", "04ace3239b31a0b3cc4ac72c43f3de1663cd46e7688ac05f91ff346f3d63be1881595d86359600afb7661c4b06f885bd6cc31f262660d38e237fe04558cb578765", "usher-test", "api");
+  check(proxy_jwt_validate("eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6ImFwaSJ9.X8Or7nxAxfOn-JWnKiCgb8B0MdFWfUxYiDLBrM8c4gYbQKDXw95JcWavMesq7ZF_aPQJE_a4BFh4T1Ajbqg_7Q", es, 1700000000), "es256 valid");
+  check(!proxy_jwt_validate("eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6ImFwaSJ9.X8Or7nxAxfOn-JWnKiCgb8B0MdFWfUxYiDLBrM8c4gYbQKDXw95JcWavMesq7ZF_aPQJE_a4BFh4T1Ajbqg_7Q", hs, 1700000000), "alg pinning refuses es under hs");
+  let rs = proxy_jwt_config("RS256", "", "3082010a0282010100cca7d07e40f7ec01020c284af3d76365085647b3e61dd1aa3ab6a1850b28598af31991e5009e84488ea1b71461f88546643bd13a265235f97cfaa737f45ac74a093b86efa5a738e0e4b39b671971243b6adaff5d1b3e4146a12c9cffe4d80added93f5f0bc529c23ce3aaf6de68f2238e06e783c2b1d75642e59fa7c7bd47910d496fc239a277e9306640d9fb4818f4485c8b46e4acf0d19477adb0c37bfc4486c1b7f36cece03dd39d71f3315afba62fa2851655f4321c60f8895e476bc0cef2db58fed46018434feb31bb48e4ba7f3578f4f4e4c8ef17856858f332efcd86c582ab422a6ab21d8562fec8a9a09f9974e6c8260ee01474327ceec5a6d68c7f10203010001", "usher-test", "api");
+  check(proxy_jwt_validate("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6ImFwaSJ9.a34lEZaCnHrJTzNY46-glg5qvzOFry0PYGhy0DhoXLadD7IZetSaEHMTfMkZQSbVSfl1Sf_dn_9t1CbLr-GMgvSOTWJXz5zhNU4VMwrPRA7KgdOcv7_JZy83fFZJF-ECN6aSaTN91V0HzL_6kiEYh5wXviuzKGmVoR3wgfeouRjG91NxmqErEzteA4zR3yGgkGVxSQc3LDsSuarEp-9h5qtGCPYNqKsB-XZossGNTAMJ5t9dQULJZSGktOUU1EfzqwSkELEiM10d31hD_vZIVDPEQp_IiXsDgj9xzUXvobj-WEGQxAAf4rVSum1yF70n-wNSG0o0KJOIjtvYwz_e2w", rs, 1700000000), "rs256 valid");
+  check(!proxy_jwt_validate("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MjAwMDAwMDAwMCwiaXNzIjoidXNoZXItdGVzdCIsImF1ZCI6ImFwaSJ9.a34lEZaCnHrJTzNY46-glg5qvzOFry0PYGhy0DhoXLadD7IZetSaEHMTfMkZQSbVSfl1Sf_dn_9t1CbLr-GMgvSOTWJXz5zhNU4VMwrPRA7KgdOcv7_JZy83fFZJF-ECN6aSaTN91V0HzL_6kiEYh5wXviuzKGmVoR3wgfeouRjG91NxmqErEzteA4zR3yGgkGVxSQc3LDsSuarEp-9h5qtGCPYNqKsB-XZossGNTAMJ5t9dQULJZSGktOUU1EfzqwSkELEiM10d31hD_vZIVDPEQp_IiXsDgj9xzUXvobj-WEGQxAAf4rVSum1yF70n-wNSG0o0KJOIjtvYwz_e2w", es, 1700000000), "rs refused under es cfg");
+  check(!proxy_jwt_validate("notajwt", hs, 1700000000), "shapeless refused");
+}
+
+fn cors_case() {
+  let cfg = proxy_empty_cors();
+  cfg.methods = "GET,POST";
+  cfg.headers = "X-Token";
+  cfg.max_age = 600;
+  push(ref cfg.origins, "https://example.app");
+  let pre = http_parse_request("OPTIONS /x HTTP/1.1\r\nHost: h\r\nOrigin: https://example.app\r\nAccess-Control-Request-Method: POST\r\n\r\n");
+  check(proxy_cors_is_preflight(pre), "preflight detected");
+  check(proxy_cors_allow_origin(pre, cfg) == "https://example.app", "exact origin echoed");
+  let bad = http_parse_request("OPTIONS /x HTTP/1.1\r\nHost: h\r\nOrigin: https://evil.app\r\nAccess-Control-Request-Method: POST\r\n\r\n");
+  check(proxy_cors_allow_origin(bad, cfg) == "", "unknown origin refused");
+  let plain = http_parse_request("GET /x HTTP/1.1\r\nHost: h\r\n\r\n");
+  check(!proxy_cors_is_preflight(plain), "plain GET is not preflight");
+  let wild = proxy_empty_cors();
+  push(ref wild.origins, "*");
+  check(proxy_cors_allow_origin(pre, wild) == "*", "wildcard answers star");
+  let cred = proxy_empty_cors();
+  cred.credentials = true;
+  push(ref cred.origins, "*");
+  check(proxy_cors_allow_origin(pre, cred) == "https://example.app",
+        "credentials echo concrete origin");
+  let hdrs = proxy_cors_actual_headers(pre, cfg);
+  check(has(hdrs, "Access-Control-Allow-Origin: https://example.app"),
+        "actual headers carry acao");
 }
 
 fn main() {
@@ -276,6 +328,8 @@ fn main() {
   gzip_case();
   header_ops_case();
   health_case();
+  jwt_case();
+  cors_case();
   observe_case();
   print("ok");
 }
@@ -533,9 +587,14 @@ fn gzip_case() {
                           let req = http_parse_request(
                             "GET /gz HTTP/1.1\r\nHost: h\r\nAccept-Encoding: gzip\r\n\r\n");
                           let empty_ops = List[HeaderOp]();
+                          let no_cors = CorsConfig { origins: List[string](),
+                                                       methods: "", headers: "",
+                                                       credentials: false,
+                                                       max_age: 0 };
                           let r = proxy_serve_parsed(ref cl_srv, ref up, req,
                                                      "10.0.0.7", "http",
-                                                     empty_ops, empty_ops);
+                                                     empty_ops, empty_ops,
+                                                     no_cors);
                           check(r.status == 200, "gzip exchange");
                           let all = read_http(ref cl, 4096);
                           let at = at_of(all, "\r\n\r\n");

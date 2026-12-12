@@ -18,6 +18,9 @@ import "std.os";
 import "../../http/src/http.sd";
 import "../../json/src/json.sd";
 import "gzip.sd";
+import "../../crypto/src/crypto.sd";
+import "../../ecdsa/src/ecdsa.sd";
+import "../../rsa/src/rsa.sd";
 
 struct ProxyRoute {
   prefix: string;
@@ -554,8 +557,9 @@ pub fn proxy_serve_one(ref client: file, ref upstream: file, client_ip: string,
                          keep_upstream: true, bytes_out: 0 };
   }
   let no_ops = List[HeaderOp]();
+  let no_cors = proxy_empty_cors();
   return proxy_serve_parsed(ref client, ref upstream, req, client_ip, scheme,
-                            no_ops, no_ops);
+                            no_ops, no_ops, no_cors);
 }
 
 // The same exchange for a caller that already read the request (it had to, to
@@ -563,7 +567,8 @@ pub fn proxy_serve_one(ref client: file, ref upstream: file, client_ip: string,
 pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest,
                           client_ip: string, scheme: string,
                           req_ops: List[HeaderOp],
-                          resp_ops: List[HeaderOp]) -> ProxyResult {
+                          resp_ops: List[HeaderOp],
+                          cors: CorsConfig) -> ProxyResult {
   req.headers = proxy_apply_header_ops(req.headers, req_ops);
   let head = proxy_request_head(req, client_ip, scheme);
   match http_write_all(ref upstream, head) {
@@ -581,6 +586,10 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
                          keep_upstream: false, bytes_out: 0 };
   }
   resp.headers = proxy_apply_header_ops(resp.headers, resp_ops);
+  let cors_h = proxy_cors_actual_headers(req, cors);
+  if cors_h != "" {
+    resp.headers = resp.headers + cors_h;
+  }
   let keep_upstream = stays_open("HTTP/1.1", resp.headers);
   let keep_client = stays_open(req.version, req.headers);
   let head = proxy_response_head(resp, len(resp.body), "");
@@ -616,6 +625,215 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
   }
   return ProxyResult { status: resp.status, error: "", keep_client: keep_client,
                        keep_upstream: keep_upstream, bytes_out: sent_bytes };
+}
+
+// ------------------------------------------------------------------ JWT
+fn proxy_b64url_decode(s: string) -> bytes {
+  let bad = buffer(0);
+  let out = buffer((len(s) * 3) / 4 + 3);
+  let acc = 0;
+  let nbits = 0;
+  let n = 0;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    let v = 0;
+    if c >= 65 && c <= 90 { v = c - 65; }
+    else if c >= 97 && c <= 122 { v = c - 97 + 26; }
+    else if c >= 48 && c <= 57 { v = c - 48 + 52; }
+    else if c == 45 { v = 62; }
+    else if c == 95 { v = 63; }
+    else { return bad; }
+    acc = (acc << 6) | v;
+    nbits = nbits + 6;
+    if nbits >= 8 {
+      nbits = nbits - 8;
+      out[n] = (acc >> nbits) & 255;
+      n = n + 1;
+      acc = acc & ((1 << nbits) - 1);
+    }
+    i = i + 1;
+  }
+  let res = buffer(n);
+  let j = 0;
+  while j < n {
+    res[j] = out[j];
+    j = j + 1;
+  }
+  return res;
+}
+
+fn proxy_split3(token: string, ref a: string, ref b: string,
+                ref c: string) -> bool {
+  let d1 = find_from(token, ".", 0);
+  if d1 < 0 { return false; }
+  let d2 = find_from(token, ".", d1 + 1);
+  if d2 < 0 { return false; }
+  if find_from(token, ".", d2 + 1) >= 0 { return false; }
+  a = token[0 .. d1];
+  b = token[d1 + 1 .. d2];
+  c = token[d2 + 1 .. len(token)];
+  return len(a) > 0 && len(b) > 0 && len(c) > 0;
+}
+
+fn proxy_hex_val(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  if c >= 65 && c <= 70 { return c - 55; }
+  return 0 - 1;
+}
+
+fn proxy_hex_decode(s: string) -> bytes {
+  let bad = buffer(0);
+  if len(s) % 2 != 0 { return bad; }
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    let hi = proxy_hex_val(byte_at(s, i));
+    let lo = proxy_hex_val(byte_at(s, i + 1));
+    if hi < 0 || lo < 0 { return bad; }
+    out[i / 2] = hi * 16 + lo;
+    i = i + 2;
+  }
+  return out;
+}
+
+fn proxy_jwt_signature_ok(cfg: JwtConfig, signing_input: string,
+                          sig: bytes) -> bool {
+  if cfg.alg == "HS256" {
+    if len(cfg.secret) == 0 { return false; }
+    let expect = hmac_sha256(bytes(cfg.secret), bytes(signing_input));
+    return const_eq(expect, sig);
+  }
+  if cfg.alg == "ES256" {
+    if len(sig) != 64 { return false; }
+    let point = ecdsa_new_point();
+    let pub = proxy_hex_decode(cfg.pubkey_hex);
+    if len(pub) != 65 { return false; }
+    if !ecdsa_decode(pub, ref point) { return false; }
+    let r = clone(sig[0 .. 32]);
+    let s = clone(sig[32 .. 64]);
+    return ecdsa_verify(ref point, sha256(bytes(signing_input)), r, s);
+  }
+  if cfg.alg == "RS256" {
+    let spki = proxy_hex_decode(cfg.pubkey_hex);
+    if len(spki) == 0 { return false; }
+    let pos = 0;
+    let e = 0;
+    let ctx = rsa_read_public(spki, ref pos, ref e);
+    if len(ctx) == 0 { return false; }
+    return rsa_verify_sha256(ref ctx, e, sha256(bytes(signing_input)), sig);
+  }
+  return false;
+}
+
+// Validates a JWT against cfg at instant now_sec (seconds): shape, alg
+// pinning (header alg must equal cfg.alg - no negotiation), signature, exp
+// (required, strictly future), nbf, and iss/aud when configured. No leeway.
+pub fn proxy_jwt_validate(token: string, cfg: JwtConfig, now_sec: int) -> bool {
+  let head = "";
+  let payload = "";
+  let sigb = "";
+  if !proxy_split3(token, ref head, ref payload, ref sigb) { return false; }
+  let head_b = proxy_b64url_decode(head);
+  let pay_b = proxy_b64url_decode(payload);
+  let sig = proxy_b64url_decode(sigb);
+  if len(head_b) == 0 || len(pay_b) == 0 || len(sig) == 0 { return false; }
+  let hd = json_new();
+  match json_parse_into(ref hd, str(head_b)) {
+    Result.Ok(ok) => { }
+    Result.Err(e) => { return false; }
+  }
+  let alg_at = json_object_get(ref hd, 0, "alg");
+  if alg_at < 0 || json_kind(ref hd, alg_at) != 4 { return false; }
+  if json_string(ref hd, alg_at) != cfg.alg { return false; }
+  let pd = json_new();
+  match json_parse_into(ref pd, str(pay_b)) {
+    Result.Ok(ok) => { }
+    Result.Err(e) => { return false; }
+  }
+  if json_kind(ref pd, 0) != 6 { return false; }
+  let exp_at = json_object_get(ref pd, 0, "exp");
+  if exp_at < 0 || json_kind(ref pd, exp_at) != 3 { return false; }
+  if now_sec >= json_int(ref pd, exp_at) { return false; }
+  let nbf_at = json_object_get(ref pd, 0, "nbf");
+  if nbf_at >= 0 && json_kind(ref pd, nbf_at) == 3 &&
+     now_sec < json_int(ref pd, nbf_at) {
+    return false;
+  }
+  if cfg.issuer != "" {
+    let iss_at = json_object_get(ref pd, 0, "iss");
+    if iss_at < 0 || json_kind(ref pd, iss_at) != 4 ||
+       json_string(ref pd, iss_at) != cfg.issuer {
+      return false;
+    }
+  }
+  if cfg.audience != "" {
+    let aud_at = json_object_get(ref pd, 0, "aud");
+    if aud_at < 0 { return false; }
+    let kind = json_kind(ref pd, aud_at);
+    if kind == 4 {
+      if json_string(ref pd, aud_at) != cfg.audience { return false; }
+    } else if kind == 5 {
+      let ok_aud = false;
+      let ai = 0;
+      while ai < json_array_len(ref pd, aud_at) {
+        let el = json_array_at(ref pd, aud_at, ai);
+        if json_kind(ref pd, el) == 4 &&
+           json_string(ref pd, el) == cfg.audience {
+          ok_aud = true;
+        }
+        ai = ai + 1;
+      }
+      if !ok_aud { return false; }
+    } else {
+      return false;
+    }
+  }
+  let signing_input = token[0 .. len(token) - len(sigb) - 1];
+  return proxy_jwt_signature_ok(cfg, signing_input, sig);
+}
+
+pub fn proxy_path_under(path: string, prefix: string) -> bool {
+  return starts(path, prefix) && proxy_prefix_boundary(prefix, path);
+}
+
+// ------------------------------------------------------------------ CORS
+pub fn proxy_cors_is_preflight(req: HttpRequest) -> bool {
+  return req.method == "OPTIONS" &&
+    http_header_value(req.headers, "origin") != "" &&
+    http_header_value(req.headers, "access-control-request-method") != "";
+}
+
+// The Access-Control-Allow-Origin value for this request, or "" when the
+// origin is not allowed. A wildcard answers "*" unless credentials are on,
+// in which case the concrete origin is echoed (browsers reject * there).
+pub fn proxy_cors_allow_origin(req: HttpRequest, cfg: CorsConfig) -> string {
+  let origin = http_header_value(req.headers, "origin");
+  if origin == "" { return ""; }
+  let i = 0;
+  while i < len(cfg.origins) {
+    let allowed = get(ref cfg.origins, i);
+    if allowed == origin { return origin; }
+    if allowed == "*" {
+      if cfg.credentials { return origin; }
+      return "*";
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+// Response header lines (CRLF-terminated) for an actual CORS request, or
+// "" when the origin is not allowed.
+pub fn proxy_cors_actual_headers(req: HttpRequest, cfg: CorsConfig) -> string {
+  let acao = proxy_cors_allow_origin(req, cfg);
+  if acao == "" { return ""; }
+  let out = "Access-Control-Allow-Origin: " + acao + "\r\n";
+  if cfg.credentials {
+    out = out + "Access-Control-Allow-Credentials: true\r\n";
+  }
+  return out + "Vary: Origin\r\n";
 }
 
 // ------------------------------------------------------- upstream connections
@@ -687,6 +905,33 @@ pub struct HeaderOp {
   value: string;
 }
 
+pub struct JwtConfig {
+  alg: string;         // "HS256", "ES256" or "RS256"
+  secret: string;      // HS256 shared secret
+  pubkey_hex: string;  // ES256 uncompressed point | RS256 RSAPublicKey DER, hex
+  issuer: string;      // "" = any
+  audience: string;    // "" = any
+}
+
+pub struct CorsConfig {
+  origins: List[string];
+  methods: string;
+  headers: string;
+  credentials: bool;
+  max_age: int;
+}
+
+pub fn proxy_empty_cors() -> CorsConfig {
+  return CorsConfig { origins: List[string](), methods: "", headers: "",
+                      credentials: false, max_age: 0 };
+}
+
+pub fn proxy_jwt_config(alg: string, secret: string, pubkey_hex: string,
+                        issuer: string, audience: string) -> JwtConfig {
+  return JwtConfig { alg: alg, secret: secret, pubkey_hex: pubkey_hex,
+                     issuer: issuer, audience: audience };
+}
+
 pub struct RateRule {
   prefix: string;
   per_sec: int;
@@ -707,6 +952,16 @@ struct ProxyConfig {
   health_window_ms: int;
   health_timeout_ms: int;
   probe_interval_ms: int;
+  auth_alg: string;
+  auth_key: string;
+  auth_issuer: string;
+  auth_audience: string;
+  auth_exempt: List[string];
+  cors_origins: List[string];
+  cors_methods: string;
+  cors_headers: string;
+  cors_credentials: bool;
+  cors_max_age: int;
   valid: bool;
   error: string;
 }
@@ -720,6 +975,11 @@ pub fn proxy_config_default() -> ProxyConfig {
                        route_rates: List[RateRule](),
                        health_max_fails: 3, health_window_ms: 10000,
                        health_timeout_ms: 30000, probe_interval_ms: 0,
+                       auth_alg: "", auth_key: "", auth_issuer: "",
+                       auth_audience: "", auth_exempt: List[string](),
+                       cors_origins: List[string](), cors_methods: "",
+                       cors_headers: "", cors_credentials: false,
+                       cors_max_age: 0,
                        valid: false, error: "no config was loaded" };
 }
 
@@ -730,6 +990,11 @@ fn proxy_bad(message: string) -> ProxyConfig {
                        rate_burst: 0, route_rates: List[RateRule](),
                        health_max_fails: 3, health_window_ms: 10000,
                        health_timeout_ms: 30000, probe_interval_ms: 0,
+                       auth_alg: "", auth_key: "", auth_issuer: "",
+                       auth_audience: "", auth_exempt: List[string](),
+                       cors_origins: List[string](), cors_methods: "",
+                       cors_headers: "", cors_credentials: false,
+                       cors_max_age: 0,
                        valid: false, error: message };
 }
 
@@ -784,6 +1049,20 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
   let probe_interval_ms = 0;
   let health_seen = 0;
   let probe_seen = 0;
+  let auth_alg = "";
+  let auth_key = "";
+  let auth_issuer = "";
+  let auth_audience = "";
+  let auth_exempt = List[string]();
+  let cors_origins = List[string]();
+  let cors_methods = "";
+  let cors_headers = "";
+  let cors_credentials = false;
+  let cors_max_age = 0;
+  let cors_methods_seen = 0;
+  let cors_headers_seen = 0;
+  let cors_credentials_seen = 0;
+  let cors_max_age_seen = 0;
   let ver = 0;
   let vi = 0;
   while vi < len(lines) {
@@ -928,6 +1207,53 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         if pi < 1 { return proxy_bad(where + "health_probe must be positive"); }
         probe_seen = 1;
         probe_interval_ms = pi;
+      } else if ver == 2 && get(ref f, 0) == "auth_jwt" {
+        if len(f) < 3 || len(f) > 5 {
+          return proxy_bad(where + "auth_jwt takes <alg> <key> [issuer|-] [audience|-]");
+        }
+        if auth_alg != "" { return proxy_bad(where + "auth_jwt appears twice"); }
+        let aalg = get(ref f, 1);
+        if aalg != "HS256" && aalg != "ES256" && aalg != "RS256" {
+          return proxy_bad(where + "unknown auth alg '" + aalg + "'");
+        }
+        auth_alg = aalg;
+        auth_key = get(ref f, 2);
+        if len(f) >= 4 && get(ref f, 3) != "-" { auth_issuer = get(ref f, 3); }
+        if len(f) >= 5 && get(ref f, 4) != "-" { auth_audience = get(ref f, 4); }
+      } else if ver == 2 && get(ref f, 0) == "auth_exempt" {
+        if len(f) != 2 { return proxy_bad(where + "auth_exempt takes <prefix>"); }
+        let ep = get(ref f, 1);
+        if len(ep) == 0 || byte_at(ep, 0) != 47 {
+          return proxy_bad(where + "auth_exempt prefix must start with '/'");
+        }
+        push(ref auth_exempt, ep);
+      } else if ver == 2 && get(ref f, 0) == "cors_origin" {
+        if len(f) != 2 { return proxy_bad(where + "cors_origin takes <origin>"); }
+        push(ref cors_origins, get(ref f, 1));
+      } else if ver == 2 && get(ref f, 0) == "cors_methods" {
+        if len(f) != 2 { return proxy_bad(where + "cors_methods takes <csv>"); }
+        if cors_methods_seen != 0 { return proxy_bad(where + "cors_methods appears twice"); }
+        cors_methods_seen = 1;
+        cors_methods = get(ref f, 1);
+      } else if ver == 2 && get(ref f, 0) == "cors_headers" {
+        if len(f) != 2 { return proxy_bad(where + "cors_headers takes <csv>"); }
+        if cors_headers_seen != 0 { return proxy_bad(where + "cors_headers appears twice"); }
+        cors_headers_seen = 1;
+        cors_headers = get(ref f, 1);
+      } else if ver == 2 && get(ref f, 0) == "cors_credentials" {
+        if len(f) != 1 { return proxy_bad(where + "cors_credentials takes no value"); }
+        if cors_credentials_seen != 0 {
+          return proxy_bad(where + "cors_credentials appears twice");
+        }
+        cors_credentials_seen = 1;
+        cors_credentials = true;
+      } else if ver == 2 && get(ref f, 0) == "cors_max_age" {
+        if len(f) != 2 { return proxy_bad(where + "cors_max_age takes <seconds>"); }
+        if cors_max_age_seen != 0 { return proxy_bad(where + "cors_max_age appears twice"); }
+        let cm = proxy_decimal(get(ref f, 1));
+        if cm < 0 { return proxy_bad(where + "cors_max_age must not be negative"); }
+        cors_max_age_seen = 1;
+        cors_max_age = cm;
       } else if ver == 2 && get(ref f, 0) == "lb" {
         if len(f) != 2 { return proxy_bad(where + "lb takes one method"); }
         if seen_lb != 0 { return proxy_bad(where + "lb appears twice"); }
@@ -966,6 +1292,15 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
                        health_window_ms: health_window_ms,
                        health_timeout_ms: health_timeout_ms,
                        probe_interval_ms: probe_interval_ms,
+                       auth_alg: auth_alg, auth_key: auth_key,
+                       auth_issuer: auth_issuer,
+                       auth_audience: auth_audience,
+                       auth_exempt: auth_exempt,
+                       cors_origins: cors_origins,
+                       cors_methods: cors_methods,
+                       cors_headers: cors_headers,
+                       cors_credentials: cors_credentials,
+                       cors_max_age: cors_max_age,
                        valid: true, error: "" };
 }
 
