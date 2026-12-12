@@ -735,6 +735,22 @@ pub fn aes_encrypt_block(key: bytes, block: bytes) -> bytes {
   return io;
 }
 
+// The (constant) AES tables, built once by the caller and reused
+// across calls: build_tables allocates 768 bytes per invocation,
+// which adds up on per-packet callers (QUIC header protection).
+pub fn aes_tables() -> bytes {
+  return build_tables();
+}
+
+// aes_encrypt_block with caller-owned tables (from aes_tables()).
+pub fn aes_encrypt_block_tb(key: bytes, block: bytes,
+                            ref tb: bytes) -> bytes {
+  let rk = aes_expand(key, ref tb);
+  let io = clone(block);
+  aes_block(ref io, ref rk, ref tb);
+  return io;
+}
+
 fn aes_block_soft(ref io: bytes, ref rk: bytes, ref tb: bytes) {
   let rounds = len(rk) / 16 - 1;
   let i = 0;

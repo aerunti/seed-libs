@@ -189,8 +189,9 @@ pub fn quic_protect(ref pkt: bytes, header_len: int, plain_end: int,
                     ref key: bytes, ref iv: bytes,
                     ref hp: bytes) -> bool {
   let ctx = gcm_key(key);
+  let tb = aes_tables();
   return quic_protect_ctx(ref pkt, header_len, plain_end, pn, pn_len,
-                          long_header, ref ctx, ref iv, ref hp);
+                          long_header, ref ctx, ref iv, ref hp, ref tb);
 }
 
 // Same, with a caller-cached GCM context so hot paths do not
@@ -198,7 +199,7 @@ pub fn quic_protect(ref pkt: bytes, header_len: int, plain_end: int,
 pub fn quic_protect_ctx(ref pkt: bytes, header_len: int, plain_end: int,
                         pn: int, pn_len: int, long_header: bool,
                         ref ctx: bytes, ref iv: bytes,
-                        ref hp: bytes) -> bool {
+                        ref hp: bytes, ref tb: bytes) -> bool {
   if pn_len < 1 || pn_len > 4 || header_len < 1 + pn_len {
     return false;
   }
@@ -209,19 +210,35 @@ pub fn quic_protect_ctx(ref pkt: bytes, header_len: int, plain_end: int,
   quic_nonce(ref iv, pn, ref nonce);
   let aad = clone(pkt[0..header_len]);
   let sealed = buffer(plain_end - header_len + 16);
-  if !gcm_seal_at(ref ctx, nonce, ref aad, ref pkt, header_len,
-                  plain_end - header_len, ref sealed, 0) {
-    return false;
-  }
-  let ci = 0;
-  while ci < len(sealed) {
-    pkt[header_len + ci] = sealed[ci];
-    ci = ci + 1;
+  if len(ctx) >= 9216 + plain_end - header_len + 16 {
+    // Caller-owned context buffer with tail room (the conn cache
+    // buffers are 16KiB): seal into the tail scratch instead of
+    // allocating a fresh sealed buffer per packet.
+    if !gcm_seal_at(ref ctx, nonce, ref aad, ref pkt, header_len,
+                    plain_end - header_len,
+                    ref ctx[9216..9216 + plain_end - header_len + 16], 0) {
+      return false;
+    }
+    let ci = 0;
+    while ci < plain_end - header_len + 16 {
+      pkt[header_len + ci] = ctx[9216 + ci];
+      ci = ci + 1;
+    }
+  } else {
+    if !gcm_seal_at(ref ctx, nonce, ref aad, ref pkt, header_len,
+                    plain_end - header_len, ref sealed, 0) {
+      return false;
+    }
+    let ci = 0;
+    while ci < len(sealed) {
+      pkt[header_len + ci] = sealed[ci];
+      ci = ci + 1;
+    }
   }
   let pn_off = header_len - pn_len;
   if pn_off + 4 + 16 > plain_end + 16 { return false; }
   let sample = clone(pkt[pn_off + 4..pn_off + 20]);
-  let mask = aes_encrypt_block(hp, sample);
+  let mask = aes_encrypt_block_tb(hp, sample, ref tb);
   if long_header {
     pkt[0] = pkt[0] ^ (mask[0] & 15);
   } else {
@@ -246,15 +263,16 @@ pub fn quic_unprotect(ref pkt: bytes, header_len: int, total_len: int,
                       ref key: bytes, ref iv: bytes, ref hp: bytes,
                       ref plain: bytes) -> bool {
   let ctx = gcm_key(key);
+  let tb = aes_tables();
   return quic_unprotect_ctx(ref pkt, header_len, total_len, pn, pn_len,
                             long_header, ref ctx, ref iv, ref hp,
-                            ref plain);
+                            ref plain, ref tb);
 }
 
 pub fn quic_unprotect_ctx(ref pkt: bytes, header_len: int, total_len: int,
                       pn: int, pn_len: int, long_header: bool,
                       ref ctx: bytes, ref iv: bytes, ref hp: bytes,
-                      ref plain: bytes) -> bool {
+                      ref plain: bytes, ref tb: bytes) -> bool {
   if pn_len < 1 || pn_len > 4 || header_len < 1 + pn_len {
     return false;
   }
@@ -265,7 +283,7 @@ pub fn quic_unprotect_ctx(ref pkt: bytes, header_len: int, total_len: int,
   let pn_off = header_len - pn_len;
   if pn_off + 20 > total_len { return false; }
   let sample = clone(pkt[pn_off + 4..pn_off + 20]);
-  let mask = aes_encrypt_block(hp, sample);
+  let mask = aes_encrypt_block_tb(hp, sample, ref tb);
   let aad = clone(pkt[0..header_len]);
   if long_header {
     aad[0] = aad[0] ^ (mask[0] & 15);
@@ -435,7 +453,7 @@ fn quic_open_long_ctx(ref pkt: bytes, total: int, largest_pn: int,
                   initial: bool,
                   ref ctx: bytes, ref iv: bytes, ref hp: bytes,
                   ref plain: bytes, ref pn_out: int,
-                  ref hdr_len_out: int) -> bool {
+                  ref hdr_len_out: int, ref tb: bytes) -> bool {
   let d_off = 0;
   let d_len = 0;
   let s_off = 0;
@@ -464,7 +482,7 @@ fn quic_open_long_ctx(ref pkt: bytes, total: int, largest_pn: int,
     if total >= header_len + 16 && length == total - pn_off {
       if pn_off + 20 > total { pn_len = pn_len + 1; continue; }
       let sample = clone(pkt[pn_off + 4..pn_off + 20]);
-      let mask = aes_encrypt_block(hp, sample);
+      let mask = aes_encrypt_block_tb(hp, sample, ref tb);
       let trunc = 0;
       let i = 0;
       while i < pn_len {
@@ -473,7 +491,7 @@ fn quic_open_long_ctx(ref pkt: bytes, total: int, largest_pn: int,
       }
       let pn = quic_decode_pn(largest_pn, trunc, pn_len);
       if quic_unprotect_ctx(ref pkt, header_len, total, pn, pn_len, true,
-                            ref ctx, ref iv, ref hp, ref plain) {
+                            ref ctx, ref iv, ref hp, ref plain, ref tb) {
         pn_out = pn;
         hdr_len_out = header_len;
         return true;
@@ -489,9 +507,10 @@ pub fn quic_open_initial(ref pkt: bytes, total: int, largest_pn: int,
                          ref plain: bytes, ref pn_out: int,
                          ref hdr_len_out: int) -> bool {
   let ctx = gcm_key(key);
+  let tb = aes_tables();
   return quic_open_long_ctx(ref pkt, total, largest_pn, true, ref ctx,
                             ref iv, ref hp, ref plain, ref pn_out,
-                            ref hdr_len_out);
+                            ref hdr_len_out, ref tb);
 }
 
 pub fn quic_open_handshake(ref pkt: bytes, total: int, largest_pn: int,
@@ -499,29 +518,32 @@ pub fn quic_open_handshake(ref pkt: bytes, total: int, largest_pn: int,
                            ref plain: bytes, ref pn_out: int,
                            ref hdr_len_out: int) -> bool {
   let ctx = gcm_key(key);
+  let tb = aes_tables();
   return quic_open_long_ctx(ref pkt, total, largest_pn, false, ref ctx,
                             ref iv, ref hp, ref plain, ref pn_out,
-                            ref hdr_len_out);
+                            ref hdr_len_out, ref tb);
 }
 
 pub fn quic_open_initial_ctx(ref pkt: bytes, total: int, largest_pn: int,
                              ref ctx: bytes, ref iv: bytes,
                              ref hp: bytes, ref plain: bytes,
                              ref pn_out: int,
-                             ref hdr_len_out: int) -> bool {
+                             ref hdr_len_out: int,
+                             ref tb: bytes) -> bool {
   return quic_open_long_ctx(ref pkt, total, largest_pn, true, ref ctx,
                             ref iv, ref hp, ref plain, ref pn_out,
-                            ref hdr_len_out);
+                            ref hdr_len_out, ref tb);
 }
 
 pub fn quic_open_handshake_ctx(ref pkt: bytes, total: int,
                                largest_pn: int, ref ctx: bytes,
                                ref iv: bytes, ref hp: bytes,
                                ref plain: bytes, ref pn_out: int,
-                               ref hdr_len_out: int) -> bool {
+                               ref hdr_len_out: int,
+                               ref tb: bytes) -> bool {
   return quic_open_long_ctx(ref pkt, total, largest_pn, false, ref ctx,
                             ref iv, ref hp, ref plain, ref pn_out,
-                            ref hdr_len_out);
+                            ref hdr_len_out, ref tb);
 }
 
 // The Handshake packet (§17.2.4): like Initial without the token
@@ -781,21 +803,23 @@ pub fn quic_open_short(ref pkt: bytes, total: int, dcid_len: int,
                        ref hp: bytes, ref plain: bytes,
                        ref pn_out: int, ref hdr_len_out: int) -> bool {
   let ctx = gcm_key(key);
+  let tb = aes_tables();
   return quic_open_short_ctx(ref pkt, total, dcid_len, largest_pn,
                              ref ctx, ref iv, ref hp, ref plain,
-                             ref pn_out, ref hdr_len_out);
+                             ref pn_out, ref hdr_len_out, ref tb);
 }
 
 pub fn quic_open_short_ctx(ref pkt: bytes, total: int, dcid_len: int,
                        largest_pn: int, ref ctx: bytes, ref iv: bytes,
                        ref hp: bytes, ref plain: bytes,
-                       ref pn_out: int, ref hdr_len_out: int) -> bool {
+                       ref pn_out: int, ref hdr_len_out: int,
+                       ref tb: bytes) -> bool {
   if total > len(pkt) || dcid_len < 0 { return false; }
   let pn_off = 1 + dcid_len;
   if pn_off + 20 > total { return false; }
   if (pkt[0] & 192) != 64 { return false; }
   let sample = clone(pkt[pn_off + 4..pn_off + 20]);
-  let mask = aes_encrypt_block(hp, sample);
+  let mask = aes_encrypt_block_tb(hp, sample, ref tb);
   let pn_len = 1;
   while pn_len <= 4 {
     let header_len = pn_off + pn_len;
@@ -808,7 +832,7 @@ pub fn quic_open_short_ctx(ref pkt: bytes, total: int, dcid_len: int,
       }
       let pn = quic_decode_pn(largest_pn, trunc, pn_len);
       if quic_unprotect_ctx(ref pkt, header_len, total, pn, pn_len, false,
-                            ref ctx, ref iv, ref hp, ref plain) {
+                            ref ctx, ref iv, ref hp, ref plain, ref tb) {
         pn_out = pn;
         hdr_len_out = header_len;
         return true;
@@ -1136,28 +1160,61 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
   let newly = 0;
   let largest_sent = 0 - 1;
   let largest_was_eliciting = false;
+  // Mark-and-compact once (the per-packet remove_sent rebuild of
+  // the three sent lists was O(n) allocations per acked packet —
+  // pure arena churn on bulk transfers).
+  let gone = List[int](len(sp.sent_pn));
+  let gi = 0;
+  while gi < len(sp.sent_pn) { push(ref gone, 0); gi = gi + 1; }
   let i = 0;
   while i < len(intervals) {
     let lo = get(ref intervals, i);
     let hi = get(ref intervals, i + 1);
     let pn = lo;
     while pn <= hi {
-      let sz = 0;
-      let t = quic_space_remove_sent(ref sp, pn, ref sz);
-      if t >= 0 {
-        newly = newly + 1;
-        push(ref acked_pn, pn);
-        push(ref acked_ms, t);
-        push(ref acked_sz, sz);
-        push(ref sp.acked_ms_hist, t);
-        if pn == largest {
-          largest_was_eliciting = true;
-          largest_sent = t;
+      let si = 0;
+      while si < len(sp.sent_pn) {
+        if get(ref sp.sent_pn, si) == pn && get(ref gone, si) == 0 {
+          let t = get(ref sp.sent_ms, si);
+          newly = newly + 1;
+          push(ref acked_pn, pn);
+          push(ref acked_ms, t);
+          push(ref acked_sz, get(ref sp.sent_sz, si));
+          push(ref sp.acked_ms_hist, t);
+          set(ref gone, si, 1);
+          if pn == largest {
+            largest_was_eliciting = true;
+            largest_sent = t;
+          }
         }
+        si = si + 1;
       }
       pn = pn + 1;
     }
     i = i + 2;
+  }
+  let any_gone = false;
+  let ci = 0;
+  while ci < len(gone) {
+    if get(ref gone, ci) == 1 { any_gone = true; }
+    ci = ci + 1;
+  }
+  if any_gone {
+    let np = List[int](len(sp.sent_pn));
+    let nm = List[int](len(sp.sent_ms));
+    let nz = List[int](len(sp.sent_sz));
+    let ki = 0;
+    while ki < len(sp.sent_pn) {
+      if get(ref gone, ki) == 0 {
+        push(ref np, get(ref sp.sent_pn, ki));
+        push(ref nm, get(ref sp.sent_ms, ki));
+        push(ref nz, get(ref sp.sent_sz, ki));
+      }
+      ki = ki + 1;
+    }
+    sp.sent_pn = np;
+    sp.sent_ms = nm;
+    sp.sent_sz = nz;
   }
   if largest > sp.largest_acked { sp.largest_acked = largest; }
   sp.pto_backoff = 0;

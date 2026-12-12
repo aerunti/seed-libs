@@ -252,6 +252,31 @@ pub fn h3_peer_setting(ref ep: H3Endpoint, id: int) -> int {
   return 0 - 1;
 }
 
+// Slides live outbound segments to the front of the pool and
+// resets the bump pointer: h3_take consumes from the front but
+// the append-only layout otherwise wastes the drained prefix
+// forever (long-lived connections capped at one pool-full of
+// total queued bytes).
+fn h3_out_compact(ref ep: H3Endpoint, ref pool: bytes) {
+  let w = 0;
+  let i = 0;
+  while i < len(ep.out_sid) {
+    let st = get(ref ep.out_start, i);
+    let ln = get(ref ep.out_len, i);
+    if st != w {
+      let k = 0;
+      while k < ln {
+        pool[w + k] = pool[st + k];
+        k = k + 1;
+      }
+      set(ref ep.out_start, i, w);
+    }
+    w = w + ln;
+    i = i + 1;
+  }
+  ep.out_used = w;
+}
+
 fn h3_out_append(ref ep: H3Endpoint, ref pool: bytes, sid: int,
                  ref src: bytes, src_off: int, n: int) -> bool {
   if n < 0 || src_off + n > len(src) { return false; }
@@ -271,7 +296,10 @@ fn h3_out_append(ref ep: H3Endpoint, ref pool: bytes, sid: int,
   }
   let extra = 0;
   if need_type { extra = 1; }
-  if ep.out_used + n + extra > len(pool) { return false; }
+  if ep.out_used + n + extra > len(pool) {
+    h3_out_compact(ref ep, ref pool);
+    if ep.out_used + n + extra > len(pool) { return false; }
+  }
   let seg_start = ep.out_used;
   if need_type {
     pool[ep.out_used] = want_type;
@@ -302,6 +330,19 @@ fn h3_out_append(ref ep: H3Endpoint, ref pool: bytes, sid: int,
   push(ref ep.out_len, n + extra);
   ep.out_used = ep.out_used + n;
   return true;
+}
+
+// Bytes still queued for sid in the outbound pool.
+pub fn h3_out_pending(ref ep: H3Endpoint, sid: int) -> int {
+  let total = 0;
+  let i = 0;
+  while i < len(ep.out_sid) {
+    if get(ref ep.out_sid, i) == sid {
+      total = total + get(ref ep.out_len, i);
+    }
+    i = i + 1;
+  }
+  return total;
 }
 
 pub fn h3_take(ref ep: H3Endpoint, ref pool: bytes, sid: int,
@@ -837,8 +878,29 @@ pub fn h3_feed(ref ep: H3Endpoint, ref qdec: QpackState,
     return false;
   }
   if ep.in_used + len > len(in_pool) {
-    ep.err = "h3: inbound pool too small";
-    return false;
+    // Compact live inbound segments to the front (consumed
+    // prefixes are dead space under the bump layout).
+    let w = 0;
+    let ci = 0;
+    while ci < len(ep.in_sid) {
+      let cst = get(ref ep.in_start, ci);
+      let cln = get(ref ep.in_len, ci);
+      if cln > 0 && cst != w {
+        let ck = 0;
+        while ck < cln {
+          in_pool[w + ck] = in_pool[cst + ck];
+          ck = ck + 1;
+        }
+        set(ref ep.in_start, ci, w);
+      }
+      if cln > 0 { w = w + cln; }
+      ci = ci + 1;
+    }
+    ep.in_used = w;
+    if ep.in_used + len > len(in_pool) {
+      ep.err = "h3: inbound pool too small";
+      return false;
+    }
   }
   let base = ep.in_used;
   if get(ref ep.in_len, idx) == 0 {
