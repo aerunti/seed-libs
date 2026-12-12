@@ -64,6 +64,14 @@ fn main() {
   `cli_value`, …) were removed in 0.2.0. This package is pre-1.0; migrate
   callers to the schema.
 
+## Examples
+
+`examples/` holds runnable references: `minimal.sd` (one command + the
+`completion` pattern), `subcommands.sd` (aliases, per-command options,
+nested `admin user add`), `prompt_process.sd` (confirm + noecho password
+via `term`, structured capture via `process`), and `testing.sd` (pure
+parse assertions, the pattern `tests/cli_test.sd` follows at scale).
+
 ## Limits
 
 No cap on options/commands/positionals (lists grow). Token length is
