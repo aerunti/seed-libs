@@ -3,6 +3,7 @@
 // net_udp_* builtins the QUIC stack will run over.
 import "std.os";
 import "../src/quic.sd";
+import "../src/qpack.sd";
 import "../../io/src/io.sd";
 import "../../tls/src/tls.sd";
 
@@ -782,6 +783,226 @@ fn main() {
   let rused = 0;
   check(quic_varint_get(ref enc, 0, ref rval, ref rused) &&
         rval == 151288809941952652, "varint 8-byte roundtrip");
+
+
+  // QPACK (RFC 9204 Appendix B sequence, encoder + decoder pair).
+  let qdec = qpack_decoder_new(220, 16);
+  let qenc = qpack_encoder_new(220);
+  let qnames = List[string]();
+  let qvalues = List[string]();
+  let qreq = 0;
+  // B.1: literal with static name reference, both directions.
+  let b1 = unhex("0000510b2f696e6465782e68746d6c");
+  check(qpack_decode_block(ref qdec, 0, ref b1, 0, len(b1), ref qnames,
+                           ref qvalues, ref qreq) == 1 &&
+        qreq == 0 && len(qnames) == 1 && get(ref qnames, 0) == ":path" &&
+        get(ref qvalues, 0) == "/index.html", "qpack B.1 decode");
+  let b1_names = List[string]();
+  push(ref b1_names, ":path");
+  let b1_values = List[string]();
+  push(ref b1_values, "/index.html");
+  let b1_es = buffer(64);
+  let b1_eused = 0;
+  let b1_block = buffer(64);
+  let b1_bused = 0;
+  check(qpack_encode_section(ref qenc, 0, ref b1_names, ref b1_values,
+                             ref b1_es, ref b1_eused, ref b1_block,
+                             ref b1_bused) &&
+        b1_eused == 0 && eq_at(b1_block[0..b1_bused], b1), "qpack B.1 encode");
+  // B.2: capacity + two inserts + post-base indexed section + ack.
+  let es2 = buffer(256);
+  let es2_used = 0;
+  check(qpack_encoder_set_capacity(ref qenc, ref es2, ref es2_used, 220),
+        "qpack set capacity");
+  let b2_names = List[string]();
+  push(ref b2_names, ":authority");
+  push(ref b2_names, ":path");
+  let b2_values = List[string]();
+  push(ref b2_values, "www.example.com");
+  push(ref b2_values, "/sample/path");
+  let b2_block = buffer(64);
+  let b2_bused = 0;
+  check(qpack_encode_section(ref qenc, 4, ref b2_names, ref b2_values,
+                             ref es2, ref es2_used, ref b2_block,
+                             ref b2_bused), "qpack B.2 encode");
+  let b2_es_rfc = unhex("3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468");
+  check(eq_at(es2[0..es2_used], b2_es_rfc), "qpack B.2 encoder stream");
+  let b2_block_rfc = unhex("03811011");
+  check(eq_at(b2_block[0..b2_bused], b2_block_rfc), "qpack B.2 block");
+  check(qpack_decoder_apply_encoder(ref qdec, ref es2, 0, es2_used),
+        "qpack B.2 decoder apply");
+  check(qdec.size == 106 && qdec.insert_count == 2,
+        "qpack B.2 table size");
+  let bn2 = List[string]();
+  let bv2 = List[string]();
+  check(qpack_decode_block(ref qdec, 4, ref b2_block, 0, b2_bused,
+                           ref bn2, ref bv2, ref qreq) == 1 &&
+        qreq == 2 && get(ref bn2, 0) == ":authority" &&
+        get(ref bv2, 1) == "/sample/path", "qpack B.2 decode");
+  let ack_out = buffer(16);
+  let ack_w = qpack_decoder_ack_section(ref qdec, ref ack_out, 0, 4, qreq);
+  check(ack_w == 1 && ack_out[0] == 132, "qpack B.2 section ack bytes");
+  check(qpack_encoder_apply_decoder(ref qenc, ref ack_out, 0, ack_w) &&
+        qenc.known_received == 2 && len(qenc.pend_req) == 0,
+        "qpack B.2 encoder ack applied");
+  // B.3: speculative insert with literal name + increment feedback.
+  let b3_es0 = es2_used;
+  check(qpack_encoder_insert_literal(ref qenc, ref es2, ref es2_used,
+                                     "custom-key", "custom-value"),
+        "qpack B.3 insert");
+  let b3_rfc = unhex("4a637573746f6d2d6b65790c637573746f6d2d76616c7565");
+  check(eq_at(es2[b3_es0..es2_used], b3_rfc), "qpack B.3 bytes");
+  check(qdec.size == 106, "qpack B.3 decoder not yet fed");
+  check(qpack_decoder_apply_encoder(ref qdec, ref es2, b3_es0, es2_used),
+        "qpack B.3 decoder apply");
+  check(qdec.size == 160 && qdec.insert_count == 3,
+        "qpack B.3 table");
+  let inc_out = buffer(16);
+  let inc_w = qpack_decoder_insert_increment(ref qdec, ref inc_out, 0);
+  check(inc_w == 1 && inc_out[0] == 1, "qpack B.3 increment bytes");
+  check(qpack_encoder_apply_decoder(ref qenc, ref inc_out, 0, inc_w) &&
+        qenc.known_received == 3, "qpack B.3 known received");
+  // B.4: duplicate, section on stream 8, stream cancellation.
+  let b4_es0 = es2_used;
+  check(qpack_encoder_duplicate(ref qenc, ref es2, ref es2_used, 2),
+        "qpack B.4 duplicate");
+  check(es2_used - b4_es0 == 1 && es2[b4_es0] == 2, "qpack B.4 dup bytes");
+  let b4_names = List[string]();
+  push(ref b4_names, ":authority");
+  push(ref b4_names, ":path");
+  push(ref b4_names, "custom-key");
+  let b4_values = List[string]();
+  push(ref b4_values, "www.example.com");
+  push(ref b4_values, "/");
+  push(ref b4_values, "custom-value");
+  let b4_block = buffer(64);
+  let b4_bused = 0;
+  check(qpack_encode_section(ref qenc, 8, ref b4_names, ref b4_values,
+                             ref es2, ref es2_used, ref b4_block,
+                             ref b4_bused), "qpack B.4 encode");
+  let b4_block_rfc = unhex("050080c181");
+  check(eq_at(b4_block[0..b4_bused], b4_block_rfc), "qpack B.4 block");
+  check(qpack_decoder_apply_encoder(ref qdec, ref es2, b4_es0, es2_used),
+        "qpack B.4 decoder apply");
+  let bn4 = List[string]();
+  let bv4 = List[string]();
+  check(qpack_decode_block(ref qdec, 8, ref b4_block, 0, b4_bused,
+                           ref bn4, ref bv4, ref qreq) == 1 &&
+        qreq == 4 && get(ref bv4, 0) == "www.example.com" &&
+        get(ref bv4, 1) == "/" && get(ref bv4, 2) == "custom-value",
+        "qpack B.4 decode");
+  let cancel_out = buffer(16);
+  let cancel_w = qpack_writer_stream_cancel(ref cancel_out, 0, 8);
+  check(cancel_w == 1 && cancel_out[0] == 72, "qpack B.4 cancel bytes");
+  check(qpack_encoder_apply_decoder(ref qenc, ref cancel_out, 0,
+                                    cancel_w) &&
+        len(qenc.pend_req) == 0, "qpack B.4 cancel applied");
+  // B.5: insert with dynamic name reference evicts the oldest entry.
+  let b5_es0 = es2_used;
+  check(qpack_encoder_insert_ref(ref qenc, ref es2, ref es2_used, false,
+                                 1, "custom-value2"), "qpack B.5 insert");
+  let b5_rfc = unhex("810d637573746f6d2d76616c756532");
+  check(eq_at(es2[b5_es0..es2_used], b5_rfc), "qpack B.5 bytes");
+  check(qenc.abs_base == 1 && qenc.size == 215,
+        "qpack B.5 encoder evicted");
+  check(qpack_decoder_apply_encoder(ref qdec, ref es2, b5_es0, es2_used),
+        "qpack B.5 decoder apply");
+  check(qdec.abs_base == 1 && qdec.size == 215 &&
+        qdec.insert_count == 5, "qpack B.5 decoder table");
+  // Referencing the evicted entry (abs 0) plus an out-of-range
+  // post-base index are both decompression errors.
+  let evict_block = unhex("060010");
+  let bn5 = List[string]();
+  let bv5 = List[string]();
+  check(qpack_decode_block(ref qdec, 12, ref evict_block, 0, 3, ref bn5,
+                           ref bv5, ref qreq) == 0 - 1 &&
+        qdec.err != "", "qpack post-base beyond required refused");
+  // Huffman-coded value (HPACK vector for www.example.com).
+  let huff_block = unhex("0000508cf1e3c2e5f23a6ba0ab90f4ff");
+  let bn6 = List[string]();
+  let bv6 = List[string]();
+  check(qpack_decode_block(ref qdec, 16, ref huff_block, 0,
+                           len(huff_block), ref bn6, ref bv6,
+                           ref qreq) == 1 &&
+        get(ref bn6, 0) == ":authority" &&
+        get(ref bv6, 0) == "www.example.com", "qpack huffman value");
+
+  // Blocked streams: reference arrives before the encoder bytes.
+  let benc = qpack_encoder_new(4096);
+  let bes = buffer(256);
+  let bes_used = 0;
+  check(qpack_encoder_set_capacity(ref benc, ref bes, ref bes_used, 4096),
+        "blocked setup capacity");
+  check(qpack_encoder_insert_literal(ref benc, ref bes, ref bes_used,
+                                     "x-blocked", "v1"),
+        "blocked setup insert");
+  let bnames = List[string]();
+  push(ref bnames, "x-blocked");
+  let bvalues = List[string]();
+  push(ref bvalues, "v1");
+  let bblock = buffer(64);
+  let bbused = 0;
+  check(qpack_encode_section(ref benc, 12, ref bnames, ref bvalues,
+                             ref bes, ref bes_used, ref bblock,
+                             ref bbused), "blocked setup encode");
+  let bdec = qpack_decoder_new(4096, 16);
+  let bn7 = List[string]();
+  let bv7 = List[string]();
+  check(qpack_decode_block(ref bdec, 12, ref bblock, 0, bbused, ref bn7,
+                           ref bv7, ref qreq) == 0 &&
+        len(bn7) == 0 && qpack_decoder_blocked_count(ref bdec) == 1,
+        "blocked stream registered");
+  check(qpack_decoder_apply_encoder(ref bdec, ref bes, 0, bes_used),
+        "blocked encoder bytes arrive");
+  check(qpack_decoder_blocked_count(ref bdec) == 0, "blocked cleared");
+  check(qpack_decode_block(ref bdec, 12, ref bblock, 0, bbused, ref bn7,
+                           ref bv7, ref qreq) == 1 &&
+        get(ref bn7, 0) == "x-blocked" && get(ref bv7, 0) == "v1",
+        "blocked then decoded");
+  let bdec0 = qpack_decoder_new(4096, 0);
+  check(qpack_decode_block(ref bdec0, 12, ref bblock, 0, bbused, ref bn7,
+                           ref bv7, ref qreq) == 0 - 1,
+        "blocked limit enforced");
+
+  // Required Insert Count wrap (RFC 9204 §4.5.1.1 example): capacity
+  // 100 (MaxEntries 3) and 10 inserts delivered; encoded 4 means a
+  // Required Insert Count of 9.
+  let wenc = qpack_encoder_new(100);
+  let wdec = qpack_decoder_new(100, 16);
+  let wes = buffer(4096);
+  let wes_used = 0;
+  let wblk = buffer(256);
+  let wblk_used = 0;
+  check(qpack_encoder_set_capacity(ref wenc, ref wes, ref wes_used, 100),
+        "wrap capacity");
+  let wi = 0;
+  let wapp = 0;
+  while wi < 10 {
+    let wname = "k" + str(wi);
+    check(qpack_encoder_insert_literal(ref wenc, ref wes, ref wes_used,
+                                       wname, "v"), "wrap insert");
+    check(qpack_decoder_apply_encoder(ref wdec, ref wes, wapp, wes_used),
+          "wrap decoder apply");
+    wapp = wes_used;
+    let wdec_out = buffer(32);
+    let winc = qpack_decoder_insert_increment(ref wdec, ref wdec_out, 0);
+    check(qpack_encoder_apply_decoder(ref wenc, ref wdec_out, 0, winc),
+          "wrap ack round");
+    wi = wi + 1;
+  }
+  let wnames = List[string]();
+  push(ref wnames, "k8");
+  let wvalues = List[string]();
+  push(ref wvalues, "v");
+  check(qpack_encode_section(ref wenc, 20, ref wnames, ref wvalues,
+                             ref wes, ref wes_used, ref wblk,
+                             ref wblk_used), "wrap encode");
+  check(wblk[0] == 4, "wrap encoded insert count is 4");
+  let wn2 = List[string]();
+  let wv2 = List[string]();
+  check(qpack_decode_block(ref wdec, 20, ref wblk, 0, wblk_used, ref wn2,
+                           ref wv2, ref qreq) == 1 && qreq == 9 &&
+        get(ref wn2, 0) == "k8", "wrap decode reconstructs 9");
 
   // Packet-number space: ACK ranges, RTT estimation, packet+time
   // loss thresholds, and the PTO timer (RFC 9002 §5/§6).

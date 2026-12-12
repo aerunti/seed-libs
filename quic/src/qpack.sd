@@ -1,0 +1,999 @@
+// qpack.sd — QPACK (RFC 9204) header compression for HTTP/3:
+// static + dynamic tables, encoder/decoder stream instructions,
+// field-line encode/decode, and blocked-stream accounting.
+//
+// Shapes follow the RFC's own examples (Appendix B is the test
+// gate). Simplifications of this foundation, all deliberate:
+//   - the encoder never Huffman-encodes (raw string literals are
+//     valid QPACK); the decoder handles Huffman via the HPACK
+//     Huffman table (RFC 9204 reuses RFC 7541 Appendix B).
+//   - no speculative/duplicate-based reference optimization beyond
+//     exact-match reuse; inserts are eviction-checked against the
+//     known-received count and outstanding section references.
+//   - eviction on the decoder side is unconditional (the encoder
+//     already guaranteed safety); decoder errors surface as a
+//     false return with `err` naming the failure.
+//   - header blocks are assembled in a 64 KiB scratch inside the
+//     encoder; larger field sections refuse.
+
+import "../../http2/src/hpack_data.sd";
+import "qpack_data.sd";
+
+// ------------------------------------------------------------ primitives
+
+fn qp_buf_grow(out: bytes, olen: int, need: int) -> bytes {
+  let cur = out;
+  while olen + need > len(cur) {
+    let bigger = buffer(len(cur) * 2 + 1024);
+    let i = 0;
+    while i < olen {
+      bigger[i] = cur[i];
+      i = i + 1;
+    }
+    cur = bigger;
+  }
+  return cur;
+}
+
+fn qp_int_read(data: bytes, ref pos: int, prefix: int) -> int {
+  if pos >= len(data) { return 0 - 1; }
+  let mask = (1 << prefix) - 1;
+  let v = data[pos] & mask;
+  pos = pos + 1;
+  if v < mask { return v; }
+  let shift = 0;
+  let guard = 0;
+  while guard < 10 {
+    guard = guard + 1;
+    if pos >= len(data) { return 0 - 1; }
+    let b = data[pos];
+    pos = pos + 1;
+    v = v + (b & 127) * (1 << shift);
+    shift = shift + 7;
+    if (b & 128) == 0 { return v; }
+    if shift > 62 { return 0 - 1; }
+  }
+  return 0 - 1;
+}
+
+// Writes into a caller-sized buffer: grow it before the call
+// (qp_buf_grow) — a ref bytes parameter cannot be reseated.
+fn qp_int_write(ref out: bytes, ref olen: int, prefix: int, pattern: int,
+                value: int) {
+  let mask = (1 << prefix) - 1;
+  if value < mask {
+    out[olen] = pattern | value;
+    olen = olen + 1;
+    return;
+  }
+  out[olen] = pattern | mask;
+  olen = olen + 1;
+  let v = value - mask;
+  while v >= 128 {
+    out[olen] = (v % 128) + 128;
+    olen = olen + 1;
+    v = v / 128;
+  }
+  out[olen] = v;
+  olen = olen + 1;
+}
+
+fn qp_huff_decode(data: bytes, ref codes: List[int], ref lens: List[int],
+                  ref out: bytes, ref olen: int) -> bool {
+  let code = 0;
+  let clen = 0;
+  let last_end = 0;
+  let bitpos = 0;
+  let total = len(data) * 8;
+  while bitpos < total {
+    let bit = (data[bitpos / 8] >> (7 - bitpos % 8)) & 1;
+    code = (code << 1) | bit;
+    clen = clen + 1;
+    bitpos = bitpos + 1;
+    let sym = 0;
+    let found = 0 - 1;
+    while sym <= 256 {
+      if get(ref lens, sym) == clen && get(ref codes, sym) == code {
+        found = sym;
+        sym = 257;
+      } else {
+        sym = sym + 1;
+      }
+    }
+    if found >= 0 {
+      if found == 256 { return false; }
+      if olen + 1 > len(out) { return false; }
+      out[olen] = found;
+      olen = olen + 1;
+      code = 0;
+      clen = 0;
+      last_end = bitpos;
+    } else if clen > 30 {
+      return false;
+    }
+  }
+  if clen > 0 {
+    if clen > 7 { return false; }
+    if code != (1 << clen) - 1 { return false; }
+    if last_end == 0 && olen > 0 { return false; }
+  }
+  return true;
+}
+
+// Reads a string literal whose first byte already carries
+// `consumed` pattern bits above the H flag (RFC 9204 §4.1.2):
+// the H bit sits at bit (7-consumed), the length is a
+// (7-consumed)-bit prefixed integer.
+fn qp_read_string(data: bytes, ref pos: int, consumed: int,
+                  ref codes: List[int], ref lens: List[int],
+                  ref out: string) -> bool {
+  if pos >= len(data) { return false; }
+  let first = data[pos];
+  let huff = ((first >> (7 - consumed)) & 1) == 1;
+  let pbits = 7 - consumed;
+  let mask = (1 << pbits) - 1;
+  let v = first & mask;
+  pos = pos + 1;
+  if v == mask {
+    let shift = 0;
+    while true {
+      if pos >= len(data) { return false; }
+      let b = data[pos];
+      pos = pos + 1;
+      v = v + (b & 127) * (1 << shift);
+      shift = shift + 7;
+      if (b & 128) == 0 { break; }
+      if shift > 62 { return false; }
+    }
+  }
+  if v < 0 || pos + v > len(data) { return false; }
+  let seg = data[pos..pos + v];
+  pos = pos + v;
+  if huff {
+    let dec = buffer(v * 2 + 16);
+    let dlen = 0;
+    if !qp_huff_decode(seg, ref codes, ref lens, ref dec, ref dlen) {
+      return false;
+    }
+    let b = dec[0..dlen];
+    out = str(b);
+    return true;
+  }
+  out = str(seg);
+  return true;
+}
+
+// Writes a raw (never Huffman) string literal: `pattern` carries
+// the representation's high bits; consumed_top bits are already
+// spoken for above the H flag (H itself written 0).
+fn qp_write_string(ref out: bytes, ref olen: int, pattern: int,
+                   consumed: int, s: string) {
+  let b = bytes(s);
+  let pbits = 7 - consumed;
+  let mask = (1 << pbits) - 1;
+  if len(b) < mask {
+    out[olen] = pattern | len(b);
+    olen = olen + 1;
+  } else {
+    out[olen] = pattern | mask;
+    olen = olen + 1;
+    let v = len(b) - mask;
+    while v >= 128 {
+      out[olen] = (v % 128) + 128;
+      olen = olen + 1;
+      v = v / 128;
+    }
+    out[olen] = v;
+    olen = olen + 1;
+  }
+  let i = 0;
+  while i < len(b) {
+    out[olen + i] = b[i];
+    i = i + 1;
+  }
+  olen = olen + len(b);
+}
+
+// ------------------------------------------------------------ tables
+
+pub struct QpackState {
+  names: List[string];
+  values: List[string];
+  static_names: List[string];
+  static_values: List[string];
+  abs_base: int;
+  insert_count: int;
+  size: int;
+  capacity: int;
+  max_capacity: int;
+  known_received: int;
+  pend_sid: List[int];
+  pend_req: List[int];
+  blocked_sid: List[int];
+  blocked_req: List[int];
+  max_blocked: int;
+  known_sent: int;
+  err: string;
+}
+
+fn qp_table_new(max_capacity: int, max_blocked: int) -> QpackState {
+  let snames = List[string]();
+  let svalues = List[string]();
+  let packed = qpack_static_packed();
+  let cur = "";
+  let field = 0;
+  let i = 0;
+  while i <= len(packed) {
+    if i == len(packed) || packed[i] == 0 {
+      if field % 2 == 0 {
+        push(ref snames, cur);
+      } else {
+        push(ref svalues, cur);
+      }
+      field = field + 1;
+      cur = "";
+    } else {
+      let b = buffer(1);
+      b[0] = packed[i];
+      cur = cur + str(b);
+    }
+    i = i + 1;
+  }
+  return QpackState { names: List[string](), values: List[string](),
+                      static_names: snames, static_values: svalues,
+                      abs_base: 0, insert_count: 0, size: 0,
+                      capacity: 0, max_capacity: max_capacity,
+                      known_received: 0, pend_sid: List[int](),
+                      pend_req: List[int](), blocked_sid: List[int](),
+                      blocked_req: List[int](),
+                      max_blocked: max_blocked, known_sent: 0, err: "" };
+}
+
+fn qp_entry_size(name: string, value: string) -> int {
+  return len(name) + len(value) + 32;
+}
+
+fn qp_table_get_abs(ref tb: QpackState, abs_idx: int, ref name: string,
+                    ref value: string) -> bool {
+  let pos = abs_idx - tb.abs_base;
+  if pos < 0 || pos >= len(tb.names) { return false; }
+  name = get(ref tb.names, pos);
+  value = get(ref tb.values, pos);
+  return true;
+}
+
+fn qp_table_find_exact(ref tb: QpackState, name: string,
+                       value: string) -> int {
+  let i = len(tb.names) - 1;
+  while i >= 0 {
+    if get(ref tb.names, i) == name && get(ref tb.values, i) == value {
+      return tb.abs_base + i;
+    }
+    i = i - 1;
+  }
+  return 0 - 1;
+}
+
+fn qp_table_find_name(ref tb: QpackState, name: string,
+                      dynamic: bool) -> int {
+  if !dynamic {
+    let i = 0;
+    while i < len(tb.static_names) {
+      if get(ref tb.static_names, i) == name { return i; }
+      i = i + 1;
+    }
+    return 0 - 1;
+  }
+  let i = len(tb.names) - 1;
+  while i >= 0 {
+    if get(ref tb.names, i) == name { return tb.abs_base + i; }
+    i = i - 1;
+  }
+  return 0 - 1;
+}
+
+// Evicts oldest entries until `extra` more bytes fit (or the table
+// is empty). Returns false without mutating when `guard` (the
+// encoder's evictable check) refuses any entry that must go.
+fn qp_table_evict_to_fit(ref tb: QpackState, extra: int,
+                         guard_abs: int) -> bool {
+  let size = tb.size;
+  let base = tb.abs_base;
+  while size > tb.capacity - extra && len(tb.names) > 0 {
+    if guard_abs >= 0 && base >= guard_abs { return false; }
+    size = size - qp_entry_size(get(ref tb.names, 0),
+                                get(ref tb.values, 0));
+    base = base + 1;
+  }
+  if size > tb.capacity - extra { return false; }
+  while tb.size > tb.capacity - extra && len(tb.names) > 0 {
+    tb.size = tb.size - qp_entry_size(get(ref tb.names, 0),
+                                      get(ref tb.values, 0));
+    let nn = List[string]();
+    let nv = List[string]();
+    let i = 1;
+    while i < len(tb.names) {
+      push(ref nn, get(ref tb.names, i));
+      push(ref nv, get(ref tb.values, i));
+      i = i + 1;
+    }
+    tb.names = nn;
+    tb.values = nv;
+    tb.abs_base = tb.abs_base + 1;
+  }
+  return true;
+}
+
+// Unconditional insert (decoder side, and capacity changes): evicts
+// oldest-first until the entry fits. False when the entry alone
+// exceeds the capacity.
+fn qp_table_insert_raw(ref tb: QpackState, name: string,
+                       value: string) -> bool {
+  let esz = qp_entry_size(name, value);
+  if esz > tb.capacity { return false; }
+  if !qp_table_evict_to_fit(ref tb, esz, 0 - 1) { return false; }
+  push(ref tb.names, name);
+  push(ref tb.values, value);
+  tb.size = tb.size + esz;
+  tb.insert_count = tb.insert_count + 1;
+  return true;
+}
+
+// ------------------------------------------------------------ encoder
+
+pub fn qpack_encoder_new(max_capacity: int) -> QpackState {
+  return qp_table_new(max_capacity, 0);
+}
+
+// Smallest absolute index an unacknowledged section still
+// references (insert_count when nothing is outstanding): entries at
+// or above it are not evictable yet, and neither is anything at or
+// above the known-received count.
+fn qp_enc_guard(ref enc: QpackState) -> int {
+  let g = enc.known_received;
+  let i = 0;
+  while i < len(enc.pend_req) {
+    if get(ref enc.pend_req, i) < g { g = get(ref enc.pend_req, i); }
+    i = i + 1;
+  }
+  return g;
+}
+
+fn qp_enc_insert(ref enc: QpackState, name: string,
+                 value: string) -> bool {
+  let esz = qp_entry_size(name, value);
+  if esz > enc.capacity { return false; }
+  if !qp_table_evict_to_fit(ref enc, esz, qp_enc_guard(ref enc)) {
+    return false;
+  }
+  push(ref enc.names, name);
+  push(ref enc.values, value);
+  enc.size = enc.size + esz;
+  enc.insert_count = enc.insert_count + 1;
+  return true;
+}
+
+pub fn qpack_encoder_set_capacity(ref enc: QpackState, ref stream: bytes,
+                                  ref used: int, capacity: int) -> bool {
+  if capacity < 0 || capacity > enc.max_capacity { return false; }
+  // Refuse when the reduction would evict a guarded entry.
+  let size = enc.size;
+  let base = enc.abs_base;
+  let guard = qp_enc_guard(ref enc);
+  let names = enc.names;
+  let values = enc.values;
+  let i = 0;
+  while size > capacity && i < len(names) {
+    if base >= guard { return false; }
+    size = size - qp_entry_size(get(ref names, i), get(ref values, i));
+    base = base + 1;
+    i = i + 1;
+  }
+  qp_int_write(ref stream, ref used, 5, 32, capacity);
+  enc.capacity = capacity;
+  qp_table_evict_to_fit(ref enc, 0, 0 - 1);
+  return true;
+}
+
+// Insert With Literal Name (§4.3.3) into the dynamic table and the
+// encoder stream. False when the entry cannot be inserted safely.
+pub fn qpack_encoder_insert_literal(ref enc: QpackState,
+                                    ref stream: bytes, ref used: int,
+                                    name: string,
+                                    value: string) -> bool {
+  if !qp_enc_insert(ref enc, name, value) { return false; }
+  qp_int_write(ref stream, ref used, 5, 64, len(name));
+  let nb = bytes(name);
+  let i = 0;
+  while i < len(nb) {
+    stream[used + i] = nb[i];
+    i = i + 1;
+  }
+  used = used + len(nb);
+  qp_write_string(ref stream, ref used, 0, 0, value);
+  return true;
+}
+
+// Insert With Name Reference (§4.3.2): static (T=1) or dynamic
+// relative index (T=0, relative to the current insert count).
+pub fn qpack_encoder_insert_ref(ref enc: QpackState, ref stream: bytes,
+                                ref used: int, static_ref: bool, idx: int,
+                                value: string) -> bool {
+  let name = "";
+  if static_ref {
+    if idx < 0 || idx >= len(enc.static_names) { return false; }
+    name = get(ref enc.static_names, idx);
+  } else {
+    let abs_idx = enc.insert_count - 1 - idx;
+    let v = "";
+    if !qp_table_get_abs(ref enc, abs_idx, ref name, ref v) {
+      return false;
+    }
+  }
+  if !qp_enc_insert(ref enc, name, value) { return false; }
+  let pattern = 192;
+  if !static_ref { pattern = 128; }
+  qp_int_write(ref stream, ref used, 6, pattern, idx);
+  qp_write_string(ref stream, ref used, 0, 0, value);
+  return true;
+}
+
+// Duplicate (§4.3.4): relative index into the dynamic table.
+pub fn qpack_encoder_duplicate(ref enc: QpackState, ref stream: bytes,
+                               ref used: int, rel: int) -> bool {
+  let abs_idx = enc.insert_count - 1 - rel;
+  let name = "";
+  let value = "";
+  if rel < 0 || !qp_table_get_abs(ref enc, abs_idx, ref name,
+                                  ref value) {
+    return false;
+  }
+  if !qp_enc_insert(ref enc, name, value) { return false; }
+  qp_int_write(ref stream, ref used, 5, 0, rel);
+  return true;
+}
+
+fn qp_enc_insert_for_field(ref enc: QpackState, ref stream: bytes,
+                           ref used: int, name: string,
+                           value: string) -> bool {
+  let sname = qp_table_find_name(ref enc, name, false);
+  if sname >= 0 {
+    return qpack_encoder_insert_ref(ref enc, ref stream, ref used, true,
+                                    sname, value);
+  }
+  let dname = qp_table_find_name(ref enc, name, true);
+  if dname >= 0 {
+    return qpack_encoder_insert_ref(ref enc, ref stream, ref used, false,
+                                    enc.insert_count - 1 - dname,
+                                    value);
+  }
+  return qpack_encoder_insert_literal(ref enc, ref stream, ref used,
+                                      name, value);
+}
+
+// Encodes one field section. Encoder-stream instructions go to
+// enc_stream[used..], the encoded section to block[block_used..].
+// False when the section does not fit or cannot be encoded.
+pub fn qpack_encode_section(ref enc: QpackState, stream_id: int,
+                            ref names: List[string],
+                            ref values: List[string],
+                            ref enc_stream: bytes, ref enc_used: int,
+                            ref block: bytes,
+                            ref block_used: int) -> bool {
+  if len(names) != len(values) { return false; }
+  let tmp = buffer(65536);
+  let tlen = 0;
+  let base = enc.insert_count;
+  let required = 0;
+  let i = 0;
+  while i < len(names) {
+    let name = get(ref names, i);
+    let value = get(ref values, i);
+    let sidx = qp_table_find_exact_static(ref enc, name, value);
+    if sidx >= 0 {
+      qp_int_write(ref tmp, ref tlen, 6, 192, sidx);
+      i = i + 1;
+      continue;
+    }
+    let didx = qp_table_find_exact(ref enc, name, value);
+    if didx >= 0 {
+      if didx >= base {
+        qp_int_write(ref tmp, ref tlen, 4, 16, didx - base);
+      } else {
+        qp_int_write(ref tmp, ref tlen, 6, 128, base - 1 - didx);
+      }
+      if didx + 1 > required { required = didx + 1; }
+      i = i + 1;
+      continue;
+    }
+    if qp_enc_insert_for_field(ref enc, ref enc_stream, ref enc_used,
+                               name, value) {
+      let abs_idx = enc.insert_count - 1;
+      qp_int_write(ref tmp, ref tlen, 4, 16, abs_idx - base);
+      if abs_idx + 1 > required { required = abs_idx + 1; }
+      i = i + 1;
+      continue;
+    }
+    let sname = qp_table_find_name(ref enc, name, false);
+    if sname >= 0 {
+      qp_int_write(ref tmp, ref tlen, 4, 80, sname);
+    } else {
+      let dname = qp_table_find_name(ref enc, name, true);
+      if dname >= 0 && dname < base {
+        qp_int_write(ref tmp, ref tlen, 4, 64, base - 1 - dname);
+      } else if dname >= 0 {
+        qp_int_write(ref tmp, ref tlen, 3, 0, dname - base);
+      } else {
+        qp_write_string(ref tmp, ref tlen, 32, 4, name);
+      }
+    }
+    qp_write_string(ref tmp, ref tlen, 0, 0, value);
+    i = i + 1;
+  }
+  let max_entries = enc.max_capacity / 32;
+  let enc_insert_count = 0;
+  if required > 0 {
+    if max_entries == 0 { return false; }
+    enc_insert_count = (required % (2 * max_entries)) + 1;
+  }
+  qp_int_write(ref block, ref block_used, 8, 0, enc_insert_count);
+  if base >= required {
+    qp_int_write(ref block, ref block_used, 7, 0, base - required);
+  } else {
+    qp_int_write(ref block, ref block_used, 7, 128,
+                 required - base - 1);
+  }
+  let j = 0;
+  while j < tlen {
+    block[block_used + j] = tmp[j];
+    j = j + 1;
+  }
+  block_used = block_used + tlen;
+  if required > 0 {
+    push(ref enc.pend_sid, stream_id);
+    push(ref enc.pend_req, required);
+  }
+  return true;
+}
+
+fn qp_table_find_exact_static(ref tb: QpackState, name: string,
+                              value: string) -> int {
+  let i = 0;
+  while i < len(tb.static_names) {
+    if get(ref tb.static_names, i) == name &&
+       get(ref tb.static_values, i) == value {
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+// Applies decoder-stream instructions (§4.4): section
+// acknowledgments retire the oldest outstanding section for their
+// stream and advance the known-received count; cancellations drop
+// a stream's outstanding references; insert-count increments
+// advance the count directly. False on protocol errors.
+pub fn qpack_encoder_apply_decoder(ref enc: QpackState, ref data: bytes,
+                                   off: int, end: int) -> bool {
+  if off < 0 || end > len(data) { return false; }
+  let p = off;
+  while p < end {
+    let b = data[p];
+    if (b & 128) != 0 {
+      let sid = qp_int_read(data, ref p, 7);
+      if sid < 0 { return false; }
+      let found = 0 - 1;
+      let i = 0;
+      while i < len(enc.pend_sid) {
+        if get(ref enc.pend_sid, i) == sid && found < 0 { found = i; }
+        i = i + 1;
+      }
+      if found < 0 { return false; }
+      let req = get(ref enc.pend_req, found);
+      if req > enc.known_received { enc.known_received = req; }
+      let ns = List[int]();
+      let nr = List[int]();
+      let j = 0;
+      while j < len(enc.pend_sid) {
+        if j != found {
+          push(ref ns, get(ref enc.pend_sid, j));
+          push(ref nr, get(ref enc.pend_req, j));
+        }
+        j = j + 1;
+      }
+      enc.pend_sid = ns;
+      enc.pend_req = nr;
+    } else if (b & 192) == 64 {
+      let sid = qp_int_read(data, ref p, 6);
+      if sid < 0 { return false; }
+      let ns = List[int]();
+      let nr = List[int]();
+      let i = 0;
+      while i < len(enc.pend_sid) {
+        if get(ref enc.pend_sid, i) != sid {
+          push(ref ns, get(ref enc.pend_sid, i));
+          push(ref nr, get(ref enc.pend_req, i));
+        }
+        i = i + 1;
+      }
+      enc.pend_sid = ns;
+      enc.pend_req = nr;
+    } else {
+      let inc = qp_int_read(data, ref p, 6);
+      if inc <= 0 { return false; }
+      enc.known_received = enc.known_received + inc;
+      if enc.known_received > enc.insert_count { return false; }
+    }
+  }
+  return true;
+}
+
+// ------------------------------------------------------------ decoder
+
+pub fn qpack_decoder_new(max_capacity: int,
+                         max_blocked: int) -> QpackState {
+  return qp_table_new(max_capacity, max_blocked);
+}
+
+fn qp_req_insert_count(enc_count: int, total_inserts: int,
+                       max_entries: int) -> int {
+  // -1 signals a protocol error (§4.5.1.1 reconstruction).
+  if enc_count == 0 { return 0; }
+  let full_range = 2 * max_entries;
+  if full_range == 0 || enc_count > full_range { return 0 - 1; }
+  let max_value = total_inserts + max_entries;
+  let max_wrapped = (max_value / full_range) * full_range;
+  let req = max_wrapped + enc_count - 1;
+  if req > max_value {
+    if req <= full_range { return 0 - 1; }
+    let req2 = req - full_range;
+    if req2 == 0 { return 0 - 1; }
+    return req2;
+  }
+  if req == 0 { return 0 - 1; }
+  return req;
+}
+
+fn qp_dec_remove_blocked(ref dec: QpackState, sid: int) {
+  let ns = List[int]();
+  let nr = List[int]();
+  let i = 0;
+  while i < len(dec.blocked_sid) {
+    if get(ref dec.blocked_sid, i) != sid {
+      push(ref ns, get(ref dec.blocked_sid, i));
+      push(ref nr, get(ref dec.blocked_req, i));
+    }
+    i = i + 1;
+  }
+  dec.blocked_sid = ns;
+  dec.blocked_req = nr;
+}
+
+fn qp_dec_prune_blocked(ref dec: QpackState) {
+  let ns = List[int]();
+  let nr = List[int]();
+  let i = 0;
+  while i < len(dec.blocked_sid) {
+    if get(ref dec.blocked_req, i) > dec.insert_count {
+      push(ref ns, get(ref dec.blocked_sid, i));
+      push(ref nr, get(ref dec.blocked_req, i));
+    }
+    i = i + 1;
+  }
+  dec.blocked_sid = ns;
+  dec.blocked_req = nr;
+}
+
+// Decodes one encoded field section. Returns 1 on success (fields
+// appended to names/values, req_out set), 0 when blocked on the
+// dynamic table (the stream is registered; nothing is appended),
+// and -1 on error (dec.err set). Output lists are appended to.
+pub fn qpack_decode_block(ref dec: QpackState, sid: int,
+                          ref data: bytes, off: int, end: int,
+                          ref names: List[string],
+                          ref values: List[string],
+                          ref req_out: int) -> int {
+  dec.err = "";
+  req_out = 0;
+  if off < 0 || end > len(data) || off > end {
+    dec.err = "qpack: block out of range";
+    return 0 - 1;
+  }
+  let codes = List[int]();
+  let lens = List[int]();
+  hpack_huff_codes(ref codes);
+  hpack_huff_lens(ref lens);
+  let p = off;
+  let enc_count = qp_int_read(data, ref p, 8);
+  if enc_count < 0 { dec.err = "qpack: bad insert count"; return 0 - 1; }
+  let max_entries = dec.max_capacity / 32;
+  let req = qp_req_insert_count(enc_count, dec.insert_count,
+                                max_entries);
+  if req < 0 { dec.err = "qpack: insert count out of range"; return 0 - 1; }
+  if p >= end && req > dec.insert_count {
+    // No delta byte: still blocked on the count alone below.
+  }
+  if p >= end {
+    dec.err = "qpack: truncated prefix";
+    return 0 - 1;
+  }
+  let sign_byte = data[p];
+  let delta = qp_int_read(data, ref p, 7);
+  if delta < 0 { dec.err = "qpack: bad delta base"; return 0 - 1; }
+  let base = 0;
+  if (sign_byte & 128) != 0 {
+    if req <= delta {
+      dec.err = "qpack: negative base";
+      return 0 - 1;
+    }
+    base = req - delta - 1;
+  } else {
+    base = req + delta;
+  }
+  if req > dec.insert_count {
+    let existing = 0 - 1;
+    let ei = 0;
+    while ei < len(dec.blocked_sid) {
+      if get(ref dec.blocked_sid, ei) == sid { existing = ei; }
+      ei = ei + 1;
+    }
+    if existing >= 0 {
+      set(ref dec.blocked_req, existing, req);
+    } else {
+      if len(dec.blocked_sid) >= dec.max_blocked {
+        dec.err = "qpack: too many blocked streams";
+        return 0 - 1;
+      }
+      push(ref dec.blocked_sid, sid);
+      push(ref dec.blocked_req, req);
+    }
+    return 0;
+  }
+  req_out = req;
+  let tmp_names = List[string]();
+  let tmp_values = List[string]();
+  let expected = 0;
+  while p < end {
+    let b = data[p];
+    let name = "";
+    let value = "";
+    if (b & 128) != 0 {
+      let t = (b >> 6) & 1;
+      let idx = qp_int_read(data, ref p, 6);
+      if idx < 0 { dec.err = "qpack: bad indexed"; return 0 - 1; }
+      if t == 1 {
+        if idx >= len(dec.static_names) {
+          dec.err = "qpack: static index out of range";
+          return 0 - 1;
+        }
+        name = get(ref dec.static_names, idx);
+        value = get(ref dec.static_values, idx);
+      } else {
+        let abs_idx = base - 1 - idx;
+        if abs_idx < 0 || abs_idx >= req ||
+           !qp_table_get_abs(ref dec, abs_idx, ref name,
+                             ref value) {
+          dec.err = "qpack: dynamic index invalid";
+          return 0 - 1;
+        }
+        if abs_idx + 1 > expected { expected = abs_idx + 1; }
+      }
+    } else if (b & 192) == 64 {
+      let t = (b >> 4) & 1;
+      let idx = qp_int_read(data, ref p, 4);
+      if idx < 0 { dec.err = "qpack: bad name reference"; return 0 - 1; }
+      if t == 1 {
+        if idx >= len(dec.static_names) {
+          dec.err = "qpack: static name index out of range";
+          return 0 - 1;
+        }
+        name = get(ref dec.static_names, idx);
+      } else {
+        let abs_idx = base - 1 - idx;
+        let dummy = "";
+        if abs_idx < 0 || abs_idx >= req ||
+           !qp_table_get_abs(ref dec, abs_idx, ref name,
+                             ref dummy) {
+          dec.err = "qpack: dynamic name index invalid";
+          return 0 - 1;
+        }
+        if abs_idx + 1 > expected { expected = abs_idx + 1; }
+      }
+      if !qp_read_string(data, ref p, 0, ref codes, ref lens,
+                        ref value) {
+        dec.err = "qpack: bad value string";
+        return 0 - 1;
+      }
+    } else if (b & 240) == 16 {
+      let idx = qp_int_read(data, ref p, 4);
+      if idx < 0 { dec.err = "qpack: bad post-base index"; return 0 - 1; }
+      let abs_idx = base + idx;
+      if abs_idx >= req ||
+         !qp_table_get_abs(ref dec, abs_idx, ref name, ref value) {
+        dec.err = "qpack: post-base index invalid";
+        return 0 - 1;
+      }
+      if abs_idx + 1 > expected { expected = abs_idx + 1; }
+    } else if (b & 240) == 0 {
+      let idx = qp_int_read(data, ref p, 3);
+      if idx < 0 { dec.err = "qpack: bad post-base name"; return 0 - 1; }
+      let abs_idx = base + idx;
+      let dummy = "";
+      if abs_idx >= req ||
+         !qp_table_get_abs(ref dec, abs_idx, ref name, ref dummy) {
+        dec.err = "qpack: post-base name invalid";
+        return 0 - 1;
+      }
+      if abs_idx + 1 > expected { expected = abs_idx + 1; }
+      if !qp_read_string(data, ref p, 0, ref codes, ref lens,
+                        ref value) {
+        dec.err = "qpack: bad value string";
+        return 0 - 1;
+      }
+    } else {
+      if !qp_read_string(data, ref p, 4, ref codes, ref lens,
+                        ref name) {
+        dec.err = "qpack: bad literal name";
+        return 0 - 1;
+      }
+      if !qp_read_string(data, ref p, 0, ref codes, ref lens,
+                        ref value) {
+        dec.err = "qpack: bad value string";
+        return 0 - 1;
+      }
+    }
+    push(ref tmp_names, name);
+    push(ref tmp_values, value);
+  }
+  if req < expected {
+    dec.err = "qpack: required insert count too small";
+    return 0 - 1;
+  }
+  let i = 0;
+  while i < len(tmp_names) {
+    push(ref names, get(ref tmp_names, i));
+    push(ref values, get(ref tmp_values, i));
+    i = i + 1;
+  }
+  qp_dec_remove_blocked(ref dec, sid);
+  return 1;
+}
+
+// Applies encoder-stream instructions (§4.3) to the decoder's table.
+// After each insert, unblocked streams drop off the blocked list.
+pub fn qpack_decoder_apply_encoder(ref dec: QpackState, ref data: bytes,
+                                   off: int, end: int) -> bool {
+  dec.err = "";
+  if off < 0 || end > len(data) || off > end {
+    dec.err = "qpack: encoder stream out of range";
+    return false;
+  }
+  let codes = List[int]();
+  let lens = List[int]();
+  hpack_huff_codes(ref codes);
+  hpack_huff_lens(ref lens);
+  let p = off;
+  while p < end {
+    let b = data[p];
+    if (b & 224) == 32 {
+      let cap = qp_int_read(data, ref p, 5);
+      if cap < 0 || cap > dec.max_capacity {
+        dec.err = "qpack: capacity above maximum";
+        return false;
+      }
+      dec.capacity = cap;
+      if !qp_table_evict_to_fit(ref dec, 0, 0 - 1) {
+        dec.err = "qpack: capacity eviction failed";
+        return false;
+      }
+    } else if (b & 128) != 0 {
+      let t = (b >> 6) & 1;
+      let idx = qp_int_read(data, ref p, 6);
+      if idx < 0 { dec.err = "qpack: bad insert index"; return false; }
+      let name = "";
+      if t == 1 {
+        if idx >= len(dec.static_names) {
+          dec.err = "qpack: static insert index out of range";
+          return false;
+        }
+        name = get(ref dec.static_names, idx);
+      } else {
+        let abs_idx = dec.insert_count - 1 - idx;
+        let dummy = "";
+        if abs_idx < dec.abs_base ||
+           !qp_table_get_abs(ref dec, abs_idx, ref name,
+                             ref dummy) {
+          dec.err = "qpack: dynamic insert index invalid";
+          return false;
+        }
+      }
+      let value = "";
+      if !qp_read_string(data, ref p, 0, ref codes, ref lens,
+                        ref value) {
+        dec.err = "qpack: bad insert value";
+        return false;
+      }
+      if !qp_table_insert_raw(ref dec, name, value) {
+        dec.err = "qpack: insert exceeds capacity";
+        return false;
+      }
+      qp_dec_prune_blocked(ref dec);
+    } else if (b & 192) == 64 {
+      let name = "";
+      if !qp_read_string(data, ref p, 2, ref codes, ref lens,
+                         ref name) {
+        dec.err = "qpack: bad literal insert name";
+        return false;
+      }
+      let value = "";
+      if !qp_read_string(data, ref p, 0, ref codes, ref lens,
+                         ref value) {
+        dec.err = "qpack: bad insert value";
+        return false;
+      }
+      if !qp_table_insert_raw(ref dec, name, value) {
+        dec.err = "qpack: insert exceeds capacity";
+        return false;
+      }
+      qp_dec_prune_blocked(ref dec);
+    } else {
+      let rel = qp_int_read(data, ref p, 5);
+      if rel < 0 { dec.err = "qpack: bad duplicate index"; return false; }
+      let abs_idx = dec.insert_count - 1 - rel;
+      let name = "";
+      let value = "";
+      if abs_idx < dec.abs_base ||
+         !qp_table_get_abs(ref dec, abs_idx, ref name, ref value) {
+        dec.err = "qpack: duplicate index invalid";
+        return false;
+      }
+      if !qp_table_insert_raw(ref dec, name, value) {
+        dec.err = "qpack: insert exceeds capacity";
+        return false;
+      }
+      qp_dec_prune_blocked(ref dec);
+    }
+  }
+  return true;
+}
+
+pub fn qpack_decoder_blocked_count(ref dec: QpackState) -> int {
+  return len(dec.blocked_sid);
+}
+
+// Decoder-stream writers (§4.4). The ack/increment writers also
+// advance the decoder's known-sent watermark.
+pub fn qpack_writer_section_ack(ref out: bytes, off: int,
+                                sid: int) -> int {
+  let olen = off;
+  qp_int_write(ref out, ref olen, 7, 128, sid);
+  return olen - off;
+}
+
+pub fn qpack_writer_stream_cancel(ref out: bytes, off: int,
+                                  sid: int) -> int {
+  let olen = off;
+  qp_int_write(ref out, ref olen, 6, 64, sid);
+  return olen - off;
+}
+
+pub fn qpack_decoder_ack_section(ref dec: QpackState, ref out: bytes,
+                                 off: int, sid: int,
+                                 req_insert_count: int) -> int {
+  if req_insert_count > dec.known_sent {
+    dec.known_sent = req_insert_count;
+  }
+  return qpack_writer_section_ack(ref out, off, sid);
+}
+
+pub fn qpack_decoder_insert_increment(ref dec: QpackState,
+                                      ref out: bytes,
+                                      off: int) -> int {
+  let inc = dec.insert_count - dec.known_sent;
+  if inc <= 0 { return 0; }
+  let olen = off;
+  qp_int_write(ref out, ref olen, 6, 0, inc);
+  dec.known_sent = dec.insert_count;
+  return olen - off;
+}
