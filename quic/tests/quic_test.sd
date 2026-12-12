@@ -814,44 +814,60 @@ fn main() {
         "ack frame roundtrip");
 
   let sp3 = quic_space_new(false);
-  check(quic_space_on_sent(ref sp3, 1000, true) == 0, "sent pn0");
+  check(quic_space_on_sent(ref sp3, 1000, true, 1200) == 0, "sent pn0");
   check(!quic_space_pto_expired(ref sp3, 2021), "pto not yet initially");
   check(quic_space_pto_expired(ref sp3, 2022), "pto fires at 333+664+25");
   let spi = 1;
   while spi <= 5 {
-    check(quic_space_on_sent(ref sp3, 1000, true) == spi, "sent pn seq");
+    check(quic_space_on_sent(ref sp3, 1000, true, 1200) == spi, "sent pn seq");
     spi = spi + 1;
   }
   let ack_one = List[int]();
   push(ref ack_one, 5);
   push(ref ack_one, 5);
-  check(quic_space_on_ack(ref sp3, ref ack_one, 5, 0, 1100) == 1,
+  let ap1 = List[int]();
+  let am1 = List[int]();
+  let az1 = List[int]();
+  check(quic_space_on_ack(ref sp3, ref ack_one, 5, 0, 1100, ref ap1,
+                          ref am1, ref az1) == 1,
         "ack newly one");
   check(sp3.rtt_smoothed == 100 && sp3.rtt_var == 50 &&
         sp3.rtt_min == 100, "rtt first sample");
   let lost = List[int]();
-  check(quic_space_detect_loss(ref sp3, 1100, ref lost) == 3 &&
+  let lms = List[int]();
+  let lsz = List[int]();
+  check(quic_space_detect_loss(ref sp3, 1100, ref lost, ref lms,
+                               ref lsz) == 3 &&
         get(ref lost, 0) == 0 && get(ref lost, 1) == 1 &&
         get(ref lost, 2) == 2, "packet threshold loss");
   check(sp3.loss_time == 1112, "loss timer armed");
-  check(quic_space_detect_loss(ref sp3, 1113, ref lost) == 2 &&
+  check(quic_space_detect_loss(ref sp3, 1113, ref lost, ref lms,
+                               ref lsz) == 2 &&
         get(ref lost, 0) == 3 && get(ref lost, 1) == 4,
         "time threshold loss");
-  check(quic_space_on_sent(ref sp3, 2000, true) == 6, "sent pn6");
+  check(quic_space_on_sent(ref sp3, 2000, true, 1200) == 6, "sent pn6");
   let ack6 = List[int]();
   push(ref ack6, 6);
   push(ref ack6, 6);
-  check(quic_space_on_ack(ref sp3, ref ack6, 6, 8, 2120) == 1, "ack pn6");
+  let ap6 = List[int]();
+  let am6 = List[int]();
+  let az6 = List[int]();
+  check(quic_space_on_ack(ref sp3, ref ack6, 6, 8, 2120, ref ap6,
+                          ref am6, ref az6) == 1, "ack pn6");
   check(sp3.rtt_smoothed == 101 && sp3.rtt_var == 40 &&
         sp3.rtt_min == 100, "rtt second sample");
-  check(quic_space_on_sent(ref sp3, 3000, true) == 7, "sent pn7");
+  check(quic_space_on_sent(ref sp3, 3000, true, 1200) == 7, "sent pn7");
   let ack7 = List[int]();
   push(ref ack7, 7);
   push(ref ack7, 7);
-  check(quic_space_on_ack(ref sp3, ref ack7, 7, 0, 3090) == 1, "ack pn7");
+  let ap7 = List[int]();
+  let am7 = List[int]();
+  let az7 = List[int]();
+  check(quic_space_on_ack(ref sp3, ref ack7, 7, 0, 3090, ref ap7,
+                          ref am7, ref az7) == 1, "ack pn7");
   check(sp3.rtt_smoothed == 99 && sp3.rtt_var == 32 &&
         sp3.rtt_min == 90, "rtt third sample");
-  check(quic_space_on_sent(ref sp3, 4000, true) == 8, "sent pn8");
+  check(quic_space_on_sent(ref sp3, 4000, true, 1200) == 8, "sent pn8");
   check(!quic_space_pto_expired(ref sp3, 4251), "pto not yet after samples");
   check(quic_space_pto_expired(ref sp3, 4252), "pto at 99+128+25");
   quic_space_on_probe(ref sp3, 4252);
@@ -911,6 +927,125 @@ fn main() {
   check(quic_max_streams_frame_get(ref mframe, 0, mw3, ref m_bidi,
                                    ref m_val) &&
         m_bidi && m_val == 7, "max streams frame");
+
+
+  // Congestion control (RFC 9002 §7, Appendix B): slow start,
+  // recovery entry/exit, avoidance growth, minimum window, and
+  // persistent-congestion collapse.
+  let cc = quic_cc_new(1200);
+  check(cc.cwnd == 12000 && cc.ssthresh == 4611686018427387903 &&
+        cc.min_window == 2400, "cc initial window");
+  let cci = 0;
+  while cci < 10 {
+    quic_cc_on_sent(ref cc, 1200);
+    cci = cci + 1;
+  }
+  check(cc.bytes_in_flight == 12000, "cc bif at window");
+  check(!quic_cc_can_send(ref cc, 1), "cc cannot send over window");
+  quic_cc_on_acked_packet(ref cc, 1200, 1000);
+  check(cc.cwnd == 13200 && cc.bytes_in_flight == 10800,
+        "cc slow start growth");
+  let sp_dummy = quic_space_new(false);
+  let cc_l1 = List[int]();
+  push(ref cc_l1, 4000);
+  let cc_s1 = List[int]();
+  push(ref cc_s1, 1200);
+  quic_cc_on_lost_packets(ref cc, ref sp_dummy, ref cc_l1, ref cc_s1,
+                          5000);
+  check(cc.cwnd == 6600 && cc.ssthresh == 6600 &&
+        cc.bytes_in_flight == 9600, "cc loss event halves");
+  quic_cc_on_acked_packet(ref cc, 1200, 4000);
+  check(cc.cwnd == 6600 && cc.bytes_in_flight == 8400,
+        "cc no growth in recovery");
+  quic_cc_on_acked_packet(ref cc, 1200, 6000);
+  check(cc.cwnd == 6818, "cc avoidance growth got " + str(cc.cwnd));
+  let cc_l2 = List[int]();
+  push(ref cc_l2, 5500);
+  quic_cc_on_lost_packets(ref cc, ref sp_dummy, ref cc_l2, ref cc_s1,
+                          7000);
+  check(cc.cwnd == 3409 && cc.ssthresh == 3409, "cc second event");
+  quic_cc_on_congestion_event(ref cc, 6000, 8000);
+  check(cc.cwnd == 3409 && cc.recovery_start_ms == 7000,
+        "cc event in recovery ignored");
+  quic_cc_on_congestion_event(ref cc, 9000, 9000);
+  check(cc.cwnd == 2400 && cc.ssthresh == 1704, "cc minimum window");
+  cc.limited = true;
+  quic_cc_on_acked_packet(ref cc, 1200, 9500);
+  check(cc.cwnd == 2400, "cc limited does not grow");
+
+  // Persistent congestion: two losses spanning more than the PC
+  // duration with nothing acked between collapses the window. A
+  // later acked packet (pn4) is what makes the earlier ones
+  // detectable by the time threshold at all.
+  let sp4 = quic_space_new(false);
+  let cc4 = quic_cc_new(1200);
+  quic_space_on_sent(ref sp4, 1000, true, 1200);
+  quic_cc_on_sent(ref cc4, 1200);
+  let p4 = List[int]();
+  push(ref p4, 0);
+  push(ref p4, 0);
+  let q_pn = List[int]();
+  let q_ms = List[int]();
+  let q_sz = List[int]();
+  quic_space_on_ack(ref sp4, ref p4, 0, 0, 1100, ref q_pn, ref q_ms,
+                    ref q_sz);
+  quic_cc_on_acked_packet(ref cc4, 1200, 1000);
+  quic_space_on_sent(ref sp4, 2000, true, 1200);
+  quic_space_on_sent(ref sp4, 2200, true, 1200);
+  quic_space_on_sent(ref sp4, 3200, true, 1200);
+  quic_space_on_sent(ref sp4, 3300, true, 1200);
+  quic_cc_on_sent(ref cc4, 1200);
+  quic_cc_on_sent(ref cc4, 1200);
+  quic_cc_on_sent(ref cc4, 1200);
+  quic_cc_on_sent(ref cc4, 1200);
+  let p44 = List[int]();
+  push(ref p44, 4);
+  push(ref p44, 4);
+  quic_space_on_ack(ref sp4, ref p44, 4, 0, 3400, ref q_pn, ref q_ms,
+                    ref q_sz);
+  quic_cc_on_acked_packet(ref cc4, 1200, 3300);
+  let lost4 = List[int]();
+  let lms4 = List[int]();
+  let lsz4 = List[int]();
+  check(quic_space_detect_loss(ref sp4, 4000, ref lost4, ref lms4,
+                               ref lsz4) == 3, "pc losses declared");
+  quic_cc_on_lost_packets(ref cc4, ref sp4, ref lms4, ref lsz4, 4000);
+  check(cc4.cwnd == 2400 && cc4.recovery_start_ms == 0,
+        "pc collapses window got " + str(cc4.cwnd));
+
+  // Same span, but a packet sent between the losses was acked:
+  // not persistent congestion, just the halving.
+  let sp5 = quic_space_new(false);
+  let cc5 = quic_cc_new(1200);
+  quic_space_on_sent(ref sp5, 1000, true, 1200);
+  quic_cc_on_sent(ref cc5, 1200);
+  quic_space_on_ack(ref sp5, ref p4, 0, 0, 1100, ref q_pn, ref q_ms,
+                    ref q_sz);
+  quic_cc_on_acked_packet(ref cc5, 1200, 1000);
+  quic_space_on_sent(ref sp5, 2000, true, 1200);
+  quic_space_on_sent(ref sp5, 2200, true, 1200);
+  quic_space_on_sent(ref sp5, 3200, true, 1200);
+  quic_space_on_sent(ref sp5, 3300, true, 1200);
+  quic_cc_on_sent(ref cc5, 1200);
+  quic_cc_on_sent(ref cc5, 1200);
+  quic_cc_on_sent(ref cc5, 1200);
+  quic_cc_on_sent(ref cc5, 1200);
+  let p5 = List[int]();
+  push(ref p5, 2);
+  push(ref p5, 2);
+  push(ref p5, 4);
+  push(ref p5, 4);
+  quic_space_on_ack(ref sp5, ref p5, 4, 0, 3400, ref q_pn, ref q_ms,
+                    ref q_sz);
+  quic_cc_on_acked_packet(ref cc5, 1200, 2200);
+  quic_cc_on_acked_packet(ref cc5, 1200, 3300);
+  let lost5 = List[int]();
+  let lms5 = List[int]();
+  let lsz5 = List[int]();
+  check(quic_space_detect_loss(ref sp5, 4000, ref lost5, ref lms5,
+                               ref lsz5) == 2, "non-pc losses declared");
+  quic_cc_on_lost_packets(ref cc5, ref sp5, ref lms5, ref lsz5, 4000);
+  check(cc5.cwnd == 7800, "non-pc just halves got " + str(cc5.cwnd));
 
   if file_exists("/usr/bin/sw_vers") {
     print("udp loopback skipped on macOS (net_udp_send_to errors there)\n");
@@ -1253,7 +1388,7 @@ fn main() {
                                                       len(sdata), false);
                       check(sw > 0, "hs client stream frame");
                       let spn = quic_space_on_sent(ref sp_cli, 1797200000,
-                                                   true);
+                                                   true, 1200);
                       let srv_scid2 = unhex("f067a5502a4262b5");
                       let spkt = buffer(256);
                       let sh = quic_build_short_header(ref spkt, 0,
@@ -1291,9 +1426,13 @@ fn main() {
                                                    ref ailargest,
                                                    ref aidelay) &&
                                 ailargest == 0, "hs ack frame");
+                          let capn = List[int]();
+                          let cams = List[int]();
+                          let cazs = List[int]();
                           check(quic_space_on_ack(ref sp_cli, ref aivals,
                                                   ailargest, aidelay,
-                                                  1797200000) == 1 &&
+                                                  1797200000, ref capn,
+                                                  ref cams, ref cazs) == 1 &&
                                 sp_cli.largest_acked == 0,
                                 "hs client space acked");
                           match net_udp_recv_from(hs_cli_sock, 4096) {

@@ -655,6 +655,8 @@ pub struct QuicSpace {
   intervals: List[int];       // received ranges, flat [lo,hi] ascending
   sent_pn: List[int];         // ack-eliciting packets in flight, ascending
   sent_ms: List[int];         // parallel send times
+  sent_sz: List[int];         // parallel sent sizes (congestion control)
+  acked_ms_hist: List[int];   // send times of every acked packet (PC rule)
   since_ack: int;             // ack-eliciting received since last ACK sent
   pto_backoff: int;
   pto_time: int;              // -1 = disarmed
@@ -666,16 +668,18 @@ pub struct QuicSpace {
   rtt_smoothed: int;
   rtt_var: int;
   rtt_first: bool;
+  rtt_first_ms: int;          // when the first sample was taken, 0 = none
 }
 
 pub fn quic_space_new(handshake_level: bool) -> QuicSpace {
   return QuicSpace { next_pn: 0, largest_recv: 0 - 1,
                      largest_acked: 0 - 1, intervals: List[int](),
                      sent_pn: List[int](), sent_ms: List[int](),
+                     sent_sz: List[int](), acked_ms_hist: List[int](),
                      since_ack: 0, pto_backoff: 0, pto_time: 0 - 1,
                      loss_time: 0 - 1, handshake_level: handshake_level,
                      max_ack_delay: 25, rtt_latest: 0, rtt_min: 0 - 1,
-                     rtt_smoothed: 333, rtt_var: 166, rtt_first: true };
+                     rtt_smoothed: 333, rtt_var: 166, rtt_first: true, rtt_first_ms: 0 };
 }
 
 fn quic_pto_period(ref sp: QuicSpace) -> int {
@@ -700,38 +704,45 @@ fn quic_rearm_pto(ref sp: QuicSpace, now_ms: int) {
 // Records one sent packet and returns its packet number. Only
 // ack-eliciting packets are tracked (and arm the PTO).
 pub fn quic_space_on_sent(ref sp: QuicSpace, now_ms: int,
-                          ack_eliciting: bool) -> int {
+                          ack_eliciting: bool, size: int) -> int {
   let pn = sp.next_pn;
   sp.next_pn = pn + 1;
   if ack_eliciting {
     push(ref sp.sent_pn, pn);
     push(ref sp.sent_ms, now_ms);
+    push(ref sp.sent_sz, size);
     quic_rearm_pto(ref sp, now_ms);
   }
   return pn;
 }
 
-fn quic_space_remove_sent(ref sp: QuicSpace, pn: int) -> int {
+fn quic_space_remove_sent(ref sp: QuicSpace, pn: int,
+                          ref sz_out: int) -> int {
   let i = 0;
   while i < len(sp.sent_pn) {
     if get(ref sp.sent_pn, i) == pn {
       let t = get(ref sp.sent_ms, i);
+      sz_out = get(ref sp.sent_sz, i);
       let np = List[int]();
       let nm = List[int]();
+      let nz = List[int]();
       let j = 0;
       while j < len(sp.sent_pn) {
         if j != i {
           push(ref np, get(ref sp.sent_pn, j));
           push(ref nm, get(ref sp.sent_ms, j));
+          push(ref nz, get(ref sp.sent_sz, j));
         }
         j = j + 1;
       }
       sp.sent_pn = np;
       sp.sent_ms = nm;
+      sp.sent_sz = nz;
       return t;
     }
     i = i + 1;
   }
+  sz_out = 0;
   return 0 - 1;
 }
 
@@ -872,7 +883,12 @@ pub fn quic_ack_frame_get(ref data: bytes, off: int, end: int,
 // Returns how many packets were newly acknowledged.
 pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
                          largest: int, ack_delay_ms: int,
-                         now_ms: int) -> int {
+                         now_ms: int, ref acked_pn: List[int],
+                         ref acked_ms: List[int],
+                         ref acked_sz: List[int]) -> int {
+  acked_pn = List[int]();
+  acked_ms = List[int]();
+  acked_sz = List[int]();
   let newly = 0;
   let largest_sent = 0 - 1;
   let largest_was_eliciting = false;
@@ -882,9 +898,14 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
     let hi = get(ref intervals, i + 1);
     let pn = lo;
     while pn <= hi {
-      let t = quic_space_remove_sent(ref sp, pn);
+      let sz = 0;
+      let t = quic_space_remove_sent(ref sp, pn, ref sz);
       if t >= 0 {
         newly = newly + 1;
+        push(ref acked_pn, pn);
+        push(ref acked_ms, t);
+        push(ref acked_sz, sz);
+        push(ref sp.acked_ms_hist, t);
         if pn == largest {
           largest_was_eliciting = true;
           largest_sent = t;
@@ -905,6 +926,7 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
       sp.rtt_smoothed = latest;
       sp.rtt_var = latest / 2;
       sp.rtt_first = false;
+      sp.rtt_first_ms = now_ms;
     } else {
       if latest < sp.rtt_min { sp.rtt_min = latest; }
       let adjusted = latest;
@@ -928,14 +950,19 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
 // before now). Lost packet numbers come back ascending in lost_out;
 // they leave the in-flight lists. Returns the count.
 pub fn quic_space_detect_loss(ref sp: QuicSpace, now_ms: int,
-                              ref lost_out: List[int]) -> int {
+                              ref lost_out: List[int],
+                              ref lost_ms: List[int],
+                              ref lost_sz: List[int]) -> int {
   lost_out = List[int]();
+  lost_ms = List[int]();
+  lost_sz = List[int]();
   let peak = sp.rtt_smoothed;
   if sp.rtt_latest > peak { peak = sp.rtt_latest; }
   let time_thr = 9 * peak / 8;
   if time_thr < 1 { time_thr = 1; }
   let keep_pn = List[int]();
   let keep_ms = List[int]();
+  let keep_sz = List[int]();
   let i = 0;
   let next_loss = 0 - 1;
   while i < len(sp.sent_pn) {
@@ -946,14 +973,17 @@ pub fn quic_space_detect_loss(ref sp: QuicSpace, now_ms: int,
       lost = true;
     }
     if sp.largest_acked >= 0 && pn < sp.largest_acked &&
-       t + time_thr < now_ms {
+       t + time_thr <= now_ms {
       lost = true;
     }
     if lost {
       push(ref lost_out, pn);
+      push(ref lost_ms, t);
+      push(ref lost_sz, get(ref sp.sent_sz, i));
     } else {
       push(ref keep_pn, pn);
       push(ref keep_ms, t);
+      push(ref keep_sz, get(ref sp.sent_sz, i));
       if sp.largest_acked >= 0 && pn < sp.largest_acked {
         let expiry = t + time_thr;
         if next_loss < 0 || expiry < next_loss { next_loss = expiry; }
@@ -963,6 +993,7 @@ pub fn quic_space_detect_loss(ref sp: QuicSpace, now_ms: int,
   }
   sp.sent_pn = keep_pn;
   sp.sent_ms = keep_ms;
+  sp.sent_sz = keep_sz;
   sp.loss_time = next_loss;
   return len(lost_out);
 }
@@ -1202,4 +1233,138 @@ pub fn quic_max_streams_frame_get(ref data: bytes, off: int, end: int,
   bidi_out = data[off] == 18;
   let used = 0;
   return quic_varint_get(ref data, off + 1, ref value_out, ref used);
+}
+
+// ------------------------------------------------------ congestion control
+// RFC 9002 §7 NewReno, following Appendix B: slow start grows the
+// window by every acked byte; congestion avoidance grows it by
+// max_datagram * acked / cwnd per acked packet (integer form of the
+// pseudocode's fraction); a congestion event (loss or ECN-CE
+// increase) halves ssthresh and clamps cwnd to at least the minimum
+// window, once per recovery period; persistent congestion (§7.6)
+// collapses cwnd to the minimum and exits recovery. No pacing yet
+// (§7.7 is a later increment), and the sender counts only packets
+// the caller reports through quic_cc_on_sent (non-ACK packets).
+
+pub struct QuicCC {
+  cwnd: int;
+  ssthresh: int;
+  recovery_start_ms: int;
+  bytes_in_flight: int;
+  max_datagram: int;
+  min_window: int;
+  limited: bool;              // app/flow-control limited: no growth
+}
+
+pub fn quic_cc_new(max_datagram: int) -> QuicCC {
+  let floor_window = 14720;
+  if 2 * max_datagram > floor_window { floor_window = 2 * max_datagram; }
+  let iw = 10 * max_datagram;
+  if iw > floor_window { iw = floor_window; }
+  return QuicCC { cwnd: iw, ssthresh: 4611686018427387903,
+                  recovery_start_ms: 0, bytes_in_flight: 0,
+                  max_datagram: max_datagram,
+                  min_window: 2 * max_datagram, limited: false };
+}
+
+pub fn quic_cc_on_sent(ref cc: QuicCC, sent_bytes: int) {
+  cc.bytes_in_flight = cc.bytes_in_flight + sent_bytes;
+}
+
+// May a packet of `size` bytes go out now? Probe packets on PTO
+// expiry are exempt by design (§7.5) — the caller decides that.
+pub fn quic_cc_can_send(ref cc: QuicCC, size: int) -> bool {
+  return cc.bytes_in_flight + size <= cc.cwnd;
+}
+
+fn quic_cc_in_recovery(ref cc: QuicCC, sent_ms: int) -> bool {
+  return sent_ms <= cc.recovery_start_ms;
+}
+
+// One newly acked in-flight packet (§B.5): bytes leave flight in all
+// cases; the window grows only outside recovery and while not
+// app/flow-control limited.
+pub fn quic_cc_on_acked_packet(ref cc: QuicCC, sent_bytes: int,
+                               sent_ms: int) {
+  cc.bytes_in_flight = cc.bytes_in_flight - sent_bytes;
+  if cc.bytes_in_flight < 0 { cc.bytes_in_flight = 0; }
+  if cc.limited { return; }
+  if quic_cc_in_recovery(ref cc, sent_ms) { return; }
+  if cc.cwnd < cc.ssthresh {
+    cc.cwnd = cc.cwnd + sent_bytes;
+  } else {
+    cc.cwnd = cc.cwnd + cc.max_datagram * sent_bytes / cc.cwnd;
+  }
+}
+
+// A congestion event at the packet sent at sent_ms (§B.6): no-op
+// inside an ongoing recovery period.
+pub fn quic_cc_on_congestion_event(ref cc: QuicCC, sent_ms: int,
+                                   now_ms: int) {
+  if quic_cc_in_recovery(ref cc, sent_ms) { return; }
+  cc.recovery_start_ms = now_ms;
+  cc.ssthresh = cc.cwnd / 2;
+  cc.cwnd = cc.ssthresh;
+  if cc.cwnd < cc.min_window { cc.cwnd = cc.min_window; }
+}
+
+fn quic_cc_persistent_congestion(ref sp: QuicSpace,
+                                 ref lost_ms: List[int]) -> bool {
+  // Only packets sent after the first RTT sample count (§B.8), and
+  // the span between the earliest and latest such losses must
+  // exceed the persistent-congestion duration (§7.6.1) with nothing
+  // acked in between (§7.6.2, the acked_ms_hist scan).
+  let first = 0 - 1;
+  let last = 0 - 1;
+  let i = 0;
+  let n = 0;
+  while i < len(lost_ms) {
+    let t = get(ref lost_ms, i);
+    if t > sp.rtt_first_ms {
+      n = n + 1;
+      if first < 0 || t < first { first = t; }
+      if t > last { last = t; }
+    }
+    i = i + 1;
+  }
+  if n < 2 { return false; }
+  let var4 = 4 * sp.rtt_var;
+  if var4 < 1 { var4 = 1; }
+  let duration = (sp.rtt_smoothed + var4 + sp.max_ack_delay) * 3;
+  if last - first <= duration { return false; }
+  let j = 0;
+  while j < len(sp.acked_ms_hist) {
+    let t = get(ref sp.acked_ms_hist, j);
+    if t > first && t < last { return false; }
+    j = j + 1;
+  }
+  return true;
+}
+
+// Lost packets out of detect_loss: bytes leave flight, a congestion
+// event fires off the latest lost send time (§B.8 — with -1 as the
+// "none" sentinel instead of the pseudocode's 0, since our injected
+// clocks may legitimately produce small times), and persistent
+// congestion collapses the window to the minimum with recovery
+// exited.
+pub fn quic_cc_on_lost_packets(ref cc: QuicCC, ref sp: QuicSpace,
+                               ref lost_ms: List[int],
+                               ref lost_sz: List[int], now_ms: int) {
+  let last_loss = 0 - 1;
+  let i = 0;
+  while i < len(lost_ms) {
+    cc.bytes_in_flight = cc.bytes_in_flight - get(ref lost_sz, i);
+    if cc.bytes_in_flight < 0 { cc.bytes_in_flight = 0; }
+    if get(ref lost_ms, i) > last_loss {
+      last_loss = get(ref lost_ms, i);
+    }
+    i = i + 1;
+  }
+  if last_loss >= 0 {
+    quic_cc_on_congestion_event(ref cc, last_loss, now_ms);
+  }
+  if sp.rtt_first_ms > 0 && quic_cc_persistent_congestion(ref sp, ref lost_ms) {
+    cc.cwnd = cc.min_window;
+    cc.recovery_start_ms = 0;
+  }
 }
