@@ -306,6 +306,95 @@ fn cache_case() {
   }
 }
 
+fn eq_bytes(a: bytes, b: bytes) -> bool {
+  if len(a) != len(b) { return false; }
+  let i = 0;
+  while i < len(a) {
+    if a[i] != b[i] { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn zstd_case() {
+  let address = loopback();
+  let base = 58000 + io_random_below(10000);
+  match net_listen(address, base) {
+    Result.Ok(up_l) => {
+      match net_connect(address, base) {
+        Result.Ok(up) => {
+          match net_accept(up_l) {
+            Result.Ok(up_peer) => {
+              match net_listen(address, base + 1) {
+                Result.Ok(cl_l) => {
+                  match net_connect(address, base + 1) {
+                    Result.Ok(cl) => {
+                      match net_accept(cl_l) {
+                        Result.Ok(cl_srv) => {
+                          let sentence = "pack my box with five dozen liquor jugs. ";
+                          let body = "";
+                          let bi = 0;
+                          while bi < 20 {
+                            body = body + sentence;
+                            bi = bi + 1;
+                          }
+                          write_all(ref up_peer,
+                            "HTTP/1.1 200 OK\r\nContent-Length: " +
+                            str(len(body)) +
+                            "\r\nConnection: keep-alive\r\n\r\n" + body);
+                          let req = http_parse_request(
+                            "GET /z HTTP/1.1\r\nHost: h\r\nAccept-Encoding: gzip;q=0.5, zstd;q=0.9\r\n\r\n");
+                          let empty_ops = List[HeaderOp]();
+                          let no_cors = proxy_empty_cors();
+                          let nocache = httpcache_new(65536);
+                          let r = proxy_serve_parsed(ref cl_srv, ref up, req,
+                                                     "10.0.0.7", "http",
+                                                     empty_ops, empty_ops,
+                                                     no_cors, ref nocache, false);
+                          check(r.status == 200, "zstd exchange");
+                          let all = read_http(ref cl, 4096);
+                          let at = at_of(all, "\r\n\r\n");
+                          check(at >= 0, "zstd head arrived");
+                          let head = all[0 .. at];
+                          check(has(head, "Content-Encoding: zstd"),
+                                "zstd chosen by qvalue: " + head);
+                          let clen = content_length(head);
+                          let comp = bytes(all[at + 4 .. at + 4 + clen]);
+                          let olen = 0;
+                          let err = "";
+                          let plain = zstd_decompress(comp, ref olen, ref err);
+                          check(olen >= 0, "zstd body decompresses: " + err);
+                          let di = 0;
+                          while di < len(plain) && di < len(body) && plain[di] == byte_at(body, di) { di = di + 1; }
+                          check(eq_bytes(plain, bytes(body)),
+                                "zstd body roundtrip diff at " + str(di) +
+                                " plainlen=" + str(len(plain)) +
+                                " wantlen=" + str(len(body)));
+                          close(cl_srv);
+                        }
+                        Result.Err(e) => { check(false, "zstd client accept: " + e); }
+                      }
+                      close(cl);
+                    }
+                    Result.Err(e) => { check(false, "zstd client connect: " + e); }
+                  }
+                  close(cl_l);
+                }
+                Result.Err(e) => { check(false, "zstd client listen: " + e); }
+              }
+              close(up_peer);
+            }
+            Result.Err(e) => { check(false, "zstd upstream accept: " + e); }
+          }
+        }
+        Result.Err(e) => { check(false, "zstd upstream connect: " + e); }
+      }
+      close(up_l);
+    }
+    Result.Err(e) => { check(false, "zstd upstream listen: " + e); }
+  }
+}
+
 fn main() {
   // --- routing: longest prefix wins, -1 when nothing matches
   let table = proxy_table_new();
@@ -411,6 +500,7 @@ fn main() {
   jwt_case();
   cors_case();
   cache_case();
+  zstd_case();
   observe_case();
   print("ok");
 }

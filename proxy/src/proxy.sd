@@ -22,6 +22,7 @@ import "../../httpcache/src/httpcache.sd";
 import "../../crypto/src/crypto.sd";
 import "../../ecdsa/src/ecdsa.sd";
 import "../../rsa/src/rsa.sd";
+import "../../zstd/src/zstd.sd";
 
 struct ProxyRoute {
   prefix: string;
@@ -574,6 +575,72 @@ pub fn proxy_serve_one(ref client: file, ref upstream: file, client_ip: string,
 
 // The same exchange for a caller that already read the request (it had to, to
 // choose the route): the parsed request is forwarded, not re-read.
+fn proxy_encoding_q(part: string) -> int {
+  let semi = find_from(part, ";", 0);
+  if semi < 0 { return 1000; }
+  let rest = trim_spaces(part[semi + 1..len(part)]);
+  if len(rest) < 2 || rest[0..2] != "q=" { return 1000; }
+  let num = rest[2..len(rest)];
+  let dot = find_from(num, ".", 0);
+  let whole = 0;
+  let frac = 0;
+  if dot < 0 {
+    whole = proxy_decimal(num);
+    if whole < 0 { return 0; }
+    return whole * 1000;
+  }
+  whole = proxy_decimal(num[0..dot]);
+  if whole < 0 { return 0; }
+  let digits = num[dot + 1..len(num)];
+  let scale = 100;
+  let fi = 0;
+  while fi < len(digits) && fi < 3 {
+    let c = byte_at(digits, fi);
+    if c < 48 || c > 57 { break; }
+    frac = frac + (c - 48) * scale;
+    scale = scale / 10;
+    fi = fi + 1;
+  }
+  return whole * 1000 + frac;
+}
+
+// Content-encoding choice from Accept-Encoding: 2 = zstd, 1 = gzip, 0 = none.
+// qvalues are compared in milli-units; ties go to zstd. A wildcard applies
+// to encodings not named explicitly.
+fn proxy_encoding_pick(headers: string) -> int {
+  let ae = http_header_value(headers, "accept-encoding");
+  if ae == "" { return 0; }
+  let zq = 0 - 1;
+  let gq = 0 - 1;
+  let star = 0 - 1;
+  let start = 0;
+  let i = 0;
+  while i <= len(ae) {
+    if i == len(ae) || byte_at(ae, i) == 44 {
+      let part = trim_spaces(ae[start..i]);
+      let semi = find_from(part, ";", 0);
+      let name = part;
+      if semi >= 0 { name = trim_spaces(part[0..semi]); }
+      let q = proxy_encoding_q(part);
+      let lname = lower(name);
+      if lname == "zstd" {
+        zq = q;
+      } else if lname == "gzip" {
+        gq = q;
+      } else if lname == "*" {
+        star = q;
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if zq < 0 { zq = star; }
+  if gq < 0 { gq = star; }
+  if zq > 0 && zq >= gq { return 2; }
+  if gq > 0 { return 1; }
+  return 0;
+}
+
 fn proxy_fake_response(status: int, reason: string, headers: string,
                        body: string) -> HttpResponse {
   return HttpResponse { status: status, reason: reason, headers: headers,
@@ -642,29 +709,46 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
   let keep_client = stays_open(req.version, req.headers);
   let head = proxy_response_head(resp, len(resp.body), "");
   let gz = buffer(0);
-  let use_gzip = 0;
+  let zz = buffer(0);
+  let use_comp = 0;
   if len(resp.body) >= 256 &&
-     http_header_value(resp.headers, "content-encoding") == "" &&
-     contains(lower(http_header_value(req.headers, "accept-encoding")), "gzip") {
-    gz = gzip_encode(bytes(resp.body));
-    if len(gz) < len(resp.body) {
-      use_gzip = 1;
-      head = proxy_response_head(resp, len(gz), "gzip");
+     http_header_value(resp.headers, "content-encoding") == "" {
+    let pick = proxy_encoding_pick(req.headers);
+    if pick == 2 {
+      zz = zstd_compress(bytes(resp.body));
+      if len(zz) < len(resp.body) {
+        use_comp = 2;
+        head = proxy_response_head(resp, len(zz), "zstd");
+      }
+    } else if pick == 1 {
+      gz = gzip_encode(bytes(resp.body));
+      if len(gz) < len(resp.body) {
+        use_comp = 1;
+        head = proxy_response_head(resp, len(gz), "gzip");
+      }
     }
   }
   let io_error = "";
-  if use_gzip == 1 {
+  if use_comp == 1 {
     io_error = proxy_write(ref client, head);
     if io_error == "" {
       let written = write(client, gz);
       if written != len(gz) { io_error = "short gzip write"; }
     }
+  } else if use_comp == 2 {
+    io_error = proxy_write(ref client, head);
+    if io_error == "" {
+      let written = write(client, zz);
+      if written != len(zz) { io_error = "short zstd write"; }
+    }
   } else {
     io_error = proxy_write(ref client, head + resp.body);
   }
   let sent_bytes = len(head) + len(resp.body);
-  if use_gzip == 1 {
+  if use_comp == 1 {
     sent_bytes = len(head) + len(gz);
+  } else if use_comp == 2 {
+    sent_bytes = len(head) + len(zz);
   }
   if io_error != "" {
     return ProxyResult { status: resp.status, error: io_error,

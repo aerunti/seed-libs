@@ -1,0 +1,1517 @@
+//! Zstandard (RFC 8878) decompression, and a literals-only compressor.
+//!
+//! Decoder: frames (incl. skippable), raw/RLE/compressed blocks, Huffman
+//! literals (direct and FSE-compressed weights, 1 or 4 streams), FSE
+//! sequences (predefined/RLE/FSE/repeat tables), repeat offsets, long
+//! offsets up to the window. Dictionaries are rejected (nonzero DictID is
+//! an error); the optional xxHash-64 content checksum is skipped, not
+//! verified (v1).
+//!
+//! Encoder (`zstd_compress`): single-segment frames, per-block choice of
+//! raw / RLE / Huffman-literals-only (zero sequences). No match search and
+//! no FSE sequence coding yet — the output is valid zstd that any decoder
+//! (ours or the reference CLI) reads, at Huffman-only ratios. Match-based
+//! sequences are a later phase behind the same API.
+
+import "std.os";
+
+// ---------------------------------------------------------------- output buffer
+fn zstd_out_append(ref out: bytes, ref olen: int, src: bytes, start: int,
+                   count: int) {
+  // Capacity is the caller's job (grown between blocks in the frame loop);
+  // a ref bytes parameter cannot be reassigned in this subset.
+  let j = 0;
+  while j < count {
+    out[olen + j] = src[start + j];
+    j = j + 1;
+  }
+  olen = olen + count;
+}
+
+fn zstd_out_byte(ref out: bytes, ref olen: int, b: int) {
+  out[olen] = b;
+  olen = olen + 1;
+}
+
+// ---------------------------------------------------------------- forward bits
+pub struct FwdBits {
+  pos: int;
+  buf: int;
+  cnt: int;
+  read: int;
+  bad: bool;
+}
+
+fn zstd_fwd_read(data: bytes, ref r: FwdBits, n: int) -> int {
+  let v = 0;
+  if n == 0 { return 0; }
+  while r.cnt < n {
+    if r.pos >= len(data) {
+      r.bad = true;
+      r.buf = r.buf << 8;
+      r.cnt = r.cnt + 8;
+    } else {
+      r.buf = r.buf | (data[r.pos] << r.cnt);
+      r.pos = r.pos + 1;
+      r.cnt = r.cnt + 8;
+    }
+  }
+  v = r.buf & ((1 << n) - 1);
+  r.buf = r.buf >> n;
+  r.cnt = r.cnt - n;
+  r.read = r.read + n;
+  return v;
+}
+
+// ---------------------------------------------------------------- reverse bits
+fn zstd_rev_init(data: bytes, ref pos: int, ref buf: int, ref cnt: int) -> bool {
+  if len(data) == 0 { return false; }
+  let last = data[len(data) - 1];
+  if last == 0 { return false; }
+  let hb = 0;
+  let i = 7;
+  while i >= 0 {
+    if ((last >> i) & 1) == 1 {
+      hb = i;
+      i = 0 - 1;
+    }
+    i = i - 1;
+  }
+  pos = len(data) - 1;
+  cnt = hb;
+  buf = last & ((1 << hb) - 1);
+  return true;
+}
+
+fn zstd_rev_fill(data: bytes, ref pos: int, ref buf: int, ref cnt: int,
+                 need: int) {
+  while cnt < need {
+    pos = pos - 1;
+    if pos < 0 {
+      buf = buf << 8;
+      cnt = cnt + 8;
+    } else {
+      buf = (buf << 8) | data[pos];
+      cnt = cnt + 8;
+    }
+  }
+}
+
+fn zstd_rev_read(data: bytes, ref pos: int, ref buf: int, ref cnt: int,
+                 n: int) -> int {
+  if n == 0 { return 0; }
+  zstd_rev_fill(data, ref pos, ref buf, ref cnt, n);
+  let v = (buf >> (cnt - n)) & ((1 << n) - 1);
+  cnt = cnt - n;
+  if cnt == 0 {
+    buf = 0;
+  } else {
+    buf = buf & ((1 << cnt) - 1);
+  }
+  return v;
+}
+
+fn zstd_rev_peek(data: bytes, ref pos: int, ref buf: int, ref cnt: int,
+                 n: int) -> int {
+  if n == 0 { return 0; }
+  zstd_rev_fill(data, ref pos, ref buf, ref cnt, n);
+  return (buf >> (cnt - n)) & ((1 << n) - 1);
+}
+
+// ---------------------------------------------------------------- FSE tables
+pub struct FseTable {
+  accuracy_log: int;
+  symbols: List[int];
+  nb_bits: List[int];
+  baselines: List[int];
+}
+
+fn zstd_floor_log2(n: int) -> int {
+  let l = 0;
+  while (1 << (l + 1)) <= n { l = l + 1; }
+  return l;
+}
+
+fn zstd_fse_build(counts: List[int], accuracy_log: int,
+                  max_symbol: int) -> FseTable {
+  let size = 1 << accuracy_log;
+  let symbols = List[int]();
+  let nb_bits = List[int]();
+  let baselines = List[int]();
+  let less = List[bool]();
+  let i = 0;
+  while i < size {
+    push(ref symbols, 0 - 1);
+    push(ref nb_bits, 0);
+    push(ref baselines, 0);
+    push(ref less, false);
+    i = i + 1;
+  }
+  // "Less than 1" symbols occupy single cells from the end of the table.
+  let tail = size - 1;
+  let s = 0;
+  while s <= max_symbol {
+    if get(ref counts, s) == 0 - 1 {
+      set(ref symbols, tail, s);
+      set(ref less, tail, true);
+      set(ref nb_bits, tail, accuracy_log);
+      set(ref baselines, tail, 0);
+      tail = tail - 1;
+    }
+    s = s + 1;
+  }
+  // Spread the rest: successor steps by (size/2 + size/8 + 3), skipping
+  // cells already taken by less-than-1 symbols.
+  let step = (size >> 1) + (size >> 3) + 3;
+  let pos = 0;
+  let sym = 0;
+  while sym <= max_symbol {
+    let c = get(ref counts, sym);
+    let k = 0;
+    while k < c {
+      while get(ref less, pos) {
+        pos = (pos + step) & (size - 1);
+      }
+      set(ref symbols, pos, sym);
+      pos = (pos + step) & (size - 1);
+      k = k + 1;
+    }
+    sym = sym + 1;
+  }
+  // Number_of_Bits/Baseline per state: for a symbol with count c, the
+  // lowest (2^(fl+1) - c) of its states read one extra bit; baselines are
+  // handed out starting from the high states, each taking its width.
+  sym = 0;
+  while sym <= max_symbol {
+    let c = get(ref counts, sym);
+    if c > 0 {
+      let fl = zstd_floor_log2(c);
+      let max_nb = accuracy_log - fl;
+      let n_high = (1 << (fl + 1)) - c;
+      let states = List[int]();
+      let si = 0;
+      while si < size {
+        if get(ref symbols, si) == sym { push(ref states, si); }
+        si = si + 1;
+      }
+      // Baselines are handed out from the high states (fewer bits) first,
+      // then wrap to the low states - RFC 8878 Table 21.
+      let baseline = 0;
+      let rank = n_high;
+      while rank < len(states) {
+        let st = get(ref states, rank);
+        set(ref nb_bits, st, max_nb - 1);
+        set(ref baselines, st, baseline);
+        baseline = baseline + (1 << (max_nb - 1));
+        rank = rank + 1;
+      }
+      rank = 0;
+      while rank < n_high {
+        let st = get(ref states, rank);
+        set(ref nb_bits, st, max_nb);
+        set(ref baselines, st, baseline);
+        baseline = baseline + (1 << max_nb);
+        rank = rank + 1;
+      }
+    }
+    sym = sym + 1;
+  }
+  return FseTable { accuracy_log: accuracy_log, symbols: symbols,
+                    nb_bits: nb_bits, baselines: baselines };
+}
+
+fn zstd_bits_needed(count: int) -> int {
+  let b = 0;
+  while (1 << b) < count { b = b + 1; }
+  return b;
+}
+
+// Reads one FSE table description (forward bitstream) starting at byte
+// `start` of `data`; consumed bytes (rounded up) go to `consumed`.
+// On corruption returns a table with accuracy_log -1.
+fn zstd_fse_read_table(data: bytes, start: int, max_symbol: int,
+                       max_accuracy: int, ref consumed: int) -> FseTable {
+  let bad = FseTable { accuracy_log: 0 - 1, symbols: List[int](),
+                       nb_bits: List[int](), baselines: List[int]() };
+  consumed = 0;
+  if start >= len(data) { return bad; }
+  let r = FwdBits { pos: start, buf: 0, cnt: 0, read: 0, bad: false };
+  let al = zstd_fwd_read(data, ref r, 4) + 5;
+  if al > max_accuracy { return bad; }
+  let counts = List[int]();
+  let ci = 0;
+  while ci <= max_symbol {
+    push(ref counts, 0);
+    ci = ci + 1;
+  }
+  let remaining = 1 << al;
+  let sym = 0;
+  while remaining > 0 {
+    if sym > max_symbol { return bad; }
+    let values = remaining + 1;
+    let b = zstd_bits_needed(values);
+    let t = (1 << b) - values;
+    let lo = zstd_fwd_read(data, ref r, b - 1);
+    let v = lo;
+    if lo >= t {
+      let hi = zstd_fwd_read(data, ref r, 1);
+      if hi == 1 { v = lo + ((1 << (b - 1)) - t); }
+    }
+    let p = v - 1;
+    set(ref counts, sym, p);
+    if p < 0 {
+      remaining = remaining - 1;
+    } else {
+      remaining = remaining - p;
+    }
+    sym = sym + 1;
+    if p == 0 {
+      let more = true;
+      while more {
+        let rep = zstd_fwd_read(data, ref r, 2);
+        let k = 0;
+        while k < rep {
+          if sym > max_symbol { return bad; }
+          sym = sym + 1;
+          k = k + 1;
+        }
+        if rep < 3 { more = false; }
+      }
+    }
+    if r.bad { return bad; }
+  }
+  if r.bad { return bad; }
+  consumed = (r.read + 7) / 8;
+  return zstd_fse_build(counts, al, max_symbol);
+}
+
+fn zstd_default_table(which: int) -> FseTable {
+  let counts = List[int]();
+  if which == 0 {
+    // Literals length, accuracy 6, 36 symbols.
+    let vals = List[int]();
+    push(ref vals, 4); push(ref vals, 3); push(ref vals, 2); push(ref vals, 2);
+    push(ref vals, 2); push(ref vals, 2); push(ref vals, 2); push(ref vals, 2);
+    push(ref vals, 2); push(ref vals, 2); push(ref vals, 2); push(ref vals, 2);
+    push(ref vals, 2); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 2); push(ref vals, 2); push(ref vals, 2); push(ref vals, 2);
+    push(ref vals, 2); push(ref vals, 2); push(ref vals, 2); push(ref vals, 2);
+    push(ref vals, 2); push(ref vals, 3); push(ref vals, 2); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 0 - 1); push(ref vals, 0 - 1); push(ref vals, 0 - 1);
+    push(ref vals, 0 - 1);
+    return zstd_fse_build(vals, 6, 35);
+  }
+  if which == 2 {
+    // Offsets, accuracy 5, 29 symbols.
+    let vals = List[int]();
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 2); push(ref vals, 2);
+    push(ref vals, 2); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, -1); push(ref vals, -1); push(ref vals, -1); push(ref vals, -1);
+    push(ref vals, -1);
+    return zstd_fse_build(vals, 5, 28);
+  }
+  // Match lengths, accuracy 6, 53 symbols.
+  let vals = List[int]();
+    push(ref vals, 1); push(ref vals, 4); push(ref vals, 3); push(ref vals, 2);
+    push(ref vals, 2); push(ref vals, 2); push(ref vals, 2); push(ref vals, 2);
+    push(ref vals, 2); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, 1); push(ref vals, 1);
+    push(ref vals, 1); push(ref vals, 1); push(ref vals, -1); push(ref vals, -1);
+    push(ref vals, -1); push(ref vals, -1); push(ref vals, -1); push(ref vals, -1);
+    push(ref vals, -1);
+  return zstd_fse_build(vals, 6, 52);
+}
+
+// ---------------------------------------------------------------- Huffman
+pub struct HuffTable {
+  max_bits: int;
+  symbols: List[int];
+  nb_bits: List[int];
+}
+
+fn zstd_huff_build(weights: List[int]) -> HuffTable {
+  let bad = HuffTable { max_bits: 0 - 1, symbols: List[int](),
+                        nb_bits: List[int]() };
+  // Max_Number_of_Bits comes from the completed sum (a power of two for a
+  // complete tree), not from the largest weight alone - RFC 8878 4.2.1.
+  let total = 0;
+  let i = 0;
+  while i < len(weights) {
+    let w = get(ref weights, i);
+    if w > 0 { total = total + (1 << (w - 1)); }
+    i = i + 1;
+  }
+  if total == 0 { return bad; }
+  let max_bits = zstd_floor_log2(total);
+  if max_bits < 1 || max_bits > 11 { return bad; }
+  if (1 << max_bits) != total { return bad; }
+  let max_w = 0;
+  i = 0;
+  while i < len(weights) {
+    if get(ref weights, i) > max_w { max_w = get(ref weights, i); }
+    i = i + 1;
+  }
+  let size = 1 << max_bits;
+  let dsym = List[int]();
+  let dlen = List[int]();
+  let zi = 0;
+  while zi < size {
+    push(ref dsym, 0);
+    push(ref dlen, 0);
+    zi = zi + 1;
+  }
+  // Canonical assignment: symbols in increasing weight (decreasing length),
+  // natural order inside a weight; codes count up, shifting right when the
+  // length shrinks. Validate the tree is complete by counting filled cells.
+  let codes = List[int]();
+  let lens = List[int]();
+  let ci = 0;
+  while ci < 256 {
+    push(ref codes, 0);
+    push(ref lens, 0);
+    ci = ci + 1;
+  }
+  let code = 0;
+  let prev_len = 0 - 1;
+  let filled = 0;
+  let wgt = 1;
+  while wgt <= max_w {
+    let s = 0;
+    while s < 256 {
+      if get(ref weights, s) == wgt {
+        let ln = max_bits + 1 - wgt;
+        set(ref lens, s, ln);
+        if prev_len >= 0 && ln < prev_len {
+          code = code >> (prev_len - ln);
+        }
+        set(ref codes, s, code);
+        code = code + 1;
+        prev_len = ln;
+        let base = code - 1;
+        let start_at = base << (max_bits - ln);
+        let count = 1 << (max_bits - ln);
+        if start_at + count > size { return bad; }
+        let k = 0;
+        while k < count {
+          set(ref dsym, start_at + k, s);
+          set(ref dlen, start_at + k, ln);
+          filled = filled + 1;
+          k = k + 1;
+        }
+      }
+      s = s + 1;
+    }
+    wgt = wgt + 1;
+  }
+  if filled != size { return bad; }
+  return HuffTable { max_bits: max_bits, symbols: dsym, nb_bits: dlen };
+}
+
+fn zstd_huff_last_weight(weights: List[int], written: int) -> int {
+  let sum = 0;
+  let i = 0;
+  while i < written {
+    let w = get(ref weights, i);
+    if w > 0 { sum = sum + (1 << (w - 1)); }
+    i = i + 1;
+  }
+  let target = 1;
+  while target <= sum { target = target << 1; }
+  let rem = target - sum;
+  if rem <= 0 || (rem & (rem - 1)) != 0 { return 0 - 1; }
+  return zstd_floor_log2(rem) + 1;
+}
+
+fn zstd_decode_weights(data: bytes, table: FseTable,
+                       ref weights: List[int]) -> bool {
+  let size = 1 << table.accuracy_log;
+  let rpos = 0;
+  let rbuf = 0;
+  let rcnt = 0;
+  if !zstd_rev_init(data, ref rpos, ref rbuf, ref rcnt) { return false; }
+  let s1 = zstd_rev_read(data, ref rpos, ref rbuf, ref rcnt,
+                         table.accuracy_log);
+  let s2 = zstd_rev_read(data, ref rpos, ref rbuf, ref rcnt,
+                         table.accuracy_log);
+  if s1 >= size || s2 >= size { return false; }
+  while true {
+    push(ref weights, get(ref table.symbols, s1));
+    let nb1 = get(ref table.nb_bits, s1);
+    let v1 = zstd_rev_read(data, ref rpos, ref rbuf, ref rcnt, nb1);
+    s1 = get(ref table.baselines, s1) + v1;
+    if s1 >= size { return false; }
+    push(ref weights, get(ref table.symbols, s2));
+    let nb2 = get(ref table.nb_bits, s2);
+    let v2 = zstd_rev_read(data, ref rpos, ref rbuf, ref rcnt, nb2);
+    s2 = get(ref table.baselines, s2) + v2;
+    if s2 >= size { return false; }
+    if rpos < 0 { break; }
+  }
+  push(ref weights, get(ref table.symbols, s1));
+  push(ref weights, get(ref table.symbols, s2));
+  return true;
+}
+
+fn zstd_huff_read_tree(data: bytes, start: int,
+                       ref consumed: int) -> HuffTable {
+  let bad = HuffTable { max_bits: 0 - 1, symbols: List[int](),
+                        nb_bits: List[int]() };
+  consumed = 0;
+  if start >= len(data) { return bad; }
+  let hb = data[start];
+  if hb >= 128 {
+    let nw = hb - 127;
+    let nbytes = (nw + 1) / 2;
+    if start + 1 + nbytes > len(data) { return bad; }
+    let weights = List[int]();
+    let zi = 0;
+    while zi < 256 {
+      push(ref weights, 0);
+      zi = zi + 1;
+    }
+    let i = 0;
+    while i < nw {
+      let b = data[start + 1 + i / 2];
+      let w = 0;
+      if i % 2 == 0 {
+        w = (b >> 4) & 15;
+      } else {
+        w = b & 15;
+      }
+      set(ref weights, i, w);
+      i = i + 1;
+    }
+    let last = zstd_huff_last_weight(weights, nw);
+    if last < 0 { return bad; }
+    set(ref weights, nw, last);
+    consumed = 1 + nbytes;
+    return zstd_huff_build(weights);
+  }
+  if hb == 0 { return bad; }
+  if start + 1 + hb > len(data) { return bad; }
+  let cdata = data[start + 1 .. start + 1 + hb];
+  let used = 0;
+  let ft = zstd_fse_read_table(cdata, 0, 255, 6, ref used);
+  if ft.accuracy_log < 0 { return bad; }
+  let rest = cdata[used..len(cdata)];
+  let written = List[int]();
+  let wok = zstd_decode_weights(rest, ft, ref written);
+  if !wok { return bad; }
+  if len(written) == 0 || len(written) > 255 { return bad; }
+  let weights = List[int]();
+  let zi2 = 0;
+  while zi2 < 256 {
+    push(ref weights, 0);
+    zi2 = zi2 + 1;
+  }
+  let wi = 0;
+  while wi < len(written) {
+    set(ref weights, wi, get(ref written, wi));
+    wi = wi + 1;
+  }
+  let last = zstd_huff_last_weight(weights, len(written));
+  if last < 0 { return bad; }
+  set(ref weights, len(written), last);
+  consumed = 1 + hb;
+  return zstd_huff_build(weights);
+}
+
+fn zstd_huff_decode_stream(data: bytes, count: int, table: HuffTable,
+                           ref out: bytes, ref olen: int) -> bool {
+  if table.max_bits < 0 { return false; }
+  let rpos = 0;
+  let rbuf = 0;
+  let rcnt = 0;
+  if !zstd_rev_init(data, ref rpos, ref rbuf, ref rcnt) { return false; }
+  let i = 0;
+  while i < count {
+    let peek = zstd_rev_peek(data, ref rpos, ref rbuf, ref rcnt,
+                             table.max_bits);
+    let sym = get(ref table.symbols, peek);
+    let ln = get(ref table.nb_bits, peek);
+    if ln == 0 { return false; }
+    zstd_rev_read(data, ref rpos, ref rbuf, ref rcnt, ln);
+    zstd_out_byte(ref out, ref olen, sym);
+    i = i + 1;
+  }
+  return true;
+}
+
+fn zstd_u16le(data: bytes, at: int) -> int {
+  return data[at] + data[at + 1] * 256;
+}
+
+fn zstd_u32le(data: bytes, at: int) -> int {
+  return data[at] + data[at + 1] * 256 + data[at + 2] * 65536 +
+         data[at + 3] * 16777216;
+}
+
+fn zstd_decode_literals(data: bytes, start: int, ref out: bytes,
+                        ref olen: int, ref huff: HuffTable,
+                        ref have_huff: bool) -> int {
+  if start >= len(data) { return 0 - 1; }
+  let b0 = data[start];
+  let btype = b0 & 3;
+  if btype < 2 {
+    let sf = (b0 >> 2) & 3;
+    let regen = 0;
+    let hdr_len = 0;
+    if sf == 0 || sf == 2 {
+      regen = b0 >> 3;
+      hdr_len = 1;
+    } else if sf == 1 {
+      if start + 2 > len(data) { return 0 - 1; }
+      regen = (b0 >> 4) + (data[start + 1] << 4);
+      hdr_len = 2;
+    } else {
+      if start + 3 > len(data) { return 0 - 1; }
+      regen = (b0 >> 4) + (data[start + 1] << 4) + (data[start + 2] << 12);
+      hdr_len = 3;
+    }
+    if btype == 0 {
+      if start + hdr_len + regen > len(data) { return 0 - 1; }
+      zstd_out_append(ref out, ref olen, data, start + hdr_len, regen);
+      return hdr_len + regen;
+    }
+    if start + hdr_len + 1 > len(data) { return 0 - 1; }
+    let one = data[start + hdr_len];
+    let i = 0;
+    while i < regen {
+      zstd_out_byte(ref out, ref olen, one);
+      i = i + 1;
+    }
+    return hdr_len + 1;
+  }
+  let sf = (b0 >> 2) & 3;
+  let regen = 0;
+  let comp = 0;
+  let hdr_len = 0;
+  let streams = 1;
+  if sf == 0 || sf == 1 {
+    if start + 3 > len(data) { return 0 - 1; }
+    let v = b0 + data[start + 1] * 256 + data[start + 2] * 65536;
+    regen = (v >> 4) & 1023;
+    comp = (v >> 14) & 1023;
+    hdr_len = 3;
+    if sf == 1 { streams = 4; }
+  } else if sf == 2 {
+    if start + 4 > len(data) { return 0 - 1; }
+    let v = zstd_u32le(data, start);
+    regen = (v >> 4) & 262143;
+    comp = (v >> 22) & 262143;
+    hdr_len = 4;
+    streams = 4;
+  } else {
+    if start + 5 > len(data) { return 0 - 1; }
+    let v = zstd_u32le(data, start) + data[start + 4] * 4294967296;
+    regen = (v >> 4) & 262143;
+    comp = (v >> 22) & 262143;
+    hdr_len = 5;
+    streams = 4;
+  }
+  if start + hdr_len + comp > len(data) { return 0 - 1; }
+  let pos = start + hdr_len;
+  let tree_size = 0;
+  if btype == 2 {
+    let used = 0;
+    let table = zstd_huff_read_tree(data, pos, ref used);
+    if table.max_bits < 0 { return 0 - 1; }
+    huff = table;
+    have_huff = true;
+    tree_size = used;
+    pos = pos + used;
+  }
+  if btype == 3 && !have_huff { return 0 - 1; }
+  let streams_total = comp - tree_size;
+  if streams_total < 0 { return 0 - 1; }
+  if streams == 1 {
+    let slice = data[pos .. pos + streams_total];
+    if !zstd_huff_decode_stream(slice, regen, huff, ref out, ref olen) {
+      return 0 - 1;
+    }
+    return hdr_len + comp;
+  }
+  if streams_total < 6 { return 0 - 1; }
+  let s1 = zstd_u16le(data, pos);
+  let s2 = zstd_u16le(data, pos + 2);
+  let s3 = zstd_u16le(data, pos + 4);
+  let s4 = streams_total - 6 - s1 - s2 - s3;
+  if s4 < 0 { return 0 - 1; }
+  let per = (regen + 3) / 4;
+  let sizes = List[int]();
+  push(ref sizes, s1);
+  push(ref sizes, s2);
+  push(ref sizes, s3);
+  push(ref sizes, s4);
+  let sp = pos + 6;
+  let si = 0;
+  while si < 4 {
+    let cnt = per;
+    if si == 3 { cnt = regen - 3 * per; }
+    if cnt < 0 { return 0 - 1; }
+    let slice = data[sp .. sp + get(ref sizes, si)];
+    if !zstd_huff_decode_stream(slice, cnt, huff, ref out, ref olen) {
+      return 0 - 1;
+    }
+    sp = sp + get(ref sizes, si);
+    si = si + 1;
+  }
+  return hdr_len + comp;
+}
+
+fn zstd_ll_base(code: int) -> int {
+  if code < 16 { return code; }
+  if code == 16 { return 16; }
+  if code == 17 { return 18; }
+  if code == 18 { return 20; }
+  if code == 19 { return 22; }
+  if code == 20 { return 24; }
+  if code == 21 { return 28; }
+  if code == 22 { return 32; }
+  if code == 23 { return 40; }
+  if code == 24 { return 48; }
+  if code == 25 { return 64; }
+  if code == 26 { return 128; }
+  if code == 27 { return 256; }
+  if code == 28 { return 512; }
+  if code == 29 { return 1024; }
+  if code == 30 { return 2048; }
+  if code == 31 { return 4096; }
+  if code == 32 { return 8192; }
+  if code == 33 { return 16384; }
+  if code == 34 { return 32768; }
+  return 65536;
+}
+
+fn zstd_ll_bits(code: int) -> int {
+  if code < 16 { return 0; }
+  if code >= 16 && code <= 19 { return 1; }
+  if code == 20 || code == 21 { return 2; }
+  if code == 22 || code == 23 { return 3; }
+  if code == 24 { return 4; }
+  if code == 25 { return 6; }
+  return code - 19;
+}
+
+fn zstd_ml_base(code: int) -> int {
+  if code < 32 { return code + 3; }
+  if code == 32 { return 35; }
+  if code == 33 { return 37; }
+  if code == 34 { return 39; }
+  if code == 35 { return 41; }
+  if code == 36 { return 43; }
+  if code == 37 { return 47; }
+  if code == 38 { return 51; }
+  if code == 39 { return 59; }
+  if code == 40 { return 67; }
+  if code == 41 { return 83; }
+  if code == 42 { return 99; }
+  if code == 43 { return 131; }
+  if code == 44 { return 259; }
+  if code == 45 { return 515; }
+  if code == 46 { return 1027; }
+  if code == 47 { return 2051; }
+  if code == 48 { return 4099; }
+  if code == 49 { return 8195; }
+  if code == 50 { return 16387; }
+  if code == 51 { return 32771; }
+  return 65539;
+}
+
+fn zstd_ml_bits(code: int) -> int {
+  if code < 32 { return 0; }
+  if code >= 32 && code <= 35 { return 1; }
+  if code == 36 || code == 37 { return 2; }
+  if code == 38 || code == 39 { return 3; }
+  if code == 40 || code == 41 { return 4; }
+  if code == 42 { return 5; }
+  if code == 43 { return 7; }
+  return code - 36;
+}
+
+fn zstd_seq_table(data: bytes, ref pos: int, block_end: int, mode: int,
+                  which: int, prev: FseTable, have_prev: bool,
+                  ref ok: bool) -> FseTable {
+  let bad = FseTable { accuracy_log: 0 - 1, symbols: List[int](),
+                       nb_bits: List[int](), baselines: List[int]() };
+  ok = false;
+  if mode == 3 {
+    if !have_prev { return bad; }
+    ok = true;
+    return prev;
+  }
+  if mode == 0 {
+    ok = true;
+    return zstd_default_table(which);
+  }
+  if mode == 1 {
+    if pos >= block_end { return bad; }
+    let sym = data[pos];
+    pos = pos + 1;
+    let symbols = List[int]();
+    let nb_bits = List[int]();
+    let baselines = List[int]();
+    push(ref symbols, sym);
+    push(ref nb_bits, 0);
+    push(ref baselines, 0);
+    ok = true;
+    return FseTable { accuracy_log: 0, symbols: symbols,
+                      nb_bits: nb_bits, baselines: baselines };
+  }
+  let max_symbol = 35;
+  let max_accuracy = 9;
+  if which == 1 {
+    max_symbol = 52;
+    max_accuracy = 9;
+  }
+  if which == 2 {
+    max_symbol = 31;
+    max_accuracy = 8;
+  }
+  let used = 0;
+  let t = zstd_fse_read_table(data, pos, max_symbol, max_accuracy, ref used);
+  if t.accuracy_log < 0 { return bad; }
+  pos = pos + used;
+  if pos > block_end { return bad; }
+  ok = true;
+  return t;
+}
+
+fn zstd_decode_sequences(data: bytes, start: int, block_end: int,
+                         lit: bytes, lit_len: int,
+                         ref out: bytes, ref olen: int,
+                         ref ll_t: FseTable, ref of_t: FseTable,
+                         ref ml_t: FseTable, ref have_ll: bool,
+                         ref have_of: bool, ref have_ml: bool,
+                         ref rep1: int, ref rep2: int,
+                         ref rep3: int) -> bool {
+  if start >= block_end { return false; }
+  let b0 = data[start];
+  let pos = start + 1;
+  let count = 0;
+  if b0 == 0 {
+    count = 0;
+  } else if b0 < 128 {
+    count = b0;
+  } else if b0 < 255 {
+    if pos >= block_end { return false; }
+    count = ((b0 - 128) << 8) + data[pos];
+    pos = pos + 1;
+  } else {
+    if pos + 2 > block_end { return false; }
+    count = data[pos] + (data[pos + 1] << 8) + 32512;
+    pos = pos + 2;
+  }
+  if count == 0 {
+    zstd_out_append(ref out, ref olen, lit, 0, lit_len);
+    return true;
+  }
+  if pos >= block_end { return false; }
+  let modes = data[pos];
+  pos = pos + 1;
+  if (modes & 3) != 0 { return false; }
+  let ok = false;
+  ll_t = zstd_seq_table(data, ref pos, block_end, (modes >> 6) & 3, 0,
+                        ll_t, have_ll, ref ok);
+  if !ok { return false; }
+  have_ll = true;
+  of_t = zstd_seq_table(data, ref pos, block_end, (modes >> 4) & 3, 2,
+                        of_t, have_of, ref ok);
+  if !ok { return false; }
+  have_of = true;
+  ml_t = zstd_seq_table(data, ref pos, block_end, (modes >> 2) & 3, 1,
+                        ml_t, have_ml, ref ok);
+  if !ok { return false; }
+  have_ml = true;
+  if pos > block_end { return false; }
+  let seqdata = data[pos..block_end];
+  let rpos = 0;
+  let rbuf = 0;
+  let rcnt = 0;
+  if !zstd_rev_init(seqdata, ref rpos, ref rbuf, ref rcnt) { return false; }
+  let ll_s = zstd_rev_read(seqdata, ref rpos, ref rbuf, ref rcnt,
+                           ll_t.accuracy_log);
+  let of_s = zstd_rev_read(seqdata, ref rpos, ref rbuf, ref rcnt,
+                           of_t.accuracy_log);
+  let ml_s = zstd_rev_read(seqdata, ref rpos, ref rbuf, ref rcnt,
+                           ml_t.accuracy_log);
+  if ll_s >= len(ll_t.symbols) || of_s >= len(of_t.symbols) ||
+     ml_s >= len(ml_t.symbols) {
+    return false;
+  }
+  let lit_pos = 0;
+  let seq_i = 0;
+  while seq_i < count {
+    let of_code = get(ref of_t.symbols, of_s);
+    let ml_code = get(ref ml_t.symbols, ml_s);
+    let ll_code = get(ref ll_t.symbols, ll_s);
+    let of_extra = 0;
+    if of_code > 0 { of_extra = zstd_rev_read(seqdata, ref rpos, ref rbuf, ref rcnt, of_code); }
+    let of_val = (1 << of_code) + of_extra;
+    let ml_len = zstd_ml_base(ml_code) + zstd_rev_read(seqdata, ref rpos, ref rbuf, ref rcnt, zstd_ml_bits(ml_code));
+    let ll_len = zstd_ll_base(ll_code) + zstd_rev_read(seqdata, ref rpos, ref rbuf, ref rcnt, zstd_ll_bits(ll_code));
+    let offset = 0;
+    let is_new = false;
+    if of_val > 3 {
+      offset = of_val - 3;
+      is_new = true;
+    } else if ll_len == 0 && of_val == 3 {
+      offset = rep1 - 1;
+      is_new = true;
+    } else {
+      let eidx = of_val;
+      if ll_len == 0 { eidx = eidx + 1; }
+      if eidx == 1 {
+        offset = rep1;
+      } else if eidx == 2 {
+        offset = rep2;
+      } else {
+        offset = rep3;
+      }
+    }
+    let k = 0;
+    while k < ll_len {
+      if lit_pos + k >= lit_len { return false; }
+      zstd_out_byte(ref out, ref olen, lit[lit_pos + k]);
+      k = k + 1;
+    }
+    lit_pos = lit_pos + ll_len;
+    if offset < 1 || offset > olen { return false; }
+    let m = 0;
+    while m < ml_len {
+      zstd_out_byte(ref out, ref olen, out[olen - offset]);
+      m = m + 1;
+    }
+    if is_new {
+      rep3 = rep2;
+      rep2 = rep1;
+      rep1 = offset;
+    } else {
+      let eidx2 = of_val;
+      if ll_len == 0 { eidx2 = eidx2 + 1; }
+      if eidx2 == 2 {
+        let tmp = rep1;
+        rep1 = rep2;
+        rep2 = tmp;
+      } else if eidx2 == 3 {
+        let tmp = rep3;
+        rep3 = rep2;
+        rep2 = rep1;
+        rep1 = tmp;
+      }
+    }
+    seq_i = seq_i + 1;
+    if seq_i < count {
+      ll_s = get(ref ll_t.baselines, ll_s) +
+             zstd_rev_read(seqdata, ref rpos, ref rbuf, ref rcnt, get(ref ll_t.nb_bits, ll_s));
+      ml_s = get(ref ml_t.baselines, ml_s) +
+             zstd_rev_read(seqdata, ref rpos, ref rbuf, ref rcnt, get(ref ml_t.nb_bits, ml_s));
+      of_s = get(ref of_t.baselines, of_s) +
+             zstd_rev_read(seqdata, ref rpos, ref rbuf, ref rcnt, get(ref of_t.nb_bits, of_s));
+      if ll_s >= len(ll_t.symbols) || ml_s >= len(ml_t.symbols) ||
+         of_s >= len(of_t.symbols) {
+        return false;
+      }
+    }
+  }
+  if lit_pos > lit_len { return false; }
+  zstd_out_append(ref out, ref olen, lit, lit_pos, lit_len - lit_pos);
+  return true;
+}
+
+fn zstd_fcs_size(flag: int, single: bool) -> int {
+  if flag == 1 { return 2; }
+  if flag == 2 { return 4; }
+  if flag == 3 { return 8; }
+  if single { return 1; }
+  return 0;
+}
+
+fn zstd_did_size(flag: int) -> int {
+  if flag == 1 { return 1; }
+  if flag == 2 { return 2; }
+  if flag == 3 { return 4; }
+  return 0;
+}
+
+fn zstd_read_le(data: bytes, at: int, size: int) -> int {
+  let v = 0;
+  let i = 0;
+  while i < size {
+    v = v + data[at + i] * (1 << (8 * i));
+    i = i + 1;
+  }
+  return v;
+}
+
+pub fn zstd_decompress(data: bytes, ref olen_out: int,
+                       ref error: string) -> bytes {
+  let bad = buffer(0);
+  let out = buffer(65536);
+  let olen = 0;
+  let pos = 0;
+  while pos < len(data) {
+    if pos + 4 > len(data) { error = "truncated frame";
+      olen_out = 0 - 1;
+      return bad; }
+    let magic = zstd_u32le(data, pos);
+    if magic >= 0x184D2A50 && magic <= 0x184D2A5F {
+      if pos + 8 > len(data) { error = "truncated skippable frame";
+      olen_out = 0 - 1;
+      return bad; }
+      let sz = zstd_u32le(data, pos + 4);
+      if pos + 8 + sz > len(data) { error = "truncated skippable frame";
+      olen_out = 0 - 1;
+      return bad; }
+      pos = pos + 8 + sz;
+    } else if magic != 0xFD2FB528 {
+      error = "bad magic number";
+      olen_out = 0 - 1;
+      return bad;
+    } else {
+      pos = pos + 4;
+      if pos >= len(data) { error = "truncated frame header";
+      olen_out = 0 - 1;
+      return bad; }
+      let desc = data[pos];
+      pos = pos + 1;
+      if (desc & 8) != 0 { error = "reserved frame bit set";
+      olen_out = 0 - 1;
+      return bad; }
+      let fcs_flag = desc >> 6;
+      let single = (desc & 32) != 0;
+      let checksum = (desc & 4) != 0;
+      let did_flag = desc & 3;
+      let window_size = 0;
+      if !single {
+        if pos >= len(data) { error = "truncated window descriptor";
+      olen_out = 0 - 1;
+      return bad; }
+        let wb = data[pos];
+        pos = pos + 1;
+        let wlog = 10 + (wb >> 3);
+        window_size = (1 << wlog) + ((1 << wlog) / 8) * (wb & 7);
+      }
+      let did_size = zstd_did_size(did_flag);
+      if pos + did_size > len(data) { error = "truncated dictionary id";
+      olen_out = 0 - 1;
+      return bad; }
+      let did = zstd_read_le(data, pos, did_size);
+      pos = pos + did_size;
+      if did != 0 { error = "dictionary not supported";
+      olen_out = 0 - 1;
+      return bad; }
+      let fcs_size = zstd_fcs_size(fcs_flag, single);
+      if pos + fcs_size > len(data) { error = "truncated content size";
+      olen_out = 0 - 1;
+      return bad; }
+      let fcs = zstd_read_le(data, pos, fcs_size);
+      if fcs_size == 2 { fcs = fcs + 256; }
+      pos = pos + fcs_size;
+      if single { window_size = fcs; }
+      let have_fcs = fcs_size > 0;
+      let frame_start = olen;
+      let ll_t = FseTable { accuracy_log: 0 - 1, symbols: List[int](),
+                            nb_bits: List[int](), baselines: List[int]() };
+      let of_t = FseTable { accuracy_log: 0 - 1, symbols: List[int](),
+                            nb_bits: List[int](), baselines: List[int]() };
+      let ml_t = FseTable { accuracy_log: 0 - 1, symbols: List[int](),
+                            nb_bits: List[int](), baselines: List[int]() };
+      let have_ll = false;
+      let have_of = false;
+      let have_ml = false;
+      let huff = HuffTable { max_bits: 0 - 1, symbols: List[int](),
+                             nb_bits: List[int]() };
+      let have_huff = false;
+      let rep1 = 1;
+      let rep2 = 4;
+      let rep3 = 8;
+      let last = false;
+      while !last {
+        if pos + 3 > len(data) { error = "truncated block header";
+      olen_out = 0 - 1;
+      return bad; }
+        let bh = data[pos] + data[pos + 1] * 256 + data[pos + 2] * 65536;
+        pos = pos + 3;
+        last = (bh & 1) != 0;
+        let btype = (bh >> 1) & 3;
+        let bsize = bh >> 3;
+        while olen + bsize + 131072 > len(out) {
+          let bigger = buffer(len(out) * 2);
+          let cp = 0;
+          while cp < olen {
+            bigger[cp] = out[cp];
+            cp = cp + 1;
+          }
+          out = bigger;
+        }
+        if btype == 3 { error = "reserved block type";
+      olen_out = 0 - 1;
+      return bad; }
+        if btype == 1 {
+          if pos >= len(data) { error = "truncated rle block";
+      olen_out = 0 - 1;
+      return bad; }
+          let one = data[pos];
+          pos = pos + 1;
+          let ri = 0;
+          while ri < bsize {
+            zstd_out_byte(ref out, ref olen, one);
+            ri = ri + 1;
+          }
+        } else if btype == 0 {
+          if pos + bsize > len(data) { error = "truncated raw block";
+      olen_out = 0 - 1;
+      return bad; }
+          zstd_out_append(ref out, ref olen, data, pos, bsize);
+          pos = pos + bsize;
+        } else {
+          if pos + bsize > len(data) { error = "truncated compressed block";
+      olen_out = 0 - 1;
+      return bad; }
+          let lit = buffer(1048608);
+          let lit_len = 0;
+          let used = zstd_decode_literals(data, pos, ref lit, ref lit_len,
+                                          ref huff, ref have_huff);
+          if used < 0 { error = "corrupt literals section";
+      olen_out = 0 - 1;
+      return bad; }
+          let seq_start = pos + used;
+          let block_end = pos + bsize;
+          if seq_start > block_end { error = "corrupt compressed block";
+      olen_out = 0 - 1;
+      return bad; }
+          if !zstd_decode_sequences(data, seq_start, block_end, lit, lit_len,
+                                     ref out, ref olen, ref ll_t, ref of_t,
+                                     ref ml_t, ref have_ll, ref have_of,
+                                     ref have_ml, ref rep1, ref rep2,
+                                     ref rep3) {
+            error = "corrupt sequences section";
+      olen_out = 0 - 1;
+      return bad;
+          }
+          pos = block_end;
+        }
+      }
+      if checksum {
+        if pos + 4 > len(data) { error = "truncated checksum";
+      olen_out = 0 - 1;
+      return bad; }
+        pos = pos + 4;
+      }
+      if have_fcs && olen - frame_start != fcs {
+        error = "content size mismatch";
+      olen_out = 0 - 1;
+      return bad;
+      }
+    }
+  }
+  olen_out = olen;
+  let res = out[0..olen];
+  return res;
+}
+
+fn zstd_huff_lengths(freqs: List[int], present: List[int],
+                     ref lens_out: List[int]) {
+  let lens = List[int]();
+  let ci = 0;
+  while ci < 256 {
+    push(ref lens, 0);
+    ci = ci + 1;
+  }
+  if len(present) < 2 {
+    lens_out = lens;
+    return;
+  }
+  let weights = List[int]();
+  let lefts = List[int]();
+  let rights = List[int]();
+  let syms = List[int]();
+  let active = List[bool]();
+  let i = 0;
+  while i < len(present) {
+    push(ref weights, get(ref freqs, get(ref present, i)));
+    push(ref lefts, 0 - 1);
+    push(ref rights, 0 - 1);
+    push(ref syms, get(ref present, i));
+    push(ref active, true);
+    i = i + 1;
+  }
+  let remaining = len(present);
+  while remaining > 1 {
+    let a = 0 - 1;
+    let b = 0 - 1;
+    let wa = 0;
+    let wb = 0;
+    let j = 0;
+    while j < len(weights) {
+      if get(ref active, j) {
+        let w = get(ref weights, j);
+        if a < 0 || w < wa {
+          if a >= 0 {
+            wb = wa;
+            b = a;
+          }
+          wa = w;
+          a = j;
+        } else if b < 0 || w < wb {
+          wb = w;
+          b = j;
+        }
+      }
+      j = j + 1;
+    }
+    push(ref weights, wa + wb);
+    push(ref lefts, a);
+    push(ref rights, b);
+    push(ref syms, 0 - 1);
+    push(ref active, true);
+    set(ref active, a, false);
+    set(ref active, b, false);
+    remaining = remaining - 1;
+  }
+  let root = len(weights) - 1;
+  let stack_nodes = List[int]();
+  let stack_depths = List[int]();
+  push(ref stack_nodes, root);
+  push(ref stack_depths, 0);
+  let sp = 1;
+  while sp > 0 {
+    sp = sp - 1;
+    let node = get(ref stack_nodes, sp);
+    let depth = get(ref stack_depths, sp);
+    if get(ref syms, node) >= 0 {
+      set(ref lens, get(ref syms, node), depth);
+    } else {
+      if sp < len(stack_nodes) {
+        set(ref stack_nodes, sp, get(ref lefts, node));
+        set(ref stack_depths, sp, depth + 1);
+      } else {
+        push(ref stack_nodes, get(ref lefts, node));
+        push(ref stack_depths, depth + 1);
+      }
+      sp = sp + 1;
+      if sp < len(stack_nodes) {
+        set(ref stack_nodes, sp, get(ref rights, node));
+        set(ref stack_depths, sp, depth + 1);
+      } else {
+        push(ref stack_nodes, get(ref rights, node));
+        push(ref stack_depths, depth + 1);
+      }
+      sp = sp + 1;
+    }
+  }
+  lens_out = lens;
+}
+
+fn zstd_pack_reverse(bits: List[int]) -> bytes {
+  let total = len(bits) + 1;
+  let pad = (8 - (total % 8)) % 8;
+  let seq_len = pad + total;
+  let nchunks = seq_len / 8;
+  let out = buffer(nchunks);
+  let s = 0;
+  while s < seq_len {
+    let bit = 0;
+    if s > pad {
+      bit = get(ref bits, s - pad - 1);
+    } else if s == pad {
+      bit = 1;
+    }
+    if bit == 1 {
+      let byte_idx = nchunks - 1 - (s / 8);
+      out[byte_idx] = out[byte_idx] | (1 << (7 - (s % 8)));
+    }
+    s = s + 1;
+  }
+  return out;
+}
+
+fn zstd_huff_encode_stream(chunk: bytes, codes: List[int],
+                           lens: List[int]) -> bytes {
+  let bits = List[int]();
+  let ic = 0;
+  while ic < len(chunk) {
+    let sym = chunk[ic];
+    let code = get(ref codes, sym);
+    let ln = get(ref lens, sym);
+    let sh = ln - 1;
+    while sh >= 0 {
+      push(ref bits, (code >> sh) & 1);
+      sh = sh - 1;
+    }
+    ic = ic + 1;
+  }
+  return zstd_pack_reverse(bits);
+}
+
+fn zstd_write_u24(ref out: bytes, ref olen: int, v: int) {
+  zstd_out_byte(ref out, ref olen, v & 255);
+  zstd_out_byte(ref out, ref olen, (v >> 8) & 255);
+  zstd_out_byte(ref out, ref olen, (v >> 16) & 255);
+}
+
+pub fn zstd_compress(data: bytes) -> bytes {
+  let out = buffer(len(data) + 65536);
+  let olen = 0;
+  zstd_out_byte(ref out, ref olen, 40);
+  zstd_out_byte(ref out, ref olen, 181);
+  zstd_out_byte(ref out, ref olen, 47);
+  zstd_out_byte(ref out, ref olen, 253);
+  let total = len(data);
+  if total < 256 {
+    zstd_out_byte(ref out, ref olen, 32);
+    zstd_out_byte(ref out, ref olen, total);
+  } else if total <= 65791 {
+    zstd_out_byte(ref out, ref olen, 96);
+    let v = total - 256;
+    zstd_out_byte(ref out, ref olen, v & 255);
+    zstd_out_byte(ref out, ref olen, (v >> 8) & 255);
+  } else {
+    zstd_out_byte(ref out, ref olen, 224);
+    let sh = 0;
+    while sh < 64 {
+      zstd_out_byte(ref out, ref olen, (total >> sh) & 255);
+      sh = sh + 8;
+    }
+  }
+  let pos = 0;
+  let first = true;
+  while pos < total || first {
+    first = false;
+    let chunk_len = total - pos;
+    if chunk_len > 131072 { chunk_len = 131072; }
+    let last = pos + chunk_len >= total;
+    let last_bit = 0;
+    if last { last_bit = 1; }
+    let chunk = data[pos..pos + chunk_len];
+    // Option: RLE literals when the whole chunk is one repeated byte.
+    let uniform = chunk_len > 0;
+    let ci = 1;
+    while ci < chunk_len {
+      if chunk[ci] != chunk[0] { uniform = false; }
+      ci = ci + 1;
+    }
+    // Option: Huffman literals when the alphabet fits the direct tree.
+    let freqs = List[int]();
+    let fi = 0;
+    while fi < 256 {
+      push(ref freqs, 0);
+      fi = fi + 1;
+    }
+    let i1 = 0;
+    while i1 < chunk_len {
+      set(ref freqs, chunk[i1], get(ref freqs, chunk[i1]) + 1);
+      i1 = i1 + 1;
+    }
+    let present = List[int]();
+    let last_sym = 0 - 1;
+    let i2 = 0;
+    while i2 < 256 {
+      if get(ref freqs, i2) > 0 {
+        push(ref present, i2);
+        last_sym = i2;
+      }
+      i2 = i2 + 1;
+    }
+    let use_huff = false;
+    let huff_content = buffer(0);
+    let huff_len = 0;
+    if chunk_len > 0 && !uniform && last_sym >= 0 && last_sym <= 128 &&
+       len(present) >= 2 {
+      let lens0 = List[int]();
+      zstd_huff_lengths(freqs, present, ref lens0);
+      let max_depth = 0;
+      let di = 0;
+      while di < 256 {
+        if get(ref lens0, di) > max_depth { max_depth = get(ref lens0, di); }
+        di = di + 1;
+      }
+      if max_depth <= 11 && max_depth > 0 {
+        let max_bits = max_depth;
+        let weights = List[int]();
+        let wi = 0;
+        while wi < 256 {
+          push(ref weights, 0);
+          wi = wi + 1;
+        }
+        let pi = 0;
+        while pi < len(present) {
+          let sym = get(ref present, pi);
+          set(ref weights, sym, max_bits + 1 - get(ref lens0, sym));
+          pi = pi + 1;
+        }
+        // Canonical codes, decoder rule: weight ascending, symbol ascending.
+        let codes = List[int]();
+        let cj = 0;
+        while cj < 256 {
+          push(ref codes, 0);
+          cj = cj + 1;
+        }
+        let code = 0;
+        let prev_len = 0 - 1;
+        let wgt = 1;
+        while wgt <= max_bits {
+          let s2 = 0;
+          while s2 < 256 {
+            if get(ref weights, s2) == wgt {
+              let ln = get(ref lens0, s2);
+              if prev_len >= 0 && ln < prev_len {
+                code = code >> (prev_len - ln);
+              }
+              set(ref codes, s2, code);
+              code = code + 1;
+              prev_len = ln;
+            }
+            s2 = s2 + 1;
+          }
+          wgt = wgt + 1;
+        }
+        // Tree description (direct form) for symbols 0..last_sym-1.
+        let nw = last_sym;
+        let tree_bytes = (nw + 1) / 2;
+        let tree = buffer(1 + tree_bytes);
+        tree[0] = 127 + nw;
+        let ti = 0;
+        while ti < nw {
+          let w = get(ref weights, ti);
+          if ti % 2 == 0 {
+            tree[1 + ti / 2] = (w & 15) << 4;
+          } else {
+            tree[1 + ti / 2] = tree[1 + ti / 2] | (w & 15);
+          }
+          ti = ti + 1;
+        }
+        // Streams: single when both sizes fit format 00, else 4-stream 11.
+        let single = zstd_huff_encode_stream(chunk, codes, lens0);
+        let comp_single = 1 + tree_bytes + len(single);
+        let use_single = chunk_len < 1024 && comp_single < 1024;
+        let content = buffer(chunk_len + 1024);
+        let clen = 0;
+        if use_single {
+          let v = 2 + (chunk_len << 4) + (comp_single << 14);
+          zstd_out_byte(ref content, ref clen, v & 255);
+          zstd_out_byte(ref content, ref clen, (v >> 8) & 255);
+          zstd_out_byte(ref content, ref clen, (v >> 16) & 255);
+          zstd_out_append(ref content, ref clen, tree, 0, len(tree));
+          zstd_out_append(ref content, ref clen, single, 0, len(single));
+          clen = clen;
+          huff_content = content[0..clen];
+          huff_len = clen;
+          use_huff = true;
+        } else if chunk_len < 262144 {
+          let per = (chunk_len + 3) / 4;
+          let part0 = buffer(0);
+          let part1 = buffer(0);
+          let part2 = buffer(0);
+          let part3 = buffer(0);
+          let plen0 = 0;
+          let plen1 = 0;
+          let plen2 = 0;
+          let plen3 = 0;
+          let si4 = 0;
+          while si4 < 4 {
+            let a = si4 * per;
+            let b = chunk_len;
+            if si4 < 3 {
+              b = a + per;
+              if b > chunk_len { b = chunk_len; }
+            }
+            let part = chunk[a..b];
+            let enc = zstd_huff_encode_stream(part, codes, lens0);
+            if si4 == 0 {
+              part0 = enc;
+              plen0 = len(enc);
+            } else if si4 == 1 {
+              part1 = enc;
+              plen1 = len(enc);
+            } else if si4 == 2 {
+              part2 = enc;
+              plen2 = len(enc);
+            } else {
+              part3 = enc;
+              plen3 = len(enc);
+            }
+            si4 = si4 + 1;
+          }
+          let comp4 = 1 + tree_bytes + 6 + plen0 + plen1 + plen2 + plen3;
+          if comp4 < 262144 {
+            let v64 = 2 + (3 << 2) + (chunk_len << 4) + (comp4 << 22);
+            let hb = 0;
+            while hb < 5 {
+              zstd_out_byte(ref content, ref clen, (v64 >> (8 * hb)) & 255);
+              hb = hb + 1;
+            }
+            zstd_out_append(ref content, ref clen, tree, 0, len(tree));
+            zstd_out_byte(ref content, ref clen, plen0 & 255);
+            zstd_out_byte(ref content, ref clen, (plen0 >> 8) & 255);
+            zstd_out_byte(ref content, ref clen, plen1 & 255);
+            zstd_out_byte(ref content, ref clen, (plen1 >> 8) & 255);
+            zstd_out_byte(ref content, ref clen, plen2 & 255);
+            zstd_out_byte(ref content, ref clen, (plen2 >> 8) & 255);
+            zstd_out_append(ref content, ref clen, part0, 0, plen0);
+            zstd_out_append(ref content, ref clen, part1, 0, plen1);
+            zstd_out_append(ref content, ref clen, part2, 0, plen2);
+            zstd_out_append(ref content, ref clen, part3, 0, plen3);
+            huff_content = content[0..clen];
+            huff_len = clen;
+            use_huff = true;
+          }
+        }
+      }
+    }
+    if uniform && chunk_len > 0 {
+      let lit0 = 0;
+      let lit1 = 0;
+      let lit2 = 0;
+      let lit_hdr = 1;
+      if chunk_len < 32 {
+        lit0 = 1 + (chunk_len << 3);
+        lit_hdr = 1;
+      } else if chunk_len <= 4095 {
+        let v = 1 + (1 << 2) + (chunk_len << 4);
+        lit0 = v & 255;
+        lit1 = (v >> 8) & 255;
+        lit_hdr = 2;
+      } else {
+        lit0 = 1 + (3 << 2) + ((chunk_len & 15) << 4);
+        lit1 = (chunk_len >> 4) & 255;
+        lit2 = (chunk_len >> 12) & 255;
+        lit_hdr = 3;
+      }
+      let content_len = lit_hdr + 2;
+      let bh = last_bit + (2 << 1) + (content_len << 3);
+      zstd_write_u24(ref out, ref olen, bh);
+      zstd_out_byte(ref out, ref olen, lit0);
+      if lit_hdr >= 2 { zstd_out_byte(ref out, ref olen, lit1); }
+      if lit_hdr >= 3 { zstd_out_byte(ref out, ref olen, lit2); }
+      zstd_out_byte(ref out, ref olen, chunk[0]);
+      zstd_out_byte(ref out, ref olen, 0);
+    } else if use_huff && huff_len + 1 < chunk_len {
+      let content_len = huff_len + 1;
+      let bh = last_bit + (2 << 1) + (content_len << 3);
+      zstd_write_u24(ref out, ref olen, bh);
+      zstd_out_append(ref out, ref olen, huff_content, 0, huff_len);
+      zstd_out_byte(ref out, ref olen, 0);
+    } else {
+      let bh = last_bit + (chunk_len << 3);
+      zstd_write_u24(ref out, ref olen, bh);
+      zstd_out_append(ref out, ref olen, chunk, 0, chunk_len);
+    }
+    pos = pos + chunk_len;
+  }
+  let res = out[0..olen];
+  return res;
+}
