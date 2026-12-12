@@ -1,0 +1,113 @@
+// term.sd — terminal policy for CLI programs: TTY detection, width, color
+// gating, stderr writing and linear prompts on top of the runtime builtins
+// isatty/term_width/eprint/eprintln/read_line/read_password.
+//
+// Prompts write to stderr (like getpass) so stdout stays machine-readable.
+// Non-interactive fallback: when stdin is not a terminal, prompts return
+// the caller's default without reading — safe for pipes and CI.
+//
+// read_line EOF and a blank line are indistinguishable in the runtime
+// (both ""), so a blank answer always means "default" here. Password
+// input disables echo for the duration of the read (read_password) and
+// the runtime emits the newline to stderr afterwards, since the Enter
+// keypress itself is not echoed.
+
+const TERM_COLOR_AUTO = 0;
+const TERM_COLOR_NEVER = 1;
+const TERM_COLOR_ALWAYS = 2;
+
+fn term_to_int(s: string) -> int {
+  if len(s) == 0 { return 0; }
+  let value = 0;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c < 48 || c > 57 { return 0; }
+    value = value * 10 + (c - 48);
+    i = i + 1;
+  }
+  return value;
+}
+
+pub fn term_is_tty(fd: int) -> bool {
+  return isatty(fd) == 1;
+}
+
+pub fn term_is_interactive() -> bool {
+  return isatty(0) == 1;
+}
+
+// Width of fd when it is a terminal, else $COLUMNS when set and positive,
+// else the caller's fallback.
+pub fn term_width_for(fd: int, fallback: int) -> int {
+  let w = term_width(fd);
+  if w > 0 { return w; }
+  let cols = term_to_int(env("COLUMNS"));
+  if cols > 0 { return cols; }
+  return fallback;
+}
+
+pub fn term_no_color() -> bool {
+  return len(env("NO_COLOR")) > 0;
+}
+
+// Pure policy core (testable without a terminal); term_color_enabled is
+// the env/TTY-reading wrapper.
+pub fn term_color_enabled_for(mode: int, tty: bool, no_color: bool) -> bool {
+  if mode == TERM_COLOR_NEVER { return false; }
+  if mode == TERM_COLOR_ALWAYS { return true; }
+  return tty && !no_color;
+}
+
+pub fn term_color_enabled(mode: int, fd: int) -> bool {
+  return term_color_enabled_for(mode, term_is_tty(fd), term_no_color());
+}
+
+pub fn term_eprint(s: string) {
+  eprint(s);
+}
+
+pub fn term_eprintln(s: string) {
+  eprintln(s);
+}
+
+pub fn term_read_line() -> string {
+  return read_line();
+}
+
+// Pure confirmation parse: "" or anything unrecognized means the default.
+pub fn term_parse_confirmation(line: string, default_value: bool) -> bool {
+  if line == "y" || line == "Y" || line == "yes" || line == "YES" {
+    return true;
+  }
+  if line == "n" || line == "N" || line == "no" || line == "NO" {
+    return false;
+  }
+  return default_value;
+}
+
+pub fn term_prompt_input(question: string, default_value: string) -> string {
+  if !term_is_interactive() { return default_value; }
+  eprint(question);
+  let line = read_line();
+  if len(line) == 0 { return default_value; }
+  return line;
+}
+
+pub fn term_prompt_confirm(question: string, default_value: bool) -> bool {
+  if !term_is_interactive() { return default_value; }
+  eprint(question + " [y/n] ");
+  return term_parse_confirmation(read_line(), default_value);
+}
+
+// Reads a secret with echo disabled when stdin is a terminal (canonical
+// editing still works; the Enter newline is written to stderr by the
+// runtime after echo is restored). On a pipe there is nothing to echo,
+// so this degrades to a plain line read.
+pub fn term_prompt_password(question: string) -> string {
+  eprint(question);
+  if term_is_interactive() {
+    return read_password();
+  }
+  return read_line();
+}

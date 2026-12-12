@@ -1,0 +1,40 @@
+import "../src/term.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("term test failed");
+  }
+}
+
+fn main() {
+  // fd 9999 is never a terminal, in any harness: the deterministic anchor.
+  check(!term_is_tty(9999), "bogus fd is not a tty");
+  check(term_width_for(9999, 80) > 0, "width falls back positively");
+
+  // pure color policy
+  check(!term_color_enabled_for(TERM_COLOR_NEVER, true, false), "never disables");
+  check(term_color_enabled_for(TERM_COLOR_ALWAYS, false, true), "always enables");
+  check(term_color_enabled_for(TERM_COLOR_AUTO, true, false), "auto tty no NO_COLOR");
+  check(!term_color_enabled_for(TERM_COLOR_AUTO, true, true), "auto honors NO_COLOR");
+  check(!term_color_enabled_for(TERM_COLOR_AUTO, false, false), "auto pipe disables");
+  check(!term_color_enabled(TERM_COLOR_AUTO, 9999), "auto on bogus fd disables");
+  check(term_color_enabled(TERM_COLOR_ALWAYS, 9999), "always on bogus fd enables");
+
+  // pure confirmation parse: blank/unknown -> default, y/n explicit
+  check(term_parse_confirmation("y", false), "y is yes");
+  check(term_parse_confirmation("YES", false), "YES is yes");
+  check(!term_parse_confirmation("n", true), "n is no");
+  check(!term_parse_confirmation("NO", true), "NO is no");
+  check(term_parse_confirmation("", true), "blank keeps default true");
+  check(!term_parse_confirmation("", false), "blank keeps default false");
+  check(term_parse_confirmation("banana", true), "unknown keeps default");
+
+  // stderr writers must not crash and must not touch stdout; if stdout
+  // were polluted the harness comparing stdout would not see it here,
+  // so just exercise them.
+  term_eprint("");
+  term_eprintln("");
+
+  print("ok");
+}
