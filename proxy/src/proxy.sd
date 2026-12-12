@@ -1176,6 +1176,9 @@ struct ProxyConfig {
   tls_port: int;
   tls_cert: string;
   tls_key: string;
+  udp_port: int;
+  udp_cert: string;
+  udp_key: string;
   acme_domain: string;
   acme_email: string;
   acme_cert: string;
@@ -1201,6 +1204,7 @@ pub fn proxy_config_default() -> ProxyConfig {
                        cors_headers: "", cors_credentials: false,
                        cors_max_age: 0, cache_capacity: 0,
                        tls_port: 0, tls_cert: "", tls_key: "",
+                       udp_port: 0, udp_cert: "", udp_key: "",
                        acme_domain: "", acme_email: "", acme_cert: "",
                        acme_key: "", acme_dir: "", admin_port: 0,
                        valid: false, error: "no config was loaded" };
@@ -1219,6 +1223,7 @@ fn proxy_bad(message: string) -> ProxyConfig {
                        cors_headers: "", cors_credentials: false,
                        cors_max_age: 0, cache_capacity: 0,
                        tls_port: 0, tls_cert: "", tls_key: "",
+                       udp_port: 0, udp_cert: "", udp_key: "",
                        acme_domain: "", acme_email: "", acme_cert: "",
                        acme_key: "", acme_dir: "", admin_port: 0,
                        valid: false, error: message };
@@ -1295,6 +1300,10 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
   let tls_cert = "";
   let tls_key = "";
   let tls_seen = 0;
+  let udp_port = 0;
+  let udp_cert = "";
+  let udp_key = "";
+  let udp_seen = 0;
   let acme_domain = "";
   let acme_email = "";
   let acme_cert = "";
@@ -1560,6 +1569,22 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         tls_port = tp;
         tls_cert = get(ref f, 2);
         tls_key = get(ref f, 3);
+      } else if ver == 2 && get(ref f, 0) == "listen_udp" {
+        if len(f) != 4 {
+          return proxy_bad(where + "listen_udp takes <port> <cert.pem> <key.pem>");
+        }
+        if udp_seen != 0 { return proxy_bad(where + "listen_udp appears twice"); }
+        let up = proxy_decimal(get(ref f, 1));
+        if up < 1 || up > 65535 {
+          return proxy_bad(where + "listen_udp port must be 1..65535");
+        }
+        if len(get(ref f, 2)) == 0 || len(get(ref f, 3)) == 0 {
+          return proxy_bad(where + "listen_udp cert and key must not be empty");
+        }
+        udp_seen = 1;
+        udp_port = up;
+        udp_cert = get(ref f, 2);
+        udp_key = get(ref f, 3);
       } else if ver == 2 && get(ref f, 0) == "acme" {
         if len(f) != 5 && len(f) != 6 {
           return proxy_bad(where + "acme takes <domain> <email> <cert.pem> <key.pem> [directory_url]");
@@ -1628,7 +1653,9 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
                        cors_max_age: cors_max_age,
                        cache_capacity: cache_capacity,
                        tls_port: tls_port, tls_cert: tls_cert,
-                       tls_key: tls_key, acme_domain: acme_domain,
+                       tls_key: tls_key, udp_port: udp_port,
+                       udp_cert: udp_cert, udp_key: udp_key,
+                       acme_domain: acme_domain,
                        acme_email: acme_email, acme_cert: acme_cert,
                        acme_key: acme_key, acme_dir: acme_dir,
                        admin_port: admin_port,

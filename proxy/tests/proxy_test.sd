@@ -855,6 +855,21 @@ fn config_case() {
   check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000\nlisten_tls 9443 a.pem b.pem\n").valid,
         "listen_tls needs v2");
 
+  // v2 UDP (HTTP/3) listener: same shape as listen_tls.
+  let udpc = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlisten_udp 9443 /etc/usher/cert.pem /etc/usher/key.pem\n");
+  check(udpc.valid, "udp config: " + udpc.error);
+  check(udpc.udp_port == 9443, "udp port parsed");
+  check(udpc.udp_cert == "/etc/usher/cert.pem", "udp cert parsed");
+  check(udpc.udp_key == "/etc/usher/key.pem", "udp key parsed");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlisten_udp 9443 a.pem b.pem\nlisten_udp 9444 c.pem d.pem\n").valid,
+        "second listen_udp refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlisten_udp 70000 a.pem b.pem\n").valid,
+        "udp port range refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlisten_udp 9443 a.pem\n").valid,
+        "listen_udp arity refused");
+  check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000\nlisten_udp 9443 a.pem b.pem\n").valid,
+        "listen_udp needs v2");
+
   // v2 ACME issuance: domain/email/cert/key (+ optional directory).
   let acmec = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nacme example.test admin@example.test /etc/usher/cert.pem /etc/usher/key.pem\n");
   check(acmec.valid, "acme config: " + acmec.error);
