@@ -3,8 +3,12 @@
 // directly — settings exchange, QPACK encoder streams, request
 // HEADERS/DATA, response, GOAWAY — plus frame-sequence violations.
 // Packet-level loopback over UDP is gated in seed-libs/quic's suite.
+import "std.os";
 import "../src/http3.sd";
 import "../../quic/src/qpack.sd";
+import "../../quic/src/conn.sd";
+import "../../io/src/io.sd";
+import "../../crypto/src/crypto.sd";
 
 fn check(ok: bool, msg: string) {
   if !ok {
@@ -21,6 +25,23 @@ fn eq_bytes(a: bytes, b: bytes) -> bool {
     i = i + 1;
   }
   return true;
+}
+
+fn nybble(c: int) -> int {
+  if c >= 97 { return c - 87; }
+  if c >= 65 { return c - 55; }
+  return c - 48;
+}
+
+fn unhex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = nybble(byte_at(s, i)) * 16 + nybble(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  let r = out[0..len(s) / 2];
+  return r;
 }
 
 fn hex_of(data: bytes) -> string {
@@ -42,6 +63,293 @@ fn take_all(ref ep: H3Endpoint, ref pool: bytes, sid: int,
                     len(dst) - dst_len);
     if n <= 0 { return; }
     dst_len = dst_len + n;
+  }
+}
+
+// Copies a net_udp_recv_from payload (6-byte addr/port prefix) into
+// pkt; returns payload length.
+fn udp6_copy(ref msg: string, ref pkt: bytes) -> int {
+  let n = len(msg) - 6;
+  let i = 0;
+  while i < n {
+    pkt[i] = byte_at(msg, 6 + i);
+    i = i + 1;
+  }
+  return n;
+}
+
+fn sid_seen(ref lst: List[int], sid: int) -> bool {
+  let i = 0;
+  while i < len(lst) {
+    if get(ref lst, i) == sid { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// Moves every delivered byte on the candidate streams into the h3
+// endpoint (request stream 0 gets its EOF once FIN lands).
+fn drain_in(ref conn: QuicConn, ref streams: QuicStreams,
+            ref rpool: bytes, ref ep: H3Endpoint, ref qdec: QpackState,
+            ref qenc: QpackState, ref in_pool: bytes,
+            ref out_pool: bytes, ref sids: List[int],
+            ref eof_done: List[int]) -> bool {
+  let si = 0;
+  while si < len(sids) {
+    let sid = get(ref sids, si);
+    let buf = buffer(4096);
+    while true {
+      let n = quic_conn_take_stream(ref conn, ref streams, ref rpool,
+                                    sid, ref buf, 0, len(buf));
+      if n <= 0 { break; }
+      if !h3_feed(ref ep, ref qdec, ref qenc, ref in_pool, ref out_pool,
+                  sid, ref buf, 0, n) {
+        return false;
+      }
+      if n < len(buf) { break; }
+    }
+    if sid == 0 && quic_stream_finished(ref streams, sid) &&
+       !sid_seen(ref eof_done, sid) {
+      push(ref eof_done, sid);
+      if !h3_feed_eof(ref ep, sid) { return false; }
+    }
+    si = si + 1;
+  }
+  // A HEADERS block may have been waiting on QPACK encoder bytes
+  // that landed on another stream this round.
+  if !h3_poll(ref ep, ref qdec, ref qenc, ref in_pool, ref out_pool, 0) &&
+     ep.err != "" {
+    return false;
+  }
+  return true;
+}
+
+// Moves everything the endpoint queued for one stream into the
+// connection's send queue.
+fn drain_out(ref ep: H3Endpoint, ref out_pool: bytes, ref conn: QuicConn,
+             ref spool: bytes, sid: int, fin: bool) {
+  let buf = buffer(8192);
+  let blen = 0;
+  while true {
+    let n = h3_take(ref ep, ref out_pool, sid, ref buf, blen,
+                    len(buf) - blen);
+    if n <= 0 { break; }
+    blen = blen + n;
+  }
+  if blen > 0 {
+    check(quic_conn_queue_stream_ex(ref conn, ref spool, sid, ref buf, 0,
+                                    blen, fin),
+          "h3 udp queue stream " + str(sid));
+  }
+}
+
+// Full stack over real UDP sockets: conn driver (TLS 1.3 over QUIC)
+// carrying h3 endpoints both ways — settings, GET, response.
+fn udp_h3_loopback() {
+  let cert = unhex(
+"3082019330820139a0030201020214031227bd396dafb0a16ae909a263bba6b925754c300a06082a8648ce3d04030230" +
+        "143112301006035504030c096c6f63616c686f7374301e170d3236313231323037353130385a170d3336313230393037" +
+        "353130385a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03" +
+        "01070342000496daf0179fdc83f35ffb48330279fb365be3c2cf7e0382e5d6264bd94ff5328d88d9f7d493769417b583" +
+        "ec361124ff184fcb6191da9e53163add1b76556353e1a3693067301d0603551d0e041604149bc7e47b642a2bca3193f2" +
+        "d2d138e0be365be36c301f0603551d230418301680149bc7e47b642a2bca3193f2d2d138e0be365be36c300f0603551d" +
+        "130101ff040530030101ff30140603551d11040d300b82096c6f63616c686f7374300a06082a8648ce3d040302034800" +
+        "3045022100aa72ad7d942eb1c8db4374257efefdd4d62e82d17cd41e9df9058045c6cfa79b022057a3b975b9fdd4d243" +
+        "61f79cf27f4d968e0d2aa275e66bbd310f38c6c6ce6a32");
+  let secret = unhex("919a7177f844b30712c8cfcac8e2219542d8cd5cb16217efb2272f3b5dea62dc");
+  let entropy = buffer(144);
+  let ei = 0;
+  while ei < 144 {
+    entropy[ei] = (ei * 13 + 5) % 251;
+    ei = ei + 1;
+  }
+  let dcid_c = unhex("8394c8f03e515708");
+  let scid_c = unhex("aabbccdd11223344");
+  let scid_s = unhex("f067a5502a4262b5");
+  let cli_conn = quic_conn_new(false, scid_c, dcid_c, "localhost",
+                               cert, entropy, buffer(0), buffer(0),
+                               1048576, 262144, 262144, 1048576, 1200);
+  let srv_conn = quic_conn_new(true, scid_s, buffer(0), "", buffer(0),
+                               buffer(0), cert, secret, 1048576,
+                               262144, 262144, 1048576, 1200);
+  let cs_i = quic_space_new(true);
+  let cs_h = quic_space_new(true);
+  let cs_a = quic_space_new(false);
+  let ss_i = quic_space_new(true);
+  let ss_h = quic_space_new(true);
+  let ss_a = quic_space_new(false);
+  let cli_st = quic_streams_new(262144, 262144, 1048576, 1048576);
+  let srv_st = quic_streams_new(262144, 262144, 1048576, 1048576);
+  let cli_cc = quic_cc_new(1200);
+  let srv_cc = quic_cc_new(1200);
+  let cli_tls = tls_quic_new();
+  let srv_tls = tls_quic_new();
+  let cli_crypto = buffer(16384);
+  let srv_crypto = buffer(16384);
+  let cli_spool = buffer(65536);
+  let srv_spool = buffer(65536);
+  let cli_rpool = buffer(quic_stream_pool_size(1048576));
+  let srv_rpool = buffer(quic_stream_pool_size(1048576));
+  let cli_pkt = buffer(4096);
+  let srv_pkt = buffer(4096);
+  let cli_ep = h3_endpoint_new(false, 4096, 16);
+  let srv_ep = h3_endpoint_new(true, 4096, 16);
+  let cli_qenc = qpack_encoder_new(4096);
+  let cli_qdec = qpack_decoder_new(4096, 16);
+  let srv_qenc = qpack_encoder_new(4096);
+  let srv_qdec = qpack_decoder_new(4096, 16);
+  let cli_in = buffer(65536);
+  let cli_out = buffer(65536);
+  let srv_in = buffer(65536);
+  let srv_out = buffer(65536);
+  let cli_sids = List[int]();
+  push(ref cli_sids, 0);
+  push(ref cli_sids, 3);
+  push(ref cli_sids, 7);
+  push(ref cli_sids, 11);
+  let srv_sids = List[int]();
+  push(ref srv_sids, 0);
+  push(ref srv_sids, 2);
+  push(ref srv_sids, 6);
+  push(ref srv_sids, 10);
+  let cli_eof = List[int]();
+  let srv_eof = List[int]();
+  // Client speaks first: settings, then the GET (FIN after HEADERS).
+  let no_names = List[string]();
+  let no_values = List[string]();
+  check(h3_send_settings(ref cli_ep, ref cli_out), "udp cli settings");
+  check(h3_send_request(ref cli_ep, ref cli_qenc, ref cli_out, 0, "GET",
+                        "https", "localhost", "/hello", ref no_names,
+                        ref no_values, ""), "udp cli request");
+  drain_out(ref cli_ep, ref cli_out, ref cli_conn, ref cli_spool, 2, false);
+  drain_out(ref cli_ep, ref cli_out, ref cli_conn, ref cli_spool, 6, false);
+  drain_out(ref cli_ep, ref cli_out, ref cli_conn, ref cli_spool, 0, true);
+  check(h3_send_settings(ref srv_ep, ref srv_out), "udp srv settings");
+  drain_out(ref srv_ep, ref srv_out, ref srv_conn, ref srv_spool, 3, false);
+
+  let addr = buffer(4);
+  addr[0] = 127;
+  addr[3] = 1;
+  let port = 47000 + io_random_below(5000);
+  match net_udp_bind(addr, port) {
+    Result.Ok(srv_sock) => {
+      match net_udp_bind(addr, port + 1) {
+        Result.Ok(cli_sock) => {
+          let now_ms = 1797200000000;
+          let responded = false;
+          let rounds = 0;
+          let silent = 0;
+          while rounds < 4000 && !cli_ep.resp_ready {
+            rounds = rounds + 1;
+            now_ms = now_ms + 10;
+            let moved = false;
+            let n1 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h,
+                                    ref cs_a, ref cli_st, ref cli_cc,
+                                    ref cli_tls, ref cli_crypto,
+                                    ref cli_spool, ref cli_pkt, now_ms);
+            check(n1 >= 0, "udp cli send: " + cli_conn.err);
+            if n1 > 0 {
+              moved = true;
+              let view = clone(cli_pkt[0..n1]);
+              match net_udp_send_to(cli_sock, view, addr, port) {
+                Result.Ok(ns) => { check(ns == n1, "udp cli sent len"); }
+                Result.Err(e) => { check(false, "udp cli sendto: " + e); }
+              }
+              match net_udp_recv_from(srv_sock, 4096) {
+                Result.Ok(msg) => {
+                  let plen = udp6_copy(ref msg, ref srv_pkt);
+                  check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h,
+                                       ref ss_a, ref srv_st, ref srv_cc,
+                                       ref srv_tls, ref srv_crypto,
+                                       ref srv_rpool, ref srv_pkt, plen,
+                                       now_ms) == 0,
+                        "udp srv feed: " + srv_conn.err);
+                }
+                Result.Err(e) => { check(false, "udp srv recv: " + e); }
+              }
+              check(drain_in(ref srv_conn, ref srv_st, ref srv_rpool,
+                             ref srv_ep, ref srv_qdec, ref srv_qenc,
+                             ref srv_in, ref srv_out, ref srv_sids,
+                             ref srv_eof),
+                    "udp srv h3 feed: " + srv_ep.err);
+              if srv_ep.pend_ready && !responded {
+                responded = true;
+                let rnames = List[string]();
+                push(ref rnames, "content-type");
+                let rvalues = List[string]();
+                push(ref rvalues, "text/plain");
+                check(h3_send_response(ref srv_ep, ref srv_qenc,
+                                       ref srv_out, 0, 200, ref rnames,
+                                       ref rvalues, "hello-h3"),
+                      "udp srv response queued");
+                drain_out(ref srv_ep, ref srv_out, ref srv_conn,
+                          ref srv_spool, 7, false);
+                drain_out(ref srv_ep, ref srv_out, ref srv_conn,
+                          ref srv_spool, 0, true);
+              }
+              drain_out(ref srv_ep, ref srv_out, ref srv_conn,
+                        ref srv_spool, 7, false);
+            }
+            let n2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h,
+                                    ref ss_a, ref srv_st, ref srv_cc,
+                                    ref srv_tls, ref srv_crypto,
+                                    ref srv_spool, ref srv_pkt, now_ms);
+            check(n2 >= 0, "udp srv send: " + srv_conn.err);
+            if n2 > 0 {
+              moved = true;
+              let view = clone(srv_pkt[0..n2]);
+              match net_udp_send_to(srv_sock, view, addr, port + 1) {
+                Result.Ok(ns) => { check(ns == n2, "udp srv sent len"); }
+                Result.Err(e) => { check(false, "udp srv sendto: " + e); }
+              }
+              match net_udp_recv_from(cli_sock, 4096) {
+                Result.Ok(msg) => {
+                  let plen = udp6_copy(ref msg, ref cli_pkt);
+                  check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h,
+                                       ref cs_a, ref cli_st, ref cli_cc,
+                                       ref cli_tls, ref cli_crypto,
+                                       ref cli_rpool, ref cli_pkt, plen,
+                                       now_ms) == 0,
+                        "udp cli feed: " + cli_conn.err);
+                }
+                Result.Err(e) => { check(false, "udp cli recv: " + e); }
+              }
+              check(drain_in(ref cli_conn, ref cli_st, ref cli_rpool,
+                             ref cli_ep, ref cli_qdec, ref cli_qenc,
+                             ref cli_in, ref cli_out, ref cli_sids,
+                             ref cli_eof),
+                    "udp cli h3 feed: " + cli_ep.err);
+              drain_out(ref cli_ep, ref cli_out, ref cli_conn,
+                        ref cli_spool, 6, false);
+              drain_out(ref cli_ep, ref cli_out, ref cli_conn,
+                        ref cli_spool, 10, false);
+            }
+            if moved {
+              silent = 0;
+            } else {
+              silent = silent + 1;
+              if silent > 300 {
+                check(false, "udp h3 pump stalled at round " +
+                             str(rounds));
+              }
+            }
+          }
+          check(cli_conn.hs_done && srv_conn.hs_done, "udp hs both done");
+          check(srv_ep.pend_ready && srv_ep.pend_method == "GET" &&
+                srv_ep.pend_path == "/hello" &&
+                srv_ep.pend_authority == "localhost",
+                "udp srv request fields");
+          check(cli_ep.resp_ready && cli_ep.resp_status == 200 &&
+                cli_ep.resp_body == "hello-h3", "udp cli response fields");
+          check(quic_conn_negotiated_alpn(ref srv_conn, ref srv_tls) ==
+                "h3", "udp negotiated alpn h3");
+          close(cli_sock);
+        }
+        Result.Err(e) => { check(false, "udp cli bind: " + e); }
+      }
+      close(srv_sock);
+    }
+    Result.Err(e) => { check(false, "udp srv bind: " + e); }
   }
 }
 
@@ -262,5 +570,14 @@ fn main() {
   check(!h3_feed(ref srv, ref srv_qdec, ref srv_qenc, ref srv_in,
                  ref srv_out, 16, ref late_data, 0, 3),
         "data after trailers refused");
+  // Full stack over real UDP sockets (driver + h3 both ways).
+  if file_exists("/usr/bin/sw_vers") {
+    print("udp http3 loopback skipped on macOS\n");
+  } else if !crypto_aesni_available() {
+    print("udp http3 loopback skipped: no AES-NI\n");
+  } else {
+    udp_h3_loopback();
+    print("udp http3 loopback ok\n");
+  }
   print("all http3 tests passed\n");
 }

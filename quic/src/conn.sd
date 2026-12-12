@@ -79,6 +79,7 @@ pub struct QuicConn {
   sq_pos: List[int];
   sq_sent: List[int];
   sq_acked: List[int];
+  sq_fin: List[int];          // 1: FIN rides this segment's last chunk
   sq_used: int;
   rec_pn: List[int];
   rec_kind: List[int];        // 0 init crypto, 1 hs crypto, 2 stream
@@ -153,6 +154,7 @@ pub fn quic_conn_new(is_server: bool, our_scid: bytes,
     peer_max_dgram: 1200, max_dgram: max_datagram,
     sq_sid: List[int](), sq_off: List[int](), sq_len: List[int](),
     sq_pos: List[int](), sq_sent: List[int](), sq_acked: List[int](),
+    sq_fin: List[int](),
     sq_used: 0, rec_pn: List[int](), rec_kind: List[int](),
     rec_sid: List[int](), rec_off: List[int](), rec_len: List[int](),
     err: "" };
@@ -623,6 +625,7 @@ fn conn_apply_records(ref conn: QuicConn, ref streams: QuicStreams,
     let np = List[int]();
     let nt = List[int]();
     let na = List[int]();
+    let nf = List[int]();
     let m = 0;
     while m < len(conn.sq_sid) {
       let done = get(ref conn.sq_sent, m) >= get(ref conn.sq_len, m) &&
@@ -634,6 +637,7 @@ fn conn_apply_records(ref conn: QuicConn, ref streams: QuicStreams,
         push(ref np, get(ref conn.sq_pos, m));
         push(ref nt, get(ref conn.sq_sent, m));
         push(ref na, get(ref conn.sq_acked, m));
+        push(ref nf, get(ref conn.sq_fin, m));
       }
       m = m + 1;
     }
@@ -643,6 +647,7 @@ fn conn_apply_records(ref conn: QuicConn, ref streams: QuicStreams,
     conn.sq_pos = np;
     conn.sq_sent = nt;
     conn.sq_acked = na;
+    conn.sq_fin = nf;
   }
 }
 
@@ -1437,13 +1442,16 @@ fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
         if chunk <= 0 { return 0; }
         let total_est = hdr_len + 8 + chunk + 16;
         if !quic_cc_can_send(ref cc, total_est) { return 0; }
+        let seg_fin = get(ref conn.sq_fin, idx) == 1 &&
+                      get(ref conn.sq_sent, idx) + chunk >=
+                        get(ref conn.sq_len, idx);
         let fw = quic_stream_frame_put(ref pkt, hdr_len, sid,
                                        get(ref conn.sq_off, idx) +
                                          get(ref conn.sq_sent, idx),
                                        ref send_pool,
                                        get(ref conn.sq_pos, idx) +
                                          get(ref conn.sq_sent, idx),
-                                       chunk, false);
+                                       chunk, seg_fin);
         if fw <= 0 { return 0 - 1; }
         let real_hdr = quic_build_short_header(ref pkt, 0, dcid_send, pn,
                                                pn_len);
@@ -1476,9 +1484,13 @@ fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
 
 // Queues stream bytes for transmission (flow-control checked at
 // packetize time). Returns false when the send pool is full.
-pub fn quic_conn_queue_stream(ref conn: QuicConn, ref send_pool: bytes,
-                              sid: int, ref data: bytes, off: int,
-                              len: int) -> bool {
+// shortcut: fin rides the segment's last data chunk; a zero-length
+// fin-only segment is not packetized (upgrade when a caller needs
+// an empty-stream FIN, e.g. a HEADERS-only h3 request with no body
+// queued as its own segment).
+pub fn quic_conn_queue_stream_ex(ref conn: QuicConn, ref send_pool: bytes,
+                                 sid: int, ref data: bytes, off: int,
+                                 len: int, fin: bool) -> bool {
   if len < 0 || off + len > len(data) { return false; }
   if conn.sq_used + len > len(send_pool) { return false; }
   let stream_end = 0;
@@ -1503,7 +1515,15 @@ pub fn quic_conn_queue_stream(ref conn: QuicConn, ref send_pool: bytes,
   push(ref conn.sq_pos, pos);
   push(ref conn.sq_sent, 0);
   push(ref conn.sq_acked, 0);
+  if fin { push(ref conn.sq_fin, 1); } else { push(ref conn.sq_fin, 0); }
   return true;
+}
+
+pub fn quic_conn_queue_stream(ref conn: QuicConn, ref send_pool: bytes,
+                              sid: int, ref data: bytes, off: int,
+                              len: int) -> bool {
+  return quic_conn_queue_stream_ex(ref conn, ref send_pool, sid, ref data,
+                                   off, len, false);
 }
 
 pub fn quic_conn_take_stream(ref conn: QuicConn, ref streams: QuicStreams,

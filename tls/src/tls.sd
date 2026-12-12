@@ -1453,6 +1453,16 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
   p = w16(ref s, p, 1);
   p = w8(ref s, p, 0);
   if is_quic(ref s) {
+    // RFC 9001 §4.2: the ClientHello MUST carry an ALPN extension
+    // and the parties MUST agree; a QUIC endpoint that cannot speak
+    // HTTP/3 has no business here, so h3 is the only offer.
+    p = w16(ref s, p, 16);
+    p = w16(ref s, p, 5);
+    p = w16(ref s, p, 3);
+    p = w8(ref s, p, 2);
+    p = wval(ref s, p, bytes("h3"), 2);
+  }
+  if is_quic(ref s) {
     // RFC 9001 §8.2: a QUIC ClientHello carries the transport
     // parameters extension. The values are the connection and stream
     // flow-control_STREAMS credits this end is willing to buffer;
@@ -1615,6 +1625,7 @@ pub fn tls_encrypted_ok(ref s: bytes, body: bytes) -> int {
   let seen_reneg = false;
   let seen_groups = false;
   let seen_tp = false;
+  let seen_alpn = false;
   while p < stop {
     if p + 4 > stop {
       return fail(ref s, "tls: an EncryptedExtensions entry runs past the list");
@@ -1654,6 +1665,16 @@ pub fn tls_encrypted_ok(ref s: bytes, body: bytes) -> int {
     } else if et == EXT_SUPPORTED_GROUPS {
       if seen_groups { return fail(ref s, "tls: duplicate supported_groups"); }
       seen_groups = true;
+    } else if et == 16 && is_quic(ref s) {
+      // ALPN (RFC 9001 §4.2): a QUIC server answers with the agreed
+      // protocol; h3 is the only one this client offers, so the
+      // answer is exactly [len=3][len=2]"h3".
+      if seen_alpn { return fail(ref s, "tls: duplicate ALPN"); }
+      seen_alpn = true;
+      if el != 5 || r16(ref body, v) != 3 || body[v + 2] != 2 ||
+         body[v + 3] != 104 || body[v + 4] != 51 {
+        return fail(ref s, "tls: server selected an ALPN this client did not offer");
+      }
     } else if et == 57 && is_quic(ref s) {
       // quic_transport_parameters (RFC 9001 §8.2): the QUIC layer
       // parses it out of the EE body itself; here it is simply a
