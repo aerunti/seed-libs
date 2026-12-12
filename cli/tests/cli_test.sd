@@ -206,5 +206,49 @@ fn main() {
   expect_ok(p10, "required parse");
   check(field_of(p10, "output") == "x", "required value accepted");
 
+  // deterministic stress: 2000 pseudo-random argv shapes must never
+  // crash the parser — every call returns Ok or a tagged error.
+  {
+    let pool = List[string]();
+    push(ref pool, "--verbose");
+    push(ref pool, "--output");
+    push(ref pool, "x.txt");
+    push(ref pool, "-o");
+    push(ref pool, "--count=3");
+    push(ref pool, "--count=zz");
+    push(ref pool, "--");
+    push(ref pool, "-");
+    push(ref pool, "--help");
+    push(ref pool, "--version");
+    push(ref pool, "build");
+    push(ref pool, "--bogus");
+    push(ref pool, "-vn5");
+    push(ref pool, "in.txt");
+    push(ref pool, "çoração");
+    push(ref pool, "-oout.txt");
+    push(ref pool, "--format=json");
+    push(ref pool, "--release");
+    let state = 12345;
+    let oks = 0;
+    let errs = 0;
+    let iter = 0;
+    while iter < 2000 {
+      state = (state * 1103515245 + 12345) & 2147483647;
+      let n = state % 6;
+      let argv = List[string]();
+      let k = 0;
+      while k < n {
+        state = (state * 1103515245 + 12345) & 2147483647;
+        push(ref argv, pool[state % len(pool)]);
+        k = k + 1;
+      }
+      let sp = cli_parse(ref app, argv);
+      if len(sp.error) == 0 { oks = oks + 1; } else { errs = errs + 1; }
+      iter = iter + 1;
+    }
+    check(oks + errs == 2000, "stress completed all iterations");
+    check(oks > 0 && errs > 0, "stress saw both outcomes");
+  }
+
   print("ok");
 }
