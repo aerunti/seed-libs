@@ -1,0 +1,141 @@
+// tls_quic_test.sd - the QUIC message pump end to end, in memory:
+// a tls_quic_new client and server shuttle raw handshake messages
+// (no records, no sockets) until both sides report the handshake
+// complete, and the exported traffic secrets agree. This is the
+// TLS half of a QUIC handshake; packet protection over UDP is
+// covered in seed-libs/quic's suite.
+import "../src/tls.sd";
+import "../../crypto/src/crypto.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("tls quic test failed");
+  }
+}
+
+fn nybble(c: int) -> int {
+  if c >= 97 { return c - 87; }
+  if c >= 65 { return c - 55; }
+  return c - 48;
+}
+
+fn unhex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = nybble(byte_at(s, i)) * 16 + nybble(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  let r = out[0..len(s) / 2];
+  return r;
+}
+
+fn eq_bytes(a: bytes, b: bytes) -> bool {
+  if len(a) != len(b) { return false; }
+  let i = 0;
+  while i < len(b) {
+    if a[i] != b[i] { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn feed_all(ref s: bytes, ref wire: bytes, ref fed: int, total: int) {
+  while fed < total {
+    let n = tls_quic_feed(ref s, ref wire, fed, total - fed);
+    if n <= 0 { return; }
+    fed = fed + n;
+  }
+}
+
+fn main() {
+  // The fail-closed AES gate refuses secret session keys where the
+  // target writer has no AES-NI path (the macOS targets today): the
+  // handshake cannot run there at all, QUIC or TCP. Skip honestly.
+  if !crypto_aesni_available() {
+    print("handshake skipped: no AES-NI on this target\n");
+    print("all tls quic tests passed\n");
+    return;
+  }
+  let cert = unhex(
+
+        "3082019330820139a0030201020214031227bd396dafb0a16ae909a263bba6b925754c300a06082a8648ce3d04030230" +
+        "143112301006035504030c096c6f63616c686f7374301e170d3236313231323037353130385a170d3336313230393037" +
+        "353130385a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03" +
+        "01070342000496daf0179fdc83f35ffb48330279fb365be3c2cf7e0382e5d6264bd94ff5328d88d9f7d493769417b583" +
+        "ec361124ff184fcb6191da9e53163add1b76556353e1a3693067301d0603551d0e041604149bc7e47b642a2bca3193f2" +
+        "d2d138e0be365be36c301f0603551d230418301680149bc7e47b642a2bca3193f2d2d138e0be365be36c300f0603551d" +
+        "130101ff040530030101ff30140603551d11040d300b82096c6f63616c686f7374300a06082a8648ce3d040302034800" +
+        "3045022100aa72ad7d942eb1c8db4374257efefdd4d62e82d17cd41e9df9058045c6cfa79b022057a3b975b9fdd4d243" +
+        "61f79cf27f4d968e0d2aa275e66bbd310f38c6c6ce6a32");
+  let secret = unhex("919a7177f844b30712c8cfcac8e2219542d8cd5cb16217efb2272f3b5dea62dc");
+  check(len(secret) == 32, "fixture scalar");
+  let cli = tls_quic_new();
+  let srv = tls_quic_new();
+  let entropy = buffer(144);
+  let ei = 0;
+  while ei < 144 {
+    entropy[ei] = (ei * 7 + 11) % 251;
+    ei = ei + 1;
+  }
+  let now = 1797200000;
+  let c2s = buffer(131072);
+  let s2c = buffer(262144);
+  let c2s_len = 0;
+  let s2c_len = 0;
+  let fed_srv = 0;
+  let fed_cli = 0;
+  let done_cli = false;
+  let done_srv = false;
+  let rounds = 0;
+  while rounds < 500 && !(done_cli && done_srv) {
+    rounds = rounds + 1;
+    if !done_cli {
+      let rc = tls_net_handshake(ref cli, "localhost", cert, entropy, now);
+      let n = tls_net_out(ref cli, ref c2s, c2s_len, len(c2s) - c2s_len);
+      c2s_len = c2s_len + n;
+      if rc == 0 { done_cli = true; }
+      else if rc != 0 - 2 {
+        die("client handshake failed: " + tls_error(ref cli));
+      }
+    }
+    feed_all(ref srv, ref c2s, ref fed_srv, c2s_len);
+    if !done_srv {
+      let rc2 = tls_quic_server_handshake(ref srv, cert, secret, now);
+      let n2 = tls_net_out(ref srv, ref s2c, s2c_len, len(s2c) - s2c_len);
+      s2c_len = s2c_len + n2;
+      if rc2 == 0 { done_srv = true; }
+      else if rc2 != 0 - 2 {
+        die("server handshake failed: " + tls_error(ref srv));
+      }
+    }
+    feed_all(ref cli, ref s2c, ref fed_cli, s2c_len);
+  }
+  check(done_cli, "client completed");
+  check(done_srv, "server completed");
+  check(tls_is_open(ref cli), "client open");
+  check(tls_is_open(ref srv), "server open");
+  // Both sides export the same four traffic secrets: the client's
+  // send secrets are the server's receive secrets and vice versa.
+  let c_c_hs = buffer(48);
+  let c_s_hs = buffer(48);
+  let c_c_ap = buffer(48);
+  let c_s_ap = buffer(48);
+  let s_c_hs = buffer(48);
+  let s_s_hs = buffer(48);
+  let s_c_ap = buffer(48);
+  let s_s_ap = buffer(48);
+  check(tls_quic_secrets(ref cli, ref c_c_hs, ref c_s_hs, ref c_c_ap,
+                         ref c_s_ap), "client secrets export");
+  check(tls_quic_secrets(ref srv, ref s_c_hs, ref s_s_hs, ref s_c_ap,
+                         ref s_s_ap), "server secrets export");
+  check(eq_bytes(c_c_hs, s_c_hs), "c_hs agrees");
+  check(eq_bytes(c_s_hs, s_s_hs), "s_hs agrees");
+  check(eq_bytes(c_c_ap, s_c_ap), "c_ap agrees");
+  check(eq_bytes(c_s_ap, s_s_ap), "s_ap agrees");
+  let zero48 = buffer(48);
+  check(!eq_bytes(c_c_hs, zero48), "c_hs is not zero");
+  check(!eq_bytes(c_c_ap, zero48), "c_ap is not zero");
+  print("all tls quic tests passed\n");
+}

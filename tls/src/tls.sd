@@ -183,6 +183,7 @@ const ST_PEER_CLOSED = 2;
 // random device.
 const T_FD = 0;
 const T_MEM = 1;
+const T_QUIC = 2;
 
 // How far the handshake state machine has got, one number per message the client
 // is waiting for. The steps exist so that a handshake can stop in the middle of a
@@ -211,7 +212,9 @@ const STEP_12_KEX = 9;
 const STEP_12_DONE = 10;
 const STEP_12_REPLY = 11;
 const STEP_12_FINISHED = 12;
-const STEP_MAX = 12;
+const STEP_SRV_HELLO = 13;      // QUIC server: parse ClientHello, send the flight
+const STEP_SRV_FINISHED = 14;   // QUIC server: verify the client Finished
+const STEP_MAX = 14;
 
 // The client hello needs four draws: the x25519 scalar, the hello random, the
 // session id and — since 1.2 can be what the peer answers with — one scalar wide
@@ -295,22 +298,22 @@ const A_HS = 18840;                 // the handshake's own state: the x25519 sca
                                     // handshake traffic secrets. A resumable
                                     // handshake has to hold them between calls,
                                     // which is 176 bytes it used to keep in frames.
-const A_EVT = 19016;                // one epoll_event
-const A_REC = 19028;                // the record as it arrives on the wire
+const A_EVT = 19064;                // one epoll_event
+const A_REC = 19076;                // the record as it arrives on the wire
 const TLS_REC_LEN = 16896;          // 16384 + 512; a sealed record carries the
                                     // content type inside the ciphertext too
-const A_TR = 35924;                 // transcript, and the message being assembled
+const A_TR = 35972;                 // transcript, and the message being assembled
 const TLS_TR = 32768;
-const A_ERR = 68692;
+const A_ERR = 68740;
 const TLS_ERR_LEN = 128;
-const A_NAME = 68820;
+const A_NAME = 68868;
 const TLS_NAME_LEN = 256;
-const A_OUT = 69076;                // scratch for alerts
-const A_SEND = 69140;               // the record going out, kept apart from the
+const A_OUT = 69124;                // scratch for alerts
+const A_SEND = 69188;               // the record going out, kept apart from the
                                     // one coming in so that a half-flushed write
                                     // and a half-read record can be outstanding on
                                     // the same session at the same time
-const A_K2 = 86036;                 // what a 1.2 handshake has to remember between
+const A_K2 = 86084;                 // what a 1.2 handshake has to remember between
                                     // calls and no 1.3 step ever needed: the two
                                     // randoms the PRF is seeded with, the ephemeral
                                     // scalar, the peer's public value and the master
@@ -323,9 +326,9 @@ const K_SCALAR = 64;                // the 1.2 ephemeral, 48 bytes whatever the 
 const K_PEER = 112;                 // the peer's public value, 97 at the most
 const K_MASTER = 209;               // the master secret, 48
 const TLS_K2_LEN = 273;
-const A_ML = 86309;                 // the hybrid area: the client's ML-KEM secret key
+const A_ML = 86357;                 // the hybrid area: the client's ML-KEM secret key
 const TLS_ML_LEN = 4096;            // 2400 of secret key, or 1184 of peer public key
-const TLS_SESSION = 90405;
+const TLS_SESSION = 90453;
 
 fn layout_ok() -> bool {
   if TLS_INT != TLS_SLOTS * 8 { return false; }
@@ -334,7 +337,7 @@ fn layout_ok() -> bool {
   if A_IV != A_TXC + TLS_CTX { return false; }
   if A_SEC != A_IV + 2 * TLS_IV { return false; }
   if A_HS != A_SEC + 2 * TLS_HASH { return false; }
-  if A_EVT != A_HS + TLS_SHARE + 3 * TLS_HASH { return false; }
+  if A_EVT != A_HS + TLS_SHARE + 4 * TLS_HASH { return false; }
   if A_REC != A_EVT + 12 { return false; }
   if A_TR != A_REC + TLS_REC_LEN { return false; }
   if A_ERR != A_TR + TLS_TR { return false; }
@@ -487,6 +490,15 @@ pub fn tls_net_new() -> bytes {
   return tls_new_mode(T_MEM);
 }
 
+/// A session for the QUIC message pump: the same caller-owned shape as
+/// tls_net_new, but handshake messages cross as raw message bytes (the
+/// caller seals them into QUIC packets itself), no ChangeCipherSpec or
+/// record framing is produced, and the handshake/app traffic secrets
+/// can be taken out with tls_quic_secrets for QUIC packet keys.
+pub fn tls_quic_new() -> bytes {
+  return tls_new_mode(T_QUIC);
+}
+
 fn tls_new_mode(mode: int) -> bytes {
   if !layout_ok() {
     die("tls: session layout constants disagree with the sizes");
@@ -500,7 +512,11 @@ fn tls_new_mode(mode: int) -> bytes {
 }
 
 fn is_net(ref s: bytes) -> bool {
-  return gi(ref s, S_MODE) == T_MEM;
+  return gi(ref s, S_MODE) == T_MEM || gi(ref s, S_MODE) == T_QUIC;
+}
+
+fn is_quic(ref s: bytes) -> bool {
+  return gi(ref s, S_MODE) == T_QUIC;
 }
 
 // ---------------------------------------------------------------- the record
@@ -973,6 +989,9 @@ fn tr_hash(ref s: bytes) -> bytes {
 // the kernel and a caller that owns the transport finish the record where the last
 // attempt left it.
 fn tls_send_region(ref s: bytes, poff: int, plen: int, ict: int, deadline: int) -> int {
+  if is_quic(ref s) {
+    return tls_stage_raw(ref s, poff, plen, deadline);
+  }
   if tx_protected(ref s) {
     return tls_send_view(ref s, ref s[poff .. poff + plen], 0, plen, ict, deadline);
   }
@@ -984,6 +1003,24 @@ fn tls_send_region(ref s: bytes, poff: int, plen: int, ict: int, deadline: int) 
 // message, and the ChangeCipherSpec — which is why the staging does not ask whether
 // the sending side is protected. The message that says it is about to be cannot be
 // sealed by it.
+// The QUIC twin of tls_stage_plain: the message bytes go to the send
+// area exactly as they stand, no record header and no sealing — the
+// caller packetizes them under QUIC protection itself.
+fn tls_stage_raw(ref s: bytes, poff: int, plen: int, deadline: int) -> int {
+  if plen > TLS_REC_LEN - TLS_HDR {
+    return fail(ref s, "tls: record larger than the session can stage");
+  }
+  if tls_write_pending(ref s) > 0 {
+    let p = tls_push(ref s, deadline);
+    if p != TLS_OK { return p; }
+  }
+  let i = 0;
+  while i < plen { s[A_SEND + i] = s[poff + i]; i = i + 1; }
+  si(ref s, S_OUTAT, 0);
+  si(ref s, S_OUTLEN, plen);
+  return tls_push(ref s, deadline);
+}
+
 fn tls_stage_plain(ref s: bytes, poff: int, plen: int, ict: int, deadline: int) -> int {
   if plen > TLS_REC_LEN - TLS_HDR {
     return fail(ref s, "tls: record larger than the session can stage");
@@ -1117,6 +1154,11 @@ fn alert_send(ref s: bytes, level: int, desc: int, deadline: int) -> int {
   s[A_OUT] = level;
   s[A_OUT + 1] = desc;
   si(ref s, S_ALERT, level * 256 + desc);
+  if is_quic(ref s) {
+    // QUIC carries no alert records: the alert becomes a QUIC
+    // CONNECTION_CLOSE at the caller's layer, so nothing is staged.
+    return TLS_OK;
+  }
   return tls_send_region(ref s, A_OUT, 2, RT_ALERT, deadline);
 }
 
@@ -1126,6 +1168,13 @@ fn alert_send(ref s: bytes, level: int, desc: int, deadline: int) -> int {
 // S_PLAIN how far into it a caller has already got. Nothing is copied and nothing
 // is allocated: whoever wants the plaintext somewhere else says where.
 fn tls_record_in(ref s: bytes, deadline: int) -> int {
+  if is_quic(ref s) {
+    // No records in QUIC: decrypted handshake bytes arrive through
+    // tls_quic_feed and are handed over from the plaintext area by
+    // tls_next_record's leftover path. Nothing fed means wait.
+    si(ref s, S_LASTRC, TLS_AGAIN);
+    return TLS_AGAIN;
+  }
   if gi(ref s, S_NEED) == 0 {
     let c = tls_fill(ref s, TLS_HDR, deadline);
     if c != TLS_OK { return c; }
@@ -1272,6 +1321,45 @@ fn tls_got_alert(ref s: bytes, pt: bytes) -> bytes {
 // ------------------------------------------------------------------ ClientHello
 // The host name is copied into the session first: the extension is written into
 // the transcript, and a string cannot address a byte.
+// One QUIC varint at an absolute session offset, the smallest form.
+// Returns bytes written (input is always a small non-negative here).
+fn tls_varint_put_at(ref s: bytes, at: int, v: int) -> int {
+  let n = 1;
+  if v >= 1073741824 { n = 8; }
+  else if v >= 16384 { n = 4; }
+  else if v >= 64 { n = 2; }
+  let prefix = 0;
+  if n == 2 { prefix = 64; }
+  if n == 4 { prefix = 128; }
+  if n == 8 { prefix = 192; }
+  let i = n - 1;
+  let x = v;
+  while i >= 1 {
+    s[at + i] = x & 255;
+    x = x >> 8;
+    i = i - 1;
+  }
+  s[at] = (x & 63) | prefix;
+  return n;
+}
+
+// One transport-parameter entry (id, length, varint value) appended
+// at `at`; returns the new end offset.
+fn tls_tp_entry(ref s: bytes, at: int, id: int, value: int) -> int {
+  let p = at + tls_varint_put_at(ref s, at, id);
+  let vlen = tls_varint_len_of(value);
+  p = p + tls_varint_put_at(ref s, p, vlen);
+  p = p + tls_varint_put_at(ref s, p, value);
+  return p;
+}
+
+fn tls_varint_len_of(v: int) -> int {
+  if v >= 1073741824 { return 8; }
+  if v >= 16384 { return 4; }
+  if v >= 64 { return 2; }
+  return 1;
+}
+
 fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
                     sid: bytes) -> int {
   let p = A_TR + 4;
@@ -1284,10 +1372,17 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
   // the leaf's algorithm differ between them. 0x1302 is what a 1.3 peer answers with
   // and the 0xC0.. pair is what a 1.2 peer has instead, since the versions share no
   // cipher suite numbers at all.
-  p = w16(ref s, p, 6);
-  p = w16(ref s, p, TLS_SUITE);
-  p = w16(ref s, p, TLS_SUITE_RSA12);
-  p = w16(ref s, p, TLS_SUITE_ECDSA12);
+  if is_quic(ref s) {
+    // QUIC is TLS 1.3 only (RFC 9001 §4.2): the 1.2 suites are not
+    // offered at all, so no peer can answer with one.
+    p = w16(ref s, p, 2);
+    p = w16(ref s, p, TLS_SUITE);
+  } else {
+    p = w16(ref s, p, 6);
+    p = w16(ref s, p, TLS_SUITE);
+    p = w16(ref s, p, TLS_SUITE_RSA12);
+    p = w16(ref s, p, TLS_SUITE_ECDSA12);
+  }
   p = w8(ref s, p, 1);
   p = w8(ref s, p, 0);
   let ext_at = p;
@@ -1304,10 +1399,16 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
   // say 3.3, so this list is the only place where 1.3 is offered, and a peer that
   // knows only 1.2 ignores it and answers from the suite list.
   p = w16(ref s, p, EXT_SUPPORTED_VERSIONS);
-  p = w16(ref s, p, 5);
-  p = w8(ref s, p, 4);
-  p = w16(ref s, p, TLS_VERSION);
-  p = w16(ref s, p, TLS_12_VERSION);
+  if is_quic(ref s) {
+    p = w16(ref s, p, 3);
+    p = w8(ref s, p, 2);
+    p = w16(ref s, p, TLS_VERSION);
+  } else {
+    p = w16(ref s, p, 5);
+    p = w8(ref s, p, 4);
+    p = w16(ref s, p, TLS_VERSION);
+    p = w16(ref s, p, TLS_12_VERSION);
+  }
   // Only the schemes this library can verify, so that nothing arrives that the client
   // would have to guess at. rsa_pkcs1_sha256 is in the list for the 1.2 world: it is
   // the signature a certificate authority that has not moved to PSS uses, and the same
@@ -1351,6 +1452,23 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
   p = w16(ref s, p, EXT_RENEGOTIATION);
   p = w16(ref s, p, 1);
   p = w8(ref s, p, 0);
+  if is_quic(ref s) {
+    // RFC 9001 §8.2: a QUIC ClientHello carries the transport
+    // parameters extension. The values are the connection and stream
+    // flow-control_STREAMS credits this end is willing to buffer;
+    // packet/ACK parameters stay at the RFC defaults.
+    let q = A_OUT;
+    q = tls_tp_entry(ref s, q, 4, 1048576);
+    q = tls_tp_entry(ref s, q, 5, 262144);
+    q = tls_tp_entry(ref s, q, 6, 262144);
+    q = tls_tp_entry(ref s, q, 7, 262144);
+    q = tls_tp_entry(ref s, q, 8, 100);
+    q = tls_tp_entry(ref s, q, 9, 100);
+    let tpb = clone(s[A_OUT..q]);
+    p = w16(ref s, p, 57);
+    p = w16(ref s, p, q - A_OUT);
+    p = wval(ref s, p, tpb, q - A_OUT);
+  }
   let ext_len = p - ext_at - 2;
   s[ext_at] = (ext_len >> 8) & 255;
   s[ext_at + 1] = ext_len & 255;
@@ -1762,7 +1880,7 @@ pub fn tls_net_handshake(ref s: bytes, server_name: string, anchor_der: bytes,
   if !is_net(ref s) {
     return fail(ref s, "tls: this session was made for a socket; tls_handshake is the call");
   }
-  if gi(ref s, S_HSTEP) == 0 { tls_hs_reset(ref s); }
+  if gi(ref s, S_HSTEP) == 0 { tls_reset_preserve_plain(ref s); }
   return tls_hs_run(ref s, server_name, anchor_der, entropy, now_seconds, TLS_NOW);
 }
 
@@ -1857,6 +1975,55 @@ pub fn tls_net_out(ref s: bytes, ref dst: bytes, at: int, want: int) -> int {
 /// closing through bytes somebody else handed it, and one that is never told waits
 /// for a record that will not come. What has already been decrypted stays readable:
 /// a peer that answers and then closes has said something first.
+/// Feeds decrypted handshake bytes (the content of CRYPTO frames, in
+/// stream order) into a QUIC session. Returns how many bytes were taken
+/// — at most the room the plaintext area has, so a caller with more
+/// than that feeds again after the next pump call. The handshakes steps
+/// read these bytes as handshake records the caller already opened.
+pub fn tls_quic_feed(ref s: bytes, ref src: bytes, at: int, n: int) -> int {
+  if !is_quic(ref s) { return 0; }
+  if gi(ref s, S_PLAIN) >= gi(ref s, S_PLAINLEN) {
+    si(ref s, S_PLAIN, 0);
+    si(ref s, S_PLAINLEN, 0);
+  }
+  let room = (TLS_REC_LEN - TLS_HDR) - gi(ref s, S_PLAINLEN);
+  let take = n;
+  if take > room { take = room; }
+  if take < 0 { take = 0; }
+  let base = A_REC + TLS_HDR + gi(ref s, S_PLAINLEN);
+  let i = 0;
+  while i < take {
+    s[base + i] = src[at + i];
+    i = i + 1;
+  }
+  si(ref s, S_PLAINLEN, gi(ref s, S_PLAINLEN) + take);
+  si(ref s, S_CTYPE, RT_HANDSHAKE);
+  si(ref s, S_LASTRC, TLS_OK);
+  return take;
+}
+
+/// Copies the traffic secrets a QUIC caller needs for packet keys out
+/// of the session: the client and server handshake secrets (valid
+/// after the ServerHello step) and the client and server application
+/// secrets (zeros until the traffic step derived them). Buffers are
+/// caller-owned, at least TLS_HASH bytes.
+pub fn tls_quic_secrets(ref s: bytes, ref c_hs: bytes, ref s_hs: bytes,
+                        ref c_ap: bytes, ref s_ap: bytes) -> bool {
+  if len(c_hs) < TLS_HASH || len(s_hs) < TLS_HASH ||
+     len(c_ap) < TLS_HASH || len(s_ap) < TLS_HASH {
+    return false;
+  }
+  let i = 0;
+  while i < TLS_HASH {
+    c_hs[i] = s[A_HS + TLS_SHARE + TLS_HASH + i];
+    s_hs[i] = s[A_HS + TLS_SHARE + 3 * TLS_HASH + i];
+    c_ap[i] = s[A_SEC + i];
+    s_ap[i] = s[A_SEC + TLS_HASH + i];
+    i = i + 1;
+  }
+  return true;
+}
+
 pub fn tls_net_eof(ref s: bytes) {
   si(ref s, S_STATE, ST_PEER_CLOSED);
   si(ref s, S_LASTRC, TLS_EOF);
@@ -1873,6 +2040,23 @@ fn tls_wipe_keys(ref s: bytes) {
   mem_fill_at(ref s, A_RXC, A_EVT - A_RXC, 0);
   mem_fill_at(ref s, A_K2, TLS_K2_LEN, 0);
   mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
+}
+
+// The pumps reset a fresh session on first entry, which would also
+// wipe handshake bytes a QUIC caller already fed. On a QUIC session
+// the fed plaintext area survives that first reset.
+fn tls_reset_preserve_plain(ref s: bytes) {
+  let pl = gi(ref s, S_PLAIN);
+  let pll = gi(ref s, S_PLAINLEN);
+  let ct = gi(ref s, S_CTYPE);
+  let lc = gi(ref s, S_LASTRC);
+  tls_hs_reset(ref s);
+  if is_quic(ref s) {
+    si(ref s, S_PLAIN, pl);
+    si(ref s, S_PLAINLEN, pll);
+    si(ref s, S_CTYPE, ct);
+    si(ref s, S_LASTRC, lc);
+  }
 }
 
 fn tls_hs_reset(ref s: bytes) {
@@ -2007,6 +2191,9 @@ fn tls_hs_hello(ref s: bytes, dl: int) -> int {
   // from a master secret the ServerKeyExchange makes possible, several messages later.
   if is_12(ref s) {
     mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
+    if is_quic(ref s) {
+      return fail(ref s, "tls: QUIC requires TLS 1.3");
+    }
     si(ref s, S_HSTEP, STEP_12_CERT);
     return TLS_OK;
   }
@@ -2067,6 +2254,10 @@ fn tls_hs_hello(ref s: bytes, dl: int) -> int {
   // stands at ServerHello, and stays the same from here on.
   wval(ref s, A_HS + TLS_SHARE, hs_secret, TLS_HASH);
   wval(ref s, A_HS + TLS_SHARE + TLS_HASH, c_hs, TLS_HASH);
+  // The server handshake traffic secret rides along for the QUIC
+  // export (tls_quic_secrets): the record keys do not need it kept,
+  // but packet protection at the Handshake level does.
+  wval(ref s, A_HS + TLS_SHARE + 3 * TLS_HASH, s_hs, TLS_HASH);
   let s_fin = derive(s_hs, "finished", buffer(0), TLS_HASH);
   wval(ref s, A_HS + TLS_SHARE + 2 * TLS_HASH, s_fin, TLS_HASH);
   mem_fill_at(ref hs_secret, 0, len(hs_secret), 0);
@@ -3393,4 +3584,253 @@ fn tls_srv_run(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {
     si(ref s, S_EP, 0 - 1);
   }
   return TLS_OK;
+}
+
+// ------------------------------------------------------------------ QUIC server
+// The resumable twin of tls_srv_run for the QUIC message pump: same
+// flight, same derivations, but staged as steps so a caller feeding
+// CRYPTO-stream bytes packet by packet can drive it. Flight progress
+// rides in slots the client machine does not use on a server session
+// (S_CURVE for the substep after the session id is copied out,
+// S_LEAF/S_LEAFLEN for the message being sent, S_THCERT/S_THVERIFY
+// for the transcript ends the Finished hashes were taken at), and
+// messages are appended to the transcript exactly once: append and
+// send are separate substeps so a half-flushed send resumes without
+// a second copy landing in the transcript.
+
+fn srvq_append(ref s: bytes, mtype: int, body: bytes) -> int {
+  let before = gi(ref s, S_TRLEN);
+  let n = srv_append(ref s, mtype, body);
+  if n < 0 { return fail(ref s, "tls: the transcript is full"); }
+  si(ref s, S_LEAF, before);
+  si(ref s, S_LEAFLEN, n);
+  return TLS_OK;
+}
+
+fn srvq_hello(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {
+  if gi(ref s, S_CURVE) == 0 {
+    let ch = tls_next_message(ref s, dl);
+    if len(ch) == 0 { return last_or(ref s, "tls: no ClientHello"); }
+    if tls_message_type(ref s, ch) != HS_REQUEST {
+      return fail(ref s, "tls: expected ClientHello");
+    }
+    si(ref s, S_VERSION, TLS_VERSION);
+    let bad = srv_hello_parse(ref s, ch);
+    if bad != TLS_OK {
+      alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+      return bad;
+    }
+    let share = clone(s[A_HS .. A_HS + TLS_SHARE]);
+    let sid_len = gi(ref s, S_CURVE);
+    let sid = clone(s[A_K2 + K_CRAND .. A_K2 + K_CRAND + sid_len]);
+    let draw = buffer(64);
+    io_random(ref draw);
+    let eph = draw[32 .. 64];
+    let xpub = x25519_public(eph);
+    let have_ml = gi(ref s, S_MLHAV) == 1;
+    let ssml = buffer(32);
+    let sharemat = xpub;
+    let grp = TLS_GROUP;
+    if have_ml {
+      let pkml = clone(s[A_ML..A_ML + TLS_ML_PK]);
+      let ct = buffer(TLS_ML_CT);
+      if !mlkem_encaps(pkml, 3, ref ct, ref ssml) {
+        return fail(ref s, "tls: the hybrid encapsulation failed");
+      }
+      mem_fill_at(ref pkml, 0, len(pkml), 0);
+      let both = buffer(TLS_SHARE + TLS_ML_CT);
+      let bi = 0;
+      while bi < TLS_ML_CT { both[bi] = ct[bi]; bi = bi + 1; }
+      while bi < TLS_SHARE + TLS_ML_CT {
+        both[bi] = xpub[bi - TLS_ML_CT];
+        bi = bi + 1;
+      }
+      mem_fill_at(ref ct, 0, len(ct), 0);
+      sharemat = both;
+      grp = TLS_GROUP_HYBRID;
+    }
+    mem_fill_at(ref s, A_ML, TLS_ML_LEN, 0);
+    let hello_body = srv_server_hello_body(draw[0 .. 32], sid, sharemat,
+                                           grp);
+    let ac = srvq_append(ref s, HS_REPLY, hello_body);
+    if ac != TLS_OK { return ac; }
+    let shared_x = x25519(eph, share);
+    if len(shared_x) != TLS_SHARE || tls_all_zero(shared_x) {
+      return fail(ref s, "tls: the key agreement failed");
+    }
+    let shared = shared_x;
+    if have_ml {
+      let both = buffer(TLS_SHARE + 32);
+      let bi = 0;
+      while bi < 32 { both[bi] = ssml[bi]; bi = bi + 1; }
+      while bi < TLS_SHARE + 32 {
+        both[bi] = shared_x[bi - 32];
+        bi = bi + 1;
+      }
+      mem_fill_at(ref ssml, 0, len(ssml), 0);
+      mem_fill_at(ref shared_x, 0, len(shared_x), 0);
+      shared = both;
+    }
+    let zeros = buffer(TLS_HASH);
+    let empty_th = sha384(buffer(0));
+    let early = hmac_sha384(zeros, zeros);
+    let derived = derive(early, "derived", empty_th, TLS_HASH);
+    let hs_secret = hmac_sha384(derived, shared);
+    mem_fill_at(ref shared, 0, len(shared), 0);
+    let th1 = tr_hash(ref s);
+    let c_hs = derive(hs_secret, "c hs traffic", th1, TLS_HASH);
+    let s_hs = derive(hs_secret, "s hs traffic", th1, TLS_HASH);
+    install_keys(ref s, A_RXC, A_IV, c_hs);
+    install_keys(ref s, A_TXC, A_IV + TLS_IV, s_hs);
+    si(ref s, S_KEYS, KS_HANDSHAKE);
+    si(ref s, S_RXSEQ, 0);
+    si(ref s, S_TXSEQ, 0);
+    wval(ref s, A_HS + TLS_SHARE, hs_secret, TLS_HASH);
+    wval(ref s, A_HS + TLS_SHARE + TLS_HASH, c_hs, TLS_HASH);
+    wval(ref s, A_HS + TLS_SHARE + 3 * TLS_HASH, s_hs, TLS_HASH);
+    mem_fill_at(ref hs_secret, 0, len(hs_secret), 0);
+    mem_fill_at(ref c_hs, 0, len(c_hs), 0);
+    mem_fill_at(ref s_hs, 0, len(s_hs), 0);
+    si(ref s, S_CURVE, 1);
+  }
+  if gi(ref s, S_CURVE) == 1 {
+    let c = tls_send_message(ref s, A_TR + gi(ref s, S_LEAF),
+                             gi(ref s, S_LEAFLEN), dl);
+    if c != TLS_OK { return c; }
+    si(ref s, S_CURVE, 2);
+  }
+  if gi(ref s, S_CURVE) == 2 {
+    let alpn_len = gi(ref s, S_KEXLEN);
+    let alpn = clone(s[A_NAME .. A_NAME + alpn_len]);
+    let ee = srv_encrypted_extensions_body(alpn, gi(ref s, S_SENT));
+    let ac = srvq_append(ref s, HS_ENCRYPTED, ee);
+    if ac != TLS_OK { return ac; }
+    si(ref s, S_CURVE, 3);
+  }
+  if gi(ref s, S_CURVE) == 3 {
+    let c = tls_send_message(ref s, A_TR + gi(ref s, S_LEAF),
+                             gi(ref s, S_LEAFLEN), dl);
+    if c != TLS_OK { return c; }
+    si(ref s, S_CURVE, 4);
+  }
+  if gi(ref s, S_CURVE) == 4 {
+    let ac = srvq_append(ref s, HS_CERTIFICATE,
+                         srv_certificate_body(cert_der));
+    if ac != TLS_OK { return ac; }
+    si(ref s, S_THCERT, gi(ref s, S_TRLEN));
+    si(ref s, S_CURVE, 5);
+  }
+  if gi(ref s, S_CURVE) == 5 {
+    let c = tls_send_message(ref s, A_TR + gi(ref s, S_LEAF),
+                             gi(ref s, S_LEAFLEN), dl);
+    if c != TLS_OK { return c; }
+    si(ref s, S_CURVE, 6);
+  }
+  if gi(ref s, S_CURVE) == 6 {
+    let th_cert = tr_hash_at(ref s, gi(ref s, S_THCERT));
+    let cv_body = srv_cert_verify_body(th_cert, secret);
+    if len(cv_body) == 0 {
+      alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+      return fail(ref s, "tls: the certificate key could not sign");
+    }
+    let ac = srvq_append(ref s, HS_VERIFY, cv_body);
+    if ac != TLS_OK { return ac; }
+    si(ref s, S_CURVE, 7);
+  }
+  if gi(ref s, S_CURVE) == 7 {
+    let c = tls_send_message(ref s, A_TR + gi(ref s, S_LEAF),
+                             gi(ref s, S_LEAFLEN), dl);
+    if c != TLS_OK { return c; }
+    si(ref s, S_CURVE, 8);
+  }
+  if gi(ref s, S_CURVE) == 8 {
+    let s_hs = clone(s[A_HS + TLS_SHARE + 3 * TLS_HASH ..
+                       A_HS + TLS_SHARE + 4 * TLS_HASH]);
+    let s_fin = derive(s_hs, "finished", buffer(0), TLS_HASH);
+    mem_fill_at(ref s_hs, 0, len(s_hs), 0);
+    let th_cv = tr_hash_at(ref s, gi(ref s, S_TRLEN));
+    let s_verify = hmac_sha384(s_fin, th_cv);
+    let ac = srvq_append(ref s, HS_FINISHED, s_verify);
+    if ac != TLS_OK { return ac; }
+    si(ref s, S_THVERIFY, gi(ref s, S_TRLEN));
+    si(ref s, S_CURVE, 9);
+  }
+  if gi(ref s, S_CURVE) == 9 {
+    let c = tls_send_message(ref s, A_TR + gi(ref s, S_LEAF),
+                             gi(ref s, S_LEAFLEN), dl);
+    if c != TLS_OK { return c; }
+    si(ref s, S_MSGPOS, gi(ref s, S_TRLEN));
+    si(ref s, S_HSTEP, STEP_SRV_FINISHED);
+  }
+  return TLS_OK;
+}
+
+fn srvq_finished(ref s: bytes, dl: int) -> int {
+  let fin = tls_next_message(ref s, dl);
+  if len(fin) == 0 { return last_or(ref s, "tls: no client Finished"); }
+  if tls_message_type(ref s, fin) != HS_FINISHED {
+    return fail(ref s, "tls: expected the client Finished");
+  }
+  let th_sfin = tr_hash_at(ref s, gi(ref s, S_THVERIFY));
+  let c_hs = clone(s[A_HS + TLS_SHARE + TLS_HASH ..
+                     A_HS + TLS_SHARE + 2 * TLS_HASH]);
+  let c_fin = derive(c_hs, "finished", buffer(0), TLS_HASH);
+  mem_fill_at(ref c_hs, 0, len(c_hs), 0);
+  if !const_eq(hmac_sha384(c_fin, th_sfin), fin) {
+    alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+    return fail(ref s, "tls: the client Finished does not match the transcript");
+  }
+  let hs_secret = clone(s[A_HS + TLS_SHARE .. A_HS + TLS_SHARE + TLS_HASH]);
+  let d2 = derive(hs_secret, "derived", sha384(buffer(0)), TLS_HASH);
+  mem_fill_at(ref hs_secret, 0, len(hs_secret), 0);
+  let master = hmac_sha384(d2, buffer(TLS_HASH));
+  let c_ap = derive(master, "c ap traffic", th_sfin, TLS_HASH);
+  let s_ap = derive(master, "s ap traffic", th_sfin, TLS_HASH);
+  install_keys(ref s, A_RXC, A_IV, c_ap);
+  install_keys(ref s, A_TXC, A_IV + TLS_IV, s_ap);
+  let i = 0;
+  while i < TLS_HASH { s[A_SEC + i] = c_ap[i]; s[A_SEC + TLS_HASH + i] = s_ap[i]; i = i + 1; }
+  mem_fill_at(ref c_ap, 0, len(c_ap), 0);
+  mem_fill_at(ref s_ap, 0, len(s_ap), 0);
+  si(ref s, S_KEYS, KS_APP);
+  si(ref s, S_RXSEQ, 0);
+  si(ref s, S_TXSEQ, 0);
+  si(ref s, S_STATE, ST_OPEN);
+  si(ref s, S_ERRLEN, 0);
+  si(ref s, S_HSTEP, STEP_DONE);
+  return TLS_OK;
+}
+
+/// Drives one QUIC server handshake on a tls_quic_new session:
+/// consumes ClientHello bytes fed with tls_quic_feed, stages the
+/// ServerHello flight as raw handshake bytes for tls_net_out, then
+/// verifies the client Finished. TLS_AGAIN means it needs more fed
+/// bytes or its staged output taken first.
+pub fn tls_quic_server_handshake(ref s: bytes, cert_der: bytes,
+                                 secret: bytes, now_seconds: int) -> int {
+  if !is_quic(ref s) {
+    return fail(ref s, "tls: this session was not made for QUIC");
+  }
+  if len(secret) != 32 || len(cert_der) < 32 {
+    return fail(ref s, "tls: the server needs a 32-byte P-256 scalar and a certificate");
+  }
+  if gi(ref s, S_HSTEP) == 0 {
+    tls_reset_preserve_plain(ref s);
+    si(ref s, S_HSTEP, STEP_SRV_HELLO);
+  }
+  let rounds = 0;
+  while rounds < 16 {
+    rounds = rounds + 1;
+    let step = gi(ref s, S_HSTEP);
+    if step == STEP_DONE { return TLS_OK; }
+    let c = TLS_AGAIN;
+    if step == STEP_SRV_HELLO {
+      c = srvq_hello(ref s, cert_der, secret, TLS_NOW);
+    }
+    if step == STEP_SRV_FINISHED {
+      c = srvq_finished(ref s, TLS_NOW);
+    }
+    if c != TLS_OK { return c; }
+  }
+  return fail(ref s, "tls: the handshake made no progress");
 }

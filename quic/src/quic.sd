@@ -382,10 +382,11 @@ pub fn quic_parse_initial_header(ref pkt: bytes, off: int, total: int,
 // decrypts into plain. The keys belong to the connection's Initial
 // secrets (derived from the client's chosen DCID — see
 // quic_initial_keys). False if no candidate verifies.
-pub fn quic_open_initial(ref pkt: bytes, total: int, largest_pn: int,
-                         ref key: bytes, ref iv: bytes, ref hp: bytes,
-                         ref plain: bytes, ref pn_out: int,
-                         ref hdr_len_out: int) -> bool {
+fn quic_open_long(ref pkt: bytes, total: int, largest_pn: int,
+                  initial: bool,
+                  ref key: bytes, ref iv: bytes, ref hp: bytes,
+                  ref plain: bytes, ref pn_out: int,
+                  ref hdr_len_out: int) -> bool {
   let d_off = 0;
   let d_len = 0;
   let s_off = 0;
@@ -394,9 +395,18 @@ pub fn quic_open_initial(ref pkt: bytes, total: int, largest_pn: int,
   let t_len = 0;
   let length = 0;
   let pn_off = 0;
-  if !quic_parse_initial_header(ref pkt, 0, total, ref d_off, ref d_len,
-                                ref s_off, ref s_len, ref t_off,
-                                ref t_len, ref length, ref pn_off) {
+  let parsed = false;
+  if initial {
+    parsed = quic_parse_initial_header(ref pkt, 0, total, ref d_off,
+                                       ref d_len, ref s_off, ref s_len,
+                                       ref t_off, ref t_len,
+                                       ref length, ref pn_off);
+  } else {
+    parsed = quic_parse_handshake_header(ref pkt, 0, total, ref d_off,
+                                         ref d_len, ref s_off, ref s_len,
+                                         ref length, ref pn_off);
+  }
+  if !parsed {
     return false;
   }
   let pn_len = 1;
@@ -414,6 +424,163 @@ pub fn quic_open_initial(ref pkt: bytes, total: int, largest_pn: int,
       }
       let pn = quic_decode_pn(largest_pn, trunc, pn_len);
       if quic_unprotect(ref pkt, header_len, total, pn, pn_len, true,
+                        ref key, ref iv, ref hp, ref plain) {
+        pn_out = pn;
+        hdr_len_out = header_len;
+        return true;
+      }
+    }
+    pn_len = pn_len + 1;
+  }
+  return false;
+}
+
+pub fn quic_open_initial(ref pkt: bytes, total: int, largest_pn: int,
+                         ref key: bytes, ref iv: bytes, ref hp: bytes,
+                         ref plain: bytes, ref pn_out: int,
+                         ref hdr_len_out: int) -> bool {
+  return quic_open_long(ref pkt, total, largest_pn, true, ref key,
+                        ref iv, ref hp, ref plain, ref pn_out,
+                        ref hdr_len_out);
+}
+
+pub fn quic_open_handshake(ref pkt: bytes, total: int, largest_pn: int,
+                           ref key: bytes, ref iv: bytes, ref hp: bytes,
+                           ref plain: bytes, ref pn_out: int,
+                           ref hdr_len_out: int) -> bool {
+  return quic_open_long(ref pkt, total, largest_pn, false, ref key,
+                        ref iv, ref hp, ref plain, ref pn_out,
+                        ref hdr_len_out);
+}
+
+// The Handshake packet (§17.2.4): like Initial without the token
+// fields, type bits 10. Build and parse mirror the Initial pair.
+pub fn quic_build_handshake_header(ref pkt: bytes, off: int,
+                                   dcid: bytes, scid: bytes,
+                                   payload_len: int, pn: int,
+                                   pn_len: int) -> int {
+  let code = quic_pn_code(pn_len);
+  if code < 0 || off < 0 || pn < 0 { return 0; }
+  let length = pn_len + payload_len + 16;
+  let total = 1 + 4 + 1 + len(dcid) + 1 + len(scid) +
+              quic_varint_len(length) + pn_len;
+  if quic_varint_len(length) == 0 || off + total > len(pkt) {
+    return 0;
+  }
+  let p = off;
+  pkt[p] = 224 | code;
+  p = p + 1;
+  pkt[p] = 0;
+  pkt[p + 1] = 0;
+  pkt[p + 2] = 0;
+  pkt[p + 3] = 1;
+  p = p + 4;
+  pkt[p] = len(dcid);
+  p = p + 1;
+  let i = 0;
+  while i < len(dcid) {
+    pkt[p + i] = dcid[i];
+    i = i + 1;
+  }
+  p = p + len(dcid);
+  pkt[p] = len(scid);
+  p = p + 1;
+  i = 0;
+  while i < len(scid) {
+    pkt[p + i] = scid[i];
+    i = i + 1;
+  }
+  p = p + len(scid);
+  p = p + quic_varint_put(length, ref pkt, p);
+  let v = pn;
+  let j = pn_len - 1;
+  while j >= 0 {
+    pkt[p + j] = v & 255;
+    v = v >> 8;
+    j = j - 1;
+  }
+  return total;
+}
+
+pub fn quic_parse_handshake_header(ref pkt: bytes, off: int, total: int,
+                                   ref dcid_off: int, ref dcid_len: int,
+                                   ref scid_off: int, ref scid_len: int,
+                                   ref length: int,
+                                   ref pn_off: int) -> bool {
+  if off < 0 || total > len(pkt) || off + 6 > total { return false; }
+  let b0 = pkt[off];
+  if (b0 & 192) != 192 || ((b0 >> 4) & 3) != 2 { return false; }
+  if pkt[off + 1] != 0 || pkt[off + 2] != 0 || pkt[off + 3] != 0 ||
+     pkt[off + 4] != 1 {
+    return false;
+  }
+  let p = off + 5;
+  dcid_len = pkt[p];
+  dcid_off = p + 1;
+  p = p + 1 + dcid_len;
+  if p + 1 > total { return false; }
+  scid_len = pkt[p];
+  scid_off = p + 1;
+  p = p + 1 + scid_len;
+  if p > total { return false; }
+  let llen = 0;
+  let lval = 0;
+  if !quic_varint_get(ref pkt, p, ref lval, ref llen) { return false; }
+  length = lval;
+  pn_off = p + llen;
+  return pn_off <= total;
+}
+
+// ------------------------------------------------------------ short header (1-RTT)
+// §17.3: one byte (form 0, fixed 1, spin 0, reserved, pn length),
+// the connection ID, then the packet number. The connection ID the
+// peer chose for us is known to the caller, so only its length is an
+// input to the opener.
+
+pub fn quic_build_short_header(ref pkt: bytes, off: int, dcid: bytes,
+                               pn: int, pn_len: int) -> int {
+  let code = quic_pn_code(pn_len);
+  if code < 0 || off < 0 || pn < 0 { return 0; }
+  let total = 1 + len(dcid) + pn_len;
+  if off + total > len(pkt) { return 0; }
+  pkt[off] = 64 | code;
+  let i = 0;
+  while i < len(dcid) {
+    pkt[off + 1 + i] = dcid[i];
+    i = i + 1;
+  }
+  let v = pn;
+  let j = pn_len - 1;
+  while j >= 0 {
+    pkt[off + 1 + len(dcid) + j] = v & 255;
+    v = v >> 8;
+    j = j - 1;
+  }
+  return total;
+}
+
+pub fn quic_open_short(ref pkt: bytes, total: int, dcid_len: int,
+                       largest_pn: int, ref key: bytes, ref iv: bytes,
+                       ref hp: bytes, ref plain: bytes,
+                       ref pn_out: int, ref hdr_len_out: int) -> bool {
+  if total > len(pkt) || dcid_len < 0 { return false; }
+  let pn_off = 1 + dcid_len;
+  if pn_off + 20 > total { return false; }
+  if (pkt[0] & 192) != 64 { return false; }
+  let sample = clone(pkt[pn_off + 4..pn_off + 20]);
+  let mask = aes_encrypt_block(hp, sample);
+  let pn_len = 1;
+  while pn_len <= 4 {
+    let header_len = pn_off + pn_len;
+    if total >= header_len + 16 {
+      let trunc = 0;
+      let i = 0;
+      while i < pn_len {
+        trunc = (trunc << 8) | (pkt[pn_off + i] ^ mask[1 + i]);
+        i = i + 1;
+      }
+      let pn = quic_decode_pn(largest_pn, trunc, pn_len);
+      if quic_unprotect(ref pkt, header_len, total, pn, pn_len, false,
                         ref key, ref iv, ref hp, ref plain) {
         pn_out = pn;
         hdr_len_out = header_len;

@@ -4,6 +4,7 @@
 import "std.os";
 import "../src/quic.sd";
 import "../../io/src/io.sd";
+import "../../tls/src/tls.sd";
 
 fn check(ok: bool, msg: string) {
   if !ok {
@@ -146,6 +147,302 @@ fn quic_handshake_server(sock: file) -> int {
     }
     Result.Err(e) => { return 10; }
   }
+}
+
+
+// The server half of the loopback handshake: one Initial in, one
+// Initial + one Handshake out, the client Finished in, one 1-RTT
+// PING out. Return codes are printed; the client would hang on
+// recv if this task died silently, so failures say so out loud.
+fn quic_hs_server(sock: file) -> int {
+  let s = sock;
+  let cert = unhex(
+"3082019330820139a0030201020214031227bd396dafb0a16ae909a263bba6b925754c300a06082a8648ce3d04030230" +
+      "143112301006035504030c096c6f63616c686f7374301e170d3236313231323037353130385a170d3336313230393037" +
+      "353130385a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03" +
+      "01070342000496daf0179fdc83f35ffb48330279fb365be3c2cf7e0382e5d6264bd94ff5328d88d9f7d493769417b583" +
+      "ec361124ff184fcb6191da9e53163add1b76556353e1a3693067301d0603551d0e041604149bc7e47b642a2bca3193f2" +
+      "d2d138e0be365be36c301f0603551d230418301680149bc7e47b642a2bca3193f2d2d138e0be365be36c300f0603551d" +
+      "130101ff040530030101ff30140603551d11040d300b82096c6f63616c686f7374300a06082a8648ce3d040302034800" +
+      "3045022100aa72ad7d942eb1c8db4374257efefdd4d62e82d17cd41e9df9058045c6cfa79b022057a3b975b9fdd4d243" +
+      "61f79cf27f4d968e0d2aa275e66bbd310f38c6c6ce6a32");
+  let secret = unhex("919a7177f844b30712c8cfcac8e2219542d8cd5cb16217efb2272f3b5dea62dc");
+  let srv = tls_quic_new();
+  let hs_buf = buffer(8192);
+  let hs_needed = 0;
+  let hs_got = 0;
+  let rxkey = buffer(16);
+  let rxiv = buffer(12);
+  let rxhp = buffer(16);
+  let txkey = buffer(16);
+  let txiv = buffer(12);
+  let txhp = buffer(16);
+  let dcid = buffer(0);
+  let client_scid = buffer(0);
+  let peer = buffer(4);
+  let peer_port = 0;
+  let largest = 0 - 1;
+  while hs_needed == 0 || hs_got < hs_needed {
+    match net_udp_recv_from(s, 2048) {
+      Result.Ok(msg) => {
+        let wire = bytes(msg);
+        let total = len(wire) - 6;
+        let pkt = buffer(total);
+        fill_at(ref pkt, wire[6..len(wire)], 0);
+        let d_off = 0;
+        let d_len = 0;
+        let sc_off = 0;
+        let sc_len = 0;
+        let t_off = 0;
+        let t_len = 0;
+        let hlen_field = 0;
+        let pn_off = 0;
+        if !quic_parse_initial_header(ref pkt, 0, total, ref d_off,
+                                      ref d_len, ref sc_off, ref sc_len,
+                                      ref t_off, ref t_len,
+                                      ref hlen_field, ref pn_off) {
+          print("hs srv: bad initial header\n");
+          return 1;
+        }
+        if hs_got == 0 && hs_needed == 0 {
+          let dcid_new = clone(pkt[d_off..d_off + d_len]);
+          dcid = dcid_new;
+          let scid_new = clone(pkt[sc_off..sc_off + sc_len]);
+          client_scid = scid_new;
+          peer[0] = wire[0];
+          peer[1] = wire[1];
+          peer[2] = wire[2];
+          peer[3] = wire[3];
+          peer_port = wire[4] * 256 + wire[5];
+          quic_initial_keys(dcid, false, ref rxkey, ref rxiv, ref rxhp);
+          quic_initial_keys(dcid, true, ref txkey, ref txiv, ref txhp);
+        }
+        let plain = buffer(total);
+        let pn_out = 0;
+        let hdr_out = 0;
+        if !quic_open_initial(ref pkt, total, largest, ref rxkey,
+                              ref rxiv, ref rxhp, ref plain, ref pn_out,
+                              ref hdr_out) {
+          print("hs srv: client initial will not open\n");
+          return 2;
+        }
+        largest = pn_out;
+        let f_off = 0;
+        let f_poff = 0;
+        let f_plen = 0;
+        let plain_len = total - hdr_out - 16;
+        let scan = 0;
+        while scan < plain_len {
+          if quic_crypto_frame_get(ref plain, scan, plain_len, ref f_off,
+                                   ref f_poff, ref f_plen) {
+            let ci = 0;
+            while ci < f_plen {
+              hs_buf[f_off + ci] = plain[f_poff + ci];
+              ci = ci + 1;
+            }
+            if f_off == 0 && hs_needed == 0 {
+              hs_needed = 4 + hs_buf[1] * 65536 + hs_buf[2] * 256 +
+                          hs_buf[3];
+            }
+            if f_off + f_plen > hs_got { hs_got = f_off + f_plen; }
+            scan = f_poff + f_plen;
+          } else {
+            scan = plain_len;
+          }
+        }
+      }
+      Result.Err(e) => { print("hs srv: recv " + e + "\n"); return 18; }
+    }
+  }
+  let fed = 0;
+  while fed < hs_needed {
+    let n = tls_quic_feed(ref srv, ref hs_buf, fed, hs_needed - fed);
+    if n <= 0 { break; }
+    fed = fed + n;
+  }
+  let flight = buffer(262144);
+  let flight_len = 0;
+  let rounds = 0;
+  let staged = false;
+  while rounds < 200 && !staged {
+    rounds = rounds + 1;
+    let rc = tls_quic_server_handshake(ref srv, cert, secret, 1797200000);
+    let dn = tls_net_out(ref srv, ref flight, flight_len,
+                         len(flight) - flight_len);
+    flight_len = flight_len + dn;
+    if rc == 0 - 2 && dn == 0 && flight_len > 0 {
+      staged = true;
+    }
+    if rc != 0 && rc != 0 - 2 {
+      print("hs srv: pump failed " + tls_error(ref srv) + "\n");
+      return 3;
+    }
+  }
+  if flight_len == 0 {
+    print("hs srv: no flight staged\n");
+    return 4;
+  }
+  let sh_len = 4 + flight[1] * 65536 + flight[2] * 256 + flight[3];
+  let my_scid = unhex("f067a5502a4262b5");
+  let no_token = buffer(0);
+  let p1body = buffer(sh_len + 16);
+  let fw1 = quic_crypto_frame_put(ref p1body, 0, 0, ref flight, 0,
+                                  sh_len);
+  let p1 = buffer(2048);
+  let h1 = quic_build_initial_header(ref p1, 0, client_scid, my_scid,
+                                     no_token, fw1, 0, 2);
+  if h1 == 0 { print("hs srv: bad reply header\n"); return 5; }
+  fill_at(ref p1, p1body[0..fw1], h1);
+  if !quic_protect(ref p1, h1, h1 + fw1, 0, 2, true, ref txkey,
+                   ref txiv, ref txhp) {
+    print("hs srv: reply protect failed\n");
+    return 6;
+  }
+  let out1 = p1[0..h1 + fw1 + 16];
+  match net_udp_send_to(s, out1, peer, peer_port) {
+    Result.Ok(n) => { }
+    Result.Err(e) => { print("hs srv: send1 " + e + "\n"); return 7; }
+  }
+  let c_hs = buffer(48);
+  let s_hs = buffer(48);
+  let c_ap0 = buffer(48);
+  let s_ap0 = buffer(48);
+  tls_quic_secrets(ref srv, ref c_hs, ref s_hs, ref c_ap0, ref s_ap0);
+  let hxkey = buffer(16);
+  let hxiv = buffer(12);
+  let hxhp = buffer(16);
+  quic_packet_keys(s_hs, ref hxkey, ref hxiv, ref hxhp);
+  let rest_len = flight_len - sh_len;
+  let p2body = buffer(rest_len + 16);
+  let fw2 = quic_crypto_frame_put(ref p2body, 0, 0, ref flight,
+                                  sh_len, rest_len);
+  let p2 = buffer(4096);
+  let h2 = quic_build_handshake_header(ref p2, 0, client_scid,
+                                       my_scid, fw2, 0, 2);
+  if h2 == 0 { return 8; }
+  fill_at(ref p2, p2body[0..fw2], h2);
+  if !quic_protect(ref p2, h2, h2 + fw2, 0, 2, true, ref hxkey,
+                   ref hxiv, ref hxhp) {
+    print("hs srv: handshake protect failed\n");
+    return 9;
+  }
+  let out2 = p2[0..h2 + fw2 + 16];
+  match net_udp_send_to(s, out2, peer, peer_port) {
+    Result.Ok(n) => { }
+    Result.Err(e) => { print("hs srv: send2 " + e + "\n"); return 10; }
+  }
+  match net_udp_recv_from(s, 4096) {
+    Result.Ok(msg2) => {
+      let wire2 = bytes(msg2);
+      let total2 = len(wire2) - 6;
+      let pkt2 = buffer(total2);
+      fill_at(ref pkt2, wire2[6..len(wire2)], 0);
+      let hxkey2 = buffer(16);
+      let hxiv2 = buffer(12);
+      let hxhp2 = buffer(16);
+      quic_packet_keys(c_hs, ref hxkey2, ref hxiv2, ref hxhp2);
+      let plain2 = buffer(total2);
+      let pn2 = 0;
+      let hdr2 = 0;
+      if !quic_open_handshake(ref pkt2, total2, 0 - 1, ref hxkey2,
+                              ref hxiv2, ref hxhp2, ref plain2,
+                              ref pn2, ref hdr2) {
+        print("hs srv: client finished will not open\n");
+        return 11;
+      }
+      let plain2_len = total2 - hdr2 - 16;
+      let ff_off = 0;
+      let ff_poff = 0;
+      let ff_plen = 0;
+      if !quic_crypto_frame_get(ref plain2, 0, plain2_len, ref ff_off,
+                                ref ff_poff, ref ff_plen) {
+        print("hs srv: finished frame bad\n");
+        return 11;
+      }
+      let fin_bytes = plain2[ff_poff..ff_poff + ff_plen];
+      let fed2 = 0;
+      while fed2 < ff_plen {
+        let n = tls_quic_feed(ref srv, ref fin_bytes, fed2,
+                              ff_plen - fed2);
+        if n <= 0 { break; }
+        fed2 = fed2 + n;
+      }
+      let rounds2 = 0;
+      let done = false;
+      while rounds2 < 200 && !done {
+        rounds2 = rounds2 + 1;
+        let rc3 = tls_quic_server_handshake(ref srv, cert, secret,
+                                            1797200000);
+        if rc3 == 0 { done = true; }
+        else if rc3 != 0 - 2 {
+          print("hs srv: finish failed " + tls_error(ref srv) + "\n");
+          return 12;
+        }
+        let dn3 = tls_net_out(ref srv, ref flight, 0, 0);
+      }
+      if !done {
+        print("hs srv: never completed\n");
+        return 13;
+      }
+      let c_hs2 = buffer(48);
+      let s_hs2 = buffer(48);
+      let c_ap = buffer(48);
+      let s_ap = buffer(48);
+      tls_quic_secrets(ref srv, ref c_hs2, ref s_hs2, ref c_ap,
+                       ref s_ap);
+      let akey = buffer(16);
+      let aiv = buffer(12);
+      let ahp = buffer(16);
+      quic_packet_keys(s_ap, ref akey, ref aiv, ref ahp);
+      let p3 = buffer(64);
+      let h3 = quic_build_short_header(ref p3, 0, client_scid, 0, 1);
+      if h3 == 0 { return 14; }
+      p3[h3] = 1;
+      // PADDING to the 20-byte sample minimum (pn 1 + payload 19).
+      if !quic_protect(ref p3, h3, h3 + 19, 0, 1, false, ref akey,
+                       ref aiv, ref ahp) {
+        print("hs srv: ping protect failed\n");
+        return 15;
+      }
+      let out3 = p3[0..h3 + 19 + 16];
+      match net_udp_send_to(s, out3, peer, peer_port) {
+        Result.Ok(n) => { return 0; }
+        Result.Err(e) => { print("hs srv: send3 " + e + "\n"); return 16; }
+      }
+    }
+    Result.Err(e) => { print("hs srv: recv2 " + e + "\n"); return 17; }
+  }
+}
+
+fn drain_into(ref s: bytes, ref out: bytes, ref out_len: int) {
+  while true {
+    let n = tls_net_out(ref s, ref out, out_len, len(out) - out_len);
+    if n <= 0 { return; }
+    out_len = out_len + n;
+  }
+}
+
+fn feed_all_tls(ref s: bytes, ref wire: bytes, ref fed: int, total: int) {
+  while fed < total {
+    let n = tls_quic_feed(ref s, ref wire, fed, total - fed);
+    if n <= 0 { return; }
+    fed = fed + n;
+  }
+}
+
+
+
+fn cert_anchor() -> bytes {
+  return unhex(
+"3082019330820139a0030201020214031227bd396dafb0a16ae909a263bba6b925754c300a06082a8648ce3d04030230" +
+    "143112301006035504030c096c6f63616c686f7374301e170d3236313231323037353130385a170d3336313230393037" +
+    "353130385a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03" +
+    "01070342000496daf0179fdc83f35ffb48330279fb365be3c2cf7e0382e5d6264bd94ff5328d88d9f7d493769417b583" +
+    "ec361124ff184fcb6191da9e53163add1b76556353e1a3693067301d0603551d0e041604149bc7e47b642a2bca3193f2" +
+    "d2d138e0be365be36c301f0603551d230418301680149bc7e47b642a2bca3193f2d2d138e0be365be36c300f0603551d" +
+    "130101ff040530030101ff30140603551d11040d300b82096c6f63616c686f7374300a06082a8648ce3d040302034800" +
+    "3045022100aa72ad7d942eb1c8db4374257efefdd4d62e82d17cd41e9df9058045c6cfa79b022057a3b975b9fdd4d243" +
+    "61f79cf27f4d968e0d2aa275e66bbd310f38c6c6ce6a32");
 }
 
 fn main() {
@@ -532,5 +829,217 @@ fn main() {
     }
     Result.Err(e) => { check(false, "loopback server bind: " + e); }
   }
+  // Full handshake plumbing over UDP: client Initial (ClientHello,
+  // split over as many Initial packets as it needs) to the spawned
+  // server task, server flight back in Initial + Handshake packets,
+  // client Finished in a Handshake packet, and a 1-RTT PING from
+  // the server opened with application keys.
+  match net_udp_bind(addr, port + 3) {
+    Result.Ok(hs_srv_sock) => {
+      spawn quic_hs_server(hs_srv_sock);
+      sleep_ms(200);
+      match net_udp_bind(addr, port + 4) {
+        Result.Ok(hs_cli_sock) => {
+          let entropy = buffer(144);
+          let ei2 = 0;
+          while ei2 < 144 {
+            entropy[ei2] = (ei2 * 13 + 5) % 251;
+            ei2 = ei2 + 1;
+          }
+          let cli = tls_quic_new();
+          let rc0 = tls_net_handshake(ref cli, "localhost", cert_anchor(),
+                                      entropy, 1797200000);
+          check(rc0 == 0 - 2 || rc0 == 0, "client first pump");
+          let hs_c2s = buffer(131072);
+          let hs_len = 0;
+          drain_into(ref cli, ref hs_c2s, ref hs_len);
+          check(hs_len > 1000, "client hello staged: " + str(hs_len));
+          let dcid_c = unhex("8394c8f03e515708");
+          let scid_c = unhex("aabbccdd11223344");
+          let ck = buffer(16);
+          let civ3 = buffer(12);
+          let chp3 = buffer(16);
+          check(quic_initial_keys(dcid_c, false, ref ck, ref civ3,
+                                  ref chp3), "hs client keys");
+          let cbody = buffer(1154);
+          let sent = 0;
+          let cpn = 0;
+          while sent < hs_len {
+            let chunk = hs_len - sent;
+            if chunk > 1145 { chunk = 1145; }
+            let fw = quic_crypto_frame_put(ref cbody, 0, sent,
+                                           ref hs_c2s, sent, chunk);
+            check(fw > 0, "client crypto frame");
+            let cpkt = buffer(1200);
+            let chlen = quic_build_initial_header(ref cpkt, 0, dcid_c,
+                                                  scid_c, empty_id, 1154,
+                                                  cpn, 4);
+            check(chlen == 30, "hs client header length");
+            fill_at(ref cpkt, cbody[0..1154], 30);
+            check(quic_protect(ref cpkt, 30, 1184, cpn, 4, true, ref ck,
+                               ref civ3, ref chp3), "hs client protect");
+            let cout = cpkt[0..1200];
+            match net_udp_send_to(hs_cli_sock, cout, addr, port + 3) {
+              Result.Ok(n) => { check(n == 1200, "hs initial sent"); }
+              Result.Err(e) => { check(false, "hs send: " + e); }
+            }
+            sent = sent + chunk;
+            cpn = cpn + 1;
+          }
+          // Server Initial back: ServerHello under server Initial keys.
+          match net_udp_recv_from(hs_cli_sock, 4096) {
+            Result.Ok(rmsg) => {
+              let rwire = bytes(rmsg);
+              let rtotal = len(rwire) - 6;
+              let rpkt = buffer(rtotal);
+              fill_at(ref rpkt, rwire[6..len(rwire)], 0);
+              let sk2 = buffer(16);
+              let siv2 = buffer(12);
+              let shp2 = buffer(16);
+              quic_initial_keys(dcid_c, true, ref sk2, ref siv2, ref shp2);
+              let rplain = buffer(rtotal);
+              let rpn = 0;
+              let rhdr = 0;
+              check(quic_open_initial(ref rpkt, rtotal, 0 - 1, ref sk2,
+                                      ref siv2, ref shp2, ref rplain,
+                                      ref rpn, ref rhdr) && rpn == 0,
+                    "hs server initial opens");
+              let rf_off = 0;
+              let rf_poff = 0;
+              let rf_plen = 0;
+              check(quic_crypto_frame_get(ref rplain, 0,
+                                          rtotal - rhdr - 16, ref rf_off,
+                                          ref rf_poff, ref rf_plen) &&
+                    rf_off == 0, "hs server hello frame");
+              let sh_bytes = rplain[rf_poff..rf_poff + rf_plen];
+              let fed = 0;
+              feed_all_tls(ref cli, ref sh_bytes, ref fed, rf_plen);
+              // Pump once so the handshake secrets are stored, then
+              // export them for the Handshake packet keys.
+              let rcq = tls_net_handshake(ref cli, "localhost",
+                                          cert_anchor(), entropy,
+                                          1797200000);
+              check(rcq == 0 - 2, "hs client waits for flight");
+              let c_hs = buffer(48);
+              let s_hs = buffer(48);
+              let c_ap0 = buffer(48);
+              let s_ap0 = buffer(48);
+              check(tls_quic_secrets(ref cli, ref c_hs, ref s_hs,
+                                     ref c_ap0, ref s_ap0),
+                    "hs client secrets export");
+              // Server flight remainder under s_hs keys.
+              match net_udp_recv_from(hs_cli_sock, 8192) {
+                Result.Ok(rmsg2) => {
+                  let rwire2 = bytes(rmsg2);
+                  let rtotal2 = len(rwire2) - 6;
+                  let rpkt2 = buffer(rtotal2);
+                  fill_at(ref rpkt2, rwire2[6..len(rwire2)], 0);
+                  let hxkey = buffer(16);
+                  let hxiv = buffer(12);
+                  let hxhp = buffer(16);
+                  quic_packet_keys(s_hs, ref hxkey, ref hxiv, ref hxhp);
+                  let rplain2 = buffer(rtotal2);
+                  let rpn2 = 0;
+                  let rhdr2 = 0;
+                  check(quic_open_handshake(ref rpkt2, rtotal2, 0 - 1,
+                                            ref hxkey, ref hxiv, ref hxhp,
+                                            ref rplain2, ref rpn2,
+                                            ref rhdr2) && rpn2 == 0,
+                        "hs server handshake opens");
+                  let plain2_len = rtotal2 - rhdr2 - 16;
+                  let f2_off = 0;
+                  let f2_poff = 0;
+                  let f2_plen = 0;
+                  check(quic_crypto_frame_get(ref rplain2, 0, plain2_len,
+                                              ref f2_off, ref f2_poff,
+                                              ref f2_plen) &&
+                        f2_off == 0, "hs flight frame");
+                  let flight2 = rplain2[f2_poff..f2_poff + f2_plen];
+                  let fed2 = 0;
+                  feed_all_tls(ref cli, ref flight2, ref fed2, f2_plen);
+                  let fin_buf = buffer(4096);
+                  let fin_len = 0;
+                  let done_cli = false;
+                  let rounds3 = 0;
+                  while rounds3 < 200 && !done_cli {
+                    rounds3 = rounds3 + 1;
+                    let rc3 = tls_net_handshake(ref cli, "localhost",
+                                                cert_anchor(), entropy,
+                                                1797200000);
+                    drain_into(ref cli, ref fin_buf, ref fin_len);
+                    if rc3 == 0 { done_cli = true; }
+                    else if rc3 != 0 - 2 {
+                      die("hs client failed: " + tls_error(ref cli));
+                    }
+                  }
+                  check(done_cli, "hs client completed");
+                  check(tls_is_open(ref cli), "hs client open");
+                  check(fin_len == 52, "hs client finished staged: " +
+                        str(fin_len));
+                  // Client Finished out in a Handshake packet (c_hs).
+                  let srv_scid = unhex("f067a5502a4262b5");
+                  let ckx = buffer(16);
+                  let cix = buffer(12);
+                  let chx = buffer(16);
+                  quic_packet_keys(c_hs, ref ckx, ref cix, ref chx);
+                  let fbody = buffer(128);
+                  let ffw = quic_crypto_frame_put(ref fbody, 0, 0,
+                                                  ref fin_buf, 0, fin_len);
+                  let fpkt = buffer(512);
+                  let fh = quic_build_handshake_header(ref fpkt, 0,
+                                                       srv_scid, scid_c,
+                                                       ffw, 0, 2);
+                  check(fh > 0, "hs client handshake header");
+                  fill_at(ref fpkt, fbody[0..ffw], fh);
+                  check(quic_protect(ref fpkt, fh, fh + ffw, 0, 2, true,
+                                     ref ckx, ref cix, ref chx),
+                        "hs client finished protect");
+                  let fout = fpkt[0..fh + ffw + 16];
+                  match net_udp_send_to(hs_cli_sock, fout, addr, port + 3) {
+                    Result.Ok(n) => { }
+                    Result.Err(e) => { check(false, "hs fin send: " + e); }
+                  }
+                  // 1-RTT PING back, opened with s_ap keys.
+                  match net_udp_recv_from(hs_cli_sock, 4096) {
+                    Result.Ok(rmsg3) => {
+                      let rwire3 = bytes(rmsg3);
+                      let rtotal3 = len(rwire3) - 6;
+                      let rpkt3 = buffer(rtotal3);
+                      fill_at(ref rpkt3, rwire3[6..len(rwire3)], 0);
+                      let c_hs9 = buffer(48);
+                      let s_hs9 = buffer(48);
+                      let c_ap9 = buffer(48);
+                      let s_ap9 = buffer(48);
+                      tls_quic_secrets(ref cli, ref c_hs9, ref s_hs9,
+                                       ref c_ap9, ref s_ap9);
+                      let akey = buffer(16);
+                      let aiv = buffer(12);
+                      let ahp = buffer(16);
+                      quic_packet_keys(s_ap9, ref akey, ref aiv, ref ahp);
+                      let pplain = buffer(rtotal3);
+                      let ppn = 0;
+                      let phdr = 0;
+                      check(quic_open_short(ref rpkt3, rtotal3, 8, 0 - 1,
+                                            ref akey, ref aiv, ref ahp,
+                                            ref pplain, ref ppn,
+                                            ref phdr) && ppn == 0 &&
+                            pplain[0] == 1, "hs 1rtt ping opens");
+                    }
+                    Result.Err(e) => { check(false, "hs ping recv: " + e); }
+                  }
+                }
+                Result.Err(e) => { check(false, "hs flight recv: " + e); }
+              }
+            }
+            Result.Err(e) => { check(false, "hs initial recv: " + e); }
+          }
+          close(hs_cli_sock);
+        }
+        Result.Err(e) => { check(false, "hs client bind: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "hs server bind: " + e); }
+  }
+
   print("all quic tests passed\n");
 }

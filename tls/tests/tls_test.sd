@@ -141,12 +141,12 @@ fn main() {
   check(ctype == 0 && len(back) == 0, "partial record is not a failure");
 
   // ------------------------------------------------------------- session shape
-  // 90405 bytes per connection: two AEAD contexts of 9216, the record coming in
+  // 90453 bytes per connection: two AEAD contexts of 9216, the record coming in
   // and the record going out at 16896 each, the transcript, the secrets and the
   // flags. That number is the memory budget for a client, so a change to the
   // layout has to be a deliberate one.
   let s = tls_new();
-  check(len(s) == 90405, "session size");
+  check(len(s) == 90453, "session size");
   check(s[0] == 0xff && s[7] == 0xff, "starts with no fd");
   check(s[8 * 14] == 0xff, "starts with no message in progress");
   check(s[8 * 3] == 0, "starts with no keys");
@@ -168,7 +168,7 @@ fn main() {
   let s2 = tls_new();
   s[300] = 7;
   check(s2[300] == 0, "sessions do not share a buffer");
-  check(len(s2) == 90405, "second session size");
+  check(len(s2) == 90453, "second session size");
 
   // ------------------------------------------------- the session with no socket
   // The same shape with the transport taken out, for a caller whose I/O lives
@@ -178,11 +178,11 @@ fn main() {
   // a descriptor that was never given, so the refusal has to be a reason and not a
   // hang.
   let n = tls_net_new();
-  check(len(n) == 90405, "caller-owned session size");
+  check(len(n) == 90453, "caller-owned session size");
   check(n[8 * 20] == 1 && s[8 * 20] == 0, "the mode slot is the difference");
   check(tls_net_room(ref n) == 5, "a fresh session wants a record header");
-  check(tls_net_in_at(ref n) == 19028, "and wants it in the record area");
-  check(tls_net_out_at(ref n) == 69140, "what goes out goes from the send area");
+  check(tls_net_in_at(ref n) == 19076, "and wants it in the record area");
+  check(tls_net_out_at(ref n) == 69188, "what goes out goes from the send area");
   check(tls_write_pending(ref n) == 0, "nothing is outstanding");
   check(tls_handshake(ref n, 0 - 1, "localhost", buffer(0), 100) == TLS_FAIL,
         "a caller-owned session is not handshaken over a descriptor");

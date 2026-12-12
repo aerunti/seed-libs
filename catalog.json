@@ -427,13 +427,13 @@
             "notes": "Deterministic per seed; not cryptographic."
         },
         "quic": {
-            "summary": "QUIC packet protection and Initial framing (RFC 9001 §5, RFC 9000 §16/§17): Initial secret/key derivation, AEAD + header protection, packet-number decoding, Initial header build/parse, CRYPTO frame codec. Foundation of the Phase 8 stack; TLS handshake/streams/QPACK not yet implemented.",
+            "summary": "QUIC packet protection, Initial/Handshake/1-RTT framing and CRYPTO plumbing (RFC 9001 §5, RFC 9000 §16/§17): secret derivation, AEAD + header protection, packet-number decoding, long/short header build/parse, CRYPTO frame codec, and the tls QUIC message pump driven over UDP. Foundation of the Phase 8 stack; streams/loss/QPACK/http3 not yet implemented.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
                 "macos-arm64"
             ],
-            "notes": "Validated byte-exact against RFC 9001 Appendix A.1/A.2/A.3 (keys and full protected client+server Initials, both directions; header parsing, packet-number trial decode and a UDP loopback CRYPTO exchange are suite-tested; vectors green on linux-x86_64 and macos-arm64). Unprotect takes the packet number from the caller; quic_open_initial does the pn-length trial + §5.5 window decode. Server UDP uses the stdlib net_udp_* builtins (loopback-tested on Linux; net_udp_send_to errors on the macOS target today)."
+            "notes": "Validated byte-exact against RFC 9001 Appendix A.1/A.2/A.3 (keys and full protected client+server Initials, both directions; header parsing, packet-number trial decode, and a full UDP loopback handshake — ClientHello split over two Initials, server flight over Initial+Handshake packets, both Finished verified, 1-RTT PING opened — are suite-tested on linux-x86_64; vectors green on macos-arm64). Openers assume one packet per datagram. Server UDP uses the stdlib net_udp_* builtins (loopback-tested on Linux; net_udp_send_to errors on the macOS target today, and live handshakes there hit the no-AES-NI fail-closed gate)."
         },
         "ratelimit": {
             "summary": "Token-bucket rate limiter with injectable clock and a bounded key table with eviction.",
@@ -580,7 +580,7 @@
                 "macos-arm64",
                 "macos-x86-64"
             ],
-            "notes": "Client only; Windows is open and opt-in, TLS 1.2 and a server are not implemented. Built on crypto; secret session keys fail closed without AES-NI (crypto_aesni_available), so pure-Seed TLS is an x86-64 path today \u2014 production TLS goes through http_tls (OpenSSL 3)."
+            "notes": "TLS 1.3 client and server (plus 1.2 client), X25519MLKEM768 hybrid offered. Also a caller-owned message pump for both roles (tls_net_*, tls_quic_new/tls_quic_feed/tls_quic_secrets + tls_quic_server_handshake) that QUIC drives over CRYPTO frames. Built on crypto; secret session keys fail closed without AES-NI (crypto_aesni_available), so pure-Seed TLS is an x86-64 path today \u2014 production TLS to arbitrary peers goes through http_tls (OpenSSL 3)."
         },
         "toml": {
             "summary": "Minimal TOML subset reader for Seed manifests: sections, string keys, comments.",
