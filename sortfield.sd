@@ -79,37 +79,34 @@ pub fn sf_count(lines: List[string], field: int) {
   }
 }
 
-// The tool: an exit code, so main stays two lines.
+// The tool: an exit code, so main stays two lines. Diagnostics go to
+// stderr (eprintln); results go to stdout (print). Usage errors exit 2,
+// runtime errors exit 1 — the cli package contract (cli/README.md).
 pub fn sf_run(args: List[string]) -> int {
-  if cli_has(args, "-h", "--help") {
-    print(cli_usage("sortfield", "[--field N] [--count] FILE"));
-    return 0;
-  }
-  let field = 0;
-  if cli_has(args, "-f", "--field") {
-    match cli_int_value(args, "-f", "--field") {
-      Option.Some(n) => {
-        field = n;
-        if field < 0 {
-          print("sortfield: --field needs a non-negative number");
-          return 2;
-        }
-      }
-      Option.None => {
-        print("sortfield: --field needs a number");
-        return 2;
-      }
-    }
-  }
-  let pos = cli_positionals(args);
-  if len(pos) != 1 {
-    print("sortfield: expected exactly one FILE");
+  let app = cli_app_new("sortfield", "Sort lines by N-th field", "1.0");
+  let _ = cli_add_int_range(ref app, "f", "field", "N", "Field index (0-based)", "0", 0, 1000000);
+  let _ = cli_add_bool(ref app, "c", "count", "Count lines by field value");
+  let _ = cli_add_positional(ref app, "FILE", CLI_KIND_TEXT, true, "");
+  let p = cli_parse(ref app, args);
+  if len(p.error) > 0 {
+    eprintln(p.error);
+    eprintln("usage: sortfield [--field N] [--count] FILE");
     return 2;
   }
+  if cli_parsed_is_help(ref p) {
+    print(cli_help_text(ref app, 80, p.help_handler));
+    return 0;
+  }
+  if cli_parsed_is_version(ref p) {
+    print(cli_version_text(ref app));
+    return 0;
+  }
+  let field = cli_parsed_int(ref p, "field", 0);
+  let pos = cli_parsed_positionals(ref p);
   let path = get(ref pos, 0);
   match fs_try_read_lines(path) {
     Result.Ok(lines) => {
-      if cli_has(args, "-c", "--count") {
+      if cli_parsed_bool(ref p, "count") {
         sf_count(lines, field);
         return 0;
       }
@@ -122,8 +119,8 @@ pub fn sf_run(args: List[string]) -> int {
       return 0;
     }
     Result.Err(e) => {
-      print("sortfield: " + path + ": " + e);
-      return 3;
+      eprintln("sortfield: " + path + ": " + e);
+      return 1;
     }
   }
 }

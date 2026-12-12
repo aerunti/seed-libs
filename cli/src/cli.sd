@@ -1,198 +1,1098 @@
-// cli.sd — argv scanning for small CLI programs on the seed/lang subset.
-// The policy is deliberately simple: long/short flags, `--name value` and
-// `--name=value`, and positionals. Option values are borrowed from argv.
+// cli.sd — declarative CLI schema for Seed programs: one registration feeds
+// parsing, validation, --help/--version text and shell completion.
+//
+// Replaces the former scan-per-call helpers (cli_has, cli_value, ...), which
+// were removed with no compatibility shim: this package has no released
+// users yet, and the schema must not inherit their heuristics (the `--`
+// terminator and unknown flags were silently mishandled there).
+//
+// Dispatch is by integer handler id: the language has no function values,
+// so the application matches on CliParsed.handler_id itself. Parsing is
+// pure (List[string] in, CliParsed out) so tests need no terminal.
+// Failures ride in CliParsed.error ("" = success): Result[CliParsed, string]
+// is rejected by the checker — structs holding lists are not valid enum
+// payloads in this dialect.
+//
+// Conventions: help/version and usage errors are the caller's to print —
+// help text goes to stdout with exit 0, errors to stderr with exit 2
+// (see README.md). Option kinds: CLI_KIND_BOOL/TEXT/INT.
+
+const CLI_KIND_BOOL = 0;
+const CLI_KIND_TEXT = 1;
+const CLI_KIND_INT = 2;
+const CLI_HANDLER_HELP = 0 - 1;
+const CLI_HANDLER_VERSION = 0 - 2;
+const CLI_ROOT_PARENT = 0 - 100;
+const CLI_ROOT_HANDLER = 0 - 100;
+
+struct CliOption {
+  short_name: string;
+  long_name: string;
+  kind: int;
+  required: bool;
+  placeholder: string;
+  description: string;
+  default_text: string;
+  choices: string;
+  min_value: int;
+  max_value: int;
+  has_range: bool;
+}
+
+struct CliCommand {
+  name: string;
+  alias: string;
+  description: string;
+  handler_id: int;
+  parent_id: int;
+  options: List[CliOption];
+  pos_names: List[string];
+  pos_kinds: List[int];
+  pos_required: List[int];
+  pos_choices: List[string];
+}
+
+struct CliApp {
+  name: string;
+  description: string;
+  version: string;
+  options: List[CliOption];
+  commands: List[CliCommand];
+  pos_names: List[string];
+  pos_kinds: List[int];
+  pos_required: List[int];
+  pos_choices: List[string];
+}
+
+struct CliParsed {
+  handler_id: int;
+  help_handler: int;
+  error: string;
+  keys: List[string];
+  vals: List[string];
+  positionals: List[string];
+}
+
+fn cli_fail(ref p: CliParsed, msg: string) {
+  p.error = msg;
+}
+
+pub fn cli_parsed_error(ref p: CliParsed) -> string {
+  return p.error;
+}
+
+// ---------- small string helpers (private) ----------
 
 fn cli_find_byte(s: string, c: int) -> int {
   let i = 0;
   while i < len(s) {
-    if byte_at(s, i) == c {
-      return i;
-    }
+    if byte_at(s, i) == c { return i; }
     i = i + 1;
   }
-  return -1;
-}
-
-fn cli_match_at(s: string, start: int, prefix: string) -> bool {
-  let j = 0;
-  while j < len(prefix) {
-    if byte_at(s, start + j) != byte_at(prefix, j) {
-      return false;
-    }
-    j = j + 1;
-  }
-  return true;
-}
-
-fn cli_starts_with(s: string, prefix: string) -> bool {
-  if len(prefix) > len(s) {
-    return false;
-  }
-  return cli_match_at(s, 0, prefix);
+  return 0 - 1;
 }
 
 fn cli_to_int(s: string) -> Option[int] {
-  if len(s) == 0 {
-    return Option.None;
-  }
+  if len(s) == 0 { return Option.None; }
   let i = 0;
   let negative = false;
   if byte_at(s, 0) == 45 {
     negative = true;
     i = 1;
+  } else if byte_at(s, 0) == 43 {
+    i = 1;
   }
-  if i == len(s) {
-    return Option.None;
-  }
+  if i == len(s) { return Option.None; }
   let value = 0;
   let j = i;
   while j < len(s) {
     let c = byte_at(s, j);
-    if c < 48 || c > 57 {
-      return Option.None;
-    }
+    if c < 48 || c > 57 { return Option.None; }
     value = value * 10 + (c - 48);
     j = j + 1;
   }
-  if negative {
-    value = 0 - value;
-  }
+  if negative { value = 0 - value; }
   return Option.Some(value);
 }
 
-pub fn cli_has(args: List[string], short: string, long: string) -> bool {
-  for a in args {
-    if a == short || a == long {
-      return true;
-    }
-  }
-  return false;
-}
-
-// True for `--name`, `-n` and `--name=value`; used by duplicate detection.
-fn cli_is_named(a: string, short: string, long: string) -> bool {
-  if a == short || a == long {
-    return true;
-  }
-  if len(long) > 0 && cli_starts_with(a, long) && len(a) > len(long) &&
-     byte_at(a, len(long)) == 61 {
-    return true;
-  }
-  return false;
-}
-
-// Number of times the option appears, counting `--name` and `--name=value`.
-// A repeated option is a usage error in most CLIs; this makes it detectable
-// without parsing the whole command line twice.
-pub fn cli_count(args: List[string], short: string, long: string) -> int {
-  let n = 0;
-  for a in args {
-    if cli_is_named(a, short, long) {
-      n = n + 1;
-    }
-  }
-  return n;
-}
-
-// Requires exactly one occurrence and a value.
-pub fn cli_value_once(args: List[string], short: string,
-                      long: string) -> Result[string, string] {
-  let n = cli_count(args, short, long);
-  if n > 1 {
-    return Result.Err("option given twice: " + long);
-  }
-  if n == 0 {
-    return Result.Err("missing option " + long);
-  }
-  match cli_value(args, short, long) {
-    Option.Some(v) => { return Result.Ok(v); }
-    Option.None => { return Result.Err("missing value for " + long); }
+fn cli_is_int(s: string) -> bool {
+  match cli_to_int(s) {
+    Option.Some(v) => { return true; }
+    Option.None => { return false; }
   }
 }
 
-// Integer option with a default and an inclusive range. A repeated option is an
-// error even when both values would parse.
-pub fn cli_int_value_range(args: List[string], short: string, long: string,
-                           fallback: int, min_value: int,
-                           max_value: int) -> Result[int, string] {
-  let n = cli_count(args, short, long);
-  if n > 1 {
-    return Result.Err("option given twice: " + long);
-  }
-  if n == 0 {
-    return Result.Ok(fallback);
-  }
-  match cli_int_value(args, short, long) {
-    Option.Some(v) => {
-      if v < min_value || v > max_value {
-        return Result.Err("value out of range for " + long);
-      }
-      return Result.Ok(v);
-    }
-    Option.None => { return Result.Err("invalid integer for " + long); }
-  }
-}
-
-pub fn cli_value(args: List[string], short: string,
-                 long: string) -> Option[string] {
+fn cli_choice_ok(choices: string, value: string) -> bool {
+  if len(choices) == 0 { return true; }
+  let start = 0;
   let i = 0;
-  while i < len(args) {
-    let a = args[i];
-    if a == short || a == long {
-      if i + 1 < len(args) {
-        return Option.Some(args[i + 1]);
-      }
-      return Option.None;
-    }
-    if len(long) > 0 && cli_starts_with(a, long) && len(a) > len(long) &&
-       byte_at(a, len(long)) == 61 {
-      return Option.Some(a[len(long) + 1..len(a)]);
+  while i <= len(choices) {
+    if i == len(choices) || byte_at(choices, i) == 124 {
+      if choices[start..i] == value { return true; }
+      start = i + 1;
     }
     i = i + 1;
   }
-  return Option.None;
+  return false;
 }
 
-pub fn cli_int_value(args: List[string], short: string,
-                     long: string) -> Option[int] {
-  match cli_value(args, short, long) {
-    Option.Some(v) => { return cli_to_int(v); }
-    Option.None => { return Option.None; }
+fn cli_kind_name(kind: int) -> string {
+  if kind == CLI_KIND_BOOL { return "bool"; }
+  if kind == CLI_KIND_INT { return "int"; }
+  return "text";
+}
+
+// ---------- registration ----------
+
+pub fn cli_app_new(name: string, description: string, version: string) -> CliApp {
+  let app = CliApp {
+    name: name, description: description, version: version,
+    options: List[CliOption](), commands: List[CliCommand](),
+    pos_names: List[string](), pos_kinds: List[int](),
+    pos_required: List[int](), pos_choices: List[string](),
+  };
+  return app;
+}
+
+fn cli_option_new(short_name: string, long_name: string, kind: int,
+                  required: bool, placeholder: string, description: string,
+                  default_text: string, choices: string,
+                  min_value: int, max_value: int, has_range: bool) -> CliOption {
+  return CliOption {
+    short_name: short_name, long_name: long_name, kind: kind,
+    required: required, placeholder: placeholder, description: description,
+    default_text: default_text, choices: choices,
+    min_value: min_value, max_value: max_value, has_range: has_range,
+  };
+}
+
+fn cli_options_has(opts: List[CliOption], short_name: string, long_name: string) -> bool {
+  let i = 0;
+  while i < len(opts) {
+    let o = opts[i];
+    if (len(short_name) > 0 && o.short_name == short_name) ||
+       (len(long_name) > 0 && o.long_name == long_name) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn cli_add_bool(ref app: CliApp, short_name: string, long_name: string,
+                    description: string) -> bool {
+  let o = cli_option_new(short_name, long_name, CLI_KIND_BOOL, false, "", description, "", "", 0, 0, false);
+  if cli_options_has(app.options, o.short_name, o.long_name) { return false; }
+  push(ref app.options, o);
+  return true;
+}
+
+pub fn cli_add_text(ref app: CliApp, short_name: string, long_name: string,
+                    placeholder: string, description: string, default_text: string) -> bool {
+  let o = cli_option_new(short_name, long_name, CLI_KIND_TEXT, false, placeholder, description, default_text, "", 0, 0, false);
+  if cli_options_has(app.options, o.short_name, o.long_name) { return false; }
+  push(ref app.options, o);
+  return true;
+}
+
+pub fn cli_add_text_choices(ref app: CliApp, short_name: string, long_name: string,
+                            placeholder: string, description: string,
+                            default_text: string, choices: string) -> bool {
+  let o = cli_option_new(short_name, long_name, CLI_KIND_TEXT, false, placeholder, description, default_text, choices, 0, 0, false);
+  if cli_options_has(app.options, o.short_name, o.long_name) { return false; }
+  push(ref app.options, o);
+  return true;
+}
+
+pub fn cli_add_text_required(ref app: CliApp, short_name: string, long_name: string,
+                             placeholder: string, description: string) -> bool {
+  let o = cli_option_new(short_name, long_name, CLI_KIND_TEXT, true, placeholder, description, "", "", 0, 0, false);
+  if cli_options_has(app.options, o.short_name, o.long_name) { return false; }
+  push(ref app.options, o);
+  return true;
+}
+
+pub fn cli_add_int(ref app: CliApp, short_name: string, long_name: string,
+                   placeholder: string, description: string, default_text: string) -> bool {
+  let o = cli_option_new(short_name, long_name, CLI_KIND_INT, false, placeholder, description, default_text, "", 0, 0, false);
+  if cli_options_has(app.options, o.short_name, o.long_name) { return false; }
+  push(ref app.options, o);
+  return true;
+}
+
+pub fn cli_add_int_range(ref app: CliApp, short_name: string, long_name: string,
+                         placeholder: string, description: string, default_text: string,
+                         min_value: int, max_value: int) -> bool {
+  let o = cli_option_new(short_name, long_name, CLI_KIND_INT, false, placeholder, description, default_text, "", min_value, max_value, true);
+  if cli_options_has(app.options, o.short_name, o.long_name) { return false; }
+  push(ref app.options, o);
+  return true;
+}
+
+fn cli_command_index(ref app: CliApp, handler_id: int) -> int {
+  let i = 0;
+  while i < len(app.commands) {
+    if app.commands[i].handler_id == handler_id { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+// parent_handler: CLI_ROOT_PARENT for a top-level command, otherwise the
+// handler id of the parent command (nested paths walk token by token).
+pub fn cli_add_command(ref app: CliApp, name: string, alias: string,
+                       description: string, handler_id: int,
+                       parent_handler: int) -> bool {
+  let i = 0;
+  while i < len(app.commands) {
+    let c = app.commands[i];
+    if c.parent_id == parent_handler &&
+       (c.name == name || (len(alias) > 0 && c.alias == alias)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  let cmd = CliCommand {
+    name: name, alias: alias, description: description,
+    handler_id: handler_id, parent_id: parent_handler,
+    options: List[CliOption](),
+    pos_names: List[string](), pos_kinds: List[int](),
+    pos_required: List[int](), pos_choices: List[string](),
+  };
+  push(ref app.commands, cmd);
+  return true;
+}
+
+pub fn cli_cmd_add_bool(ref app: CliApp, handler_id: int, short_name: string,
+                        long_name: string, description: string) -> bool {
+  let idx = cli_command_index(ref app, handler_id);
+  if idx < 0 { return false; }
+  let cmd = app.commands[idx];
+  let o = cli_option_new(short_name, long_name, CLI_KIND_BOOL, false, "", description, "", "", 0, 0, false);
+  let ok = false;
+  if !cli_options_has(cmd.options, o.short_name, o.long_name) { push(ref cmd.options, o); ok = true; }
+  app.commands[idx] = cmd;
+  return ok;
+}
+
+pub fn cli_cmd_add_text(ref app: CliApp, handler_id: int, short_name: string,
+                        long_name: string, placeholder: string,
+                        description: string, default_text: string) -> bool {
+  let idx = cli_command_index(ref app, handler_id);
+  if idx < 0 { return false; }
+  let cmd = app.commands[idx];
+  let o = cli_option_new(short_name, long_name, CLI_KIND_TEXT, false, placeholder, description, default_text, "", 0, 0, false);
+  let ok = false;
+  if !cli_options_has(cmd.options, o.short_name, o.long_name) { push(ref cmd.options, o); ok = true; }
+  app.commands[idx] = cmd;
+  return ok;
+}
+
+pub fn cli_cmd_add_text_choices(ref app: CliApp, handler_id: int, short_name: string,
+                                long_name: string, placeholder: string,
+                                description: string, default_text: string,
+                                choices: string) -> bool {
+  let idx = cli_command_index(ref app, handler_id);
+  if idx < 0 { return false; }
+  let cmd = app.commands[idx];
+  let o = cli_option_new(short_name, long_name, CLI_KIND_TEXT, false, placeholder, description, default_text, choices, 0, 0, false);
+  let ok = false;
+  if !cli_options_has(cmd.options, o.short_name, o.long_name) { push(ref cmd.options, o); ok = true; }
+  app.commands[idx] = cmd;
+  return ok;
+}
+
+pub fn cli_cmd_add_int(ref app: CliApp, handler_id: int, short_name: string,
+                       long_name: string, placeholder: string,
+                       description: string, default_text: string) -> bool {
+  let idx = cli_command_index(ref app, handler_id);
+  if idx < 0 { return false; }
+  let cmd = app.commands[idx];
+  let o = cli_option_new(short_name, long_name, CLI_KIND_INT, false, placeholder, description, default_text, "", 0, 0, false);
+  let ok = false;
+  if !cli_options_has(cmd.options, o.short_name, o.long_name) { push(ref cmd.options, o); ok = true; }
+  app.commands[idx] = cmd;
+  return ok;
+}
+
+pub fn cli_add_positional(ref app: CliApp, name: string, kind: int,
+                          required: bool, choices: string) -> bool {
+  push(ref app.pos_names, name);
+  push(ref app.pos_kinds, kind);
+  if required { push(ref app.pos_required, 1); } else { push(ref app.pos_required, 0); }
+  push(ref app.pos_choices, choices);
+  return true;
+}
+
+pub fn cli_cmd_add_positional(ref app: CliApp, handler_id: int, name: string,
+                              kind: int, required: bool, choices: string) -> bool {
+  let idx = cli_command_index(ref app, handler_id);
+  if idx < 0 { return false; }
+  let cmd = app.commands[idx];
+  push(ref cmd.pos_names, name);
+  push(ref cmd.pos_kinds, kind);
+  if required { push(ref cmd.pos_required, 1); } else { push(ref cmd.pos_required, 0); }
+  push(ref cmd.pos_choices, choices);
+  app.commands[idx] = cmd;
+  return true;
+}
+
+// ---------- lookup helpers ----------
+
+fn cli_find_long(opts: List[CliOption], long_name: string) -> int {
+  let i = 0;
+  while i < len(opts) {
+    if opts[i].long_name == long_name { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn cli_find_short(opts: List[CliOption], short_name: string) -> int {
+  let i = 0;
+  while i < len(opts) {
+    if len(short_name) > 0 && opts[i].short_name == short_name { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn cli_child_index(ref app: CliApp, parent_id: int, token: string) -> int {
+  let i = 0;
+  while i < len(app.commands) {
+    let c = app.commands[i];
+    if c.parent_id == parent_id && (c.name == token || c.alias == token) {
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn cli_has_children(ref app: CliApp, parent_id: int) -> bool {
+  let i = 0;
+  while i < len(app.commands) {
+    if app.commands[i].parent_id == parent_id { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn cli_parsed_key_index(ref p: CliParsed, key: string) -> int {
+  let i = 0;
+  while i < len(p.keys) {
+    if p.keys[i] == key { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn cli_parsed_set(ref p: CliParsed, key: string, value: string) {
+  let idx = cli_parsed_key_index(ref p, key);
+  if idx >= 0 {
+    p.vals[idx] = value;
+    return;
+  }
+  push(ref p.keys, key);
+  push(ref p.vals, value);
+}
+
+pub fn cli_parsed_bool(ref p: CliParsed, long_name: string) -> bool {
+  let idx = cli_parsed_key_index(ref p, long_name);
+  if idx < 0 { return false; }
+  return p.vals[idx] == "true";
+}
+
+pub fn cli_parsed_text(ref p: CliParsed, long_name: string, fallback: string) -> string {
+  let idx = cli_parsed_key_index(ref p, long_name);
+  if idx < 0 { return fallback; }
+  return p.vals[idx];
+}
+
+pub fn cli_parsed_int(ref p: CliParsed, long_name: string, fallback: int) -> int {
+  let idx = cli_parsed_key_index(ref p, long_name);
+  if idx < 0 { return fallback; }
+  match cli_to_int(p.vals[idx]) {
+    Option.Some(v) => { return v; }
+    Option.None => { return fallback; }
   }
 }
 
-pub fn cli_positionals(args: List[string]) -> List[string] {
+pub fn cli_parsed_positionals(ref p: CliParsed) -> List[string] {
   let out = List[string]();
+  let i = 0;
+  while i < len(p.positionals) {
+    push(ref out, p.positionals[i]);
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn cli_parsed_is_help(ref p: CliParsed) -> bool {
+  return p.handler_id == CLI_HANDLER_HELP;
+}
+
+pub fn cli_parsed_is_version(ref p: CliParsed) -> bool {
+  return p.handler_id == CLI_HANDLER_VERSION;
+}
+
+// ---------- parsing ----------
+
+fn cli_validate_value(app_name: string, o: CliOption, value: string) -> string {
+  if o.kind == CLI_KIND_INT {
+    match cli_to_int(value) {
+      Option.Some(v) => {
+        if o.has_range && (v < o.min_value || v > o.max_value) {
+          return app_name + ": value out of range for --" + o.long_name +
+                 " (expected " + str(o.min_value) + ".." + str(o.max_value) + ")";
+        }
+      }
+      Option.None => {
+        return app_name + ": invalid integer for --" + o.long_name + ": '" + value + "'";
+      }
+    }
+  }
+  if len(o.choices) > 0 && !cli_choice_ok(o.choices, value) {
+    return app_name + ": invalid value '" + value + "' for --" + o.long_name +
+           " (expected one of: " + o.choices + ")";
+  }
+  return "";
+}
+
+fn cli_spec_count(ref app: CliApp, cmd_idx: int) -> int {
+  if cmd_idx >= 0 {
+    let cmd = app.commands[cmd_idx];
+    return len(cmd.pos_names);
+  }
+  return len(app.pos_names);
+}
+
+fn cli_validate_positionals(ref app: CliApp, cmd_idx: int,
+                            ref parsed: CliParsed) -> string {
+  let names = List[string]();
+  let kinds = List[int]();
+  let required = List[int]();
+  let choices = List[string]();
+  if cmd_idx >= 0 {
+    let cmd = app.commands[cmd_idx];
+    names = cmd.pos_names;
+    kinds = cmd.pos_kinds;
+    required = cmd.pos_required;
+    choices = cmd.pos_choices;
+  } else {
+    names = app.pos_names;
+    kinds = app.pos_kinds;
+    required = app.pos_required;
+    choices = app.pos_choices;
+  }
+  let n = len(parsed.positionals);
+  if len(names) > 0 && n > len(names) {
+    return app.name + ": unexpected argument '" + parsed.positionals[len(names)] + "'";
+  }
+  let idx = 0;
+  while idx < len(names) {
+    if idx >= n {
+      if required[idx] == 1 {
+        return app.name + ": missing required argument <" + names[idx] + ">";
+      }
+    } else {
+      let value = parsed.positionals[idx];
+      if kinds[idx] == CLI_KIND_INT && !cli_is_int(value) {
+        return app.name + ": invalid integer for <" + names[idx] + ">: '" + value + "'";
+      }
+      if len(choices[idx]) > 0 && !cli_choice_ok(choices[idx], value) {
+        return app.name + ": invalid value '" + value + "' for <" + names[idx] +
+               "> (expected one of: " + choices[idx] + ")";
+      }
+    }
+    idx = idx + 1;
+  }
+  return "";
+}
+
+// Effective option lists for the current command context: the command's own
+// options shadow root options with the same long name.
+fn cli_effective_options(ref app: CliApp, cmd_idx: int) -> List[CliOption] {
+  let out = List[CliOption]();
+  let i = 0;
+  while i < len(app.options) {
+    push(ref out, app.options[i]);
+    i = i + 1;
+  }
+  if cmd_idx >= 0 {
+    let cmd = app.commands[cmd_idx];
+    let j = 0;
+    while j < len(cmd.options) {
+      let co = cmd.options[j];
+      let shadow = cli_find_long(out, co.long_name);
+      if shadow >= 0 { out[shadow] = co; } else { push(ref out, co); }
+      j = j + 1;
+    }
+  }
+  return out;
+}
+
+pub fn cli_parse(ref app: CliApp, args: List[string]) -> CliParsed {
+  let parsed = CliParsed {
+    handler_id: 0, help_handler: CLI_ROOT_HANDLER, error: "",
+    keys: List[string](), vals: List[string](), positionals: List[string](),
+  };
+  let seen_value = List[string]();
+  let cmd_idx0 = 0 - 1;
+  let mut_cmd_idx = cmd_idx0;
+  let cmd_idx = mut_cmd_idx;
+  let cmd_parent0 = CLI_ROOT_PARENT;
+  let cmd_parent = cmd_parent0;
+  let handler0 = 0;
+  let mut_handler = handler0;
+  let cur_handler = mut_handler;
+  let dd0 = false;
+  let after_dd = dd0;
+  let help0 = false;
+  let help_seen = help0;
+  let ver0 = false;
+  let version_seen = ver0;
   let i = 0;
   while i < len(args) {
     let a = args[i];
-    if len(a) > 0 && byte_at(a, 0) == 45 {
-      // Options consume a following non-option argument unless it is
-      // `--name=value` or a flag. This is a heuristic, not a schema.
-      if cli_find_byte(a, 61) < 0 && i + 1 < len(args) {
-        let next = args[i + 1];
-        if len(next) == 0 || byte_at(next, 0) != 45 {
+    if !after_dd && a == "--" {
+      after_dd = true;
+      i = i + 1;
+      continue;
+    }
+    if !after_dd && (a == "--help" || a == "-h") {
+      help_seen = true;
+      if cmd_idx >= 0 { parsed.help_handler = cur_handler; }
+      i = i + 1;
+      continue;
+    }
+    if !after_dd && (a == "--version" || a == "-V") {
+      version_seen = true;
+      i = i + 1;
+      continue;
+    }
+    if !after_dd && len(a) > 2 && byte_at(a, 0) == 45 && byte_at(a, 1) == 45 {
+      // long option, optionally --name=value
+      let eq = cli_find_byte(a, 61);
+      let lname = a;
+      let inline_val = "";
+      let has_inline = false;
+      if eq >= 0 {
+        lname = a[2..eq];
+        inline_val = a[eq + 1..len(a)];
+        has_inline = true;
+      } else {
+        lname = a[2..len(a)];
+      }
+      let opts = cli_effective_options(ref app, cmd_idx);
+      let oi = cli_find_long(opts, lname);
+      if oi < 0 {
+        cli_fail(ref parsed, app.name + ": unknown option --" + lname);
+        return parsed;
+      }
+      let o = opts[oi];
+      if o.kind == CLI_KIND_BOOL {
+        if has_inline {
+          cli_fail(ref parsed, app.name + ": option --" + lname + " does not take a value");
+          return parsed;
+        }
+        cli_parsed_set(ref parsed, o.long_name, "true");
+      } else {
+        let mut_value = inline_val;
+        let value = mut_value;
+        if !has_inline {
+          if i + 1 >= len(args) {
+            cli_fail(ref parsed, app.name + ": option --" + lname +
+                              " requires a value (" + cli_kind_name(o.kind) + ")");
+            return parsed;
+          }
+          value = args[i + 1];
           i = i + 1;
         }
+        let err = cli_validate_value(app.name, o, value);
+        if len(err) > 0 { cli_fail(ref parsed, err); return parsed; }
+        let dup = cli_list_contains(ref seen_value, o.long_name);
+        if dup {
+          cli_fail(ref parsed, app.name + ": option given twice: --" + o.long_name);
+          return parsed;
+        }
+        push(ref seen_value, o.long_name);
+        cli_parsed_set(ref parsed, o.long_name, value);
       }
-    } else {
-      push(ref out, a);
+      i = i + 1;
+      continue;
+    }
+    if !after_dd && len(a) > 1 && byte_at(a, 0) == 45 && a != "-" {
+      // short option(s): -a, -abc (bools), -n5 / -n=5 / -n 5 (value)
+      let opts = cli_effective_options(ref app, cmd_idx);
+      let j = 1;
+      let consumed = false;
+      while j < len(a) {
+        let ch = a[j..j + 1];
+        let oi = cli_find_short(opts, ch);
+        if oi < 0 {
+          cli_fail(ref parsed, app.name + ": unknown option -" + ch);
+          return parsed;
+        }
+        let o = opts[oi];
+        if o.kind == CLI_KIND_BOOL {
+          cli_parsed_set(ref parsed, o.long_name, "true");
+          j = j + 1;
+        } else {
+          let mut_value = "";
+          let value = mut_value;
+          if j + 1 < len(a) {
+            value = a[j + 1..len(a)];
+            if len(value) > 0 && byte_at(value, 0) == 61 {
+              value = value[1..len(value)];
+            }
+          } else {
+            if i + 1 >= len(args) {
+              cli_fail(ref parsed, app.name + ": option -" + ch +
+                                " requires a value (" + cli_kind_name(o.kind) + ")");
+              return parsed;
+            }
+            value = args[i + 1];
+            consumed = true;
+          }
+          let err = cli_validate_value(app.name, o, value);
+          if len(err) > 0 { cli_fail(ref parsed, err); return parsed; }
+          let dup = cli_list_contains(ref seen_value, o.long_name);
+          if dup {
+            cli_fail(ref parsed, app.name + ": option given twice: --" + o.long_name);
+            return parsed;
+          }
+          push(ref seen_value, o.long_name);
+          cli_parsed_set(ref parsed, o.long_name, value);
+          j = len(a);
+        }
+      }
+      if consumed { i = i + 1; }
+      i = i + 1;
+      continue;
+    }
+    // non-option token: subcommand descent wins while no positional was taken
+    if !after_dd && len(parsed.positionals) == 0 {
+      let child = cli_child_index(ref app, cmd_parent, a);
+      if child >= 0 {
+        cmd_idx = child;
+        cmd_parent = app.commands[child].handler_id;
+        cur_handler = app.commands[child].handler_id;
+        i = i + 1;
+        continue;
+      }
+      if cli_has_children(ref app, cmd_parent) {
+        // unmatched token: positional if this level defines specs,
+        // otherwise it was meant as a command and is rejected
+        let n_specs = cli_spec_count(ref app, cmd_idx);
+        if n_specs == 0 {
+          cli_fail(ref parsed, app.name + ": unknown command: '" + a + "'");
+          return parsed;
+        }
+      }
+    }
+    push(ref parsed.positionals, a);
+    i = i + 1;
+  }
+
+  if help_seen {
+    parsed.handler_id = CLI_HANDLER_HELP;
+    return parsed;
+  }
+  if version_seen {
+    parsed.handler_id = CLI_HANDLER_VERSION;
+    return parsed;
+  }
+  parsed.handler_id = cur_handler;
+
+  // defaults + required, against the leaf context's effective options
+  let opts = cli_effective_options(ref app, cmd_idx);
+  let k = 0;
+  while k < len(opts) {
+    let o = opts[k];
+    let was_seen = cli_list_contains(ref seen_value, o.long_name);
+    if o.required && !was_seen {
+      cli_fail(ref parsed, app.name + ": missing required option --" + o.long_name);
+      return parsed;
+    }
+    if !was_seen && o.kind != CLI_KIND_BOOL && len(o.default_text) > 0 {
+      cli_parsed_set(ref parsed, o.long_name, o.default_text);
+    }
+    k = k + 1;
+  }
+  let err = cli_validate_positionals(ref app, cmd_idx, ref parsed);
+  if len(err) > 0 { cli_fail(ref parsed, err); return parsed; }
+  return parsed;
+}
+
+fn cli_list_contains(ref xs: List[string], needle: string) -> bool {
+  let i = 0;
+  while i < len(xs) {
+    if xs[i] == needle { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// ---------- help / version rendering ----------
+
+fn cli_option_usage(o: CliOption) -> string {
+  let label = "--" + o.long_name;
+  if o.kind != CLI_KIND_BOOL {
+    let meta = o.placeholder;
+    if len(meta) == 0 { meta = cli_kind_name(o.kind); }
+    label = label + " " + meta;
+  }
+  if o.required { return label; }
+  return "[" + label + "]";
+}
+
+fn cli_option_line(o: CliOption) -> string {
+  let head = "  ";
+  if len(o.short_name) > 0 { head = head + "-" + o.short_name + ", "; }
+  head = head + "--" + o.long_name;
+  if o.kind != CLI_KIND_BOOL {
+    let meta = o.placeholder;
+    if len(meta) == 0 { meta = cli_kind_name(o.kind); }
+    head = head + " <" + meta + ">";
+  }
+  let line = head;
+  if len(o.description) > 0 { line = line + "  " + o.description; }
+  if len(o.choices) > 0 { line = line + " (choices: " + o.choices + ")"; }
+  if o.has_range {
+    line = line + " (range " + str(o.min_value) + ".." + str(o.max_value) + ")";
+  }
+  if len(o.default_text) > 0 { line = line + " (default: " + o.default_text + ")"; }
+  if o.required { line = line + " (required)"; }
+  return line;
+}
+
+fn cli_wrap_line(line: string, width: int) -> string {
+  if width <= 0 || len(line) <= width { return line + "\n"; }
+  let out = "";
+  let rest = line;
+  while len(rest) > width {
+    let cut = 0;
+    let i = 5;
+    while i <= width && i < len(rest) {
+      if byte_at(rest, i) == 32 { cut = i; }
+      i = i + 1;
+    }
+    if cut == 0 { break; }
+    out = out + rest[0..cut] + "\n";
+    rest = "    " + rest[cut + 1..len(rest)];
+  }
+  return out + rest + "\n";
+}
+
+fn cli_wrap_text(text: string, width: int) -> string {
+  if width <= 0 { return text; }
+  let out = "";
+  let start = 0;
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 10 {
+      out = out + cli_wrap_line(text[start..i], width);
+      start = i + 1;
     }
     i = i + 1;
   }
   return out;
 }
 
-pub fn cli_require(args: List[string], short: string,
-                   long: string) -> Result[string, string] {
-  match cli_value(args, short, long) {
-    Option.Some(v) => { return Result.Ok(v); }
-    Option.None => {
-      return Result.Err("missing option " + long);
+fn cli_command_path(ref app: CliApp, cmd_idx: int) -> string {
+  // walk parents to build "admin user" style paths
+  let names = List[string]();
+  let cur0 = cmd_idx;
+  let cur = cur0;
+  while cur >= 0 {
+    let c = app.commands[cur];
+    let next = List[string]();
+    push(ref next, c.name);
+    let k = 0;
+    while k < len(names) {
+      push(ref next, names[k]);
+      k = k + 1;
+    }
+    names = next;
+    if c.parent_id == CLI_ROOT_PARENT { break; }
+    cur = 0 - 1;
+    let j = 0;
+    while j < len(app.commands) {
+      if app.commands[j].handler_id == c.parent_id { cur = j; }
+      j = j + 1;
     }
   }
+  let out = app.name;
+  let i = 0;
+  while i < len(names) {
+    out = out + " " + names[i];
+    i = i + 1;
+  }
+  return out;
 }
 
-pub fn cli_usage(program: string, spec: string) -> string {
-  return "usage: " + program + " " + spec + "\n";
+fn cli_synopsis(ref app: CliApp, cmd_idx: int) -> string {
+  let out = "";
+  let shown = List[CliOption]();
+  if cmd_idx >= 0 {
+    let cmd = app.commands[cmd_idx];
+    shown = cmd.options;
+  } else {
+    shown = app.options;
+  }
+  let i = 0;
+  while i < len(shown) {
+    out = out + " " + cli_option_usage(shown[i]);
+    i = i + 1;
+  }
+  let names = List[string]();
+  let required = List[int]();
+  if cmd_idx >= 0 {
+    let cmd = app.commands[cmd_idx];
+    names = cmd.pos_names;
+    required = cmd.pos_required;
+  } else {
+    names = app.pos_names;
+    required = app.pos_required;
+  }
+  let j = 0;
+  while j < len(names) {
+    if required[j] == 1 {
+      out = out + " <" + names[j] + ">";
+    } else {
+      out = out + " [" + names[j] + "]";
+    }
+    j = j + 1;
+  }
+  let parent0 = CLI_ROOT_PARENT;
+  let parent = parent0;
+  if cmd_idx >= 0 { parent = app.commands[cmd_idx].handler_id; }
+  if cli_has_children(ref app, parent) {
+    out = out + " [COMMAND]";
+  }
+  return out;
+}
+
+pub fn cli_help_text(ref app: CliApp, width: int, handler_id: int) -> string {
+  let cmd_idx0 = 0 - 1;
+  let cmd_idx = cmd_idx0;
+  if handler_id != CLI_ROOT_HANDLER {
+    cmd_idx = cli_command_index(ref app, handler_id);
+  }
+  let prog0 = app.name;
+  let prog = prog0;
+  let desc0 = app.description;
+  let desc = desc0;
+  if cmd_idx >= 0 {
+    prog = cli_command_path(ref app, cmd_idx);
+    let hcmd = app.commands[cmd_idx];
+    desc = hcmd.description;
+  }
+  let mut_text0 = "usage: " + prog + cli_synopsis(ref app, cmd_idx) + "\n";
+  let text = mut_text0;
+  if len(desc) > 0 { text = text + "\n" + desc + "\n"; }
+  let opts = List[CliOption]();
+  let globals = List[CliOption]();
+  if cmd_idx >= 0 {
+    let hcmd2 = app.commands[cmd_idx];
+    opts = hcmd2.options;
+    globals = app.options;
+  } else {
+    opts = app.options;
+  }
+  text = text + "\nOptions:\n";
+  let i = 0;
+  while i < len(opts) {
+    text = text + cli_option_line(opts[i]) + "\n";
+    i = i + 1;
+  }
+  text = text + "  -h, --help  Show this help\n";
+  text = text + "  -V, --version  Show version\n";
+  if len(globals) > 0 {
+    text = text + "\nGlobal options:\n";
+    let gi = 0;
+    while gi < len(globals) {
+      text = text + cli_option_line(globals[gi]) + "\n";
+      gi = gi + 1;
+    }
+  }
+  let parent0 = CLI_ROOT_PARENT;
+  let parent = parent0;
+  if cmd_idx >= 0 { parent = app.commands[cmd_idx].handler_id; }
+  let mut_any = false;
+  let any_child = mut_any;
+  let j = 0;
+  while j < len(app.commands) {
+    if app.commands[j].parent_id == parent { any_child = true; }
+    j = j + 1;
+  }
+  if any_child {
+    text = text + "\nCommands:\n";
+    let ci = 0;
+    while ci < len(app.commands) {
+      let c = app.commands[ci];
+      if c.parent_id == parent {
+        let line0 = "  " + c.name;
+        let line = line0;
+        if len(c.alias) > 0 { line = line + " (" + c.alias + ")"; }
+        if len(c.description) > 0 { line = line + "  " + c.description; }
+        text = text + line + "\n";
+      }
+      ci = ci + 1;
+    }
+  }
+  return cli_wrap_text(text, width);
+}
+
+pub fn cli_version_text(ref app: CliApp) -> string {
+  return app.name + " " + app.version + "\n";
+}
+
+// ---------- shell completion (static, schema-derived) ----------
+
+fn cli_is_path_placeholder(p: string) -> bool {
+  return p == "PATH" || p == "FILE" || p == "DIR" || p == "DIRECTORY";
+}
+
+fn cli_sanitize_ident(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 {
+      out = out + s[i..i + 1];
+    } else {
+      out = out + "_";
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn cli_option_words(opts: List[CliOption]) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(opts) {
+    let o = opts[i];
+    if len(o.long_name) > 0 {
+      out = out + " --" + o.long_name;
+      if o.kind == CLI_KIND_TEXT && len(o.choices) > 0 {
+        let parts = o.choices;
+        let start = 0;
+        let k = 0;
+        while k <= len(parts) {
+          if k == len(parts) || byte_at(parts, k) == 124 {
+            out = out + " " + parts[start..k];
+            start = k + 1;
+          }
+          k = k + 1;
+        }
+      }
+    }
+    if len(o.short_name) > 0 { out = out + " -" + o.short_name; }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn cli_command_words(ref app: CliApp, parent_id: int) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(app.commands) {
+    let c = app.commands[i];
+    if c.parent_id == parent_id {
+      out = out + " " + c.name;
+      if len(c.alias) > 0 { out = out + " " + c.alias; }
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn cli_completion_bash(ref app: CliApp) -> string {
+  let fname = "_" + cli_sanitize_ident(app.name);
+  let text0 = fname + "() {\n";
+  let text = text0;
+  text = text + "  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n";
+  text = text + "  local root_words=\"" +
+         cli_command_words(ref app, CLI_ROOT_PARENT) +
+         cli_option_words(app.options) + " --help --version\"\n";
+  let i = 0;
+  while i < len(app.commands) {
+    let c = app.commands[i];
+    if c.parent_id == CLI_ROOT_PARENT {
+      let key = cli_sanitize_ident(c.name);
+      let words = cli_command_words(ref app, c.handler_id) +
+                  cli_option_words(c.options) + cli_option_words(app.options);
+      text = text + "  local words_" + key + "=\"" + words + "\"\n";
+    }
+    i = i + 1;
+  }
+  text = text + "  local words=\"$root_words\"\n";
+  text = text + "  if [ \"$COMP_CWORD\" -ge 2 ]; then\n";
+  text = text + "    case \"${COMP_WORDS[1]}\" in\n";
+  let j = 0;
+  while j < len(app.commands) {
+    let c = app.commands[j];
+    if c.parent_id == CLI_ROOT_PARENT {
+      text = text + "      " + c.name + ") words=\"$words_" +
+             cli_sanitize_ident(c.name) + "\" ;;\n";
+      if len(c.alias) > 0 {
+        text = text + "      " + c.alias + ") words=\"$words_" +
+               cli_sanitize_ident(c.name) + "\" ;;\n";
+      }
+    }
+    j = j + 1;
+  }
+  text = text + "    esac\n  fi\n";
+  text = text + "  COMPREPLY=( $(compgen -W \"$words\" -- \"$cur\") )\n";
+  text = text + "  if [ ${#COMPREPLY[@]} -eq 0 ]; then COMPREPLY=( $(compgen -f -- \"$cur\") ); fi\n";
+  text = text + "}\ncomplete -F " + fname + " " + app.name + "\n";
+  return text;
+}
+
+pub fn cli_completion_zsh(ref app: CliApp) -> string {
+  let fname = "_" + cli_sanitize_ident(app.name);
+  let text0 = "#compdef " + app.name + "\n" + fname + "() {\n";
+  let text = text0;
+  text = text + "  local -a commands options\n";
+  text = text + "  commands=(" + cli_command_words(ref app, CLI_ROOT_PARENT) + " )\n";
+  let opts = cli_option_words(app.options);
+  text = text + "  options=(" + opts + " --help --version )\n";
+  text = text + "  _arguments '1:command:_values \"command\" $commands' '*::arg:_values \"option\" $options'\n";
+  text = text + "}\ncompdef " + fname + " " + app.name + "\n";
+  return text;
+}
+
+pub fn cli_completion_fish(ref app: CliApp) -> string {
+  let text0 = "";
+  let text = text0;
+  let i = 0;
+  while i < len(app.commands) {
+    let c = app.commands[i];
+    if c.parent_id == CLI_ROOT_PARENT {
+      text = text + "complete -c " + app.name + " -n '__fish_use_subcommand' -a " +
+             c.name + " -d '" + c.description + "'\n";
+    }
+    i = i + 1;
+  }
+  let k = 0;
+  while k < len(app.options) {
+    let o = app.options[k];
+    text = text + "complete -c " + app.name + " -l " + o.long_name;
+    if len(o.short_name) > 0 { text = text + " -s " + o.short_name; }
+    if o.kind != CLI_KIND_BOOL { text = text + " -r"; }
+    if cli_is_path_placeholder(o.placeholder) { text = text + " -F"; }
+    if len(o.description) > 0 { text = text + " -d '" + o.description + "'"; }
+    text = text + "\n";
+    k = k + 1;
+  }
+  return text;
+}
+
+pub fn cli_completion_script(ref app: CliApp, shell: string) -> string {
+  if shell == "bash" { return cli_completion_bash(ref app); }
+  if shell == "zsh" { return cli_completion_zsh(ref app); }
+  return cli_completion_fish(ref app);
 }

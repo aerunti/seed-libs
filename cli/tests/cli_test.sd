@@ -7,87 +7,204 @@ fn check(ok: bool, msg: string) {
   }
 }
 
+fn cli_test_contains(hay: string, needle: string) -> bool {
+  if len(needle) == 0 { return true; }
+  let i = 0;
+  while i + len(needle) <= len(hay) {
+    let j = 0;
+    let ok = true;
+    while j < len(needle) {
+      if byte_at(hay, i + j) != byte_at(needle, j) { ok = false; }
+      j = j + 1;
+    }
+    if ok { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn expect_ok(p: CliParsed, msg: string) {
+  check(len(p.error) == 0, msg + " (error was: " + p.error + ")");
+}
+
+fn check_err(p: CliParsed, needle: string, msg: string) {
+  check(len(p.error) > 0, msg + " (unexpected Ok, handler=" + str(p.handler_id) + ")");
+  check(cli_test_contains(p.error, needle), msg + " (error was: " + p.error + ")");
+}
+
+fn list_of(a: string, b: string, c: string, d: string, e: string) -> List[string] {
+  let out = List[string]();
+  if len(a) > 0 { push(ref out, a); }
+  if len(b) > 0 { push(ref out, b); }
+  if len(c) > 0 { push(ref out, c); }
+  if len(d) > 0 { push(ref out, d); }
+  if len(e) > 0 { push(ref out, e); }
+  return out;
+}
+
+fn field_of(p: CliParsed, k: string) -> string {
+  let q = p;
+  return cli_parsed_text(ref q, k, "<absent>");
+}
+
+fn make_app() -> CliApp {
+  let app = cli_app_new("tool", "Test tool", "1.2.3");
+  check(cli_add_bool(ref app, "v", "verbose", "More diagnostics"), "add bool");
+  check(cli_add_text(ref app, "o", "output", "PATH", "Output path", "out.txt"), "add text");
+  check(cli_add_int_range(ref app, "n", "count", "N", "Repeat count", "1", 1, 10), "add int range");
+  check(cli_add_text_choices(ref app, "f", "format", "FMT", "Output format", "text", "text|json"), "add choices");
+  check(!cli_add_text(ref app, "o", "output", "PATH", "dupe", ""), "duplicate option rejected");
+  check(cli_add_bool(ref app, "q", "quiet", "Less diagnostics"), "add bool 2");
+  check(cli_add_bool(ref app, "a", "alpha", "A"), "add bool 3");
+  check(cli_add_bool(ref app, "b", "beta", "B"), "add bool 4");
+  check(cli_add_bool(ref app, "c", "gamma", "C"), "add bool 5");
+  check(cli_add_bool(ref app, "d", "delta", "D"), "add bool 6 (more than 4 options)");
+  check(cli_add_positional(ref app, "FILE", CLI_KIND_TEXT, true, ""), "add positional");
+  check(cli_add_command(ref app, "build", "b", "Build the project", 1, CLI_ROOT_PARENT), "add cmd");
+  let _ = cli_cmd_add_bool(ref app, 1, "r", "release", "Optimised build");
+  let _ = cli_cmd_add_text(ref app, 1, "t", "target", "TARGET", "Build target", "");
+  let _ = cli_cmd_add_positional(ref app, 1, "NAME", CLI_KIND_TEXT, false, "");
+  check(cli_add_command(ref app, "admin", "", "Admin commands", 10, CLI_ROOT_PARENT), "add admin");
+  check(cli_add_command(ref app, "user", "", "User commands", 11, 10), "add user");
+  check(cli_add_command(ref app, "add", "", "Add a user", 12, 11), "add add");
+  let _ = cli_cmd_add_positional(ref app, 12, "LOGIN", CLI_KIND_TEXT, true, "");
+  return app;
+}
+
 fn main() {
-  let a = List[string]();
-  push(ref a, "--verbose");
-  push(ref a, "--out");
-  push(ref a, "file.txt");
-  push(ref a, "input.txt");
+  let app = make_app();
 
-  check(cli_has(a, "-v", "--verbose"), "flag");
-  check(!cli_has(a, "-q", "--quiet"), "flag no");
+  let p1 = cli_parse(ref app, list_of("--verbose", "-o", "x.txt", "--count=3", "in.txt"));
+  expect_ok(p1, "basic parse");
+  check(cli_parsed_bool(ref p1, "verbose"), "bool long");
+  check(field_of(p1, "output") == "x.txt", "text short value");
+  check(cli_parsed_int(ref p1, "count", 0) == 3, "int inline value");
+  check(field_of(p1, "format") == "text", "default choice applied");
+  let pos1 = cli_parsed_positionals(ref p1);
+  check(len(pos1) == 1, "positional count");
+  check(pos1[0] == "in.txt", "positional value");
+  check(p1.handler_id == 0, "root handler");
 
-  match cli_value(a, "-o", "--out") {
-    Option.Some(v) => { check(v == "file.txt", "option value"); }
-    Option.None => { check(false, "option missing"); }
-  }
-  let pos = cli_positionals(a);
-  check(len(pos) == 1, "positional count");
-  check(pos[0] == "input.txt", "positional value");
+  let p2 = cli_parse(ref app, list_of("-vn5", "--format=json", "in.txt", "", ""));
+  expect_ok(p2, "combined parse");
+  check(cli_parsed_bool(ref p2, "verbose"), "combined bool");
+  check(cli_parsed_int(ref p2, "count", 0) == 5, "attached short value");
+  check(field_of(p2, "format") == "json", "choice value");
 
-  match cli_require(a, "-o", "--out") {
-    Result.Ok(v) => { check(v == "file.txt", "require"); }
-    Result.Err(e) => { check(false, e); }
-  }
-  match cli_require(a, "-n", "--count") {
-    Result.Ok(v) => { check(false, "require missing accepted"); }
-    Result.Err(e) => { check(e == "missing option --count", "require error"); }
+  let p3 = cli_parse(ref app, list_of("--verbose", "--", "-weird", "", ""));
+  expect_ok(p3, "terminator parse");
+  let pos3 = cli_parsed_positionals(ref p3);
+  check(pos3[0] == "-weird", "terminator keeps dash positional");
+
+  let p4 = cli_parse(ref app, list_of("build", "--release", "-t", "wasm", "myapp"));
+  expect_ok(p4, "subcommand parse");
+  check(p4.handler_id == 1, "subcommand handler");
+  check(cli_parsed_bool(ref p4, "release"), "cmd bool");
+  check(field_of(p4, "target") == "wasm", "cmd text");
+  let pos4 = cli_parsed_positionals(ref p4);
+  check(pos4[0] == "myapp", "cmd positional");
+  check(field_of(p4, "output") == "out.txt", "root default visible in cmd");
+
+  let p5 = cli_parse(ref app, list_of("b", "", "", "", ""));
+  expect_ok(p5, "alias parse");
+  check(p5.handler_id == 1, "alias handler");
+
+  let p6 = cli_parse(ref app, list_of("admin", "user", "add", "alice", ""));
+  expect_ok(p6, "nested parse");
+  check(p6.handler_id == 12, "nested handler");
+  let pos6 = cli_parsed_positionals(ref p6);
+  check(pos6[0] == "alice", "nested positional");
+
+  let p7 = cli_parse(ref app, list_of("--help", "", "", "", ""));
+  expect_ok(p7, "help parse");
+  check(cli_parsed_is_help(ref p7), "help handler");
+  let p8 = cli_parse(ref app, list_of("build", "--help", "", "", ""));
+  expect_ok(p8, "cmd help parse");
+  check(cli_parsed_is_help(ref p8), "cmd help handler");
+  check(p8.help_handler == 1, "cmd help target");
+  let p9 = cli_parse(ref app, list_of("--version", "", "", "", ""));
+  expect_ok(p9, "version parse");
+  check(cli_parsed_is_version(ref p9), "version handler");
+
+  check_err(cli_parse(ref app, list_of("--bogus", "x", "", "", "")),
+            "unknown option --bogus", "unknown long rejected");
+  check_err(cli_parse(ref app, list_of("-z", "x", "", "", "")),
+            "unknown option -z", "unknown short rejected");
+  check_err(cli_parse(ref app, list_of("--output", "", "", "", "")),
+            "requires a value", "missing value rejected");
+  check_err(cli_parse(ref app, list_of("--output", "a", "--output", "b", "")),
+            "given twice", "duplicate value option rejected");
+  check_err(cli_parse(ref app, list_of("--count=0", "x", "", "", "")),
+            "out of range", "below range rejected");
+  check_err(cli_parse(ref app, list_of("--count=99", "x", "", "", "")),
+            "out of range", "above range rejected");
+  check_err(cli_parse(ref app, list_of("--count=zz", "x", "", "", "")),
+            "invalid integer", "bad int rejected");
+  check_err(cli_parse(ref app, list_of("--format=yaml", "x", "", "", "")),
+            "invalid value", "bad choice rejected");
+  let empty = List[string]();
+  check_err(cli_parse(ref app, empty),
+            "missing required argument", "missing positional rejected");
+  let cmd_only = cli_app_new("tool", "Commands only", "1");
+  let _ = cli_add_command(ref cmd_only, "build", "", "Build", 1, CLI_ROOT_PARENT);
+  check_err(cli_parse(ref cmd_only, list_of("nosuchcmd", "", "", "", "")),
+            "unknown command", "unknown command rejected");
+  check_err(cli_parse(ref app, list_of("a.txt", "b.txt", "", "", "")),
+            "unexpected argument", "extra positional rejected");
+  check_err(cli_parse(ref app, list_of("build", "--bogus", "", "", "")),
+            "unknown option", "unknown cmd option rejected");
+  check_err(cli_parse(ref app, list_of("--verbose=true", "x", "", "", "")),
+            "does not take a value", "bool with value rejected");
+  check_err(cli_parse(ref app, list_of("-o", "", "", "", "")),
+            "requires a value", "missing short value rejected");
+
+  let help = cli_help_text(ref app, 80, CLI_ROOT_HANDLER);
+  check(cli_test_contains(help, "usage: tool"), "help usage line");
+  check(cli_test_contains(help, "--verbose"), "help lists bool");
+  check(cli_test_contains(help, "--output <PATH>"), "help lists text meta");
+  check(cli_test_contains(help, "(choices: text|json)"), "help lists choices");
+  check(cli_test_contains(help, "(default: out.txt)"), "help lists default");
+  check(cli_test_contains(help, "build (b)"), "help lists command+alias");
+  check(cli_test_contains(help, "<FILE>"), "help lists positional");
+  check(cli_test_contains(help, "--count <N>"), "help lists int meta");
+  let chelp = cli_help_text(ref app, 80, 1);
+  check(cli_test_contains(chelp, "usage: tool build"), "cmd help usage");
+  check(cli_test_contains(chelp, "--release"), "cmd help lists cmd option");
+  check(cli_test_contains(cli_version_text(ref app), "tool 1.2.3"), "version text");
+
+  let wide_app = cli_app_new("wraptool", "A very long description that keeps going and going and going beyond", "1");
+  let _ = cli_add_bool(ref wide_app, "v", "verbose", "An extremely verbose option description that also keeps going well beyond forty columns for wrapping");
+  let wrapped = cli_help_text(ref wide_app, 40, CLI_ROOT_HANDLER);
+  let start = 0;
+  let i = 0;
+  while i <= len(wrapped) {
+    if i == len(wrapped) || byte_at(wrapped, i) == 10 {
+      let line = wrapped[start..i];
+      check(len(line) <= 40, "wrapped line too long: " + line);
+      start = i + 1;
+    }
+    i = i + 1;
   }
 
-  let b = List[string]();
-  push(ref b, "--count=3");
-  match cli_int_value(b, "-n", "--count") {
-    Option.Some(v) => { check(v == 3, "int option"); }
-    Option.None => { check(false, "int option missing"); }
-  }
-  let c = List[string]();
-  push(ref c, "--count=3x");
-  match cli_int_value(c, "-n", "--count") {
-    Option.Some(v) => { check(false, "bad int accepted"); }
-    Option.None => { }
-  }
-  check(cli_usage("prog", "[--out FILE]") == "usage: prog [--out FILE]\n",
-        "usage");
+  let bash = cli_completion_bash(ref app);
+  check(cli_test_contains(bash, "build"), "bash completion has command");
+  check(cli_test_contains(bash, "--verbose"), "bash completion has root option");
+  check(cli_test_contains(bash, "--release"), "bash completion has cmd option");
+  check(cli_test_contains(bash, "complete -F _tool tool"), "bash completion registers");
+  let zsh = cli_completion_zsh(ref app);
+  check(cli_test_contains(zsh, "#compdef tool"), "zsh completion header");
+  let fish = cli_completion_fish(ref app);
+  check(cli_test_contains(fish, "complete -c tool -n '__fish_use_subcommand' -a build"), "fish completion command");
+  check(cli_test_contains(fish, "-l verbose"), "fish completion option");
 
-  // Duplicate detection and range validation.
-  let dup = List[string]();
-  push(ref dup, "--top");
-  push(ref dup, "1");
-  push(ref dup, "--top");
-  push(ref dup, "2");
-  check(cli_count(dup, "", "--top") == 2, "count twice");
-  match cli_value_once(dup, "", "--top") {
-    Result.Ok(v) => { check(false, "duplicate accepted"); }
-    Result.Err(e) => { check(e == "option given twice: --top", "duplicate error"); }
-  }
-  match cli_int_value_range(dup, "", "--top", 3, 1, 10) {
-    Result.Ok(v) => { check(false, "duplicate range accepted"); }
-    Result.Err(e) => { check(e == "option given twice: --top", "duplicate range"); }
-  }
-  let dflt = List[string]();
-  match cli_int_value_range(dflt, "", "--top", 3, 1, 10) {
-    Result.Ok(v) => { check(v == 3, "range default"); }
-    Result.Err(e) => { check(false, e); }
-  }
-  let zero = List[string]();
-  push(ref zero, "--top=0");
-  match cli_int_value_range(zero, "", "--top", 3, 1, 10) {
-    Result.Ok(v) => { check(false, "range accepted zero"); }
-    Result.Err(e) => { check(e == "value out of range for --top", "range error"); }
-  }
-  let eq = List[string]();
-  push(ref eq, "--top=4");
-  match cli_int_value_range(eq, "", "--top", 3, 1, 10) {
-    Result.Ok(v) => { check(v == 4, "range equals form"); }
-    Result.Err(e) => { check(false, e); }
-  }
-  match cli_value_once(eq, "", "--top") {
-    Result.Ok(v) => { check(v == "4", "value once equals form"); }
-    Result.Err(e) => { check(false, e); }
-  }
-  match cli_value_once(dflt, "", "--top") {
-    Result.Ok(v) => { check(false, "missing accepted"); }
-    Result.Err(e) => { check(e == "missing option --top", "missing once"); }
-  }
+  let req_app = cli_app_new("req", "Needs output", "1");
+  let _ = cli_add_text_required(ref req_app, "o", "output", "PATH", "Required output");
+  let req_empty = List[string]();
+  check_err(cli_parse(ref req_app, req_empty),
+            "missing required option", "missing required option rejected");
+  let p10 = cli_parse(ref req_app, list_of("--output=x", "", "", "", ""));
+  expect_ok(p10, "required parse");
+  check(field_of(p10, "output") == "x", "required value accepted");
+
   print("ok");
 }

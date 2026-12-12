@@ -476,7 +476,7 @@ compiler:
 - a `return` of another function's enum did the same.
 
 They also drove `List` returns: `text_lines`, `text_split_once`,
-`cli_positionals` and `fs_try_read_lines` return `List[string]` naturally, and the
+`fs_try_read_lines` returns `List[string]` naturally, and the
 compiler now gives the callee's descriptor to the caller's let.
 
 `len` of a `List` field reached through a struct `ref` used to read the address
