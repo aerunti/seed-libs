@@ -1219,18 +1219,25 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
                          now_ms: int, ref acked_pn: List[int],
                          ref acked_ms: List[int],
                          ref acked_sz: List[int]) -> int {
-  acked_pn = List[int](len(sp.sent_pn));
-  acked_ms = List[int](len(sp.sent_pn));
-  acked_sz = List[int](len(sp.sent_pn));
+  // Small reserves: per-ACK output lists are short (an ACK
+  // frame covers few packets); reserving len(sent) here cost
+  // ~8KiB of churn per ACK at large windows. Growth beyond 32
+  // reallocates rarely.
+  acked_pn = List[int](32);
+  acked_ms = List[int](32);
+  acked_sz = List[int](32);
   let newly = 0;
   let largest_sent = 0 - 1;
   let largest_was_eliciting = false;
   // Mark-and-compact once (the per-packet remove_sent rebuild of
   // the three sent lists was O(n) allocations per acked packet —
-  // pure arena churn on bulk transfers).
-  let gone = List[int](len(sp.sent_pn));
+  // pure arena churn on bulk transfers). Marks are a bitset
+  // (one word per 32 sent packets): a per-entry list allocated
+  // len(sent) ints per ACK frame.
+  let nwords = (len(sp.sent_pn) + 31) / 32;
+  let gone = List[int](nwords);
   let gi = 0;
-  while gi < len(sp.sent_pn) { push(ref gone, 0); gi = gi + 1; }
+  while gi < nwords { push(ref gone, 0); gi = gi + 1; }
   let i = 0;
   while i < len(intervals) {
     let lo = get(ref intervals, i);
@@ -1239,14 +1246,15 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
     while pn <= hi {
       let si = 0;
       while si < len(sp.sent_pn) {
-        if get(ref sp.sent_pn, si) == pn && get(ref gone, si) == 0 {
+        if get(ref sp.sent_pn, si) == pn &&
+           (get(ref gone, si / 32) & (1 << (si % 32))) == 0 {
           let t = get(ref sp.sent_ms, si);
           newly = newly + 1;
           push(ref acked_pn, pn);
           push(ref acked_ms, t);
           push(ref acked_sz, get(ref sp.sent_sz, si));
           push(ref sp.acked_ms_hist, t);
-          set(ref gone, si, 1);
+          set(ref gone, si / 32, get(ref gone, si / 32) | (1 << (si % 32)));
           if pn == largest {
             largest_was_eliciting = true;
             largest_sent = t;
@@ -1261,7 +1269,7 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
   let any_gone = false;
   let ci = 0;
   while ci < len(gone) {
-    if get(ref gone, ci) == 1 { any_gone = true; }
+    if get(ref gone, ci) != 0 { any_gone = true; }
     ci = ci + 1;
   }
   if any_gone {
@@ -1270,7 +1278,7 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
     let w = 0;
     let ki = 0;
     while ki < sn {
-      if get(ref gone, ki) == 0 {
+      if (get(ref gone, ki / 32) & (1 << (ki % 32))) == 0 {
         if w != ki {
           set(ref sp.sent_pn, w, get(ref sp.sent_pn, ki));
           set(ref sp.sent_ms, w, get(ref sp.sent_ms, ki));
@@ -1324,9 +1332,9 @@ pub fn quic_space_detect_loss(ref sp: QuicSpace, now_ms: int,
                               ref lost_out: List[int],
                               ref lost_ms: List[int],
                               ref lost_sz: List[int]) -> int {
-  lost_out = List[int](len(sp.sent_pn));
-  lost_ms = List[int](len(sp.sent_pn));
-  lost_sz = List[int](len(sp.sent_pn));
+  lost_out = List[int](32);
+  lost_ms = List[int](32);
+  lost_sz = List[int](32);
   let peak = sp.rtt_smoothed;
   if sp.rtt_latest > peak { peak = sp.rtt_latest; }
   let time_thr = 9 * peak / 8;
@@ -1998,6 +2006,11 @@ pub fn quic_cc_on_acked_packet(ref cc: QuicCC, sent_bytes: int,
   } else {
     cc.cwnd = cc.cwnd + cc.max_datagram * sent_bytes / cc.cwnd;
   }
+  // Cap the congestion window: unbounded slow-start growth
+  // bursts hundreds of packets per pace window, overflowing
+  // peer receive buffers and thrashing retransmissions (and
+  // their arena churn) on large transfers.
+  if cc.cwnd > 131072 { cc.cwnd = 131072; }
 }
 
 // A congestion event at the packet sent at sent_ms (§B.6): no-op

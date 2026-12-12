@@ -1,6 +1,7 @@
 import "std.os";
 // Bounded HTTP/1.x request and response helpers for the Seed Core net layer.
 import "../../net/src/net.sd";
+import "../../io/src/io.sd";
 const HTTP_MAX_HEAD = 65536;
 const HTTP_MAX_BODY = 1048576;
 const HTTP_STREAM_MAX_BODY = 67108864;
@@ -781,11 +782,20 @@ fn http_fixed_body_length(raw: string) -> int {
 // socket read when a client fragments a large body.
 fn http_read_fixed_body(ref socket: file, raw: string, body_start: int,
                         body_length: int, deadline: int) -> HttpBodyRead {
-  let body = Buf();
-  let initial = raw[body_start..len(raw)];
-  append_bytes(ref body, initial);
-  let received = len(initial);
-  while received < body_length {
+  // Read the remainder straight into one exact-size buffer. The
+  // previous Buf append loop (4KiB chunk allocations + growth
+  // copies) discarded multiples of the body size in the caller's
+  // task arena and OOM-killed ~1MiB bodies in long-lived tasks.
+  let total = body_start + body_length;
+  let buf = buffer(total);
+  let have = len(raw);
+  if have > total { have = total; }
+  let i = 0;
+  while i < have { buf[i] = byte_at(raw, i); i = i + 1; }
+  let fd = 0;
+  unsafe { fd = file_fd(socket); }
+  let received = have;
+  while received < total {
     let now = clock_monotonic_ms();
     let remaining = deadline - now;
     if now < 0 { return HttpBodyRead { raw: "", error: "monotonic clock failed" }; }
@@ -796,38 +806,23 @@ fn http_read_fixed_body(ref socket: file, raw: string, body_start: int,
         return HttpBodyRead { raw: "", error: "socket timeout failed: " + error };
       }
     }
-    match net_wait_readable(socket, socket, remaining) {
-      Result.Ok(bits) => {
-        if bits == 0 {
-          return HttpBodyRead { raw: "", error: "HTTP request timed out" };
-        }
+    let n = io_read_into(fd, ref buf, received, total - received);
+    if n < 0 {
+      let after = clock_monotonic_ms();
+      if after < 0 || after >= deadline {
+        return HttpBodyRead { raw: "", error: "HTTP request timed out" };
       }
-      Result.Err(error) => {
-        return HttpBodyRead { raw: "", error: "socket wait failed: " + error };
+      if n == 0 - 11 || n == 0 - 35 {
+        continue;  // EAGAIN (Linux/Darwin): deadline rechecked above
       }
+      return HttpBodyRead { raw: "", error: "socket read failed: " + io_error_name(0 - n) };
     }
-    match net_try_read(socket, 4096) {
-      Result.Ok(chunk) => {
-        if len(chunk) == 0 {
-          return HttpBodyRead { raw: "", error: "unexpected EOF in HTTP request" };
-        }
-        append_bytes(ref body, chunk);
-        received = received + len(chunk);
-        let after = clock_monotonic_ms();
-        if after < 0 || after >= deadline {
-          return HttpBodyRead { raw: "", error: "HTTP request timed out" };
-        }
-      }
-      Result.Err(error) => {
-        let after = clock_monotonic_ms();
-        if after < 0 || after >= deadline {
-          return HttpBodyRead { raw: "", error: "HTTP request timed out" };
-        }
-        return HttpBodyRead { raw: "", error: "socket read failed: " + error };
-      }
+    if n == 0 {
+      return HttpBodyRead { raw: "", error: "unexpected EOF in HTTP request" };
     }
+    received = received + n;
   }
-  return HttpBodyRead { raw: raw[0..body_start] + str(bytes(body)), error: "" };
+  return HttpBodyRead { raw: str(buf), error: "" };
 }
 
 // Read exactly one request from a connected socket. The runtime's net_read

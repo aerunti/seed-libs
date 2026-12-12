@@ -2149,6 +2149,7 @@ fn conn_compact_spool(ref conn: QuicConn, ref pool: bytes) {
     i = i + 1;
   }
   conn.sq_used = w;
+
 }
 
 // Free bytes in the send pool right now (compacts live segments
@@ -2156,6 +2157,12 @@ fn conn_compact_spool(ref conn: QuicConn, ref pool: bytes) {
 // upstream buffer into the queue use this for backpressure:
 // consuming bytes they cannot yet queue would drop them.
 pub fn quic_conn_spool_room(ref conn: QuicConn, ref pool: bytes) -> int {
+  // Compacting on every poll copies all live segments; only do
+  // it when the bump pointer is actually full (otherwise the
+  // un-compacted room is a safe underestimate).
+  if conn.sq_used < len(pool) {
+    return len(pool) - conn.sq_used;
+  }
   conn_compact_spool(ref conn, ref pool);
   let room = len(pool) - conn.sq_used;
   if room < 0 { room = 0; }
