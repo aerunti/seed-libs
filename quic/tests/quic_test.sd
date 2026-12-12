@@ -434,6 +434,7 @@ fn quic_hs_server(sock: file) -> int {
           let ack_due = quic_space_on_received(ref sp_srv, pn3, true);
           let st_srv = quic_streams_new(1048576, 1048576, 1048576,
                                         1048576);
+          let spool_srv = buffer(quic_stream_pool_size(1048576));
           let s_sid = 0;
           let s_off = 0;
           let s_fin = false;
@@ -446,7 +447,8 @@ fn quic_hs_server(sock: file) -> int {
             print("hs srv: stream frame bad\n");
             return 18;
           }
-          if !quic_stream_on_data(ref st_srv, s_sid, s_off, s_plen) {
+          if !quic_stream_on_data(ref st_srv, ref spool_srv, s_sid, s_off, ref plain3,
+                                  s_poff, s_plen, s_fin) {
             print("hs srv: stream flow control refused\n");
             return 19;
           }
@@ -875,7 +877,14 @@ fn main() {
   check(quic_space_pto_expired(ref sp3, 4504), "pto backoff doubled");
 
   // Streams: flow-control accounting and frame codecs.
+  let pdata = buffer(256);
+  let pdi = 0;
+  while pdi < 256 {
+    pdata[pdi] = pdi % 251;
+    pdi = pdi + 1;
+  }
   let st = quic_streams_new(100, 100, 1000, 1000);
+  let spool = buffer(quic_stream_pool_size(1000));
   check(quic_stream_sendable(ref st, 0, 150) == 100, "stream send cap");
   check(quic_stream_sent(ref st, 0, 100), "stream sent 100");
   check(quic_stream_sendable(ref st, 0, 50) == 0, "stream send blocked");
@@ -886,14 +895,22 @@ fn main() {
   check(st.conn_send_max == 1000, "conn send max never lowers");
   quic_stream_apply_max_data(ref st, 2000);
   check(st.conn_send_max == 2000, "conn send max raised");
-  check(quic_stream_on_data(ref st, 0, 0, 60), "recv in order");
-  check(!quic_stream_on_data(ref st, 0, 60, 41), "recv over stream max");
-  check(quic_stream_on_data(ref st, 0, 60, 40), "recv to exactly max");
-  check(!quic_stream_on_data(ref st, 0, 50, 10), "recv backwards offset");
+  check(quic_stream_on_data(ref st, ref spool, 0, 0, ref pdata, 0, 60, false),
+        "recv in order");
+  check(!quic_stream_on_data(ref st, ref spool, 0, 60, ref pdata, 60, 41, false),
+        "recv over stream max");
+  check(quic_stream_on_data(ref st, ref spool, 0, 60, ref pdata, 60, 40, false),
+        "recv to exactly max");
+  check(quic_stream_on_data(ref st, ref spool, 0, 50, ref pdata, 50, 10, false),
+        "recv overlapping retransmit accepted");
   let st2 = quic_streams_new(100, 100, 1000, 150);
-  check(quic_stream_on_data(ref st2, 0, 0, 100), "conn recv first");
-  check(!quic_stream_on_data(ref st2, 1, 0, 51), "conn recv over limit");
-  check(quic_stream_on_data(ref st2, 1, 0, 50), "conn recv to limit");
+  let spool2 = buffer(quic_stream_pool_size(150));
+  check(quic_stream_on_data(ref st2, ref spool2, 0, 0, ref pdata, 0, 100, false),
+        "conn recv first");
+  check(!quic_stream_on_data(ref st2, ref spool2, 1, 0, ref pdata, 0, 51, false),
+        "conn recv over limit");
+  check(quic_stream_on_data(ref st2, ref spool2, 1, 0, ref pdata, 0, 50, false),
+        "conn recv to limit");
   quic_stream_apply_max_streams(ref st, 1);
   check(quic_stream_sendable(ref st, 9, 10) == 0, "new stream over limit");
   check(quic_stream_sendable(ref st, 0, 1) == 0, "existing stream at cap");
@@ -928,6 +945,73 @@ fn main() {
                                    ref m_val) &&
         m_bidi && m_val == 7, "max streams frame");
 
+
+
+  // Out-of-order reassembly: gap buffering, overlap merge,
+  // retransmit trimming, FIN tracking, and the pool bound.
+  let pdata2 = buffer(512);
+  let pdi2 = 0;
+  while pdi2 < 512 {
+    pdata2[pdi2] = pdi2 % 251;
+    pdi2 = pdi2 + 1;
+  }
+  let st3 = quic_streams_new(100000, 100000, 1000000, 1000000);
+  let spool3 = buffer(quic_stream_pool_size(1000000));
+  check(quic_stream_on_data(ref st3, ref spool3, 1, 100, ref pdata2, 100, 50, false),
+        "ooo first buffered");
+  check(quic_stream_recv_ready(ref st3, 1) == 0, "ooo nothing ready");
+  check(quic_stream_on_data(ref st3, ref spool3, 1, 150, ref pdata2, 150, 100, false),
+        "ooo third buffered");
+  check(quic_stream_on_data(ref st3, ref spool3, 1, 0, ref pdata2, 0, 100, false),
+        "ooo head fills");
+  check(quic_stream_recv_ready(ref st3, 1) == 250, "ooo all ready");
+  let rout = buffer(300);
+  check(quic_stream_read(ref st3, ref spool3, 1, ref rout, 0, 300) == 250,
+        "ooo read 250");
+  check(rout[0] == 0 && rout[99] == 99 && rout[100] == 100 &&
+        rout[249] == 249, "ooo bytes intact");
+  check(quic_stream_read(ref st3, ref spool3, 1, ref rout, 0, 300) == 0,
+        "ooo drained");
+  check(quic_stream_on_data(ref st3, ref spool3, 1, 0, ref pdata2, 0, 250, false),
+        "retransmit accepted");
+  check(quic_stream_recv_ready(ref st3, 1) == 0,
+        "retransmit not redelivered");
+  check(quic_stream_on_data(ref st3, ref spool3, 2, 100, ref pdata2, 100, 100, false),
+        "gap stream buffered");
+  check(quic_stream_on_data(ref st3, ref spool3, 2, 50, ref pdata2, 50, 100, false),
+        "overlap merge");
+  check(quic_stream_recv_ready(ref st3, 2) == 0, "gap remains");
+  check(quic_stream_on_data(ref st3, ref spool3, 2, 0, ref pdata2, 0, 50, true),
+        "gap filled with fin");
+  check(quic_stream_recv_ready(ref st3, 2) == 200, "gap ready 200");
+  check(quic_stream_read(ref st3, ref spool3, 2, ref rout, 0, 300) == 200,
+        "gap read 200");
+  check(rout[199] == 199, "gap bytes intact");
+  check(quic_stream_finished(ref st3, 2), "stream finished after read");
+  let st4 = quic_streams_new(100000, 100000, 1000, 150);
+  let spool4 = buffer(quic_stream_pool_size(150));
+  check(!quic_stream_on_data(ref st4, ref spool4, 0, 100, ref pdata2, 100, 100, false),
+        "buffered over conn max refused");
+  check(quic_stream_on_data(ref st4, ref spool4, 0, 0, ref pdata2, 0, 100, false),
+        "conn within limit");
+  check(!quic_stream_on_data(ref st4, ref spool4, 0, 100, ref pdata2, 100, 51, false),
+        "conn buffered exceeds");
+  let st5 = quic_streams_new(1000000, 1000000, 1000000, 1000000);
+  let spool5 = buffer(quic_stream_pool_size(1000000));
+  let bigdata = buffer(300000);
+  let bdi = 0;
+  while bdi < 300000 {
+    bigdata[bdi] = bdi % 251;
+    bdi = bdi + 1;
+  }
+  check(!quic_stream_on_data(ref st5, ref spool5, 0, 0, ref bigdata, 0, 300000, false),
+        "pool bound refuses");
+  check(quic_stream_on_data(ref st5, ref spool5, 0, 0, ref bigdata, 0, 200000, false),
+        "pool admits 200k");
+  let brout = buffer(200000);
+  check(quic_stream_read(ref st5, ref spool5, 0, ref brout, 0, 200000) == 200000,
+        "big read");
+  check(brout[199999] == 199999 % 251, "big bytes intact");
 
   // Congestion control (RFC 9002 §7, Appendix B): slow start,
   // recovery entry/exit, avoidance growth, minimum window, and

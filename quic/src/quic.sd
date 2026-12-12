@@ -1014,15 +1014,27 @@ pub fn quic_space_on_probe(ref sp: QuicSpace, now_ms: int) {
 // Stream framing (RFC 9000 §19.8) and flow-control accounting
 // (§4.1): per-stream and connection send/receive offsets against
 // advertised maxima, raised by MAX_DATA / MAX_STREAM_DATA /
-// MAX_STREAMS frames. Receive side is in-order only in this
-// foundation (a gap is an error, not a buffer).
+// MAX_STREAMS frames. Receive side buffers out-of-order segments
+// per stream into a caller-owned pool buffer (passed alongside the
+// state, the http2 pool pattern) and delivers contiguously from
+// the next expected offset; the pool is bump-allocated (merged
+// segments abandon their old slots) and should be sized at most
+// 256 KiB, so very large windows refuse data the pool cannot
+// hold — a foundation bound, not a protocol limit.
 
 pub struct QuicStreams {
   ids: List[int];
   send_max: List[int];
   recv_max: List[int];
   send_off: List[int];
-  recv_off: List[int];
+  recv_off: List[int];          // next offset to deliver
+  recv_high: List[int];         // highest buffered/produced end offset
+  fin_off: List[int];           // stream final size, -1 until FIN
+  pool_len: int;                // high-water mark in the caller's pool
+  seg_stream: List[int];        // segments sorted by (stream, offset)
+  seg_off: List[int];
+  seg_len: List[int];
+  seg_pos: List[int];           // offset into pool
   conn_send_max: int;
   conn_send_off: int;
   conn_recv_max: int;
@@ -1037,12 +1049,24 @@ pub fn quic_streams_new(def_send_max: int, def_recv_max: int,
                         conn_send_max: int, conn_recv_max: int) -> QuicStreams {
   return QuicStreams { ids: List[int](), send_max: List[int](),
                        recv_max: List[int](), send_off: List[int](),
-                       recv_off: List[int](),
+                       recv_off: List[int](), recv_high: List[int](),
+                       fin_off: List[int](), pool_len: 0,
+                       seg_stream: List[int](),
+                       seg_off: List[int](), seg_len: List[int](),
+                       seg_pos: List[int](),
                        conn_send_max: conn_send_max, conn_send_off: 0,
                        conn_recv_max: conn_recv_max, conn_recv_off: 0,
                        def_send_max: def_send_max,
                        def_recv_max: def_recv_max,
                        peer_streams_max: 0 - 1, streams_opened: 0 };
+}
+
+// Suggested caller pool size for a connection receive limit: the
+// whole window when it fits the foundation cap, else the cap.
+pub fn quic_stream_pool_size(conn_recv_max: int) -> int {
+  if conn_recv_max > 262144 { return 262144; }
+  if conn_recv_max < 0 { return 0; }
+  return conn_recv_max;
 }
 
 fn quic_stream_find(ref st: QuicStreams, sid: int) -> int {
@@ -1068,6 +1092,8 @@ fn quic_stream_slot(ref st: QuicStreams, sid: int) -> int {
   push(ref st.recv_max, st.def_recv_max);
   push(ref st.send_off, 0);
   push(ref st.recv_off, 0);
+  push(ref st.recv_high, 0);
+  push(ref st.fin_off, 0 - 1);
   st.streams_opened = st.streams_opened + 1;
   return len(st.ids) - 1;
 }
@@ -1094,18 +1120,226 @@ pub fn quic_stream_sent(ref st: QuicStreams, sid: int, n: int) -> bool {
   return true;
 }
 
-// Accounts received stream data arriving exactly at the next
-// expected offset and within both receive limits.
-pub fn quic_stream_on_data(ref st: QuicStreams, sid: int, offset: int,
-                           n: int) -> bool {
+// Accounts received stream data (any offset, in any order) and
+// buffers whatever is not yet deliverable. Bytes below the next
+// expected offset are trimmed as retransmits; the rest merges with
+// overlapping/adjacent buffered segments. The accept rule is the
+// flow-control contract: the stream end offset must fit the stream
+// limit, and the connection high-water sum must fit its limit —
+// buffered gap bytes count, delivered bytes keep counting (limits
+// are on offsets, and only MAX_* frames raise them).
+pub fn quic_stream_on_data(ref st: QuicStreams, ref pool: bytes,
+                           sid: int, offset: int, ref data: bytes,
+                           data_off: int, n: int, fin: bool) -> bool {
   let idx = quic_stream_slot(ref st, sid);
-  if idx < 0 || n < 0 { return false; }
-  if offset != get(ref st.recv_off, idx) { return false; }
-  if offset + n > get(ref st.recv_max, idx) { return false; }
-  if st.conn_recv_off + n > st.conn_recv_max { return false; }
-  set(ref st.recv_off, idx, offset + n);
-  st.conn_recv_off = st.conn_recv_off + n;
+  if idx < 0 || n < 0 || offset < 0 || data_off < 0 ||
+     data_off + n > len(data) {
+    return false;
+  }
+  let end = offset + n;
+  if end > get(ref st.recv_max, idx) { return false; }
+  if fin && get(ref st.fin_off, idx) >= 0 &&
+     get(ref st.fin_off, idx) != end {
+    return false;
+  }
+  let start = offset;
+  let doff = data_off;
+  let want = get(ref st.recv_off, idx);
+  if end <= want {
+    if fin && get(ref st.fin_off, idx) < 0 {
+      set(ref st.fin_off, idx, end);
+    }
+    return true;
+  }
+  if start < want {
+    doff = doff + (want - start);
+    n = n - (want - start);
+    start = want;
+  }
+  let old_high = get(ref st.recv_high, idx);
+  let delta = 0;
+  if end > old_high { delta = end - old_high; }
+  if st.conn_recv_off + delta > st.conn_recv_max { return false; }
+  // Merge window over this stream's segments.
+  let new_lo = start;
+  let new_hi = end;
+  let i = 0;
+  while i < len(st.seg_stream) {
+    if get(ref st.seg_stream, i) == sid {
+      let so = get(ref st.seg_off, i);
+      let se = so + get(ref st.seg_len, i);
+      if so <= new_hi && se >= new_lo {
+        if so < new_lo { new_lo = so; }
+        if se > new_hi { new_hi = se; }
+      }
+    }
+    i = i + 1;
+  }
+  let need = new_hi - new_lo;
+  if st.pool_len + need > len(pool) { return false; }
+  let new_pos = st.pool_len;
+  // Copy the merged range low to high: existing segments first (in
+  // stream order), then the new data over the top — overlaps carry
+  // identical bytes by the retransmission consistency rule.
+  let cursor = new_lo;
+  let j = 0;
+  while j < len(st.seg_stream) {
+    if get(ref st.seg_stream, j) == sid {
+      let so = get(ref st.seg_off, j);
+      let sl = get(ref st.seg_len, j);
+      if so <= new_hi && so + sl >= new_lo && so + sl > cursor {
+        let from = cursor;
+        if so > from { from = so; }
+        let upto = so + sl;
+        if upto > new_hi { upto = new_hi; }
+        let k = from;
+        while k < upto {
+          pool[new_pos + k - new_lo] =
+            pool[get(ref st.seg_pos, j) + k - so];
+          k = k + 1;
+        }
+        cursor = upto;
+      }
+    }
+    j = j + 1;
+  }
+  let k2 = start;
+  while k2 < end {
+    pool[new_pos + k2 - new_lo] = data[doff + k2 - start];
+    k2 = k2 + 1;
+  }
+  st.pool_len = st.pool_len + need;
+  // Rebuild the segment tables: drop this stream's merged segments,
+  // keep everything else, insert the merged segment in (stream,
+  // offset) order.
+  let ns_stream = List[int]();
+  let ns_off = List[int]();
+  let ns_len = List[int]();
+  let ns_pos = List[int]();
+  let inserted = false;
+  let m = 0;
+  while m < len(st.seg_stream) {
+    let msid = get(ref st.seg_stream, m);
+    let moff = get(ref st.seg_off, m);
+    let mlen = get(ref st.seg_len, m);
+    let merged = msid == sid && moff <= new_hi && moff + mlen >= new_lo;
+    if !merged {
+      if !inserted && (msid > sid || (msid == sid && moff > new_lo)) {
+        push(ref ns_stream, sid);
+        push(ref ns_off, new_lo);
+        push(ref ns_len, need);
+        push(ref ns_pos, new_pos);
+        inserted = true;
+      }
+      push(ref ns_stream, msid);
+      push(ref ns_off, moff);
+      push(ref ns_len, mlen);
+      push(ref ns_pos, get(ref st.seg_pos, m));
+    }
+    m = m + 1;
+  }
+  if !inserted {
+    push(ref ns_stream, sid);
+    push(ref ns_off, new_lo);
+    push(ref ns_len, need);
+    push(ref ns_pos, new_pos);
+  }
+  st.seg_stream = ns_stream;
+  st.seg_off = ns_off;
+  st.seg_len = ns_len;
+  st.seg_pos = ns_pos;
+  if end > old_high {
+    set(ref st.recv_high, idx, end);
+    st.conn_recv_off = st.conn_recv_off + delta;
+  }
+  if fin && get(ref st.fin_off, idx) < 0 {
+    set(ref st.fin_off, idx, end);
+  }
   return true;
+}
+
+// Contiguous bytes available for delivery on sid right now.
+pub fn quic_stream_recv_ready(ref st: QuicStreams, sid: int) -> int {
+  let idx = quic_stream_find(ref st, sid);
+  if idx < 0 { return 0; }
+  let want = get(ref st.recv_off, idx);
+  let total = 0;
+  let i = 0;
+  while i < len(st.seg_stream) {
+    if get(ref st.seg_stream, i) == sid &&
+       get(ref st.seg_off, i) == want + total {
+      total = total + get(ref st.seg_len, i);
+    }
+    i = i + 1;
+  }
+  return total;
+}
+
+// Delivers up to max contiguous bytes starting at the stream's next
+// expected offset into out[out_off..]. Returns the count (0 when
+// the next bytes have not arrived yet).
+pub fn quic_stream_read(ref st: QuicStreams, ref pool: bytes, sid: int,
+                        ref out: bytes, out_off: int, max: int) -> int {
+  let idx = quic_stream_find(ref st, sid);
+  if idx < 0 || max <= 0 || out_off < 0 { return 0; }
+  let copied = 0;
+  let want = get(ref st.recv_off, idx);
+  while copied < max {
+    let found = 0 - 1;
+    let i = 0;
+    while i < len(st.seg_stream) {
+      if get(ref st.seg_stream, i) == sid &&
+         get(ref st.seg_off, i) == want {
+        found = i;
+      }
+      i = i + 1;
+    }
+    if found < 0 { break; }
+    let avail = get(ref st.seg_len, found);
+    let take = avail;
+    if take > max - copied { take = max - copied; }
+    let base = get(ref st.seg_pos, found);
+    let k = 0;
+    while k < take {
+      out[out_off + copied + k] = pool[base + k];
+      k = k + 1;
+    }
+    copied = copied + take;
+    want = want + take;
+    if take == avail {
+      let ns_stream = List[int]();
+      let ns_off = List[int]();
+      let ns_len = List[int]();
+      let ns_pos = List[int]();
+      let m = 0;
+      while m < len(st.seg_stream) {
+        if m != found {
+          push(ref ns_stream, get(ref st.seg_stream, m));
+          push(ref ns_off, get(ref st.seg_off, m));
+          push(ref ns_len, get(ref st.seg_len, m));
+          push(ref ns_pos, get(ref st.seg_pos, m));
+        }
+        m = m + 1;
+      }
+      st.seg_stream = ns_stream;
+      st.seg_off = ns_off;
+      st.seg_len = ns_len;
+      st.seg_pos = ns_pos;
+    } else {
+      set(ref st.seg_off, found, want);
+      set(ref st.seg_len, found, avail - take);
+      set(ref st.seg_pos, found, base + take);
+    }
+  }
+  set(ref st.recv_off, idx, want);
+  return copied;
+}
+
+pub fn quic_stream_finished(ref st: QuicStreams, sid: int) -> bool {
+  let idx = quic_stream_find(ref st, sid);
+  if idx < 0 { return false; }
+  let f = get(ref st.fin_off, idx);
+  return f >= 0 && get(ref st.recv_off, idx) >= f;
 }
 
 pub fn quic_stream_apply_max_data(ref st: QuicStreams, v: int) {
