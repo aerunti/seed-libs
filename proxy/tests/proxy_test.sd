@@ -455,6 +455,18 @@ fn config_case() {
   check(!proxy_config_parse("version 1\nstatic /a /srv\n").valid,
         "static needs v2");
 
+  // v2 websocket routes: typed, conflicts refused both ways.
+  check(!proxy_config_parse("version 2\nroute /a 127.0.0.1 9000\nws /a 127.0.0.1 9001\n").valid,
+        "ws over route refused");
+  check(!proxy_config_parse("version 2\nws /a 127.0.0.1 9001\nroute /a 127.0.0.1 9000\n").valid,
+        "route over ws refused");
+  let wsc = proxy_config_parse("version 2\nws /chat 127.0.0.1 9100\nws /chat 127.0.0.1 9101\n");
+  check(wsc.valid, "ws config: " + wsc.error);
+  let wst = wsc.table;
+  check(proxy_route_at(ref wst, 0).kind == "ws", "ws kind");
+  check(!proxy_config_parse("version 1\nws /a 127.0.0.1 9001\nroute / 127.0.0.1 9000\n").valid,
+        "ws needs v2");
+
   // v2 header ops + rates parse.
   let ops = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nreq_header set X-One 1\nreq_header add X-Two 2\nreq_header del X-Three\nresp_header set X-Frame DENY\nrate 100 200\nrate_route /api 5 9\n");
   check(ops.valid, "ops config: " + ops.error);

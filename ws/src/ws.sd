@@ -1,0 +1,333 @@
+//! WebSocket (RFC 6455) over HTTP/1.1 for Seed servers and proxies.
+//!
+//! Three layers, in increasing commitment:
+//! - Handshake: validate an opening handshake's headers and compute the
+//!   `Sec-WebSocket-Accept` value (`ws_handshake_ok`, `ws_accept_key`,
+//!   `ws_upgrade_response`).
+//! - Frame codec: pure bytes-in/bytes-out encode/decode of whole frames
+//!   (`ws_encode_frame`, `ws_decode_frame`, `ws_frame_len`), including
+//!   masking, fragmentation fields and control frames. Incremental stream
+//!   parsing is the caller's loop over `ws_frame_len`.
+//! - Tunnel: `ws_tunnel` splices two connected sockets with an epoll loop
+//!   once a 101 is established on both sides - frames pass through raw, so
+//!   masking/fragmentation rules stay the endpoints' business.
+//!
+//! The tunnel is a v1 splice: writes may fail under backpressure instead
+//! of queueing (socket buffers absorb the usual case; a queued writer is a
+//! later feature, like the proxy pool's).
+
+import "std.os";
+import "../../http/src/http.sd";
+import "../../io/src/io.sd";
+import "../../crypto/src/crypto.sd";
+import "../../text/src/text.sd";
+
+const WS_OP_CONT = 0;
+const WS_OP_TEXT = 1;
+const WS_OP_BIN = 2;
+const WS_OP_CLOSE = 8;
+const WS_OP_PING = 9;
+const WS_OP_PONG = 10;
+
+fn ws_lower(text: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c >= 65 && c <= 90 {
+      out = out + str(rune(c + 32));
+    } else {
+      out = out + text[i .. i + 1];
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ws_trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9) { a = a + 1; }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9) { b = b - 1; }
+  return s[a .. b];
+}
+
+fn ws_has_token(headers: string, name: string, token: string) -> bool {
+  let value = http_header_value(headers, name);
+  if value == "" { return false; }
+  let want = ws_lower(value);
+  let tok = ws_lower(token);
+  let start = 0;
+  let i = 0;
+  while i <= len(want) {
+    if i == len(want) || byte_at(want, i) == 44 {
+      let part = ws_trim(want[start..i]);
+      if part == tok { return true; }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+// The opening handshake is valid when the request is a WebSocket upgrade:
+// GET is the caller's check (method lives outside the headers), here we
+// verify Connection/Upgrade tokens, a present key and version 13.
+pub fn ws_handshake_ok(headers: string) -> bool {
+  if !ws_has_token(headers, "connection", "upgrade") { return false; }
+  if !ws_has_token(headers, "upgrade", "websocket") { return false; }
+  if http_header_value(headers, "sec-websocket-key") == "" { return false; }
+  let version = http_header_value(headers, "sec-websocket-version");
+  return ws_has_token(headers, "sec-websocket-version", "13");
+}
+
+pub fn ws_accept_key(sec_key: string) -> string {
+  let joined = sec_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  return text_b64_encode_string(sha1(bytes(joined)));
+}
+
+pub fn ws_upgrade_response(sec_key: string) -> string {
+  return "HTTP/1.1 101 Switching Protocols\r\n" +
+         "Upgrade: websocket\r\n" +
+         "Connection: Upgrade\r\n" +
+         "Sec-WebSocket-Accept: " + ws_accept_key(sec_key) + "\r\n\r\n";
+}
+
+// Total byte length of the frame starting at `data`, or -1 when the buffer
+// does not hold a whole frame yet (or the header itself is malformed).
+pub fn ws_frame_len(data: bytes) -> int {
+  if len(data) < 2 { return 0 - 1; }
+  let b1 = data[1];
+  let masked = (b1 & 128) != 0;
+  let code = b1 & 127;
+  let p = 2;
+  if code == 126 {
+    if len(data) < p + 2 { return 0 - 1; }
+    p = p + 2;
+  } else if code == 127 {
+    if len(data) < p + 8 { return 0 - 1; }
+    p = p + 8;
+  }
+  if masked { p = p + 4; }
+  let plen = ws_payload_len(data);
+  if plen < 0 { return 0 - 1; }
+  if len(data) < p + plen { return 0 - 1; }
+  return p + plen;
+}
+
+fn ws_payload_len(data: bytes) -> int {
+  let code = data[1] & 127;
+  if code < 126 { return code; }
+  if code == 126 {
+    if len(data) < 4 { return 0 - 1; }
+    return data[2] * 256 + data[3];
+  }
+  if len(data) < 10 { return 0 - 1; }
+  let hi = data[2] * 256 + data[3];
+  let mid = data[4] * 256 + data[5];
+  let lo = data[6] * 256 + data[7];
+  let lo2 = data[8] * 256 + data[9];
+  if hi != 0 { return 0 - 1; }
+  return ((mid * 65536) + lo) * 65536 + lo2;
+}
+
+// Parses one complete frame and returns its (unmasked) payload; ok, fin,
+// opcode and end are out params. Enforces the rules a relay cares about:
+// RSV bits must be zero (no extensions negotiated), control frames are
+// never fragmented and carry at most 125 bytes. On failure ok is false
+// and the returned payload is empty.
+pub fn ws_decode_frame(data: bytes, ref ok: bool, ref fin: bool,
+                       ref opcode: int, ref end: int) -> bytes {
+  let bad = buffer(0);
+  ok = false;
+  fin = false;
+  opcode = 0;
+  end = 0;
+  let total = ws_frame_len(data);
+  if total < 0 { return bad; }
+  let b0 = data[0];
+  if (b0 & 112) != 0 { return bad; }
+  fin = (b0 & 128) != 0;
+  opcode = b0 & 15;
+  let b1 = data[1];
+  let masked = (b1 & 128) != 0;
+  let plen = ws_payload_len(data);
+  if opcode >= 8 {
+    if !fin || plen > 125 { return bad; }
+  }
+  // header size = total - payload; mask key (when present) sits before it
+  let header_len = total - plen;
+  let payload = buffer(plen);
+  let i = 0;
+  while i < plen {
+    let b = data[header_len + i];
+    if masked {
+      let mk = data[header_len - 4 + (i % 4)];
+      b = b ^ mk;
+    }
+    payload[i] = b;
+    i = i + 1;
+  }
+  end = total;
+  ok = true;
+  return payload;
+}
+
+pub fn ws_encode_frame(fin: bool, opcode: int, payload: bytes,
+                       mask_key: bytes) -> bytes {
+  let masked = len(mask_key) == 4;
+  let plen = len(payload);
+  let header = 2;
+  if plen >= 65536 {
+    header = header + 8;
+  } else if plen >= 126 {
+    header = header + 2;
+  }
+  if masked { header = header + 4; }
+  let out = buffer(header + plen);
+  let b0 = opcode;
+  if fin { b0 = b0 | 128; }
+  out[0] = b0;
+  let b1 = plen;
+  if plen >= 65536 {
+    b1 = 127;
+  } else if plen >= 126 {
+    b1 = 126;
+  }
+  if masked { b1 = b1 | 128; }
+  out[1] = b1;
+  let p = 2;
+  if plen >= 65536 {
+    out[p] = 0;
+    out[p + 1] = 0;
+    out[p + 2] = 0;
+    out[p + 3] = 0;
+    out[p + 4] = (plen / 16777216) % 256;
+    out[p + 5] = (plen / 65536) % 256;
+    out[p + 6] = (plen / 256) % 256;
+    out[p + 7] = plen % 256;
+    p = p + 8;
+  } else if plen >= 126 {
+    out[p] = (plen / 256) % 256;
+    out[p + 1] = plen % 256;
+    p = p + 2;
+  }
+  if masked {
+    let j = 0;
+    while j < 4 {
+      out[p + j] = mask_key[j];
+      j = j + 1;
+    }
+    p = p + 4;
+  }
+  let i = 0;
+  while i < plen {
+    let b = payload[i];
+    if masked { b = b ^ mask_key[i % 4]; }
+    out[p + i] = b;
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ws_contains_at(text: string, needle: string, at: int) -> bool {
+  if at + len(needle) > len(text) { return false; }
+  return text[at .. at + len(needle)] == needle;
+}
+
+pub fn ws_read_head(ref socket: file) -> string {
+  let out = "";
+  let guard = 0;
+  while guard < 64 {
+    let i = 0;
+    let found = false;
+    while i + 4 <= len(out) {
+      if ws_contains_at(out, "\r\n\r\n", i) { found = true; }
+      i = i + 1;
+    }
+    if found { return out; }
+    let chunk = net_read(socket, 65536);
+    if len(chunk) == 0 { return out; }
+    out = out + chunk;
+    guard = guard + 1;
+  }
+  return out;
+}
+
+// Forwards an already-built client handshake head (which must end with the
+// blank line and carry no body) to the upstream, validates the 101 and its
+// Sec-WebSocket-Accept against the client's key, and answers the client
+// with the upgrade response. Returns 101 on success, 0 on any failure.
+pub fn ws_proxy_handshake(ref client: file, ref upstream: file,
+                          head: string, sec_key: string) -> int {
+  match http_write_all(ref upstream, head) {
+    Result.Ok(w) => { }
+    Result.Err(e) => { return 0; }
+  }
+  let up_head = ws_read_head(ref upstream);
+  if len(up_head) < 12 || up_head[9..12] != "101" { return 0; }
+  if http_header_value(up_head, "sec-websocket-accept") != ws_accept_key(sec_key) {
+    return 0;
+  }
+  match http_write_all(ref client, ws_upgrade_response(sec_key)) {
+    Result.Ok(w) => { return 101; }
+    Result.Err(e) => { return 0; }
+  }
+}
+
+fn ws_write_all(ref socket: file, data: bytes) -> bool {
+  let sent = 0;
+  while sent < len(data) {
+    let n = write(socket, data[sent..len(data)]);
+    if n <= 0 { return false; }
+    sent = sent + n;
+  }
+  return true;
+}
+
+// Splices two connected sockets until either side ends or errors (returns
+// 0 on clean EOF of either side, 1 on write failure). Both sockets are put
+// nonblocking and driven by one epoll set owned by this call; ownership of
+// the sockets stays with the caller, who closes them after return.
+pub fn ws_tunnel(ref client: file, ref upstream: file) -> int {
+  let cfd = 0;
+  unsafe { cfd = file_fd(client); }
+  let ufd = 0;
+  unsafe { ufd = file_fd(upstream); }
+  io_set_nonblock(cfd);
+  io_set_nonblock(ufd);
+  let ep = io_epoll_new();
+  io_epoll_add(ep, cfd, true, false, 1);
+  io_epoll_add(ep, ufd, true, false, 2);
+  let evs = buffer(12 * 4);
+  while true {
+    let n = io_epoll_wait(ep, ref evs, 4, 30000);
+    let i = 0;
+    while i < n {
+      let token = io_event_token(ref evs, i);
+      if token == 1 {
+        let chunk = net_read(client, 65536);
+        if len(chunk) == 0 {
+          io_close(ep);
+          return 0;
+        }
+        if !ws_write_all(ref upstream, bytes(chunk)) {
+          io_close(ep);
+          return 1;
+        }
+      } else if token == 2 {
+        let chunk = net_read(upstream, 65536);
+        if len(chunk) == 0 {
+          io_close(ep);
+          return 0;
+        }
+        if !ws_write_all(ref client, bytes(chunk)) {
+          io_close(ep);
+          return 1;
+        }
+      }
+      i = i + 1;
+    }
+  }
+  return 0;
+}

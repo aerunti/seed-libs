@@ -1,0 +1,146 @@
+import "../src/ws.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("ws test failed");
+  }
+}
+
+fn eq_bytes(a: bytes, b: bytes) -> bool {
+  if len(a) != len(b) { return false; }
+  let i = 0;
+  while i < len(a) {
+    if a[i] != b[i] { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn cat2(a: bytes, b: bytes) -> bytes {
+  let out = buffer(len(a) + len(b));
+  let i = 0;
+  while i < len(a) {
+    out[i] = a[i];
+    i = i + 1;
+  }
+  while i < len(a) + len(b) {
+    out[i] = b[i - len(a)];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn main() {
+  // RFC 6455 section 1.3 example vector.
+  check(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") ==
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "accept key vector");
+
+  let good = "Host: x\r\nConnection: keep-alive, Upgrade\r\n" +
+             "Upgrade: websocket\r\n" +
+             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+             "Sec-WebSocket-Version: 13\r\n";
+  check(ws_handshake_ok(good), "handshake ok");
+  check(!ws_handshake_ok("Host: x\r\nUpgrade: websocket\r\n"), "no key refused");
+  check(!ws_handshake_ok("Host: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\nSec-WebSocket-Version: 12\r\n"),
+        "version 12 refused");
+
+  // Unmasked text frame roundtrip.
+  let f1 = ws_encode_frame(true, WS_OP_TEXT, bytes("Hello"), buffer(0));
+  check(len(f1) == 7 && f1[0] == 129 && f1[1] == 5, "encode header");
+  let ok1 = false;
+  let fin1 = false;
+  let op1 = 0;
+  let end = 0;
+  let pay1 = ws_decode_frame(f1, ref ok1, ref fin1, ref op1, ref end);
+  check(ok1, "decode text");
+  check(fin1 && op1 == WS_OP_TEXT && end == 7, "text fields");
+  check(eq_bytes(pay1, bytes("Hello")), "text payload");
+
+  // Masked client frame unmasks on decode.
+  let mask = buffer(4);
+  mask[0] = 1;
+  mask[1] = 2;
+  mask[2] = 3;
+  mask[3] = 4;
+  let f2 = ws_encode_frame(true, WS_OP_TEXT, bytes("hi"), mask);
+  check(f2[1] == 130, "masked bit set");
+  let ok2 = false;
+  let fin2 = false;
+  let op2 = 0;
+  let pay2 = ws_decode_frame(f2, ref ok2, ref fin2, ref op2, ref end);
+  check(ok2 && eq_bytes(pay2, bytes("hi")), "unmasked payload");
+
+  // Ping is a control frame.
+  let f3 = ws_encode_frame(true, WS_OP_PING, bytes("ab"), buffer(0));
+  let ok3 = false;
+  let fin3 = false;
+  let op3 = 0;
+  let pay3 = ws_decode_frame(f3, ref ok3, ref fin3, ref op3, ref end);
+  check(ok3 && op3 == WS_OP_PING, "ping decodes");
+
+  // 126-length binary frame.
+  let big = buffer(200);
+  let bi = 0;
+  while bi < 200 {
+    big[bi] = bi % 256;
+    bi = bi + 1;
+  }
+  let f4 = ws_encode_frame(true, WS_OP_BIN, big, buffer(0));
+  check(ws_frame_len(f4) == 204, "126-form total length");
+  let ok4 = false;
+  let fin4 = false;
+  let op4 = 0;
+  let pay4 = ws_decode_frame(f4, ref ok4, ref fin4, ref op4, ref end);
+  check(ok4, "decode 200B binary");
+  check(len(pay4) == 200 && pay4[199] == 199, "binary payload");
+
+  // 127-length (u64) frame header form.
+  let huge = buffer(70000);
+  let f5 = ws_encode_frame(true, WS_OP_BIN, huge, buffer(0));
+  check(f5[1] == 127 && f5[7] == 1 && f5[8] == 17 && f5[9] == 112, "127-form u64 length");
+  check(ws_frame_len(f5) == 70010, "127-form total length");
+
+  // Fragmented message: two frames back to back.
+  let fa = ws_encode_frame(false, WS_OP_TEXT, bytes("Hel"), buffer(0));
+  let fb = ws_encode_frame(true, WS_OP_CONT, bytes("lo"), buffer(0));
+  let both = cat2(fa, fb);
+  let oka = false;
+  let fina = false;
+  let opa = 0;
+  let end_a = 0;
+  let paya = ws_decode_frame(both, ref oka, ref fina, ref opa, ref end_a);
+  check(oka, "fragment 1 decodes");
+  check(!fina && opa == WS_OP_TEXT && end_a == len(fa), "fragment 1 fields");
+  check(eq_bytes(paya, bytes("Hel")), "fragment 1 payload");
+  let rest = buffer(len(both) - end_a);
+  let ri = 0;
+  while ri < len(rest) {
+    rest[ri] = both[end_a + ri];
+    ri = ri + 1;
+  }
+  let okb = false;
+  let finb = false;
+  let opb = 0;
+  let payb = ws_decode_frame(rest, ref okb, ref finb, ref opb, ref end);
+  check(okb, "fragment 2 decodes");
+  check(finb && opb == WS_OP_CONT, "fragment 2 fields");
+  check(eq_bytes(payb, bytes("lo")), "fragment 2 payload");
+
+  // Truncated and RSV-poisoned buffers are refused.
+  check(ws_frame_len(f1[0..3]) == 0 - 1, "truncated is incomplete");
+  let bad = buffer(2);
+  bad[0] = 193;
+  bad[1] = 0;
+  let okbad = false;
+  let paybad = ws_decode_frame(bad, ref okbad, ref finb, ref opb, ref end);
+  check(!okbad, "RSV refused");
+
+  // Fragmented control frame is refused.
+  let badping = ws_encode_frame(false, WS_OP_PING, bytes("x"), buffer(0));
+  let okbad2 = false;
+  let paybad2 = ws_decode_frame(badping, ref okbad2, ref finb, ref opb, ref end);
+  check(!okbad2, "fragmented ping refused");
+
+  print("ok");
+}

@@ -147,6 +147,14 @@ pub fn proxy_route_add(ref table: ProxyTable, prefix: string, host: string,
                                       eject_until_ms: 0, last_probe_ms: 0 });
 }
 
+pub fn proxy_ws_add(ref table: ProxyTable, prefix: string, host: string,
+                    port: int) {
+  push(ref table.routes, ProxyRoute { prefix: prefix, host: host,
+                                      port: port, kind: "ws", root: "",
+                                      fails: 0, window_start_ms: 0,
+                                      eject_until_ms: 0, last_probe_ms: 0 });
+}
+
 pub fn proxy_static_add(ref table: ProxyTable, prefix: string, root: string) {
   push(ref table.routes, ProxyRoute { prefix: prefix, host: "", port: 0,
                                       kind: "static", root: root, fails: 0,
@@ -445,7 +453,7 @@ pub fn proxy_request_head(req: HttpRequest, client_ip: string,
 // Applied before the head builders run, so hop-by-hop filtering, the
 // X-Forwarded-* stamps and Content-Length reframing still win over ops:
 // a config cannot smuggle a second XFF or a lying length past the proxy.
-fn proxy_apply_header_ops(headers: string,
+pub fn proxy_apply_header_ops(headers: string,
                           ops: List[HeaderOp]) -> string {
   let out_lines = List[string]();
   let lines = lines_of(headers);
@@ -1099,8 +1107,10 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         if port < 1 || port > 65535 {
           return proxy_bad(where + "route port must be 1..65535");
         }
-        if proxy_prefix_kind(ref table, prefix) == "static" {
-          return proxy_bad(where + "prefix is a static route '" + prefix + "'");
+        let ekind = proxy_prefix_kind(ref table, prefix);
+        if ekind != "" && ekind != "proxy" {
+          return proxy_bad(where + "prefix already routed as " + ekind +
+                           " '" + prefix + "'");
         }
         if ver == 2 {
           if proxy_route_exact(ref table, prefix, get(ref f, 2), port) {
@@ -1254,6 +1264,24 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         if cm < 0 { return proxy_bad(where + "cors_max_age must not be negative"); }
         cors_max_age_seen = 1;
         cors_max_age = cm;
+      } else if ver == 2 && get(ref f, 0) == "ws" {
+        if len(f) != 4 { return proxy_bad(where + "ws takes <prefix> <host> <port>"); }
+        let wprefix = get(ref f, 1);
+        if len(wprefix) == 0 || byte_at(wprefix, 0) != 47 {
+          return proxy_bad(where + "ws prefix must start with '/'");
+        }
+        let wport = proxy_decimal(get(ref f, 3));
+        if wport < 1 || wport > 65535 {
+          return proxy_bad(where + "ws port must be 1..65535");
+        }
+        let wkind = proxy_prefix_kind(ref table, wprefix);
+        if wkind != "" && wkind != "ws" {
+          return proxy_bad(where + "ws prefix already routed '" + wprefix + "'");
+        }
+        if proxy_route_exact(ref table, wprefix, get(ref f, 2), wport) {
+          return proxy_bad(where + "duplicate ws upstream '" + wprefix + "'");
+        }
+        proxy_ws_add(ref table, wprefix, get(ref f, 2), wport);
       } else if ver == 2 && get(ref f, 0) == "lb" {
         if len(f) != 2 { return proxy_bad(where + "lb takes one method"); }
         if seen_lb != 0 { return proxy_bad(where + "lb appears twice"); }
