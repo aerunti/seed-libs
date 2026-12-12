@@ -479,7 +479,7 @@ fn pg_authenticate(ref socket: file, user: string,
         }
         let expected = pg_b64_decode(server_signature);
         let actual = pg_b64_decode(value);
-        if db_hex_encode(expected) != db_hex_encode(actual) {
+        if !const_eq(expected, actual) {
           return "postgres: SCRAM server signature mismatch";
         }
         scram_state = 3;

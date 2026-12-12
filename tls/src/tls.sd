@@ -864,6 +864,15 @@ fn derive(secret: bytes, label: string, ctx: bytes, n: int) -> bytes {
 // A gcm context is 9201 bytes of tables, kept in the session so that no record
 // pays for the key schedule again. Copying it in is the one cost the handshake
 // pays that the wire does not.
+fn tls_all_zero(b: bytes) -> bool {
+  let i = 0;
+  while i < len(b) {
+    if b[i] != 0 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
 fn install_keys(ref s: bytes, area: int, iv_off: int, secret: bytes) {
   install_raw(ref s, area, iv_off, derive(secret, "key", buffer(0), TLS_KEY),
               derive(secret, "iv", buffer(0), TLS_IV));
@@ -1510,6 +1519,9 @@ fn tls_leaf_ok(ref s: bytes, der0: bytes, server_name: string, now: int,
   if !x509_matches(ref cert0, server_name) {
     return fail(ref s, "tls: the leaf certificate is not for this host");
   }
+  if cert0.has_eku && !cert0.server_auth {
+    return fail(ref s, "tls: the leaf certificate is not issued for server authentication");
+  }
   return TLS_OK;
 }
 
@@ -1541,6 +1553,7 @@ fn tls_chain_ok(ref s: bytes, body: bytes, at: int, end: int, der0: bytes,
   }
   let above = der0;
   let above_cert = cert0;
+  let depth = 0;
   let p = at;
   let below = buffer(0);
   let below_cert = x509_empty();
@@ -1558,8 +1571,28 @@ fn tls_chain_ok(ref s: bytes, body: bytes, at: int, end: int, der0: bytes,
     }
     above = below;
     above_cert = below_cert;
+    depth = depth + 1;
     if len(a) > 0 && x509_equal(above, above_cert, a, top) {
       return TLS_OK;
+    }
+    // Everything the anchor will vouch for below itself still has to be
+    // a CA, inside its window, issued for this purpose, and within any
+    // path-length budget. The anchor match above returns first: a
+    // pinned anchor is trusted by the caller's decision, not by these
+    // fields. Until now none of this was looked at, so any leaf a
+    // trusted CA had issued for any name could mint certificates for
+    // any other name and the signatures alone linked them home.
+    if !below_cert.ca {
+      return fail(ref s, "tls: a chain intermediate is not a CA certificate");
+    }
+    if !x509_time_ok(ref below_cert, now) {
+      return fail(ref s, "tls: a chain intermediate is not valid now");
+    }
+    if below_cert.has_eku && !below_cert.server_auth {
+      return fail(ref s, "tls: a chain intermediate is not issued for server authentication");
+    }
+    if below_cert.has_path_len && depth - 1 > below_cert.path_len {
+      return fail(ref s, "tls: a chain intermediate exceeds its path length");
     }
     let el = ext;
     if ext > 0 { el = ext + r16(ref body, p + 3 + n); }
@@ -1569,6 +1602,9 @@ fn tls_chain_ok(ref s: bytes, body: bytes, at: int, end: int, der0: bytes,
   if len(a) > 0 {
     if !x509_verify(above, above_cert, a, top) {
       return fail(ref s, "tls: the chain does not reach the anchor");
+    }
+    if top.has_path_len && depth > top.path_len {
+      return fail(ref s, "tls: the anchor path length is exceeded");
     }
     return TLS_OK;
   }
@@ -1915,7 +1951,9 @@ fn tls_hs_hello(ref s: bytes, dl: int) -> int {
     return TLS_OK;
   }
   let shared = x25519(priv0, peer);
-  if len(shared) != TLS_SHARE { return fail(ref s, "tls: the key agreement failed"); }
+  if len(shared) != TLS_SHARE || tls_all_zero(shared) {
+    return fail(ref s, "tls: the key agreement failed");
+  }
 
   // The transcript holds ClientHello and ServerHello, which is the point at
   // which the handshake keys exist. The "derived" step is the one place the
@@ -2264,7 +2302,9 @@ fn agree12(ref s: bytes, group: int, point: bytes) -> bytes {
     }
     let sc = clone(s[A_K2 + K_SCALAR .. A_K2 + K_SCALAR + TLS_SHARE]);
     let out = x25519(sc, point);
-    if len(out) != TLS_SHARE { return why(ref s, "tls: the x25519 agreement failed"); }
+    if len(out) != TLS_SHARE || tls_all_zero(out) {
+      return why(ref s, "tls: the x25519 agreement failed");
+    }
     return out;
   }
   if group != TLS_GROUP_P256 && group != TLS_GROUP_P384 {
@@ -3084,7 +3124,7 @@ fn tls_srv_run(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {
   if c != TLS_OK { return c; }
 
   let shared = x25519(eph, share);
-  if len(shared) != TLS_SHARE {
+  if len(shared) != TLS_SHARE || tls_all_zero(shared) {
     return fail(ref s, "tls: the key agreement failed");
   }
   let zeros = buffer(TLS_HASH);

@@ -66,6 +66,7 @@ struct X509Cert {
   has_san: bool;      // a SAN with no dNSName is still a SAN
   server_auth: bool;  // extendedKeyUsage, when the certificate states it
   client_auth: bool;
+  has_eku: bool;      // an EKU extension was present at all
   unhandled: int;     // critical extensions this reader did not act on
 }
 
@@ -74,7 +75,8 @@ pub fn x509_empty() -> X509Cert {
     sig_len: 0, ser_start: 0, ser_len: 0, sig_alg: "", issuer: "", subject: "",
     cn: "", dns: "", key_alg: "", key_start: 0, key_len: 0, not_before: 0,
     not_after: 0, ca: false, has_ca: false, path_len: 0, has_path_len: false,
-    has_san: false, server_auth: false, client_auth: false, unhandled: 0 };
+    has_san: false, server_auth: false, client_auth: false, has_eku: false,
+    unhandled: 0 };
 }
 
 // The whole certificate. `count` is how many bytes of `der` hold it, because a
@@ -533,6 +535,7 @@ fn x509_alt_names(ref der: bytes, val: int, vlen: int,
 
 // ExtKeyUsageSyntax ::= SEQUENCE OF KeyPurposeId
 fn x509_usages(ref der: bytes, val: int, vlen: int, ref cert: X509Cert) -> bool {
+  cert.has_eku = true;
   let pos = val;
   let end = val + vlen;
   let inner = 0;
