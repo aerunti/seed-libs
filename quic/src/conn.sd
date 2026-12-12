@@ -881,12 +881,138 @@ fn conn_walk_frames(ref conn: QuicConn, ref sp: QuicSpace,
       p = p + 1 + used;
       continue;
     }
+    if ft == 4 || ft == 5 {
+      // RESET_STREAM / STOP_SENDING: two varints (stream id, error
+      // code); RESET_STREAM adds a final-size varint. Skipped: the
+      // foundation has no stream-abort surface yet.
+      let v1 = 0;
+      let u1 = 0;
+      if !quic_varint_get(ref plain, p + 1, ref v1, ref u1) {
+        conn.err = "quic: bad reset_stream";
+        return 0 - 1;
+      }
+      let v2 = 0;
+      let u2 = 0;
+      if !quic_varint_get(ref plain, p + 1 + u1, ref v2, ref u2) {
+        conn.err = "quic: bad reset_stream";
+        return 0 - 1;
+      }
+      p = p + 1 + u1 + u2;
+      if ft == 4 {
+        let v3 = 0;
+        let u3 = 0;
+        if !quic_varint_get(ref plain, p, ref v3, ref u3) {
+          conn.err = "quic: bad reset_stream";
+          return 0 - 1;
+        }
+        p = p + u3;
+      }
+      continue;
+    }
+    if ft == 7 || ft == 31 {
+      // NEW_TOKEN / DATAGRAM (0x1f form): length-prefixed blob.
+      // Skipped: tokens are not consumed yet, and DATAGRAM is not
+      // negotiated by our transport parameters.
+      let v = 0;
+      let used = 0;
+      if !quic_varint_get(ref plain, p + 1, ref v, ref used) ||
+         p + 1 + used + v > plain_len {
+        conn.err = "quic: bad length-prefixed frame";
+        return 0 - 1;
+      }
+      p = p + 1 + used + v;
+      continue;
+    }
+    if ft == 20 || ft == 22 || ft == 23 {
+      // DATA_BLOCKED / STREAMS_BLOCKED: one varint. Skipped.
+      let v = 0;
+      let used = 0;
+      if !quic_varint_get(ref plain, p + 1, ref v, ref used) {
+        conn.err = "quic: bad blocked frame";
+        return 0 - 1;
+      }
+      p = p + 1 + used;
+      continue;
+    }
+    if ft == 21 {
+      // STREAM_DATA_BLOCKED: stream id + offset varints. Skipped.
+      let v = 0;
+      let used = 0;
+      if !quic_varint_get(ref plain, p + 1, ref v, ref used) {
+        conn.err = "quic: bad stream_data_blocked";
+        return 0 - 1;
+      }
+      let v2 = 0;
+      let u2 = 0;
+      if !quic_varint_get(ref plain, p + 1 + used, ref v2, ref u2) {
+        conn.err = "quic: bad stream_data_blocked";
+        return 0 - 1;
+      }
+      p = p + 1 + used + u2;
+      continue;
+    }
+    if ft == 24 {
+      // NEW_CONNECTION_ID: seq + retire-prior-to varints, then a
+      // length-prefixed CID (<= 20 bytes). Skipped for now:
+      // shortcut: no CID rotation support; a future migration
+      // feature must store these before accepting them.
+      let v = 0;
+      let used = 0;
+      if !quic_varint_get(ref plain, p + 1, ref v, ref used) {
+        conn.err = "quic: bad new_connection_id";
+        return 0 - 1;
+      }
+      let v2 = 0;
+      let u2 = 0;
+      if !quic_varint_get(ref plain, p + 1 + used, ref v2, ref u2) {
+        conn.err = "quic: bad new_connection_id";
+        return 0 - 1;
+      }
+      let clen = 0;
+      let u3 = 0;
+      if !quic_varint_get(ref plain, p + 1 + used + u2, ref clen,
+                          ref u3) || clen > 20 ||
+         p + 1 + used + u2 + u3 + clen + 16 > plain_len {
+        conn.err = "quic: bad new_connection_id";
+        return 0 - 1;
+      }
+      // +16: the Stateless Reset Token that ends the frame (§19.15).
+      p = p + 1 + used + u2 + u3 + clen + 16;
+      continue;
+    }
+    if ft == 25 {
+      // RETIRE_CONNECTION_ID: one varint. Skipped (see above).
+      let v = 0;
+      let used = 0;
+      if !quic_varint_get(ref plain, p + 1, ref v, ref used) {
+        conn.err = "quic: bad retire_connection_id";
+        return 0 - 1;
+      }
+      p = p + 1 + used;
+      continue;
+    }
+    if ft == 26 || ft == 27 {
+      // PATH_CHALLENGE / PATH_RESPONSE: 8 opaque bytes. Skipped:
+      // no migration, so challenges are never answered.
+      if p + 9 > plain_len {
+        conn.err = "quic: bad path frame";
+        return 0 - 1;
+      }
+      p = p + 9;
+      continue;
+    }
+    if ft == 30 {
+      // HANDSHAKE_DONE (server-to-client only): no fields.
+      p = p + 1;
+      continue;
+    }
     if ft == 28 || ft == 29 {
       conn.closed = true;
       conn.err = "quic: peer closed the connection";
       return 0;
     }
-    conn.err = "quic: unknown frame type";
+    conn.err = "quic: unknown frame type " + str(ft) + " level " +
+               str(level);
     return 0 - 1;
   }
   return 0;
@@ -1052,9 +1178,9 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
           }
         }
       } else {
-        let key = buffer(16);
+        let key = buffer(32);
         let iv = buffer(12);
-        let hp = buffer(16);
+        let hp = buffer(32);
         let sec = conn.sec_hs_s;
         if conn.is_server { sec = conn.sec_hs_c; }
         if conn.hs_keys_ready && conn_keys(sec, ref key, ref iv, ref hp) {
@@ -1107,9 +1233,9 @@ pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
       let plain = buffer(remain);
       let pn_out = 0;
       let hdr_out = 0;
-      let key = buffer(16);
+      let key = buffer(32);
       let iv = buffer(12);
-      let hp = buffer(16);
+      let hp = buffer(32);
       let sec = conn.sec_app_s;
       if conn.is_server { sec = conn.sec_app_c; }
       if !conn.app_keys_ready ||
@@ -1245,9 +1371,9 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
                                     conn.crypto_hs_sent, ref crypto_pool,
                                     CONN_SLOT + conn.crypto_hs_sent, chunk);
     if fw2 != fw { return 0 - 1; }
-    let key = buffer(16);
+    let key = buffer(32);
     let iv = buffer(12);
-    let hp = buffer(16);
+    let hp = buffer(32);
     let sec = conn.sec_hs_c;
     if conn.is_server { sec = conn.sec_hs_s; }
     if !conn_keys(sec, ref key, ref iv, ref hp) { return 0 - 1; }
@@ -1329,9 +1455,9 @@ fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
     pkt[hdr_len + i] = ackbuf[i];
     i = i + 1;
   }
-  let key = buffer(16);
+  let key = buffer(32);
   let iv = buffer(12);
-  let hp = buffer(16);
+  let hp = buffer(32);
   let sec = conn.sec_init_c;
   if level == 1 { sec = conn.sec_hs_c; }
   if level == 2 { sec = conn.sec_app_c; }
@@ -1341,9 +1467,17 @@ fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
     if level == 2 { sec = conn.sec_app_s; }
   }
   if !conn_keys(sec, ref key, ref iv, ref hp) { return 0 - 1; }
+  let key_use = key;
+  let hp_use = hp;
+  if level == 0 {
+    let k16 = clone(key[0..16]);
+    let h16 = clone(hp[0..16]);
+    key_use = k16;
+    hp_use = h16;
+  }
   let total = hdr_len + ackw + 16;
   if !quic_protect(ref pkt, hdr_len, hdr_len + ackw, pn, pn_len,
-                   level != 2, ref key, ref iv, ref hp) {
+                   level != 2, ref key_use, ref iv, ref hp_use) {
     return 0 - 1;
   }
   quic_space_on_sent(ref sp, now_ms, false, total);
@@ -1395,9 +1529,9 @@ fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
     pkt[hdr_len + z] = 0;
     z = z + 1;
   }
-  let key = buffer(16);
+  let key = buffer(32);
   let iv = buffer(12);
-  let hp = buffer(16);
+  let hp = buffer(32);
   let sec = conn.sec_init_c;
   if level == 1 { sec = conn.sec_hs_c; }
   if level == 2 { sec = conn.sec_app_c; }
@@ -1407,9 +1541,17 @@ fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
     if level == 2 { sec = conn.sec_app_s; }
   }
   if !conn_keys(sec, ref key, ref iv, ref hp) { return 0 - 1; }
+  let key_use = key;
+  let hp_use = hp;
+  if level == 0 {
+    let k16 = clone(key[0..16]);
+    let h16 = clone(hp[0..16]);
+    key_use = k16;
+    hp_use = h16;
+  }
   let total = hdr_len + payload_len + 16;
   if !quic_protect(ref pkt, hdr_len, hdr_len + payload_len, pn, pn_len,
-                   level != 2, ref key, ref iv, ref hp) {
+                   level != 2, ref key_use, ref iv, ref hp_use) {
     return 0 - 1;
   }
   quic_space_on_sent(ref sp, now_ms, true, total);
@@ -1456,9 +1598,9 @@ fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
         let real_hdr = quic_build_short_header(ref pkt, 0, dcid_send, pn,
                                                pn_len);
         if real_hdr != hdr_len { return 0 - 1; }
-        let key = buffer(16);
+        let key = buffer(32);
         let iv = buffer(12);
-        let hp = buffer(16);
+        let hp = buffer(32);
         let sec = conn.sec_app_c;
         if conn.is_server { sec = conn.sec_app_s; }
         if !conn_keys(sec, ref key, ref iv, ref hp) { return 0 - 1; }

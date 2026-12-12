@@ -311,9 +311,9 @@ fn quic_hs_server(sock: file) -> int {
   let c_ap0 = buffer(48);
   let s_ap0 = buffer(48);
   tls_quic_secrets(ref srv, ref c_hs, ref s_hs, ref c_ap0, ref s_ap0);
-  let hxkey = buffer(16);
+  let hxkey = buffer(32);
   let hxiv = buffer(12);
-  let hxhp = buffer(16);
+  let hxhp = buffer(32);
   quic_packet_keys(s_hs, ref hxkey, ref hxiv, ref hxhp);
   let rest_len = flight_len - sh_len;
   let p2body = buffer(rest_len + 16);
@@ -340,9 +340,9 @@ fn quic_hs_server(sock: file) -> int {
       let total2 = len(wire2) - 6;
       let pkt2 = buffer(total2);
       fill_at(ref pkt2, wire2[6..len(wire2)], 0);
-      let hxkey2 = buffer(16);
+      let hxkey2 = buffer(32);
       let hxiv2 = buffer(12);
-      let hxhp2 = buffer(16);
+      let hxhp2 = buffer(32);
       quic_packet_keys(c_hs, ref hxkey2, ref hxiv2, ref hxhp2);
       let plain2 = buffer(total2);
       let pn2 = 0;
@@ -393,9 +393,9 @@ fn quic_hs_server(sock: file) -> int {
       let s_ap = buffer(48);
       tls_quic_secrets(ref srv, ref c_hs2, ref s_hs2, ref c_ap,
                        ref s_ap);
-      let akey = buffer(16);
+      let akey = buffer(32);
       let aiv = buffer(12);
-      let ahp = buffer(16);
+      let ahp = buffer(32);
       quic_packet_keys(s_ap, ref akey, ref aiv, ref ahp);
       let p3 = buffer(64);
       let h3 = quic_build_short_header(ref p3, 0, client_scid, 0, 1);
@@ -420,9 +420,9 @@ fn quic_hs_server(sock: file) -> int {
           let total3 = len(wire3) - 6;
           let pkt3 = buffer(total3);
           fill_at(ref pkt3, wire3[6..len(wire3)], 0);
-          let ckey = buffer(16);
+          let ckey = buffer(32);
           let civ = buffer(12);
-          let chp = buffer(16);
+          let chp = buffer(32);
           quic_packet_keys(c_ap, ref ckey, ref civ, ref chp);
           let plain3 = buffer(total3);
           let pn3 = 0;
@@ -1854,9 +1854,9 @@ fn main() {
                   let rtotal2 = len(rwire2) - 6;
                   let rpkt2 = buffer(rtotal2);
                   fill_at(ref rpkt2, rwire2[6..len(rwire2)], 0);
-                  let hxkey = buffer(16);
+                  let hxkey = buffer(32);
                   let hxiv = buffer(12);
-                  let hxhp = buffer(16);
+                  let hxhp = buffer(32);
                   quic_packet_keys(s_hs, ref hxkey, ref hxiv, ref hxhp);
                   let rplain2 = buffer(rtotal2);
                   let rpn2 = 0;
@@ -1898,9 +1898,9 @@ fn main() {
                         str(fin_len));
                   // Client Finished out in a Handshake packet (c_hs).
                   let srv_scid = unhex("f067a5502a4262b5");
-                  let ckx = buffer(16);
+                  let ckx = buffer(32);
                   let cix = buffer(12);
-                  let chx = buffer(16);
+                  let chx = buffer(32);
                   quic_packet_keys(c_hs, ref ckx, ref cix, ref chx);
                   let fbody = buffer(128);
                   let ffw = quic_crypto_frame_put(ref fbody, 0, 0,
@@ -1932,9 +1932,9 @@ fn main() {
                       let s_ap9 = buffer(48);
                       tls_quic_secrets(ref cli, ref c_hs9, ref s_hs9,
                                        ref c_ap9, ref s_ap9);
-                      let akey = buffer(16);
+                      let akey = buffer(32);
                       let aiv = buffer(12);
-                      let ahp = buffer(16);
+                      let ahp = buffer(32);
                       quic_packet_keys(s_ap9, ref akey, ref aiv, ref ahp);
                       let pplain = buffer(rtotal3);
                       let ppn = 0;
@@ -1947,9 +1947,9 @@ fn main() {
                       // STREAM out in 1-RTT (client app pn 0), then
                       // the server's ACK and STREAM reply back.
                       let sp_cli = quic_space_new(false);
-                      let ckey2 = buffer(16);
+                      let ckey2 = buffer(32);
                       let civ9 = buffer(12);
-                      let chp9 = buffer(16);
+                      let chp9 = buffer(32);
                       quic_packet_keys(c_ap9, ref ckey2, ref civ9,
                                        ref chp9);
                       let sdata = bytes("hello-stream");

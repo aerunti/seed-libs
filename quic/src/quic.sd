@@ -48,18 +48,47 @@ pub fn quic_expand_secret(secret: bytes, label: string,
                                   out_len);
 }
 
-// Derives the AEAD key (16), IV (12) and header-protection key (16)
-// for one encryption level from its secret — the "quic key" /
-// "quic iv" / "quic hp" labels of RFC 9001 §5.1. The buffers are
-// caller-owned and must already be at least those sizes.
+// Same derivation under SHA-384: RFC 9001 §5.1 runs the labels
+// through the cipher suite's hash, and a 48-byte traffic secret
+// (AES-256-GCM-SHA384) means SHA-384, not the Initial level's
+// SHA-256. Interop with real peers depends on the distinction.
+pub fn quic_expand_secret384(secret: bytes, label: string,
+                             out_len: int) -> bytes {
+  return hkdf_expand_label_sha384(secret, bytes(label), buffer(0),
+                                  out_len);
+}
+
+// Derives the AEAD key, IV and header-protection key for one
+// encryption level from its secret — the "quic key" / "quic iv" /
+// "quic hp" labels of RFC 9001 §5.1. Key/hp sizes follow the
+// secret width (see the wide branch below); caller buffers must
+// be 32-capable when a 48-byte secret is passed.
 pub fn quic_packet_keys(secret: bytes, ref key: bytes, ref iv: bytes,
                         ref hp: bytes) -> bool {
   if len(key) < 16 || len(iv) < 12 || len(hp) < 16 { return false; }
-  let k = quic_expand_secret(secret, "quic key", 16);
-  let n = quic_expand_secret(secret, "quic iv", 12);
-  let h = quic_expand_secret(secret, "quic hp", 16);
+  // RFC 9001 §5.1: key/hp lengths follow the AEAD — AES-128-GCM
+  // (Initial level, SHA-256) takes 16-byte keys; AES-256-GCM
+  // (Handshake/1-RTT under a SHA-384 suite) takes 32-byte keys and
+  // SHA-384 derivation. The caller buffers must be 32-capable for
+  // the wide case.
+  let wide = len(secret) >= 48;
+  let klen = 16;
+  if wide { klen = 32; }
+  if len(key) < klen || len(hp) < klen { return false; }
+  let k = buffer(klen);
+  let n = buffer(12);
+  let h = buffer(klen);
+  if wide {
+    k = quic_expand_secret384(secret, "quic key", klen);
+    n = quic_expand_secret384(secret, "quic iv", 12);
+    h = quic_expand_secret384(secret, "quic hp", klen);
+  } else {
+    k = quic_expand_secret(secret, "quic key", klen);
+    n = quic_expand_secret(secret, "quic iv", 12);
+    h = quic_expand_secret(secret, "quic hp", klen);
+  }
   let i = 0;
-  while i < 16 {
+  while i < klen {
     key[i] = k[i];
     hp[i] = h[i];
     i = i + 1;
@@ -455,7 +484,8 @@ pub fn quic_open_handshake(ref pkt: bytes, total: int, largest_pn: int,
 }
 
 // The Handshake packet (§17.2.4): like Initial without the token
-// fields, type bits 10. Build and parse mirror the Initial pair.
+// field, type bits 10. Note the Source Connection ID IS present
+// (Figure 17) — only Retry and short headers omit it.
 pub fn quic_build_handshake_header(ref pkt: bytes, off: int,
                                    dcid: bytes, scid: bytes,
                                    payload_len: int, pn: int,
