@@ -406,8 +406,90 @@ fn quic_hs_server(sock: file) -> int {
       }
       let out3 = p3[0..h3 + 19 + 16];
       match net_udp_send_to(s, out3, peer, peer_port) {
-        Result.Ok(n) => { return 0; }
+        Result.Ok(n) => { }
         Result.Err(e) => { print("hs srv: send3 " + e + "\n"); return 16; }
+      }
+      // Client STREAM in 1-RTT: open it, account it, ACK it, and
+      // answer on the same stream.
+      match net_udp_recv_from(s, 4096) {
+        Result.Ok(msg3) => {
+          let wire3 = bytes(msg3);
+          let total3 = len(wire3) - 6;
+          let pkt3 = buffer(total3);
+          fill_at(ref pkt3, wire3[6..len(wire3)], 0);
+          let ckey = buffer(16);
+          let civ = buffer(12);
+          let chp = buffer(16);
+          quic_packet_keys(c_ap, ref ckey, ref civ, ref chp);
+          let plain3 = buffer(total3);
+          let pn3 = 0;
+          let hdr3 = 0;
+          if !quic_open_short(ref pkt3, total3, 8, 0 - 1, ref ckey,
+                              ref civ, ref chp, ref plain3, ref pn3,
+                              ref hdr3) {
+            print("hs srv: stream packet will not open\n");
+            return 17;
+          }
+          let sp_srv = quic_space_new(false);
+          let ack_due = quic_space_on_received(ref sp_srv, pn3, true);
+          let st_srv = quic_streams_new(1048576, 1048576, 1048576,
+                                        1048576);
+          let s_sid = 0;
+          let s_off = 0;
+          let s_fin = false;
+          let s_poff = 0;
+          let s_plen = 0;
+          let plain3_len = total3 - hdr3 - 16;
+          if !quic_stream_frame_get(ref plain3, 0, plain3_len, ref s_sid,
+                                    ref s_off, ref s_fin, ref s_poff,
+                                    ref s_plen) {
+            print("hs srv: stream frame bad\n");
+            return 18;
+          }
+          if !quic_stream_on_data(ref st_srv, s_sid, s_off, s_plen) {
+            print("hs srv: stream flow control refused\n");
+            return 19;
+          }
+          let sdata = plain3[s_poff..s_poff + s_plen];
+          if !eq_at(sdata, bytes("hello-stream")) {
+            print("hs srv: stream data wrong\n");
+            return 20;
+          }
+          let ackbuf = buffer(64);
+          let ackw = quic_ack_frame_put(ref sp_srv, ref ackbuf, 0, 0);
+          if ackw == 0 { return 21; }
+          let apkt = buffer(256);
+          let ah = quic_build_short_header(ref apkt, 0, client_scid, 1, 1);
+          fill_at(ref apkt, ackbuf[0..ackw], ah);
+          if !quic_protect(ref apkt, ah, ah + ackw, 1, 1, false,
+                           ref akey, ref aiv, ref ahp) {
+            print("hs srv: ack protect failed\n");
+            return 22;
+          }
+          let aout = apkt[0..ah + ackw + 16];
+          match net_udp_send_to(s, aout, peer, peer_port) {
+            Result.Ok(n) => { }
+            Result.Err(e) => { print("hs srv: send ack " + e + "\n"); return 23; }
+          }
+          let reply = bytes("reply-data");
+          let rbody = buffer(64);
+          let rw = quic_stream_frame_put(ref rbody, 0, s_sid, 0,
+                                         ref reply, 0, len(reply), true);
+          let rpkt = buffer(256);
+          let rh = quic_build_short_header(ref rpkt, 0, client_scid, 2, 1);
+          fill_at(ref rpkt, rbody[0..rw], rh);
+          if !quic_protect(ref rpkt, rh, rh + rw, 2, 1, false, ref akey,
+                           ref aiv, ref ahp) {
+            print("hs srv: reply protect failed\n");
+            return 24;
+          }
+          let rout = rpkt[0..rh + rw + 16];
+          match net_udp_send_to(s, rout, peer, peer_port) {
+            Result.Ok(n) => { return 0; }
+            Result.Err(e) => { print("hs srv: send reply " + e + "\n"); return 25; }
+          }
+        }
+        Result.Err(e) => { print("hs srv: recv stream " + e + "\n"); return 26; }
       }
     }
     Result.Err(e) => { print("hs srv: recv2 " + e + "\n"); return 17; }
@@ -698,6 +780,138 @@ fn main() {
   let rused = 0;
   check(quic_varint_get(ref enc, 0, ref rval, ref rused) &&
         rval == 151288809941952652, "varint 8-byte roundtrip");
+
+  // Packet-number space: ACK ranges, RTT estimation, packet+time
+  // loss thresholds, and the PTO timer (RFC 9002 §5/§6).
+  let sp = quic_space_new(false);
+  check(!quic_space_on_received(ref sp, 0, true), "ack not due on first");
+  check(quic_space_on_received(ref sp, 1, true), "ack due on second");
+  let ackbuf = buffer(64);
+  let ackw = quic_ack_frame_put(ref sp, ref ackbuf, 0, 0);
+  check(ackw > 0, "ack frame built");
+  check(!quic_space_on_received(ref sp, 4, true), "ack not due after ack");
+  check(quic_space_on_received(ref sp, 3, true), "ack due on out-of-order");
+  let sp2 = quic_space_new(false);
+  quic_space_on_received(ref sp2, 0, false);
+  quic_space_on_received(ref sp2, 1, false);
+  quic_space_on_received(ref sp2, 2, false);
+  quic_space_on_received(ref sp2, 5, false);
+  quic_space_on_received(ref sp2, 9, false);
+  quic_space_on_received(ref sp2, 10, false);
+  quic_space_on_received(ref sp2, 11, false);
+  let ackbuf2 = buffer(64);
+  let ackw2 = quic_ack_frame_put(ref sp2, ref ackbuf2, 0, 8);
+  check(ackw2 > 0, "ack frame2 built");
+  let ivals = List[int]();
+  let ilargest = 0;
+  let idelay = 0;
+  check(quic_ack_frame_get(ref ackbuf2, 0, ackw2, ref ivals, ref ilargest,
+                           ref idelay) &&
+        ilargest == 11 && idelay == 8 && len(ivals) == 6 &&
+        get(ref ivals, 0) == 0 && get(ref ivals, 1) == 2 &&
+        get(ref ivals, 2) == 5 && get(ref ivals, 3) == 5 &&
+        get(ref ivals, 4) == 9 && get(ref ivals, 5) == 11,
+        "ack frame roundtrip");
+
+  let sp3 = quic_space_new(false);
+  check(quic_space_on_sent(ref sp3, 1000, true) == 0, "sent pn0");
+  check(!quic_space_pto_expired(ref sp3, 2021), "pto not yet initially");
+  check(quic_space_pto_expired(ref sp3, 2022), "pto fires at 333+664+25");
+  let spi = 1;
+  while spi <= 5 {
+    check(quic_space_on_sent(ref sp3, 1000, true) == spi, "sent pn seq");
+    spi = spi + 1;
+  }
+  let ack_one = List[int]();
+  push(ref ack_one, 5);
+  push(ref ack_one, 5);
+  check(quic_space_on_ack(ref sp3, ref ack_one, 5, 0, 1100) == 1,
+        "ack newly one");
+  check(sp3.rtt_smoothed == 100 && sp3.rtt_var == 50 &&
+        sp3.rtt_min == 100, "rtt first sample");
+  let lost = List[int]();
+  check(quic_space_detect_loss(ref sp3, 1100, ref lost) == 3 &&
+        get(ref lost, 0) == 0 && get(ref lost, 1) == 1 &&
+        get(ref lost, 2) == 2, "packet threshold loss");
+  check(sp3.loss_time == 1112, "loss timer armed");
+  check(quic_space_detect_loss(ref sp3, 1113, ref lost) == 2 &&
+        get(ref lost, 0) == 3 && get(ref lost, 1) == 4,
+        "time threshold loss");
+  check(quic_space_on_sent(ref sp3, 2000, true) == 6, "sent pn6");
+  let ack6 = List[int]();
+  push(ref ack6, 6);
+  push(ref ack6, 6);
+  check(quic_space_on_ack(ref sp3, ref ack6, 6, 8, 2120) == 1, "ack pn6");
+  check(sp3.rtt_smoothed == 101 && sp3.rtt_var == 40 &&
+        sp3.rtt_min == 100, "rtt second sample");
+  check(quic_space_on_sent(ref sp3, 3000, true) == 7, "sent pn7");
+  let ack7 = List[int]();
+  push(ref ack7, 7);
+  push(ref ack7, 7);
+  check(quic_space_on_ack(ref sp3, ref ack7, 7, 0, 3090) == 1, "ack pn7");
+  check(sp3.rtt_smoothed == 99 && sp3.rtt_var == 32 &&
+        sp3.rtt_min == 90, "rtt third sample");
+  check(quic_space_on_sent(ref sp3, 4000, true) == 8, "sent pn8");
+  check(!quic_space_pto_expired(ref sp3, 4251), "pto not yet after samples");
+  check(quic_space_pto_expired(ref sp3, 4252), "pto at 99+128+25");
+  quic_space_on_probe(ref sp3, 4252);
+  check(!quic_space_pto_expired(ref sp3, 4503), "pto backoff not yet");
+  check(quic_space_pto_expired(ref sp3, 4504), "pto backoff doubled");
+
+  // Streams: flow-control accounting and frame codecs.
+  let st = quic_streams_new(100, 100, 1000, 1000);
+  check(quic_stream_sendable(ref st, 0, 150) == 100, "stream send cap");
+  check(quic_stream_sent(ref st, 0, 100), "stream sent 100");
+  check(quic_stream_sendable(ref st, 0, 50) == 0, "stream send blocked");
+  quic_stream_apply_max_stream_data(ref st, 0, 250);
+  check(quic_stream_sendable(ref st, 0, 200) == 150, "stream cap raised");
+  check(quic_stream_sent(ref st, 0, 150), "stream sent more");
+  quic_stream_apply_max_data(ref st, 300);
+  check(st.conn_send_max == 1000, "conn send max never lowers");
+  quic_stream_apply_max_data(ref st, 2000);
+  check(st.conn_send_max == 2000, "conn send max raised");
+  check(quic_stream_on_data(ref st, 0, 0, 60), "recv in order");
+  check(!quic_stream_on_data(ref st, 0, 60, 41), "recv over stream max");
+  check(quic_stream_on_data(ref st, 0, 60, 40), "recv to exactly max");
+  check(!quic_stream_on_data(ref st, 0, 50, 10), "recv backwards offset");
+  let st2 = quic_streams_new(100, 100, 1000, 150);
+  check(quic_stream_on_data(ref st2, 0, 0, 100), "conn recv first");
+  check(!quic_stream_on_data(ref st2, 1, 0, 51), "conn recv over limit");
+  check(quic_stream_on_data(ref st2, 1, 0, 50), "conn recv to limit");
+  quic_stream_apply_max_streams(ref st, 1);
+  check(quic_stream_sendable(ref st, 9, 10) == 0, "new stream over limit");
+  check(quic_stream_sendable(ref st, 0, 1) == 0, "existing stream at cap");
+
+  let sframe = buffer(64);
+  let hello_stream = bytes("hello-stream");
+  let sw = quic_stream_frame_put(ref sframe, 0, 4, 0, ref hello_stream,
+                                 0, len(hello_stream), true);
+  check(sw == 1 + 1 + 1 + 1 + 12, "stream frame size got " + str(sw));
+  let f_sid = 0;
+  let f_off = 0;
+  let f_fin = false;
+  let f_poff = 0;
+  let f_plen = 0;
+  check(quic_stream_frame_get(ref sframe, 0, sw, ref f_sid, ref f_off,
+                              ref f_fin, ref f_poff, ref f_plen) &&
+        f_sid == 4 && f_off == 0 && f_fin && f_plen == 12,
+        "stream frame fields");
+  let mframe = buffer(32);
+  let mw = quic_max_stream_data_frame_put(ref mframe, 0, 4, 250);
+  let m_sid = 0;
+  let m_val = 0;
+  check(quic_max_stream_data_frame_get(ref mframe, 0, mw, ref m_sid,
+                                       ref m_val) &&
+        m_sid == 4 && m_val == 250, "max stream data frame");
+  let mw2 = quic_max_data_frame_put(ref mframe, 0, 1048576);
+  check(quic_max_data_frame_get(ref mframe, 0, mw2, ref m_val) &&
+        m_val == 1048576, "max data frame");
+  let mw3 = quic_max_streams_frame_put(ref mframe, 0, true, 7);
+  let m_bidi = false;
+  check(quic_max_streams_frame_get(ref mframe, 0, mw3, ref m_bidi,
+                                   ref m_val) &&
+        m_bidi && m_val == 7, "max streams frame");
+
   if file_exists("/usr/bin/sw_vers") {
     print("udp loopback skipped on macOS (net_udp_send_to errors there)\n");
     print("all quic tests passed\n");
@@ -1024,6 +1238,101 @@ fn main() {
                                             ref pplain, ref ppn,
                                             ref phdr) && ppn == 0 &&
                             pplain[0] == 1, "hs 1rtt ping opens");
+                      // STREAM out in 1-RTT (client app pn 0), then
+                      // the server's ACK and STREAM reply back.
+                      let sp_cli = quic_space_new(false);
+                      let ckey2 = buffer(16);
+                      let civ9 = buffer(12);
+                      let chp9 = buffer(16);
+                      quic_packet_keys(c_ap9, ref ckey2, ref civ9,
+                                       ref chp9);
+                      let sdata = bytes("hello-stream");
+                      let sbody = buffer(64);
+                      let sw = quic_stream_frame_put(ref sbody, 0, 0, 0,
+                                                      ref sdata, 0,
+                                                      len(sdata), false);
+                      check(sw > 0, "hs client stream frame");
+                      let spn = quic_space_on_sent(ref sp_cli, 1797200000,
+                                                   true);
+                      let srv_scid2 = unhex("f067a5502a4262b5");
+                      let spkt = buffer(256);
+                      let sh = quic_build_short_header(ref spkt, 0,
+                                                       srv_scid2, spn, 1);
+                      fill_at(ref spkt, sbody[0..sw], sh);
+                      check(quic_protect(ref spkt, sh, sh + sw, spn, 1,
+                                         false, ref ckey2, ref civ9,
+                                         ref chp9), "hs client stream protect");
+                      let sout = spkt[0..sh + sw + 16];
+                      match net_udp_send_to(hs_cli_sock, sout, addr,
+                                            port + 3) {
+                        Result.Ok(n) => { }
+                        Result.Err(e) => { check(false, "hs stream send: " + e); }
+                      }
+                      match net_udp_recv_from(hs_cli_sock, 4096) {
+                        Result.Ok(amsg) => {
+                          let awire = bytes(amsg);
+                          let atotal = len(awire) - 6;
+                          let apkt = buffer(atotal);
+                          fill_at(ref apkt, awire[6..len(awire)], 0);
+                          let aplain = buffer(atotal);
+                          let apn = 0;
+                          let ahdr = 0;
+                          check(quic_open_short(ref apkt, atotal, 8, 0,
+                                                ref akey, ref aiv, ref ahp,
+                                                ref aplain, ref apn,
+                                                ref ahdr) && apn == 1,
+                                "hs ack packet opens");
+                          let aivals = List[int]();
+                          let ailargest = 0;
+                          let aidelay = 0;
+                          check(quic_ack_frame_get(ref aplain, 0,
+                                                   atotal - ahdr - 16,
+                                                   ref aivals,
+                                                   ref ailargest,
+                                                   ref aidelay) &&
+                                ailargest == 0, "hs ack frame");
+                          check(quic_space_on_ack(ref sp_cli, ref aivals,
+                                                  ailargest, aidelay,
+                                                  1797200000) == 1 &&
+                                sp_cli.largest_acked == 0,
+                                "hs client space acked");
+                          match net_udp_recv_from(hs_cli_sock, 4096) {
+                            Result.Ok(smsg) => {
+                              let swire = bytes(smsg);
+                              let stotal = len(swire) - 6;
+                              let spkt2 = buffer(stotal);
+                              fill_at(ref spkt2, swire[6..len(swire)], 0);
+                              let splain = buffer(stotal);
+                              let spn2 = 0;
+                              let shdr2 = 0;
+                              check(quic_open_short(ref spkt2, stotal, 8,
+                                                    1, ref akey, ref aiv,
+                                                    ref ahp, ref splain,
+                                                    ref spn2, ref shdr2) &&
+                                    spn2 == 2, "hs reply packet opens");
+                              let rs_sid = 0;
+                              let rs_off = 0;
+                              let rs_fin = false;
+                              let rs_poff = 0;
+                              let rs_plen = 0;
+                              check(quic_stream_frame_get(ref splain, 0,
+                                                          stotal - shdr2 - 16,
+                                                          ref rs_sid,
+                                                          ref rs_off,
+                                                          ref rs_fin,
+                                                          ref rs_poff,
+                                                          ref rs_plen) &&
+                                    rs_sid == 0 && rs_fin,
+                                    "hs reply stream frame");
+                              let rdata = splain[rs_poff..rs_poff + rs_plen];
+                              check(eq_at(rdata, bytes("reply-data")),
+                                    "hs reply stream data");
+                            }
+                            Result.Err(e) => { check(false, "hs reply recv: " + e); }
+                          }
+                        }
+                        Result.Err(e) => { check(false, "hs ack recv: " + e); }
+                      }
                     }
                     Result.Err(e) => { check(false, "hs ping recv: " + e); }
                   }

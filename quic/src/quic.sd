@@ -638,3 +638,568 @@ pub fn quic_crypto_frame_get(ref data: bytes, off: int, end: int,
   payload_off = p + used;
   return payload_off + payload_len <= end;
 }
+
+// ------------------------------------------------- packet number spaces
+// RFC 9002 loss detection/recovery state, one space per packet number
+// space (Initial / Handshake / Application). RTT estimation is a path
+// property shared across spaces in the RFC; here each space carries
+// its own estimator and a real connection runs the Application space's
+// — foundation simplification, noted. Timers are values, not alarms:
+// the caller polls with its own clock (every function takes now_ms),
+// which keeps tests deterministic.
+
+pub struct QuicSpace {
+  next_pn: int;
+  largest_recv: int;
+  largest_acked: int;
+  intervals: List[int];       // received ranges, flat [lo,hi] ascending
+  sent_pn: List[int];         // ack-eliciting packets in flight, ascending
+  sent_ms: List[int];         // parallel send times
+  since_ack: int;             // ack-eliciting received since last ACK sent
+  pto_backoff: int;
+  pto_time: int;              // -1 = disarmed
+  loss_time: int;             // -1 = disarmed
+  handshake_level: bool;      // Initial/Handshake: PTO has no max_ack_delay
+  max_ack_delay: int;
+  rtt_latest: int;
+  rtt_min: int;               // -1 until the first sample
+  rtt_smoothed: int;
+  rtt_var: int;
+  rtt_first: bool;
+}
+
+pub fn quic_space_new(handshake_level: bool) -> QuicSpace {
+  return QuicSpace { next_pn: 0, largest_recv: 0 - 1,
+                     largest_acked: 0 - 1, intervals: List[int](),
+                     sent_pn: List[int](), sent_ms: List[int](),
+                     since_ack: 0, pto_backoff: 0, pto_time: 0 - 1,
+                     loss_time: 0 - 1, handshake_level: handshake_level,
+                     max_ack_delay: 25, rtt_latest: 0, rtt_min: 0 - 1,
+                     rtt_smoothed: 333, rtt_var: 166, rtt_first: true };
+}
+
+fn quic_pto_period(ref sp: QuicSpace) -> int {
+  let var4 = 4 * sp.rtt_var;
+  if var4 < 1 { var4 = 1; }
+  let base = sp.rtt_smoothed + var4;
+  if sp.handshake_level { return base; }
+  return base + sp.max_ack_delay;
+}
+
+fn quic_rearm_pto(ref sp: QuicSpace, now_ms: int) {
+  if len(sp.sent_pn) == 0 {
+    sp.pto_time = 0 - 1;
+    return;
+  }
+  let backoff = sp.pto_backoff;
+  if backoff > 7 { backoff = 7; }
+  let last_sent = get(ref sp.sent_ms, len(sp.sent_ms) - 1);
+  sp.pto_time = last_sent + quic_pto_period(ref sp) * (1 << backoff);
+}
+
+// Records one sent packet and returns its packet number. Only
+// ack-eliciting packets are tracked (and arm the PTO).
+pub fn quic_space_on_sent(ref sp: QuicSpace, now_ms: int,
+                          ack_eliciting: bool) -> int {
+  let pn = sp.next_pn;
+  sp.next_pn = pn + 1;
+  if ack_eliciting {
+    push(ref sp.sent_pn, pn);
+    push(ref sp.sent_ms, now_ms);
+    quic_rearm_pto(ref sp, now_ms);
+  }
+  return pn;
+}
+
+fn quic_space_remove_sent(ref sp: QuicSpace, pn: int) -> int {
+  let i = 0;
+  while i < len(sp.sent_pn) {
+    if get(ref sp.sent_pn, i) == pn {
+      let t = get(ref sp.sent_ms, i);
+      let np = List[int]();
+      let nm = List[int]();
+      let j = 0;
+      while j < len(sp.sent_pn) {
+        if j != i {
+          push(ref np, get(ref sp.sent_pn, j));
+          push(ref nm, get(ref sp.sent_ms, j));
+        }
+        j = j + 1;
+      }
+      sp.sent_pn = np;
+      sp.sent_ms = nm;
+      return t;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+// Merges one received packet number into the ACK ranges. Returns
+// whether an ACK is due now: every second ack-eliciting packet, and
+// immediately on an out-of-order arrival. Non-eliciting packets are
+// ranged but never trigger.
+pub fn quic_space_on_received(ref sp: QuicSpace, pn: int,
+                              eliciting: bool) -> bool {
+  let out_of_order = pn < sp.largest_recv;
+  if pn > sp.largest_recv { sp.largest_recv = pn; }
+  let lo = pn;
+  let hi = pn;
+  let merged = List[int]();
+  let i = 0;
+  while i < len(sp.intervals) {
+    let a = get(ref sp.intervals, i);
+    let b = get(ref sp.intervals, i + 1);
+    if b + 1 < lo {
+      push(ref merged, a);
+      push(ref merged, b);
+    } else if hi + 1 < a {
+      push(ref merged, lo);
+      push(ref merged, hi);
+      lo = a;
+      hi = b;
+    } else {
+      if a < lo { lo = a; }
+      if b > hi { hi = b; }
+    }
+    i = i + 2;
+  }
+  push(ref merged, lo);
+  push(ref merged, hi);
+  sp.intervals = merged;
+  if !eliciting { return false; }
+  sp.since_ack = sp.since_ack + 1;
+  if out_of_order { return true; }
+  return sp.since_ack >= 2;
+}
+
+// Builds an ACK frame for the received ranges into out[off..] and
+// returns its length (0 when nothing was received). ack_delay_ms is
+// encoded in units of 2^3 microseconds (the default exponent).
+pub fn quic_ack_frame_put(ref sp: QuicSpace, ref out: bytes, off: int,
+                          ack_delay_ms: int) -> int {
+  let n = len(sp.intervals);
+  if n == 0 || off < 0 { return 0; }
+  let largest = get(ref sp.intervals, n - 1);
+  let p = off;
+  out[p] = 2;
+  p = p + 1;
+  p = p + quic_varint_put(largest, ref out, p);
+  p = p + quic_varint_put(ack_delay_ms * 1000 / 8, ref out, p);
+  p = p + quic_varint_put(n / 2 - 1, ref out, p);
+  let hi = get(ref sp.intervals, n - 1);
+  let lo = get(ref sp.intervals, n - 2);
+  p = p + quic_varint_put(hi - lo, ref out, p);
+  let idx = n - 3;
+  let prev_lo = lo;
+  while idx >= 0 {
+    let chi = get(ref sp.intervals, idx);
+    let clo = get(ref sp.intervals, idx - 1);
+    p = p + quic_varint_put(prev_lo - chi - 2, ref out, p);
+    p = p + quic_varint_put(chi - clo, ref out, p);
+    prev_lo = clo;
+    idx = idx - 2;
+  }
+  sp.since_ack = 0;
+  return p - off;
+}
+
+// Parses an ACK frame (plain 0x02 or ECN-bearing 0x03; ECN counts, if
+// present, are skipped over by ignoring the tail). intervals_out
+// receives ascending [lo,hi] pairs; delay comes back in milliseconds.
+pub fn quic_ack_frame_get(ref data: bytes, off: int, end: int,
+                          ref intervals_out: List[int],
+                          ref largest_out: int,
+                          ref delay_ms_out: int) -> bool {
+  if off < 0 || off >= end || end > len(data) { return false; }
+  let ftype = data[off];
+  if ftype != 2 && ftype != 3 { return false; }
+  let p = off + 1;
+  let largest = 0;
+  let used = 0;
+  if !quic_varint_get(ref data, p, ref largest, ref used) {
+    return false;
+  }
+  p = p + used;
+  let delay = 0;
+  if !quic_varint_get(ref data, p, ref delay, ref used) { return false; }
+  p = p + used;
+  delay_ms_out = delay * 8 / 1000;
+  let count = 0;
+  if !quic_varint_get(ref data, p, ref count, ref used) { return false; }
+  p = p + used;
+  let first = 0;
+  if !quic_varint_get(ref data, p, ref first, ref used) { return false; }
+  p = p + used;
+  largest_out = largest;
+  intervals_out = List[int]();
+  let hi = largest;
+  let lo = largest - first;
+  if lo < 0 { return false; }
+  push(ref intervals_out, lo);
+  push(ref intervals_out, hi);
+  let r = 0;
+  while r < count {
+    let gap = 0;
+    let lenr = 0;
+    if !quic_varint_get(ref data, p, ref gap, ref used) { return false; }
+    p = p + used;
+    if !quic_varint_get(ref data, p, ref lenr, ref used) { return false; }
+    p = p + used;
+    let nhi = lo - gap - 2;
+    let nlo = nhi - lenr;
+    if nlo < 0 { return false; }
+    // Prepend by rebuilding: ranges arrive newest-first.
+    let front = List[int]();
+    push(ref front, nlo);
+    push(ref front, nhi);
+    let j = 0;
+    while j < len(intervals_out) {
+      push(ref front, get(ref intervals_out, j));
+      j = j + 1;
+    }
+    intervals_out = front;
+    lo = nlo;
+    r = r + 1;
+  }
+  return true;
+}
+
+// Applies a received ACK: updates largest_acked, drops acknowledged
+// packets from the in-flight lists, takes the RTT sample off the
+// largest newly-acked packet, and resets the PTO backoff (the
+// client-Initial exception of RFC 9002 §6.2.1 is not modelled).
+// Returns how many packets were newly acknowledged.
+pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
+                         largest: int, ack_delay_ms: int,
+                         now_ms: int) -> int {
+  let newly = 0;
+  let largest_sent = 0 - 1;
+  let largest_was_eliciting = false;
+  let i = 0;
+  while i < len(intervals) {
+    let lo = get(ref intervals, i);
+    let hi = get(ref intervals, i + 1);
+    let pn = lo;
+    while pn <= hi {
+      let t = quic_space_remove_sent(ref sp, pn);
+      if t >= 0 {
+        newly = newly + 1;
+        if pn == largest {
+          largest_was_eliciting = true;
+          largest_sent = t;
+        }
+      }
+      pn = pn + 1;
+    }
+    i = i + 2;
+  }
+  if largest > sp.largest_acked { sp.largest_acked = largest; }
+  sp.pto_backoff = 0;
+  if largest_was_eliciting && largest_sent >= 0 {
+    let latest = now_ms - largest_sent;
+    if latest < 0 { latest = 0; }
+    sp.rtt_latest = latest;
+    if sp.rtt_first {
+      sp.rtt_min = latest;
+      sp.rtt_smoothed = latest;
+      sp.rtt_var = latest / 2;
+      sp.rtt_first = false;
+    } else {
+      if latest < sp.rtt_min { sp.rtt_min = latest; }
+      let adjusted = latest;
+      let delay = ack_delay_ms;
+      if sp.handshake_level { delay = 0; }
+      if delay > sp.max_ack_delay { delay = sp.max_ack_delay; }
+      if latest >= sp.rtt_min + delay { adjusted = latest - delay; }
+      let err = sp.rtt_smoothed - adjusted;
+      if err < 0 { err = 0 - err; }
+      sp.rtt_var = (3 * sp.rtt_var + err) / 4;
+      sp.rtt_smoothed = (7 * sp.rtt_smoothed + adjusted) / 8;
+    }
+  }
+  quic_rearm_pto(ref sp, now_ms);
+  return newly;
+}
+
+// Declares lost packets (RFC 9002 §6.1): at most the packet-threshold
+// rule (sent more than 3 before the largest acknowledged) and the
+// time-threshold rule (sent at least 9/8 * max(smoothed, latest)
+// before now). Lost packet numbers come back ascending in lost_out;
+// they leave the in-flight lists. Returns the count.
+pub fn quic_space_detect_loss(ref sp: QuicSpace, now_ms: int,
+                              ref lost_out: List[int]) -> int {
+  lost_out = List[int]();
+  let peak = sp.rtt_smoothed;
+  if sp.rtt_latest > peak { peak = sp.rtt_latest; }
+  let time_thr = 9 * peak / 8;
+  if time_thr < 1 { time_thr = 1; }
+  let keep_pn = List[int]();
+  let keep_ms = List[int]();
+  let i = 0;
+  let next_loss = 0 - 1;
+  while i < len(sp.sent_pn) {
+    let pn = get(ref sp.sent_pn, i);
+    let t = get(ref sp.sent_ms, i);
+    let lost = false;
+    if sp.largest_acked >= 0 && pn <= sp.largest_acked - 3 {
+      lost = true;
+    }
+    if sp.largest_acked >= 0 && pn < sp.largest_acked &&
+       t + time_thr < now_ms {
+      lost = true;
+    }
+    if lost {
+      push(ref lost_out, pn);
+    } else {
+      push(ref keep_pn, pn);
+      push(ref keep_ms, t);
+      if sp.largest_acked >= 0 && pn < sp.largest_acked {
+        let expiry = t + time_thr;
+        if next_loss < 0 || expiry < next_loss { next_loss = expiry; }
+      }
+    }
+    i = i + 1;
+  }
+  sp.sent_pn = keep_pn;
+  sp.sent_ms = keep_ms;
+  sp.loss_time = next_loss;
+  return len(lost_out);
+}
+
+// True when the PTO timer has expired with ack-eliciting packets in
+// flight. The caller sends a probe and calls quic_space_on_probe.
+pub fn quic_space_pto_expired(ref sp: QuicSpace, now_ms: int) -> bool {
+  return sp.pto_time >= 0 && now_ms >= sp.pto_time &&
+         len(sp.sent_pn) > 0;
+}
+
+pub fn quic_space_on_probe(ref sp: QuicSpace, now_ms: int) {
+  sp.pto_backoff = sp.pto_backoff + 1;
+  quic_rearm_pto(ref sp, now_ms);
+}
+
+// ------------------------------------------------------------ streams
+// Stream framing (RFC 9000 §19.8) and flow-control accounting
+// (§4.1): per-stream and connection send/receive offsets against
+// advertised maxima, raised by MAX_DATA / MAX_STREAM_DATA /
+// MAX_STREAMS frames. Receive side is in-order only in this
+// foundation (a gap is an error, not a buffer).
+
+pub struct QuicStreams {
+  ids: List[int];
+  send_max: List[int];
+  recv_max: List[int];
+  send_off: List[int];
+  recv_off: List[int];
+  conn_send_max: int;
+  conn_send_off: int;
+  conn_recv_max: int;
+  conn_recv_off: int;
+  def_send_max: int;
+  def_recv_max: int;
+  peer_streams_max: int;     // -1 = unlimited (no MAX_STREAMS yet)
+  streams_opened: int;
+}
+
+pub fn quic_streams_new(def_send_max: int, def_recv_max: int,
+                        conn_send_max: int, conn_recv_max: int) -> QuicStreams {
+  return QuicStreams { ids: List[int](), send_max: List[int](),
+                       recv_max: List[int](), send_off: List[int](),
+                       recv_off: List[int](),
+                       conn_send_max: conn_send_max, conn_send_off: 0,
+                       conn_recv_max: conn_recv_max, conn_recv_off: 0,
+                       def_send_max: def_send_max,
+                       def_recv_max: def_recv_max,
+                       peer_streams_max: 0 - 1, streams_opened: 0 };
+}
+
+fn quic_stream_find(ref st: QuicStreams, sid: int) -> int {
+  let i = 0;
+  while i < len(st.ids) {
+    if get(ref st.ids, i) == sid { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+// Finds or creates the stream slot. Returns -1 when the peer's stream
+// limit is already reached.
+fn quic_stream_slot(ref st: QuicStreams, sid: int) -> int {
+  let idx = quic_stream_find(ref st, sid);
+  if idx >= 0 { return idx; }
+  if st.peer_streams_max >= 0 &&
+     st.streams_opened >= st.peer_streams_max {
+    return 0 - 1;
+  }
+  push(ref st.ids, sid);
+  push(ref st.send_max, st.def_send_max);
+  push(ref st.recv_max, st.def_recv_max);
+  push(ref st.send_off, 0);
+  push(ref st.recv_off, 0);
+  st.streams_opened = st.streams_opened + 1;
+  return len(st.ids) - 1;
+}
+
+// How many more bytes may be sent on sid right now (0 when blocked,
+// unknown-and-over-limit, or want is 0).
+pub fn quic_stream_sendable(ref st: QuicStreams, sid: int,
+                            want: int) -> int {
+  let idx = quic_stream_slot(ref st, sid);
+  if idx < 0 || want < 0 { return 0; }
+  let room = get(ref st.send_max, idx) - get(ref st.send_off, idx);
+  let croom = st.conn_send_max - st.conn_send_off;
+  if croom < room { room = croom; }
+  if room < 0 { room = 0; }
+  if want < room { return want; }
+  return room;
+}
+
+pub fn quic_stream_sent(ref st: QuicStreams, sid: int, n: int) -> bool {
+  let idx = quic_stream_find(ref st, sid);
+  if idx < 0 || n < 0 { return false; }
+  set(ref st.send_off, idx, get(ref st.send_off, idx) + n);
+  st.conn_send_off = st.conn_send_off + n;
+  return true;
+}
+
+// Accounts received stream data arriving exactly at the next
+// expected offset and within both receive limits.
+pub fn quic_stream_on_data(ref st: QuicStreams, sid: int, offset: int,
+                           n: int) -> bool {
+  let idx = quic_stream_slot(ref st, sid);
+  if idx < 0 || n < 0 { return false; }
+  if offset != get(ref st.recv_off, idx) { return false; }
+  if offset + n > get(ref st.recv_max, idx) { return false; }
+  if st.conn_recv_off + n > st.conn_recv_max { return false; }
+  set(ref st.recv_off, idx, offset + n);
+  st.conn_recv_off = st.conn_recv_off + n;
+  return true;
+}
+
+pub fn quic_stream_apply_max_data(ref st: QuicStreams, v: int) {
+  if v > st.conn_send_max { st.conn_send_max = v; }
+}
+
+pub fn quic_stream_apply_max_stream_data(ref st: QuicStreams, sid: int,
+                                         v: int) {
+  let idx = quic_stream_slot(ref st, sid);
+  if idx >= 0 && v > get(ref st.send_max, idx) {
+    set(ref st.send_max, idx, v);
+  }
+}
+
+pub fn quic_stream_apply_max_streams(ref st: QuicStreams, v: int) {
+  if v > st.peer_streams_max { st.peer_streams_max = v; }
+}
+
+// STREAM frame: type with OFF/LEN always set, FIN per flag.
+pub fn quic_stream_frame_put(ref out: bytes, off: int, sid: int,
+                             offset: int, ref data: bytes, data_off: int,
+                             data_len: int, fin: bool) -> int {
+  if off < 0 || data_off < 0 || data_len < 0 ||
+     data_off + data_len > len(data) || sid < 0 || offset < 0 {
+    return 0;
+  }
+  let ftype = 14;
+  if fin { ftype = 15; }
+  let p = off;
+  out[p] = ftype;
+  p = p + 1;
+  p = p + quic_varint_put(sid, ref out, p);
+  p = p + quic_varint_put(offset, ref out, p);
+  p = p + quic_varint_put(data_len, ref out, p);
+  if p + data_len > len(out) { return 0; }
+  let i = 0;
+  while i < data_len {
+    out[p + i] = data[data_off + i];
+    i = i + 1;
+  }
+  return p + data_len - off;
+}
+
+pub fn quic_stream_frame_get(ref data: bytes, off: int, end: int,
+                             ref sid_out: int, ref offset_out: int,
+                             ref fin_out: bool, ref payload_off: int,
+                             ref payload_len: int) -> bool {
+  if off < 0 || off >= end || end > len(data) { return false; }
+  let ftype = data[off];
+  if (ftype & 248) != 8 { return false; }
+  fin_out = (ftype & 1) != 0;
+  let p = off + 1;
+  let used = 0;
+  let sid = 0;
+  if !quic_varint_get(ref data, p, ref sid, ref used) { return false; }
+  sid_out = sid;
+  p = p + used;
+  offset_out = 0;
+  if (ftype & 4) != 0 {
+    let v = 0;
+    if !quic_varint_get(ref data, p, ref v, ref used) { return false; }
+    offset_out = v;
+    p = p + used;
+  }
+  payload_off = p;
+  payload_len = end - p;
+  if (ftype & 2) != 0 {
+    let v = 0;
+    if !quic_varint_get(ref data, p, ref v, ref used) { return false; }
+    payload_len = v;
+    payload_off = p + used;
+  }
+  return payload_off + payload_len <= end;
+}
+
+pub fn quic_max_data_frame_put(ref out: bytes, off: int, v: int) -> int {
+  if off < 0 || v < 0 || off + 9 > len(out) { return 0; }
+  out[off] = 16;
+  return 1 + quic_varint_put(v, ref out, off + 1);
+}
+
+pub fn quic_max_data_frame_get(ref data: bytes, off: int, end: int,
+                               ref value_out: int) -> bool {
+  if off < 0 || off >= end || end > len(data) || data[off] != 16 {
+    return false;
+  }
+  let used = 0;
+  return quic_varint_get(ref data, off + 1, ref value_out, ref used);
+}
+
+pub fn quic_max_stream_data_frame_put(ref out: bytes, off: int, sid: int,
+                                      v: int) -> int {
+  if off < 0 || sid < 0 || v < 0 || off + 17 > len(out) { return 0; }
+  out[off] = 17;
+  let p = off + 1 + quic_varint_put(sid, ref out, off + 1);
+  return p + quic_varint_put(v, ref out, p) - off;
+}
+
+pub fn quic_max_stream_data_frame_get(ref data: bytes, off: int, end: int,
+                                      ref sid_out: int,
+                                      ref value_out: int) -> bool {
+  if off < 0 || off >= end || end > len(data) || data[off] != 17 {
+    return false;
+  }
+  let used = 0;
+  if !quic_varint_get(ref data, off + 1, ref sid_out, ref used) {
+    return false;
+  }
+  return quic_varint_get(ref data, off + 1 + used, ref value_out, ref used);
+}
+
+pub fn quic_max_streams_frame_put(ref out: bytes, off: int, bidi: bool,
+                                  v: int) -> int {
+  if off < 0 || v < 0 || off + 9 > len(out) { return 0; }
+  out[off] = 18;
+  if !bidi { out[off] = 19; }
+  return 1 + quic_varint_put(v, ref out, off + 1);
+}
+
+pub fn quic_max_streams_frame_get(ref data: bytes, off: int, end: int,
+                                  ref bidi_out: bool,
+                                  ref value_out: int) -> bool {
+  if off < 0 || off >= end || end > len(data) { return false; }
+  if data[off] != 18 && data[off] != 19 { return false; }
+  bidi_out = data[off] == 18;
+  let used = 0;
+  return quic_varint_get(ref data, off + 1, ref value_out, ref used);
+}
