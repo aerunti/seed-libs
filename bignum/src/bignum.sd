@@ -30,8 +30,12 @@
 // - `bn_addmod`, `bn_submod` and `bn_dblmod` do the sums between operands, so an
 //   elliptic curve does not have to write limb loops of its own, and `bn_reduce`
 //   takes a value known to be below 2m down into range.
-// - nothing here is constant-time. Verification uses public exponents, which is
-//   what this file is for; a private-key operation must not reuse it as it is.
+// - the Montgomery multiply and the `*_ct` modular add/subtract/double/
+//   compare/load paths are constant-time in their operands. What is not:
+//   bn_invmod (its walk follows the operands) and bn_powmod_be's
+//   multiply-on-set-bit (fine for the public exponents it documents, fatal
+//   for a secret one). Verification stays on public values throughout;
+//   signing uses only the constant-time paths plus Fermat inversion.
 // - cost: a modulus is one list of 4*len + 5 words - about 2 KiB for a 2048-bit
 //   key - and a verification allocates four short lists and nothing that grows
 //   with the message.
@@ -193,6 +197,61 @@ fn bn_copy(ref dst: List[int], db: int, ref src: List[int], sb: int, n: int) {
 // Montgomery multiply: a <- a*b*R^-1 mod m. `b` is only read and `a` is written
 // once, at the end; a square copies the operand first, because seedc refuses the
 // same variable in two `ref` slots.
+// Constant-time comparison: every limb is looked at, the verdict is carried
+// as two bits, and neither the loop count nor any branch depends on the
+// operands. Limbs are below 2^31, so a limb difference fits the sign tricks:
+// (d | -d) has the sign bit set exactly when d is not zero.
+pub fn bn_cmp_ct_at(ref x: List[int], xb: int, ref y: List[int], yb: int,
+                    n: int) -> int {
+  let gt = 0;
+  let lt = 0;
+  let i = n - 1;
+  while i >= 0 {
+    let d = get(ref x, xb + i) - get(ref y, yb + i);
+    let ne = ((d | (0 - d)) >> 63) & 1;
+    let ng = (d >> 63) & 1;
+    let ispos = ne & (1 - ng);
+    let isneg = ne & ng;
+    let open = 1 - gt - lt;
+    gt = gt | (ispos & open);
+    lt = lt | (isneg & open);
+    i = i - 1;
+  }
+  return gt - lt;
+}
+
+pub fn bn_cmp_ct(ref a: List[int], ref b: List[int]) -> int {
+  return bn_cmp_ct_at(ref a, 0, ref b, 0, len(a));
+}
+
+// The shared tail of the constant-time reductions: `a` is already reduced
+// modulo R and below 2m in true value, and `carry` says whether it crossed R
+// (a whole R out the top). Both corrections are always computed - fold back
+// the complement of m when a whole R was crossed, subtract m when the value
+// is simply one m too large - and the right one is selected limb by limb.
+fn bn_tail_ct(ref ctx: List[int], ref a: List[int], carry: int, n: int) {
+  let fold = bn_list(ref ctx);
+  bn_copy(ref fold, 0, ref a, 0, n);
+  bn_fold_back(ref fold, ref ctx, BN_HDR, n);
+  let sub = bn_list(ref ctx);
+  bn_copy(ref sub, 0, ref a, 0, n);
+  bn_sub_at(ref sub, 0, ref ctx, BN_HDR, n);
+  let cmpv = bn_cmp_ct_at(ref a, 0, ref ctx, BN_HDR, n);
+  let lt01 = (1 - cmpv) >> 1;
+  let sel_fold = carry;
+  let sel_sub = (1 - carry) & (1 - lt01);
+  let sel_id = (1 - carry) & lt01;
+  let mf = 0 - sel_fold;
+  let ms = 0 - sel_sub;
+  let mi = 0 - sel_id;
+  let i = 0;
+  while i < n {
+    set(ref a, i, (get(ref fold, i) & mf) | (get(ref sub, i) & ms) |
+                 (get(ref a, i) & mi));
+    i = i + 1;
+  }
+}
+
 fn bn_mont(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
   let n = get(ref ctx, BN_LEN);
   let mb = BN_HDR;
@@ -203,26 +262,27 @@ fn bn_mont(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
     set(ref ctx, tb + i, 0);
     i = i + 1;
   }
-  // the product, one row of a per limb
+  // Constant-time shape: every row is accumulated - a zero limb adds a zero
+  // row - and every carry is walked to the end of the accumulator, so neither
+  // the row count nor the step count depends on the operands. Dense operands
+  // were paying for the rows anyway; sparse ones pay them now too.
   i = 0;
   while i < n {
     let ai = get(ref a, i);
-    if ai != 0 {
-      let c = 0;
-      let j = 0;
-      while j < n {
-        let v = get(ref ctx, tb + i + j) + ai * get(ref b, j) + c;
-        set(ref ctx, tb + i + j, v & BN_MASK);
-        c = v >> BN_BITS;
-        j = j + 1;
-      }
-      let k = i + n;
-      while c != 0 {
-        let v = get(ref ctx, tb + k) + c;
-        set(ref ctx, tb + k, v & BN_MASK);
-        c = v >> BN_BITS;
-        k = k + 1;
-      }
+    let c = 0;
+    let j = 0;
+    while j < n {
+      let v = get(ref ctx, tb + i + j) + ai * get(ref b, j) + c;
+      set(ref ctx, tb + i + j, v & BN_MASK);
+      c = v >> BN_BITS;
+      j = j + 1;
+    }
+    let k = i + n;
+    while k < 2 * n + 2 {
+      let v = get(ref ctx, tb + k) + c;
+      set(ref ctx, tb + k, v & BN_MASK);
+      c = v >> BN_BITS;
+      k = k + 1;
     }
     i = i + 1;
   }
@@ -230,23 +290,21 @@ fn bn_mont(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
   i = 0;
   while i < n {
     let low = get(ref ctx, tb + i);
-    if low != 0 {
-      let u = (low * n0) & BN_MASK;
-      let c = 0;
-      let j = 0;
-      while j < n {
-        let v = get(ref ctx, tb + i + j) + u * get(ref ctx, mb + j) + c;
-        set(ref ctx, tb + i + j, v & BN_MASK);
-        c = v >> BN_BITS;
-        j = j + 1;
-      }
-      let k = i + n;
-      while c != 0 {
-        let v = get(ref ctx, tb + k) + c;
-        set(ref ctx, tb + k, v & BN_MASK);
-        c = v >> BN_BITS;
-        k = k + 1;
-      }
+    let u = (low * n0) & BN_MASK;
+    let c = 0;
+    let j = 0;
+    while j < n {
+      let v = get(ref ctx, tb + i + j) + u * get(ref ctx, mb + j) + c;
+      set(ref ctx, tb + i + j, v & BN_MASK);
+      c = v >> BN_BITS;
+      j = j + 1;
+    }
+    let k = i + n;
+    while k < 2 * n + 2 {
+      let v = get(ref ctx, tb + k) + c;
+      set(ref ctx, tb + k, v & BN_MASK);
+      c = v >> BN_BITS;
+      k = k + 1;
     }
     i = i + 1;
   }
@@ -258,11 +316,9 @@ fn bn_mont(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
     set(ref a, i, get(ref ctx, tb + n + i));
     i = i + 1;
   }
-  if get(ref ctx, tb + 2 * n) != 0 {
-    bn_fold_back(ref a, ref ctx, mb, n);
-  } else if bn_cmp_at(ref a, 0, ref ctx, mb, n) >= 0 {
-    bn_sub_at(ref a, 0, ref ctx, mb, n);
-  }
+  let top = get(ref ctx, tb + 2 * n);
+  let top01 = ((top | (0 - top)) >> 63) & 1;
+  bn_tail_ct(ref ctx, ref a, top01, n);
 }
 
 // a <- a + (R - m), for an a below m whose true value carries a whole R. Adding
@@ -438,6 +494,24 @@ pub fn bn_load_reduce(ref ctx: List[int], b: bytes, ref out: List[int]) -> bool 
   return true;
 }
 
+// Exactly bn_bytes big-endian bytes into an operand, in a fixed number of
+// steps: no leading-zero skip (that count is operand shape) and no range
+// verdict (bn_load folds both into its return, which is the branch a secret
+// caller must not take). Range is the caller's bn_cmp_ct against the modulus.
+pub fn bn_load_fixed(ref ctx: List[int], b: bytes, ref out: List[int]) -> bool {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(out) != n || len(b) != get(ref ctx, BN_BLEN) {
+    return false;
+  }
+  let i = 0;
+  while i < n {
+    set(ref out, i, 0);
+    i = i + 1;
+  }
+  bn_unpack(ref out, 0, b, 0, n);
+  return true;
+}
+
 // an operand into exactly bn_bytes big-endian bytes, by dividing by 256. The
 // buffer is `ref`: a plain bytes argument is a copy, and writes to it are lost.
 pub fn bn_store(ref ctx: List[int], ref a: List[int], ref out: bytes) {
@@ -546,6 +620,69 @@ pub fn bn_dblmod(ref ctx: List[int], ref a: List[int]) {
   } else if bn_cmp_at(ref a, 0, ref ctx, BN_HDR, n) >= 0 {
     bn_sub_at(ref a, 0, ref ctx, BN_HDR, n);
   }
+}
+
+// Constant-time a + b mod m, for operands already below m: the same sum as
+// bn_addmod, with the tail selected instead of branched on.
+pub fn bn_addmod_ct(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(a) != n || len(b) != n {
+    return;
+  }
+  let carry = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref a, i) + get(ref b, i) + carry;
+    set(ref a, i, v & BN_MASK);
+    carry = v >> BN_BITS;
+    i = i + 1;
+  }
+  bn_tail_ct(ref ctx, ref a, carry, n);
+}
+
+// Constant-time a - b mod m, for operands already below m: the borrow out of
+// each limb is arithmetic, and the wrap-around correction (the missing m when
+// the difference went negative) is computed and selected, not conditional.
+pub fn bn_submod_ct(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(a) != n || len(b) != n {
+    return;
+  }
+  let borrow = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref a, i) - get(ref b, i) - borrow;
+    set(ref a, i, v & BN_MASK);
+    borrow = (v >> 63) & 1;
+    i = i + 1;
+  }
+  let wrapped = bn_list(ref ctx);
+  bn_copy(ref wrapped, 0, ref a, 0, n);
+  bn_add_wrap(ref wrapped, 0, ref ctx, BN_HDR, n);
+  let mw = 0 - borrow;
+  let mi = 0 - (1 - borrow);
+  i = 0;
+  while i < n {
+    set(ref a, i, (get(ref wrapped, i) & mw) | (get(ref a, i) & mi));
+    i = i + 1;
+  }
+}
+
+// Constant-time 2a mod m, for an operand already below m.
+pub fn bn_dblmod_ct(ref ctx: List[int], ref a: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  if n == 0 || len(a) != n {
+    return;
+  }
+  let carry = 0;
+  let i = 0;
+  while i < n {
+    let v = get(ref a, i);
+    set(ref a, i, ((v << 1) | carry) & BN_MASK);
+    carry = v >> (BN_BITS - 1);
+    i = i + 1;
+  }
+  bn_tail_ct(ref ctx, ref a, carry, n);
 }
 
 // a <- a mod m, for an a below 2m. A field coordinate read back as an integer
