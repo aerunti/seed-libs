@@ -24,9 +24,10 @@
 // Foundation limits, stated plainly: coalesced datagrams are
 // walked by length and each packet copied to a scratch buffer,
 // Retry and 0-RTT packets are refused, key updates are not done,
-// and sender flow control is enforced by refusing to packetize
-// beyond QuicStreams/CC windows at send time (queueing itself is
-// the caller's pacing).
+// sender flow control is enforced by refusing to packetize beyond
+// QuicStreams/CC windows at send time, and pacing is the
+// burst-window lite form in quic_conn_pacing_blocked below (no
+// per-packet timer; callers retry quic_conn_send on their cadence).
 
 import "../../tls/src/tls.sd";
 import "quic.sd";
@@ -73,6 +74,8 @@ pub struct QuicConn {
   peer_max_ack_delay: int;
   peer_max_dgram: int;
   max_dgram: int;
+  pace_win_start_ms: int;     // burst-window pacing (RFC 9002 §7.7-lite)
+  pace_win_bytes: int;
   sq_sid: List[int];
   sq_off: List[int];
   sq_len: List[int];
@@ -152,6 +155,7 @@ pub fn quic_conn_new(is_server: bool, our_scid: bytes,
     tp_done: false, peer_tp_data: 0, peer_tp_bidi_remote: 0,
     peer_tp_uni: 0, peer_ack_exp: 3, peer_max_ack_delay: 25,
     peer_max_dgram: 1200, max_dgram: max_datagram,
+    pace_win_start_ms: 0, pace_win_bytes: 0,
     sq_sid: List[int](), sq_off: List[int](), sq_len: List[int](),
     sq_pos: List[int](), sq_sent: List[int](), sq_acked: List[int](),
     sq_fin: List[int](),
@@ -1282,6 +1286,38 @@ fn conn_pick_pn_len(next_pn: int) -> int {
   return 4;
 }
 
+// Burst-window pacing (RFC 9002 §7.7, first-order lite): at most
+// one congestion window of NEW data (CRYPTO/STREAM) per RTT window;
+// ACKs and PTO probes are exempt (they do not grow the window).
+// The window length is the application space's rtt_min (25 ms
+// until sampled). This spreads a tight-loop caller's burst (the
+// usher flush loop) to ~cwnd/RTT; a caller driving sends slower
+// than the window sees no throttling. Sending callers must retry
+// quic_conn_send when it returns 0 — their existing timer/epoll
+// cadence does.
+pub fn quic_conn_pacing_blocked(ref conn: QuicConn, ref cc: QuicCC,
+                                ref sp_app: QuicSpace, size: int,
+                                now_ms: int) -> bool {
+  let win = sp_app.rtt_min;
+  if win <= 0 { win = 25; }
+  if now_ms >= conn.pace_win_start_ms + win { return false; }
+  if conn.pace_win_bytes == 0 { return false; }
+  return conn.pace_win_bytes + size > cc.cwnd;
+}
+
+pub fn quic_conn_pacing_after_send(ref conn: QuicConn,
+                                   ref sp_app: QuicSpace, total: int,
+                                   now_ms: int) {
+  let win = sp_app.rtt_min;
+  if win <= 0 { win = 25; }
+  if now_ms >= conn.pace_win_start_ms + win {
+    conn.pace_win_start_ms = now_ms;
+    conn.pace_win_bytes = total;
+    return;
+  }
+  conn.pace_win_bytes = conn.pace_win_bytes + total;
+}
+
 // Builds the next datagram into pkt and returns its length, or 0
 // when nothing is sendable right now, or -1 on error (closed).
 pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
@@ -1301,7 +1337,9 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
   let dcid_b = conn_i2b(conn.dcid_c);
   let peer_scid_b = conn_i2b(conn.peer_scid);
   let our_scid_b = conn_i2b(conn.our_scid);
-  if conn.crypto_init_sent < conn.crypto_init_len {
+  if conn.crypto_init_sent < conn.crypto_init_len &&
+     !quic_conn_pacing_blocked(ref conn, ref cc, ref sp_app, budget,
+                               now_ms) {
     let pn = sp_init.next_pn;
     let pn_len = 4;
     let dcid_send = dcid_b;
@@ -1347,11 +1385,14 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
     }
     quic_space_on_sent(ref sp_init, now_ms, true, total);
     quic_cc_on_sent(ref cc, total);
+    quic_conn_pacing_after_send(ref conn, ref sp_app, total, now_ms);
     conn_rec_add(ref conn, pn, 0, 0 - 1, conn.crypto_init_sent, chunk);
     conn.crypto_init_sent = conn.crypto_init_sent + chunk;
     return total;
   }
-  if conn.crypto_hs_sent < conn.crypto_hs_len && conn.hs_keys_ready {
+  if conn.crypto_hs_sent < conn.crypto_hs_len && conn.hs_keys_ready &&
+     !quic_conn_pacing_blocked(ref conn, ref cc, ref sp_app, budget,
+                               now_ms) {
     let pn = sp_hs.next_pn;
     let pn_len = conn_pick_pn_len(pn);
     let dcid_send = peer_scid_b;
@@ -1384,6 +1425,7 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
     }
     quic_space_on_sent(ref sp_hs, now_ms, true, total);
     quic_cc_on_sent(ref cc, total);
+    quic_conn_pacing_after_send(ref conn, ref sp_app, total, now_ms);
     conn_rec_add(ref conn, pn, 1, 0 - 1, conn.crypto_hs_sent, chunk);
     conn.crypto_hs_sent = conn.crypto_hs_sent + chunk;
     return total;
@@ -1584,6 +1626,8 @@ fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
         if chunk <= 0 { return 0; }
         let total_est = hdr_len + 8 + chunk + 16;
         if !quic_cc_can_send(ref cc, total_est) { return 0; }
+        if quic_conn_pacing_blocked(ref conn, ref cc, ref sp_app,
+                                   total_est, now_ms) { return 0; }
         let seg_fin = get(ref conn.sq_fin, idx) == 1 &&
                       get(ref conn.sq_sent, idx) + chunk >=
                         get(ref conn.sq_len, idx);
@@ -1612,6 +1656,7 @@ fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
         quic_space_on_sent(ref sp_app, now_ms, true, total);
         quic_cc_on_sent(ref cc, total);
         quic_stream_sent(ref streams, sid, chunk);
+        quic_conn_pacing_after_send(ref conn, ref sp_app, total, now_ms);
         conn_rec_add(ref conn, pn, 2, sid,
                      get(ref conn.sq_off, idx) +
                        get(ref conn.sq_sent, idx), chunk);

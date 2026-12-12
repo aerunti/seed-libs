@@ -1431,6 +1431,35 @@ fn main() {
   check(cc5.cwnd == 7800, "non-pc just halves got " + str(cc5.cwnd));
 
 
+  // Burst-window pacing (RFC 9002 §7.7 lite): one cwnd of new data
+  // per RTT-min window; window rolls and restamps on the next send.
+  let pace_conn = quic_conn_new(true, unhex("f067a5502a4262b5"),
+                                buffer(0), "", buffer(0), buffer(0),
+                                buffer(0), buffer(0), 1048576, 262144,
+                                262144, 1048576, 1200);
+  let pace_cc = quic_cc_new(1200);
+  let pace_sp = quic_space_new(false);
+  pace_sp.rtt_min = 100;
+  check(!quic_conn_pacing_blocked(ref pace_conn, ref pace_cc,
+                                  ref pace_sp, 1200, 1000),
+        "pace: empty window open");
+  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 12000, 1000);
+  check(quic_conn_pacing_blocked(ref pace_conn, ref pace_cc,
+                                 ref pace_sp, 1, 1050),
+        "pace: full cwnd window blocks");
+  check(!quic_conn_pacing_blocked(ref pace_conn, ref pace_cc,
+                                  ref pace_sp, 1, 1100),
+        "pace: window rolls at rtt_min");
+  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 6000, 1100);
+  check(pace_conn.pace_win_bytes == 6000 &&
+        pace_conn.pace_win_start_ms == 1100,
+        "pace: window restamps after roll");
+  let pace_sp2 = quic_space_new(false);
+  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp2, 100, 2000);
+  check(pace_conn.pace_win_start_ms == 2000 &&
+        pace_conn.pace_win_bytes == 100,
+        "pace: unsampled rtt still stamps window");
+
   // Connection driver loopback in memory: two QuicConns shuttle
   // datagram buffers (no sockets) through a full handshake into a
   // 1-RTT STREAM exchange. Skipped where the AES gate refuses
