@@ -19,10 +19,11 @@
 // (not Montgomery) domain, so a caller can read a coordinate back with
 // `ecdsa_encode`. Both limbs of both coordinates zero is the point at infinity,
 // and it is on no curve, so it verifies nothing.
-// - verification, plus experimental P-256 signing (`ecdsa_sign`, RFC 6979): a
-// scalar multiplication's shape depends on the scalar, which is fine when the
-// scalar came from a public key and a digest, and is a timing leak when it is
-// a signing nonce or key - signing is not constant-time (see `ecdsa_sign`).
+// - verification, plus P-256 signing (`ecdsa_sign`, RFC 6979) on the
+// constant-time paths below: a scalar multiplication's shape depends on the
+// scalar, which is fine when the scalar came from a public key and a digest
+// and is a leak when it is a signing nonce or key, so signing never touches
+// the windowed walk, the EGCD inversion or a branchy field op.
 // - a bad signature is a false, never a panic or a die: r or s outside
 // [1, n-1], a digest longer than any hash, a point off the curve, a DER integer
 // that is negative or not minimal, a public key on a third curve or on none of
@@ -1150,6 +1151,261 @@ pub fn ecdsa_read_public(der: bytes, ref pos: int, ref point: List[int]) -> bool
 }
 
 // ------------------------------------------------------------ signing (P-256)
+// Constant-time helpers for the signing path. The verification path above
+// keeps its faster branchy forms; everything in this section runs only on
+// scalars an attacker must not learn, so every operand-shaped branch in it
+// would be a leak. Field multiplications reuse ec_mul_f/ec_sqr_f, which are
+// the constant-time Montgomery path in bignum.
+
+fn ec_is_zero_ct(ref a: List[int]) -> int {
+  let acc = 0;
+  let i = 0;
+  while i < len(a) {
+    acc = acc | get(ref a, i);
+    i = i + 1;
+  }
+  return 1 - (((acc | (0 - acc)) >> 63) & 1);
+}
+
+fn ec_select_ct(ref out: List[int], ref a: List[int], ref b: List[int],
+                ref c: List[int], ref d: List[int],
+                sa: int, sb: int, sc: int, sd: int) {
+  let ma = 0 - sa;
+  let mb = 0 - sb;
+  let mc = 0 - sc;
+  let md = 0 - sd;
+  let i = 0;
+  while i < len(out) {
+    set(ref out, i, (get(ref a, i) & ma) | (get(ref b, i) & mb) |
+                    (get(ref c, i) & mc) | (get(ref d, i) & md));
+    i = i + 1;
+  }
+}
+
+fn ec_add_f_ct(ref ctx: List[int], ref d: List[int], ref s: List[int]) {
+  bn_addmod_ct(ref ctx, ref d, ref s);
+}
+
+fn ec_sub_f_ct(ref ctx: List[int], ref d: List[int], ref s: List[int]) {
+  bn_submod_ct(ref ctx, ref d, ref s);
+}
+
+fn ec_dbl_f_ct(ref ctx: List[int], ref d: List[int]) {
+  bn_dblmod_ct(ref ctx, ref d);
+}
+
+// ec_double with the constant-time field ops and without its early returns:
+// the generic formulas already map the all-zero identity to itself and a
+// vertical tangent to a z=0 result, which every consumer here reads as
+// infinity, so branching on z or y would only buy a timing leak.
+fn ec_double_ct(ref ctx: List[int], ref x: List[int], ref y: List[int],
+                ref z: List[int]) {
+  let zz = bn_list(ref ctx);
+  bn_mov(ref ctx, ref zz, ref z);
+  ec_sqr_f(ref ctx, ref zz);
+  let yy = bn_list(ref ctx);
+  bn_mov(ref ctx, ref yy, ref y);
+  ec_sqr_f(ref ctx, ref yy);
+  let m = bn_list(ref ctx);
+  bn_mov(ref ctx, ref m, ref x);
+  ec_add_f_ct(ref ctx, ref m, ref zz);
+  let t = bn_list(ref ctx);
+  bn_mov(ref ctx, ref t, ref x);
+  ec_sub_f_ct(ref ctx, ref t, ref zz);
+  ec_mul_f(ref ctx, ref m, ref t);
+  bn_mov(ref ctx, ref t, ref m);
+  ec_dbl_f_ct(ref ctx, ref t);
+  ec_add_f_ct(ref ctx, ref m, ref t);
+  let s = bn_list(ref ctx);
+  bn_mov(ref ctx, ref s, ref x);
+  ec_mul_f(ref ctx, ref s, ref yy);
+  ec_dbl_f_ct(ref ctx, ref s);
+  ec_dbl_f_ct(ref ctx, ref s);
+  let z3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref z3, ref y);
+  ec_add_f_ct(ref ctx, ref z3, ref z);
+  ec_sqr_f(ref ctx, ref z3);
+  ec_sub_f_ct(ref ctx, ref z3, ref yy);
+  ec_sub_f_ct(ref ctx, ref z3, ref zz);
+  let x3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref x3, ref m);
+  ec_sqr_f(ref ctx, ref x3);
+  ec_sub_f_ct(ref ctx, ref x3, ref s);
+  ec_sub_f_ct(ref ctx, ref x3, ref s);
+  bn_mov(ref ctx, ref y, ref yy);
+  ec_sqr_f(ref ctx, ref y);
+  ec_dbl_f_ct(ref ctx, ref y);
+  ec_dbl_f_ct(ref ctx, ref y);
+  ec_dbl_f_ct(ref ctx, ref y);
+  ec_sub_f_ct(ref ctx, ref s, ref x3);
+  ec_mul_f(ref ctx, ref m, ref s);
+  ec_sub_f_ct(ref ctx, ref m, ref y);
+  bn_mov(ref ctx, ref x, ref x3);
+  bn_mov(ref ctx, ref y, ref m);
+  bn_mov(ref ctx, ref z, ref z3);
+}
+
+// The mixed addition of ec_add without its branches: the generic result goes
+// to (gx, gy, gz) unconditionally, and h and r are handed back so the caller
+// can select around the formula's holes. The generic result is right except
+// when the accumulator is the identity (z=0), the affine point itself
+// (h=0 and r=0, where it returns the all-zero identity instead of the
+// double), or its negation - where it returns a z=0 result, which is this
+// representation of infinity and needs no correction.
+fn ec_add_generic_ct(ref ctx: List[int], ref x: List[int], ref y: List[int],
+                     ref z: List[int], ref ax: List[int], ref ay: List[int],
+                     ref gx: List[int], ref gy: List[int], ref gz: List[int],
+                     ref h_out: List[int], ref r_out: List[int]) {
+  let z1z1 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref z1z1, ref z);
+  ec_sqr_f(ref ctx, ref z1z1);
+  let h = bn_list(ref ctx);
+  bn_mov(ref ctx, ref h, ref ax);
+  ec_mul_f(ref ctx, ref h, ref z1z1);
+  ec_sub_f_ct(ref ctx, ref h, ref x);
+  let r = bn_list(ref ctx);
+  bn_mov(ref ctx, ref r, ref ay);
+  ec_mul_f(ref ctx, ref r, ref z1z1);
+  ec_mul_f(ref ctx, ref r, ref z);
+  ec_sub_f_ct(ref ctx, ref r, ref y);
+  bn_mov(ref ctx, ref h_out, ref h);
+  bn_mov(ref ctx, ref r_out, ref r);
+  let hh = bn_list(ref ctx);
+  bn_mov(ref ctx, ref hh, ref h);
+  ec_sqr_f(ref ctx, ref hh);
+  let hhh = bn_list(ref ctx);
+  bn_mov(ref ctx, ref hhh, ref hh);
+  ec_mul_f(ref ctx, ref hhh, ref h);
+  let v = bn_list(ref ctx);
+  bn_mov(ref ctx, ref v, ref x);
+  ec_mul_f(ref ctx, ref v, ref hh);
+  let u = bn_list(ref ctx);
+  bn_mov(ref ctx, ref u, ref v);
+  ec_dbl_f_ct(ref ctx, ref v);
+  let x3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref x3, ref r);
+  ec_sqr_f(ref ctx, ref x3);
+  ec_sub_f_ct(ref ctx, ref x3, ref hhh);
+  ec_sub_f_ct(ref ctx, ref x3, ref v);
+  ec_sub_f_ct(ref ctx, ref u, ref x3);
+  ec_mul_f(ref ctx, ref u, ref r);
+  let y3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref y3, ref y);
+  ec_mul_f(ref ctx, ref y3, ref hhh);
+  ec_sub_f_ct(ref ctx, ref u, ref y3);
+  let z3 = bn_list(ref ctx);
+  bn_mov(ref ctx, ref z3, ref z);
+  ec_mul_f(ref ctx, ref z3, ref h);
+  bn_mov(ref ctx, ref gx, ref x3);
+  bn_mov(ref ctx, ref gy, ref u);
+  bn_mov(ref ctx, ref gz, ref z3);
+}
+
+// z^-1 and z^-2 in the Montgomery domain, by Fermat: the exponent p-2 is a
+// public constant, so bn_powmod_be's multiply-on-set-bit branches on public
+// bits only, and every multiply under it is the constant-time path. Slower
+// than ec_z_inv's EGCD walk by design - that walk's shape is set by z, which
+// on this path is a secret-derived value.
+fn ec_z_inv_ct(ref ctx: List[int], ref z: List[int], ref zi: List[int],
+               ref zi2: List[int]) {
+  let c = ec_of_ctx(ref ctx);
+  let zp = bn_list(ref ctx);
+  bn_mov(ref ctx, ref zp, ref z);
+  bn_from_mont(ref ctx, ref zp);
+  if c == EC_P384 {
+    bn_powmod_be(ref ctx, ref zp,
+                 ec_hex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFD"),
+                 ref zi);
+  } else {
+    bn_powmod_be(ref ctx, ref zp,
+                 ec_hex("FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFD"),
+                 ref zi);
+  }
+  bn_to_mont(ref ctx, ref zi);
+  bn_mov(ref ctx, ref zi2, ref zi);
+  ec_mul_f(ref ctx, ref zi2, ref zi);
+}
+
+// out <- s * (px, py) affine, constant-time in s: one doubling and one mixed
+// addition per bit, always, with the result selected among the doubling
+// (bit 0), the affine point (the accumulator was the identity), the doubling
+// of the doubling (the generic formula's equal-operands hole) and the generic
+// addition. The answer is affine; the zero scalar gives the point at
+// infinity, as ec_mul2 does.
+fn ec_mul_ct(ref ctx: List[int], ref s: List[int], ref px: List[int],
+             ref py: List[int], ref out: List[int]) {
+  let c = ec_of_ctx(ref ctx);
+  let ax = bn_list(ref ctx);
+  bn_mov(ref ctx, ref ax, ref px);
+  bn_to_mont(ref ctx, ref ax);
+  let ay = bn_list(ref ctx);
+  bn_mov(ref ctx, ref ay, ref py);
+  bn_to_mont(ref ctx, ref ay);
+  let one = bn_list(ref ctx);
+  ec_one(ref ctx, ref one);
+  let x = bn_list(ref ctx);
+  let y = bn_list(ref ctx);
+  let z = bn_list(ref ctx);
+  let bits = ec_bits(c);
+  let i = bits - 1;
+  while i >= 0 {
+    ec_double_ct(ref ctx, ref x, ref y, ref z);
+    let dx = bn_list(ref ctx);
+    bn_mov(ref ctx, ref dx, ref x);
+    let dy = bn_list(ref ctx);
+    bn_mov(ref ctx, ref dy, ref y);
+    let dz = bn_list(ref ctx);
+    bn_mov(ref ctx, ref dz, ref z);
+    let ex = bn_list(ref ctx);
+    bn_mov(ref ctx, ref ex, ref x);
+    let ey = bn_list(ref ctx);
+    bn_mov(ref ctx, ref ey, ref y);
+    let ez = bn_list(ref ctx);
+    bn_mov(ref ctx, ref ez, ref z);
+    ec_double_ct(ref ctx, ref ex, ref ey, ref ez);
+    let gx = bn_list(ref ctx);
+    let gy = bn_list(ref ctx);
+    let gz = bn_list(ref ctx);
+    let hr = bn_list(ref ctx);
+    let rr = bn_list(ref ctx);
+    ec_add_generic_ct(ref ctx, ref x, ref y, ref z, ref ax, ref ay,
+                      ref gx, ref gy, ref gz, ref hr, ref rr);
+    let is_inf = ec_is_zero_ct(ref z);
+    let eq = ec_is_zero_ct(ref hr) & ec_is_zero_ct(ref rr);
+    let bit = ec_bit(ref s, i);
+    let sel_d = 1 - bit;
+    let sel_i = bit & is_inf;
+    let sel_e = bit & (1 - is_inf) & eq;
+    let sel_g = bit & (1 - is_inf) & (1 - eq);
+    let nx = bn_list(ref ctx);
+    ec_select_ct(ref nx, ref dx, ref ax, ref ex, ref gx,
+                 sel_d, sel_i, sel_e, sel_g);
+    bn_mov(ref ctx, ref x, ref nx);
+    let ny = bn_list(ref ctx);
+    ec_select_ct(ref ny, ref dy, ref ay, ref ey, ref gy,
+                 sel_d, sel_i, sel_e, sel_g);
+    bn_mov(ref ctx, ref y, ref ny);
+    let nz = bn_list(ref ctx);
+    ec_select_ct(ref nz, ref dz, ref one, ref ez, ref gz,
+                 sel_d, sel_i, sel_e, sel_g);
+    bn_mov(ref ctx, ref z, ref nz);
+    i = i - 1;
+  }
+  if ec_is_zero_ct(ref z) == 1 {
+    ec_clear_point(ref out);
+    return;
+  }
+  let zi = bn_list(ref ctx);
+  let zi2 = bn_list(ref ctx);
+  ec_z_inv_ct(ref ctx, ref z, ref zi, ref zi2);
+  ec_mul_f(ref ctx, ref x, ref zi2);
+  ec_mul_f(ref ctx, ref y, ref zi2);
+  ec_mul_f(ref ctx, ref y, ref zi);
+  bn_from_mont(ref ctx, ref x);
+  bn_from_mont(ref ctx, ref y);
+  ec_join(ref out, ref x, ref y);
+}
+
 fn ec_sign_cat(a: bytes, b: bytes) -> bytes {
   let out = buffer(len(a) + len(b));
   let i = 0;
@@ -1171,12 +1427,15 @@ fn ec_sign_tagged(ref kk: bytes, ref v: bytes, tag: int, ref bx: bytes) -> bytes
 // wrong. Wrong lengths, a zero secret and a secret at or past the order are
 // a false, never a panic.
 //
-// shortcut: this signer is not constant-time - the windowed ec_mul2 reads a
-// table by the nonce's secret digits, bn_invmod walks a shape set by k, and
-// bn_mont skips zero limbs of secret operands. It exists so the TLS 1.3
-// server has a signer at all (see AUDITORIA-RELATORIO.md F-04); upgrade when
-// a constant-time scalar multiplication and a Fermat inversion over a
-// constant-time Montgomery multiply land, and not before exposing it.
+// Everything the secret touches runs the constant-time paths: the scalar
+// multiplication is ec_mul_ct, the inversion of k is Fermat over the
+// constant-time Montgomery multiply, the loads are bn_load_fixed with a
+// bn_cmp_ct range verdict, and the sums are the *_ct modular ops. Residuals,
+// both inherent to RFC 6979 rather than to this code: the DRBG resamples
+// when a candidate leaves [1, n-1] or yields r or s of zero (about 2^-32
+// per candidate for P-256, so the retry count is not a usable channel), and
+// the digest load keeps bn_load_reduce's early branches - a digest is
+// public in every caller this has. AUDITORIA-RELATORIO.md F-04.
 pub fn ecdsa_sign(secret: bytes, digest: bytes, ref r: bytes, ref s: bytes) -> bool {
   if len(secret) != 32 || len(digest) != 32 || len(r) != 32 || len(s) != 32 {
     return false;
@@ -1184,10 +1443,13 @@ pub fn ecdsa_sign(secret: bytes, digest: bytes, ref r: bytes, ref s: bytes) -> b
   let c = EC_P256;
   let grp = ec_group(c);
   let ctx = ec_field(c);
-  // bn_load itself refuses a value at or past the modulus, which is the
-  // secret range check: zero is the only other refusal.
   let d = bn_list(ref grp);
-  if !bn_load(ref grp, secret, ref d) || bn_is_zero(ref grp, ref d) {
+  let nl = bn_list(ref grp);
+  if !bn_load_fixed(ref grp, secret, ref d) ||
+     !bn_load_fixed(ref grp, ec_n(c), ref nl) {
+    return false;
+  }
+  if ec_is_zero_ct(ref d) == 1 || bn_cmp_ct(ref d, ref nl) >= 0 {
     return false;
   }
   let zmod = bn_list(ref grp);
@@ -1205,44 +1467,52 @@ pub fn ecdsa_sign(secret: bytes, digest: bytes, ref r: bytes, ref s: bytes) -> b
   v = hmac_sha256(kk, v);
   let g = ecdsa_new_point_curve(c);
   ecdsa_generator(ref g);
-  let g2 = ecdsa_new_point_curve(c);
-  ecdsa_generator(ref g2);
-  let zero = bn_list(ref ctx);
+  let gx = bn_list(ref ctx);
+  let gy = bn_list(ref ctx);
+  ec_split(ref g, ref gx, ref gy);
   let done = false;
   while !done {
     v = hmac_sha256(kk, v);
     let k = bn_list(ref grp);
-    let usable = bn_load(ref grp, v, ref k) && !bn_is_zero(ref grp, ref k);
+    let usable = bn_load_fixed(ref grp, v, ref k) &&
+                 ec_is_zero_ct(ref k) == 0 && bn_cmp_ct(ref k, ref nl) < 0;
     if usable {
       let acc = ecdsa_new_point_curve(c);
-      ec_mul2(ref ctx, ref k, ref g, ref zero, ref g2, ref acc);
+      ec_mul_ct(ref ctx, ref k, ref gx, ref gy, ref acc);
       let ax = bn_list(ref ctx);
       let ay = bn_list(ref ctx);
       ec_split(ref acc, ref ax, ref ay);
       bn_reduce(ref grp, ref ax);
-      if !bn_is_zero(ref grp, ref ax) {
+      if ec_is_zero_ct(ref ax) == 0 {
         let kinv = bn_list(ref grp);
-        if bn_invmod(ref grp, ref k, ref kinv) {
-          let rd = bn_list(ref grp);
-          bn_mov(ref grp, ref rd, ref ax);
-          bn_to_mont(ref grp, ref rd);
-          bn_to_mont(ref grp, ref d);
-          ec_mul_f(ref grp, ref rd, ref d);
-          bn_from_mont(ref grp, ref rd);
-          bn_from_mont(ref grp, ref d);
-          let acc_s = bn_list(ref grp);
-          bn_mov(ref grp, ref acc_s, ref zmod);
-          bn_addmod(ref grp, ref acc_s, ref rd);
-          bn_to_mont(ref grp, ref acc_s);
-          bn_to_mont(ref grp, ref kinv);
-          ec_mul_f(ref grp, ref acc_s, ref kinv);
-          bn_from_mont(ref grp, ref acc_s);
-          if !bn_is_zero(ref grp, ref acc_s) {
-            bn_store(ref grp, ref ax, ref r);
-            bn_store(ref grp, ref acc_s, ref s);
-            done = true;
-          }
+        // Fermat: n-2 is a public constant, so the exponent branches in
+        // bn_powmod_be are on public bits; the multiplies are constant-time.
+        bn_powmod_be(ref grp, ref k,
+                     ec_hex("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC63254F"),
+                     ref kinv);
+        ec_clear(ref k);
+        let rd = bn_list(ref grp);
+        bn_mov(ref grp, ref rd, ref ax);
+        bn_to_mont(ref grp, ref rd);
+        bn_to_mont(ref grp, ref d);
+        ec_mul_f(ref grp, ref rd, ref d);
+        bn_from_mont(ref grp, ref rd);
+        bn_from_mont(ref grp, ref d);
+        let acc_s = bn_list(ref grp);
+        bn_mov(ref grp, ref acc_s, ref zmod);
+        bn_addmod_ct(ref grp, ref acc_s, ref rd);
+        bn_to_mont(ref grp, ref acc_s);
+        bn_to_mont(ref grp, ref kinv);
+        ec_mul_f(ref grp, ref acc_s, ref kinv);
+        bn_from_mont(ref grp, ref acc_s);
+        if ec_is_zero_ct(ref acc_s) == 0 {
+          bn_store(ref grp, ref ax, ref r);
+          bn_store(ref grp, ref acc_s, ref s);
+          done = true;
         }
+        ec_clear(ref rd);
+        ec_clear(ref acc_s);
+        ec_clear(ref kinv);
       }
     }
     if !done {
@@ -1251,5 +1521,10 @@ pub fn ecdsa_sign(secret: bytes, digest: bytes, ref r: bytes, ref s: bytes) -> b
       v = hmac_sha256(kk, v);
     }
   }
+  ec_clear(ref d);
+  let w = 0;
+  while w < 32 { kk[w] = 0; v[w] = 0; w = w + 1; }
+  w = 0;
+  while w < len(bx) { bx[w] = 0; w = w + 1; }
   return true;
 }

@@ -1,0 +1,107 @@
+// sign_test.sd - deterministic P-256 signing against the published vectors.
+//
+// RFC 6979 A.2.5 gives, for one P-256 key and the SHA-256 digests of "sample"
+// and "test", the exact k, r and s. A signer that agrees with them agrees with
+// the nonce derivation and the signature arithmetic at once; the same (r, s)
+// is then checked by the verifier, which is tested against NIST and OpenSSL
+// elsewhere in this package.
+import "../src/ecdsa.sd";
+import "../../crypto/src/crypto.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("ecdsa sign test failed");
+  }
+}
+
+fn nybble(c: int) -> int {
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  return c - 87;
+}
+
+fn hx(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = nybble(byte_at(s, i)) * 16 + nybble(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  return out;
+}
+
+fn to_hex(b: bytes) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(b) {
+    let hi = b[i] >> 4;
+    let lo = b[i] & 15;
+    out = out + str(rune(hi + 48 + (hi / 10) * 7)) +
+          str(rune(lo + 48 + (lo / 10) * 7));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn main() {
+  let secret = hx("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+  let pub_point = ecdsa_new_point();
+  check(ecdsa_decode(hx("0460FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB67903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299"), ref pub_point),
+        "public key decodes");
+
+  let sample = sha256(bytes("sample"));
+  let r = buffer(32);
+  let s = buffer(32);
+  check(ecdsa_sign(secret, sample, ref r, ref s), "sign sample");
+  check(to_hex(r) == "EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716",
+        "sample r");
+  check(to_hex(s) == "F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8",
+        "sample s");
+  check(ecdsa_verify(ref pub_point, sample, r, s), "sample verifies");
+
+  let test = sha256(bytes("test"));
+  let r2 = buffer(32);
+  let s2 = buffer(32);
+  check(ecdsa_sign(secret, test, ref r2, ref s2), "sign test");
+  check(to_hex(r2) == "F1ABB023518351CD71D881567B1EA663ED3EFCF6C5132B354F28D3B0B7D38367",
+        "test r");
+  check(to_hex(s2) == "019F4113742A2B14BD25926B49C649155F267E60D3814B4C0CC84250E46F0083",
+        "test s");
+  check(ecdsa_verify(ref pub_point, test, r2, s2), "test verifies");
+
+  // The same input gives the same signature, and one flipped digest bit does not.
+  let r3 = buffer(32);
+  let s3 = buffer(32);
+  check(ecdsa_sign(secret, test, ref r3, ref s3), "sign again");
+  check(to_hex(r3) == to_hex(r2) && to_hex(s3) == to_hex(s2), "deterministic");
+  let flipped = clone(sample);
+  flipped[0] = flipped[0] ^ 1;
+  let r4 = buffer(32);
+  let s4 = buffer(32);
+  check(ecdsa_sign(secret, flipped, ref r4, ref s4), "sign flipped");
+  check(to_hex(r4) != to_hex(r), "a different digest gives a different r");
+
+  // Secret 1: the public key is the generator itself, and the constant-time
+  // walk has to land on it through 255 leading zero bits of the secret.
+  let one_secret = buffer(32);
+  one_secret[31] = 1;
+  let gpoint = ecdsa_new_point();
+  ecdsa_generator(ref gpoint);
+  let r6 = buffer(32);
+  let s6 = buffer(32);
+  check(ecdsa_sign(one_secret, sample, ref r6, ref s6), "sign with secret 1");
+  check(ecdsa_verify(ref gpoint, sample, r6, s6), "secret 1 verifies against G");
+
+  // Fail closed: wrong lengths, zero and out-of-range keys.
+  let r5 = buffer(32);
+  let s5 = buffer(32);
+  check(!ecdsa_sign(buffer(31), sample, ref r5, ref s5), "a short key is refused");
+  check(!ecdsa_sign(buffer(32), sample, ref r5, ref s5), "a zero key is refused");
+  check(!ecdsa_sign(secret, buffer(31), ref r5, ref s5), "a short digest is refused");
+  print("ecdsa sign ok");
+}
