@@ -11,11 +11,13 @@
 // origin's response allows it. A caller that gets keep_upstream = false must
 // close that connection instead of reusing it.
 //
-// Not here yet: connection pool ownership, TLS on either side, retries, load
-// balancing, timeouts on individual upstream calls and HTTP/2.
+// Not here yet: connection pool ownership, TLS on either side, retries and
+// HTTP/2. Selection is first/ip_hash with passive ejection and lazy
+// connect probes (see proxy_health_maintain).
 import "std.os";
 import "../../http/src/http.sd";
 import "../../json/src/json.sd";
+import "../../io/src/io.sd";
 import "gzip.sd";
 
 struct ProxyRoute {
@@ -24,6 +26,10 @@ struct ProxyRoute {
   port: int;
   kind: string;       // "proxy" or "static"
   root: string;       // static only: document root
+  fails: int;         // consecutive failures in the current window
+  window_start_ms: int;
+  eject_until_ms: int;  // ejected while now_ms < this (0 = in rotation)
+  last_probe_ms: int;
 }
 
 struct ProxyTable {
@@ -134,12 +140,16 @@ pub fn proxy_table_new() -> ProxyTable {
 pub fn proxy_route_add(ref table: ProxyTable, prefix: string, host: string,
                        port: int) {
   push(ref table.routes, ProxyRoute { prefix: prefix, host: host,
-                                      port: port, kind: "proxy", root: "" });
+                                      port: port, kind: "proxy", root: "",
+                                      fails: 0, window_start_ms: 0,
+                                      eject_until_ms: 0, last_probe_ms: 0 });
 }
 
 pub fn proxy_static_add(ref table: ProxyTable, prefix: string, root: string) {
   push(ref table.routes, ProxyRoute { prefix: prefix, host: "", port: 0,
-                                      kind: "static", root: root });
+                                      kind: "static", root: root, fails: 0,
+                                      window_start_ms: 0, eject_until_ms: 0,
+                                      last_probe_ms: 0 });
 }
 
 // A prefix matches only at a segment boundary: "/api" serves "/api" and
@@ -188,28 +198,122 @@ fn proxy_hash_pick(key: string, count: int) -> int {
 // matches (same rule as proxy_route_find), otherwise the chosen member of
 // the longest-prefix group per table.lb.
 pub fn proxy_route_pick(ref table: ProxyTable, path: string,
-                        client_ip: string) -> int {
+                        client_ip: string, now_ms: int) -> int {
   let first = proxy_route_find(ref table, path);
   if first < 0 { return 0 - 1; }
   let prefix = get(ref table.routes, first).prefix;
-  let count = 0;
+  let healthy = List[int]();
+  let all = List[int]();
   let i = 0;
   while i < len(table.routes) {
-    if get(ref table.routes, i).prefix == prefix { count = count + 1; }
-    i = i + 1;
-  }
-  if table.lb != "ip_hash" || count <= 1 { return first; }
-  let slot = proxy_hash_pick(client_ip + " " + path, count);
-  let seen = 0;
-  i = 0;
-  while i < len(table.routes) {
-    if get(ref table.routes, i).prefix == prefix {
-      if seen == slot { return i; }
-      seen = seen + 1;
+    let r = get(ref table.routes, i);
+    if r.prefix == prefix {
+      push(ref all, i);
+      if r.kind == "static" || r.eject_until_ms <= now_ms {
+        push(ref healthy, i);
+      }
     }
     i = i + 1;
   }
-  return first;
+  if len(healthy) == 0 {
+    // Every member is ejected: take the least-sick (earliest expiry) and
+    // let the caller fail or succeed on it - never refuse from the table.
+    let best = get(ref all, 0);
+    let best_until = get(ref table.routes, best).eject_until_ms;
+    let j = 1;
+    while j < len(all) {
+      let cand = get(ref all, j);
+      let u = get(ref table.routes, cand).eject_until_ms;
+      if u < best_until {
+        best_until = u;
+        best = cand;
+      }
+      j = j + 1;
+    }
+    return best;
+  }
+  if table.lb != "ip_hash" || len(healthy) <= 1 { return get(ref healthy, 0); }
+  let slot = proxy_hash_pick(client_ip + " " + path, len(healthy));
+  return get(ref healthy, slot);
+}
+
+// Records one attempt outcome for route `index`. Failures accumulate inside
+// a sliding window anchored at window_start_ms; reaching max_fails ejects
+// the route until now+timeout (and restarts the window there). A success
+// clears both the count and any ejection.
+pub fn proxy_route_record(ref table: ProxyTable, index: int, ok: bool,
+                          now_ms: int, max_fails: int, window_ms: int,
+                          timeout_ms: int) {
+  if index < 0 || index >= len(table.routes) { return; }
+  let r = get(ref table.routes, index);
+  if ok {
+    r.fails = 0;
+    r.window_start_ms = now_ms;
+    r.eject_until_ms = 0;
+  } else {
+    if r.eject_until_ms <= now_ms &&
+       now_ms - r.window_start_ms > window_ms {
+      r.fails = 0;
+      r.window_start_ms = now_ms;
+    }
+    r.fails = r.fails + 1;
+    if r.fails >= max_fails {
+      r.eject_until_ms = now_ms + timeout_ms;
+      r.fails = 0;
+      r.window_start_ms = now_ms + timeout_ms;
+    }
+  }
+  set(ref table.routes, index, r);
+}
+
+// TCP-connect probe with a deadline (epoll wait on a nonblocking connect):
+// true when the peer completes the handshake inside timeout_ms. Connect
+// refused (dead process) is immediate on loopback/LAN paths.
+pub fn proxy_probe_upstream(host: string, port: int, timeout_ms: int) -> bool {
+  let packed = 0;
+  match net_ipv4_parse(host) {
+    Result.Ok(p) => { packed = p; }
+    Result.Err(e) => { return false; }
+  }
+  let fd = io_connect_tcp(packed, port);
+  if fd < 0 { return false; }
+  if io_peer_port(fd) >= 0 {
+    io_close(fd);
+    return true;
+  }
+  let ep = io_epoll_new();
+  io_epoll_add(ep, fd, false, true, 1);
+  let evs = buffer(48);
+  let n = io_epoll_wait(ep, ref evs, 1, timeout_ms);
+  let ok = false;
+  if n > 0 && io_peer_port(fd) >= 0 { ok = true; }
+  io_close(fd);
+  return ok;
+}
+
+// Lazy active probing, called by the serving loop before picking: any
+// ejected route whose timeout expired and whose last probe is at least
+// probe_interval_ms old gets one fresh connect probe, recorded like any
+// other attempt. No-op when probing is disabled (interval < 1).
+pub fn proxy_health_maintain(ref table: ProxyTable, now_ms: int,
+                             probe_interval_ms: int, probe_timeout_ms: int,
+                             max_fails: int, window_ms: int,
+                             timeout_ms: int) {
+  if probe_interval_ms < 1 { return; }
+  let i = 0;
+  while i < len(table.routes) {
+    let r = get(ref table.routes, i);
+    if r.kind == "proxy" && r.eject_until_ms > 0 &&
+       r.eject_until_ms <= now_ms &&
+       now_ms - r.last_probe_ms >= probe_interval_ms {
+      let ok = proxy_probe_upstream(r.host, r.port, probe_timeout_ms);
+      r.last_probe_ms = now_ms;
+      set(ref table.routes, i, r);
+      proxy_route_record(ref table, i, ok, now_ms, max_fails, window_ms,
+                         timeout_ms);
+    }
+    i = i + 1;
+  }
 }
 
 pub fn proxy_route_at(ref table: ProxyTable, index: int) -> ProxyRoute {
@@ -599,6 +703,10 @@ struct ProxyConfig {
   rate_per_sec: int;
   rate_burst: int;
   route_rates: List[RateRule];
+  health_max_fails: int;
+  health_window_ms: int;
+  health_timeout_ms: int;
+  probe_interval_ms: int;
   valid: bool;
   error: string;
 }
@@ -610,6 +718,8 @@ pub fn proxy_config_default() -> ProxyConfig {
                        resp_ops: List[HeaderOp](),
                        rate_per_sec: 0, rate_burst: 0,
                        route_rates: List[RateRule](),
+                       health_max_fails: 3, health_window_ms: 10000,
+                       health_timeout_ms: 30000, probe_interval_ms: 0,
                        valid: false, error: "no config was loaded" };
 }
 
@@ -618,6 +728,8 @@ fn proxy_bad(message: string) -> ProxyConfig {
                        read_ms: 5000, req_ops: List[HeaderOp](),
                        resp_ops: List[HeaderOp](), rate_per_sec: 0,
                        rate_burst: 0, route_rates: List[RateRule](),
+                       health_max_fails: 3, health_window_ms: 10000,
+                       health_timeout_ms: 30000, probe_interval_ms: 0,
                        valid: false, error: message };
 }
 
@@ -666,6 +778,12 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
   let rate_burst = 0;
   let rate_seen = 0;
   let route_rates = List[RateRule]();
+  let health_max_fails = 3;
+  let health_window_ms = 10000;
+  let health_timeout_ms = 30000;
+  let probe_interval_ms = 0;
+  let health_seen = 0;
+  let probe_seen = 0;
   let ver = 0;
   let vi = 0;
   while vi < len(lines) {
@@ -786,6 +904,30 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         }
         push(ref route_rates, RateRule { prefix: rprefix, per_sec: rp2,
                                          burst: rb2 });
+      } else if ver == 2 && get(ref f, 0) == "health" {
+        if len(f) != 4 {
+          return proxy_bad(where + "health takes <max_fails> <window_ms> <timeout_ms>");
+        }
+        if health_seen != 0 { return proxy_bad(where + "health appears twice"); }
+        let hf = proxy_decimal(get(ref f, 1));
+        let hw = proxy_decimal(get(ref f, 2));
+        let ht = proxy_decimal(get(ref f, 3));
+        if hf < 1 || hw < 1 || ht < 1 {
+          return proxy_bad(where + "health values must be positive");
+        }
+        health_seen = 1;
+        health_max_fails = hf;
+        health_window_ms = hw;
+        health_timeout_ms = ht;
+      } else if ver == 2 && get(ref f, 0) == "health_probe" {
+        if len(f) != 2 {
+          return proxy_bad(where + "health_probe takes <interval_ms>");
+        }
+        if probe_seen != 0 { return proxy_bad(where + "health_probe appears twice"); }
+        let pi = proxy_decimal(get(ref f, 1));
+        if pi < 1 { return proxy_bad(where + "health_probe must be positive"); }
+        probe_seen = 1;
+        probe_interval_ms = pi;
       } else if ver == 2 && get(ref f, 0) == "lb" {
         if len(f) != 2 { return proxy_bad(where + "lb takes one method"); }
         if seen_lb != 0 { return proxy_bad(where + "lb appears twice"); }
@@ -820,6 +962,10 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
                        read_ms: read_ms, req_ops: req_ops,
                        resp_ops: resp_ops, rate_per_sec: rate_per_sec,
                        rate_burst: rate_burst, route_rates: route_rates,
+                       health_max_fails: health_max_fails,
+                       health_window_ms: health_window_ms,
+                       health_timeout_ms: health_timeout_ms,
+                       probe_interval_ms: probe_interval_ms,
                        valid: true, error: "" };
 }
 

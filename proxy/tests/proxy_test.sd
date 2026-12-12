@@ -118,6 +118,62 @@ fn header_ops_case() {
   }
 }
 
+fn health_case() {
+  let cfg = proxy_config_parse("version 2\nupstream /api 127.0.0.1 9101\nupstream /api 127.0.0.1 9102\nlb first\nhealth 2 10000 30000\n");
+  check(cfg.valid, "health config: " + cfg.error);
+  check(cfg.health_max_fails == 2 && cfg.health_window_ms == 10000 &&
+        cfg.health_timeout_ms == 30000, "health params parsed");
+  let t = cfg.table;
+  check(proxy_route_pick(ref t, "/api/x", "10.0.0.7", 1000) == 0, "first healthy");
+  proxy_route_record(ref t, 0, false, 1000, 2, 10000, 30000);
+  check(proxy_route_pick(ref t, "/api/x", "10.0.0.7", 1100) == 0, "one fail not ejected");
+  proxy_route_record(ref t, 0, false, 1200, 2, 10000, 30000);
+  check(proxy_route_pick(ref t, "/api/x", "10.0.0.7", 1300) == 1, "ejected after max_fails");
+  check(proxy_route_pick(ref t, "/api/x", "10.0.0.7", 31199) == 1, "still ejected");
+  check(proxy_route_pick(ref t, "/api/x", "10.0.0.7", 31200) == 0, "back after timeout");
+
+  let t2 = cfg.table;
+  proxy_route_record(ref t2, 0, false, 0, 2, 10000, 30000);
+  proxy_route_record(ref t2, 0, false, 20000, 2, 10000, 30000);
+  check(proxy_route_pick(ref t2, "/api/x", "10.0.0.7", 20000) == 0, "window expiry resets count");
+
+  let t3 = cfg.table;
+  proxy_route_record(ref t3, 0, false, 1000, 2, 10000, 30000);
+  proxy_route_record(ref t3, 0, true, 1100, 2, 10000, 30000);
+  proxy_route_record(ref t3, 0, false, 1200, 2, 10000, 30000);
+  check(proxy_route_pick(ref t3, "/api/x", "10.0.0.7", 1300) == 0, "success resets count");
+
+  let t4 = cfg.table;
+  proxy_route_record(ref t4, 0, false, 1000, 1, 10000, 30000);
+  proxy_route_record(ref t4, 1, false, 500, 1, 10000, 30000);
+  check(proxy_route_pick(ref t4, "/api/x", "10.0.0.7", 2000) == 1, "least-sick when all ejected");
+
+  // Active probe: a dead port stays ejected; a live listener is reinstated.
+  let port = 60000 + io_random_below(1000);
+  let t5 = proxy_table_new();
+  proxy_route_add(ref t5, "/api", "127.0.0.1", port);
+  proxy_route_add(ref t5, "/api", "127.0.0.1", port + 1);
+  proxy_route_record(ref t5, 0, false, 1000, 1, 10000, 30000);
+  proxy_health_maintain(ref t5, 32000, 500, 250, 1, 10000, 30000);
+  check(proxy_route_pick(ref t5, "/api/x", "10.0.0.7", 32100) == 1, "dead probe stays ejected");
+  let address = loopback();
+  match net_listen(address, port) {
+    Result.Ok(listener) => {
+      proxy_health_maintain(ref t5, 62500, 500, 250, 1, 10000, 30000);
+      check(proxy_route_pick(ref t5, "/api/x", "10.0.0.7", 62600) == 0, "live probe reinstates");
+      close(listener);
+    }
+    Result.Err(e) => { check(false, "probe listen: " + e); }
+  }
+
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nhealth 0 1000 1000\n").valid,
+        "zero max_fails refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nhealth_probe 0\n").valid,
+        "zero probe interval refused");
+  check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000\nhealth 1 1 1\n").valid,
+        "health needs v2");
+}
+
 fn main() {
   // --- routing: longest prefix wins, -1 when nothing matches
   let table = proxy_table_new();
@@ -219,6 +275,7 @@ fn main() {
   config_case();
   gzip_case();
   header_ops_case();
+  health_case();
   observe_case();
   print("ok");
 }
@@ -316,11 +373,11 @@ fn config_case() {
   check(v2.read_ms == 2500, "read_ms parsed");
   check(v2.table.lb == "ip_hash", "lb parsed");
   let v2t = v2.table;
-  let pick1 = proxy_route_pick(ref v2t, "/api/x", "10.0.0.7");
-  let pick2 = proxy_route_pick(ref v2t, "/api/x", "10.0.0.7");
+  let pick1 = proxy_route_pick(ref v2t, "/api/x", "10.0.0.7", 0);
+  let pick2 = proxy_route_pick(ref v2t, "/api/x", "10.0.0.7", 0);
   check(pick1 == pick2, "ip_hash is stable");
   check(pick1 >= 1 && pick1 <= 2, "pick stays in the /api group");
-  check(proxy_route_pick(ref v2t, "/other", "10.0.0.7") == 0, "root pick");
+  check(proxy_route_pick(ref v2t, "/other", "10.0.0.7", 0) == 0, "root pick");
   check(!proxy_config_parse("version 2\nupstream /a 127.0.0.1 9001\nupstream /a 127.0.0.1 9001\n").valid,
         "exact duplicate upstream refused");
   check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlb nobody\n").valid,
