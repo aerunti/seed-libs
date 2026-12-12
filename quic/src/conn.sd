@@ -89,6 +89,8 @@ pub struct QuicConn {
   retry_token: List[int];
   retry_scid: List[int];      // server-chosen CID carried by the Retry
   pump_dirty: bool;           // tls pump has runnable work (see conn_pump)
+  q_next_sid: List[int];      // highest queued offset per stream
+  q_next_off: List[int];
   gcm_tx_key: List[int];      // last TX key the ctx cache was built for
   gcm_rx_key: List[int];
   last_detect_ms: int;        // last loss-detect sweep in conn_send
@@ -180,7 +182,8 @@ pub fn quic_conn_new(is_server: bool, our_scid: bytes,
     pace_win_start_ms: 0, pace_win_bytes: 0,
     retry_enabled: false, retry_validated: false, retry_pending: false,
     retry_token: List[int](), retry_scid: List[int](),
-    pump_dirty: true, gcm_tx_key: List[int](), gcm_rx_key: List[int](),
+    pump_dirty: true, q_next_sid: List[int](), q_next_off: List[int](),
+    gcm_tx_key: List[int](), gcm_rx_key: List[int](),
     keys_tx_sec: List[int](), keys_tx_out: List[int](),
     last_detect_ms: 0 - 1,
     keys_rx_sec: List[int](), keys_rx_out: List[int](),
@@ -2169,6 +2172,35 @@ pub fn quic_conn_spool_room(ref conn: QuicConn, ref pool: bytes) -> int {
   return room;
 }
 
+// Highest offset already queued for sid. This must survive the
+// send queue emptying: acked segments are pruned, and deriving the
+// next offset from the live queue restarted the stream at 0 after a
+// prune (measured: truncated responses and repeated frame headers
+// once ACK pruning emptied the queue mid-transfer).
+fn conn_queue_next_off(ref conn: QuicConn, sid: int) -> int {
+  let i = 0;
+  while i < len(conn.q_next_sid) {
+    if get(ref conn.q_next_sid, i) == sid {
+      return get(ref conn.q_next_off, i);
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn conn_queue_advance(ref conn: QuicConn, sid: int, end_off: int) {
+  let i = 0;
+  while i < len(conn.q_next_sid) {
+    if get(ref conn.q_next_sid, i) == sid {
+      set(ref conn.q_next_off, i, end_off);
+      return;
+    }
+    i = i + 1;
+  }
+  push(ref conn.q_next_sid, sid);
+  push(ref conn.q_next_off, end_off);
+}
+
 pub fn quic_conn_queue_stream_ex(ref conn: QuicConn, ref send_pool: bytes,
                                  sid: int, ref data: bytes, off: int,
                                  len: int, fin: bool) -> bool {
@@ -2177,15 +2209,7 @@ pub fn quic_conn_queue_stream_ex(ref conn: QuicConn, ref send_pool: bytes,
     conn_compact_spool(ref conn, ref send_pool);
     if conn.sq_used + len > len(send_pool) { return false; }
   }
-  let stream_end = 0;
-  let i = 0;
-  while i < len(conn.sq_sid) {
-    if get(ref conn.sq_sid, i) == sid {
-      let e = get(ref conn.sq_off, i) + get(ref conn.sq_len, i);
-      if e > stream_end { stream_end = e; }
-    }
-    i = i + 1;
-  }
+  let stream_end = conn_queue_next_off(ref conn, sid);
   let pos = conn.sq_used;
   let j = 0;
   while j < len {
@@ -2193,6 +2217,7 @@ pub fn quic_conn_queue_stream_ex(ref conn: QuicConn, ref send_pool: bytes,
     j = j + 1;
   }
   conn.sq_used = conn.sq_used + len;
+  conn_queue_advance(ref conn, sid, stream_end + len);
   push(ref conn.sq_sid, sid);
   push(ref conn.sq_off, stream_end);
   push(ref conn.sq_len, len);

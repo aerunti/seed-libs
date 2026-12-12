@@ -2178,6 +2178,15 @@ pub fn http_response_ok(response: HttpResponse) -> bool { return response.status
 fn http_read_response_limits_inner(ref socket: file, head_limit: int,
                                    body_limit: int,
                                    timeout_ms: int) -> HttpResponse {
+  return http_read_response_prefixed(ref socket, "", head_limit,
+                                     body_limit, timeout_ms);
+}
+
+// Same reader, continuing from bytes the caller already consumed
+// (a head it peeked to decide between streaming and buffering).
+pub fn http_read_response_prefixed(ref socket: file, prefix: string,
+                                   head_limit: int, body_limit: int,
+                                   timeout_ms: int) -> HttpResponse {
   if head_limit < 1 || head_limit > HTTP_MAX_HEAD ||
      body_limit < 0 || body_limit > HTTP_STREAM_MAX_BODY {
     return http_response_error("HTTP response limits out of range");
@@ -2188,7 +2197,7 @@ fn http_read_response_limits_inner(ref socket: file, head_limit: int,
   let started = clock_monotonic_ms();
   if started < 0 { return http_response_error("monotonic clock failed"); }
   let deadline = started + timeout_ms;
-  let raw = "";
+  let raw = prefix;
   let crlf = http_crlf();
   let body_chunked = false;
   let chunked_known = false;
@@ -2294,6 +2303,177 @@ pub fn http_read_response(socket: file) -> HttpResponse {
 // reuse it for the next response on a kept-alive connection (the proxy does).
 pub fn http_read_response_keep(ref socket: file) -> HttpResponse {
   return http_read_response_inner(ref socket);
+}
+
+// Reads only the response head (through the blank line) into head[],
+// leaving the body unread in the socket. status_out gets the status
+// code and body_len_out the Content-Length (-1 when absent or
+// chunked). Used to decide between streaming and buffering before a
+// single body byte is copied.
+pub fn http_response_head_read(ref socket: file, ref head: bytes,
+                               ref head_len: int, ref read_len: int,
+                               ref status_out: int,
+                               ref body_len_out: int) -> bool {
+  let fd = 0;
+  unsafe { fd = file_fd(socket); }
+  let deadline = clock_monotonic_ms() + HTTP_IO_TIMEOUT_MS;
+  let hn = 0;
+  let split = -1;
+  while split < 0 && hn < len(head) {
+    let now = clock_monotonic_ms();
+    if now >= deadline { return false; }
+    let n = io_read_into(fd, ref head, hn, len(head) - hn);
+    if n == 0 - 11 || n == 0 - 35 {
+      // Non-blocking socket with nothing queued: wait for the
+      // readiness the net layer's readers also wait on.
+      match net_wait_readable(socket, socket, 200) {
+        Result.Ok(bits) => { if bits == 0 { return false; } }
+        Result.Err(e) => { return false; }
+      }
+      continue;
+    }
+    if n < 0 { return false; }
+    if n == 0 { return false; }
+    let start = hn;
+    hn = hn + n;
+    let scan = start;
+    while scan + 3 < hn {
+      if head[scan] == 13 && head[scan + 1] == 10 &&
+         head[scan + 2] == 13 && head[scan + 3] == 10 {
+        split = scan + 4;
+        scan = hn;
+      } else {
+        scan = scan + 1;
+      }
+    }
+  }
+  if split < 0 { return false; }
+  read_len = hn;
+  head_len = split;
+  let hv = clone(head[0..split]);
+  let parsed = http_response_head_parse(str(hv), 0);
+  if parsed.status == 0 { return false; }
+  status_out = parsed.status;
+  let cl_s = http_header_value(parsed.headers, "content-length");
+  if len(cl_s) == 0 {
+    body_len_out = 0 - 1;
+  } else {
+    let cl = 0;
+    let i2 = 0;
+    while i2 < len(cl_s) {
+      let d = byte_at(cl_s, i2) - 48;
+      if d < 0 || d > 9 { return false; }
+      cl = cl * 10 + d;
+      i2 = i2 + 1;
+    }
+    body_len_out = cl;
+  }
+  return true;
+}
+
+// Parses a head-only response string (status line + headers, no
+// body) into an HttpResponse with an empty body.
+pub fn http_response_head_parse(hs: string, body_len: int) -> HttpResponse {
+  let data = bytes(hs);
+  let split = -1;
+  let scan = 0;
+  while scan + 3 < len(hs) {
+    if data[scan] == 13 && data[scan + 1] == 10 &&
+       data[scan + 2] == 13 && data[scan + 3] == 10 {
+      split = scan;
+      scan = len(hs);
+    } else { scan = scan + 1; }
+  }
+  if split < 0 { return http_response_error("incomplete HTTP headers"); }
+  let line_end = -1;
+  scan = 0;
+  while scan + 1 < split {
+    if data[scan] == 13 && data[scan + 1] == 10 {
+      line_end = scan;
+      scan = split;
+    } else { scan = scan + 1; }
+  }
+  if line_end < 0 { return http_response_error("invalid HTTP status line"); }
+  let first = -1;
+  scan = 0;
+  while scan < line_end {
+    if data[scan] == 32 { first = scan; scan = line_end; }
+    else { scan = scan + 1; }
+  }
+  if first <= 0 || first >= line_end {
+    return http_response_error("invalid HTTP version");
+  }
+  let second = -1;
+  scan = first + 1;
+  while scan < line_end {
+    if data[scan] == 32 { second = scan; scan = line_end; }
+    else { scan = scan + 1; }
+  }
+  if second <= first + 1 || second >= line_end {
+    return http_response_error("invalid HTTP status code");
+  }
+  let status = 0;
+  let i = first + 1;
+  while i < second {
+    let d = byte_at(hs, i) - 48;
+    if d < 0 || d > 9 { return http_response_error("invalid HTTP status code"); }
+    status = status * 10 + d;
+    i = i + 1;
+  }
+  if i - first != 4 || status < 100 || status > 599 {
+    return http_response_error("invalid HTTP status code");
+  }
+  let reason = hs[second + 1..line_end];
+  let headers = "";
+  if line_end + 2 < split { headers = hs[line_end + 2..split]; }
+  return HttpResponse { status: status, reason: reason, headers: headers,
+                        body: "", error: "" };
+}
+
+// Copies exactly body_len bytes from one socket to another through
+// a fixed caller buffer: memory stays O(len(scratch)) regardless of
+// body size (no whole-body materialisation). Returns bytes copied,
+// or -1 on error/EOF.
+pub fn http_body_copy(ref from: file, ref to: file, body_len: int,
+                      ref scratch: bytes) -> int {
+  if body_len < 0 || len(scratch) < 1 { return 0 - 1; }
+  let ffd = 0;
+  unsafe { ffd = file_fd(from); }
+  let tfd = 0;
+  unsafe { tfd = file_fd(to); }
+  let deadline = clock_monotonic_ms() + HTTP_IO_TIMEOUT_MS;
+  let remaining = body_len;
+  let copied = 0;
+  while remaining > 0 {
+    let now = clock_monotonic_ms();
+    if now >= deadline { return 0 - 1; }
+    let want = remaining;
+    if want > len(scratch) { want = len(scratch); }
+    let n = io_read_into(ffd, ref scratch, 0, want);
+    if n == 0 - 11 || n == 0 - 35 {
+      match net_wait_readable(from, from, 200) {
+        Result.Ok(bits) => { if bits == 0 { return 0 - 1; } }
+        Result.Err(e) => { return 0 - 1; }
+      }
+      continue;
+    }
+    if n <= 0 { return 0 - 1; }
+    let off = 0;
+    while off < n {
+      let w = io_write_from(tfd, ref scratch, off, n - off);
+      if w == 0 - 11 || w == 0 - 35 {
+        // No wait_writable builtin: poll the socket with a zero
+        // timeout by retrying after a short sleep.
+        sleep_ms(2);
+        continue;
+      }
+      if w <= 0 { return 0 - 1; }
+      off = off + w;
+    }
+    remaining = remaining - n;
+    copied = copied + n;
+  }
+  return copied;
 }
 
 fn http_url_error(message: string) -> HttpUrl {

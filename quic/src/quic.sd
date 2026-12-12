@@ -1337,8 +1337,12 @@ pub fn quic_space_detect_loss(ref sp: QuicSpace, now_ms: int,
   lost_sz = List[int](32);
   let peak = sp.rtt_smoothed;
   if sp.rtt_latest > peak { peak = sp.rtt_latest; }
+  // The clock is millisecond-granular and callers poll every few
+  // ms, so a 1 ms time threshold declares freshly sent packets
+  // lost on fast paths (measured: 5x spurious retransmission on
+  // loopback). RFC 9002 §6.2.2 allows a timer granularity floor.
   let time_thr = 9 * peak / 8;
-  if time_thr < 1 { time_thr = 1; }
+  if time_thr < 5 { time_thr = 5; }
   // Survivors compact in place; only the lost_* outputs allocate.
   let sn = len(sp.sent_pn);
   let w = 0;

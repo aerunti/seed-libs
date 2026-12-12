@@ -669,6 +669,12 @@ fn proxy_fake_response(status: int, reason: string, headers: string,
                         body: body, error: "" };
 }
 
+// Bodies at or above this size stream straight from the upstream
+// socket to the client instead of being materialised: memory stays
+// O(scratch) instead of O(body). Below it the buffered path keeps
+// compression and cache stores working.
+const PROXY_STREAM_MIN = 65536;
+
 pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest,
                           client_ip: string, scheme: string,
                           req_ops: List[HeaderOp],
@@ -748,7 +754,52 @@ pub fn proxy_serve_parsed_h2(ref client: file, ref upstream: file,
                              keep_upstream: false, bytes_out: 0 };
       }
     }
-    resp = http_read_response_keep(ref upstream);
+    // Peek the head before copying any body byte: a large
+    // Content-Length response streams through (bounded memory)
+    // when nothing downstream needs the bytes in hand.
+    let peek = buffer(8192);
+    let peek_len = 0;
+    let peek_read = 0;
+    let peek_status = 0;
+    let peek_blen = 0 - 1;
+    let peeked = http_response_head_read(ref upstream, ref peek, ref peek_len,
+                                         ref peek_read, ref peek_status,
+                                         ref peek_blen);
+    if peeked && peek_blen >= PROXY_STREAM_MIN && !cacheable {
+      let pv = clone(peek[0..peek_len]);
+      let sresp = http_response_head_parse(str(pv), peek_blen);
+      if sresp.status != 0 {
+        sresp.headers = proxy_apply_header_ops(sresp.headers, resp_ops);
+        let cors_s = proxy_cors_actual_headers(req, cors);
+        if cors_s != "" {
+          sresp.headers = sresp.headers + cors_s;
+        }
+        if cache_on {
+          sresp.headers = sresp.headers + "X-Cache: BYPASS\r\n";
+        }
+        let shead = proxy_response_head(sresp, peek_blen, "");
+        let serr = proxy_write(ref client, shead);
+        let scopy = 0;
+        if serr == "" {
+          let scratch = buffer(16384);
+          scopy = http_body_copy(ref upstream, ref client, peek_blen,
+                                 ref scratch);
+          if scopy < 0 { serr = "stream body copy failed"; }
+        }
+        return ProxyResult { status: sresp.status, error: serr,
+                             keep_client: stays_open(req.version, req.headers),
+                             keep_upstream: false,
+                             bytes_out: len(shead) + scopy };
+      }
+    }
+    if peeked {
+      let pv2 = clone(peek[0..peek_read]);
+      resp = http_read_response_prefixed(ref upstream, str(pv2),
+                                         HTTP_MAX_HEAD, HTTP_MAX_BODY,
+                                         HTTP_IO_TIMEOUT_MS);
+    } else {
+      resp = http_read_response_keep(ref upstream);
+    }
   }
   if resp.error != "" {
     proxy_send_error(ref client, 502, "Bad Gateway", resp.error);
