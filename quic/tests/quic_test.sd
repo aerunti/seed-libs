@@ -59,6 +59,95 @@ fn eq_at(a: bytes, b: bytes) -> bool {
   return true;
 }
 
+
+// Loopback handshake plumbing: one Initial in (CRYPTO hello), one
+// Initial out (CRYPTO reply). Keys come from the DCID in the
+// client's own header, as a real server would derive them.
+fn quic_handshake_server(sock: file) -> int {
+  let s = sock;
+  match net_udp_recv_from(s, 2048) {
+    Result.Ok(msg) => {
+      let wire = bytes(msg);
+      let total = len(wire) - 6;
+      let pkt = buffer(total);
+      fill_at(ref pkt, wire[6..len(wire)], 0);
+      let d_off = 0;
+      let d_len = 0;
+      let sc_off = 0;
+      let sc_len = 0;
+      let t_off = 0;
+      let t_len = 0;
+      let hlen_field = 0;
+      let pn_off = 0;
+      if !quic_parse_initial_header(ref pkt, 0, total, ref d_off,
+                                    ref d_len, ref sc_off, ref sc_len,
+                                    ref t_off, ref t_len,
+                                    ref hlen_field, ref pn_off) {
+        return 1;
+      }
+      let dcid = clone(pkt[d_off..d_off + d_len]);
+      let client_scid = clone(pkt[sc_off..sc_off + sc_len]);
+      let key = buffer(16);
+      let iv = buffer(12);
+      let hp = buffer(16);
+      // Receiving uses the client's Initial keys; sending (below)
+      // uses the server's — the two directions have separate secrets.
+      quic_initial_keys(dcid, false, ref key, ref iv, ref hp);
+      let tkey = buffer(16);
+      let tiv = buffer(12);
+      let thp = buffer(16);
+      quic_initial_keys(dcid, true, ref tkey, ref tiv, ref thp);
+      let plain = buffer(total);
+      let pn_out = 0;
+      let hdr_out = 0;
+      if !quic_open_initial(ref pkt, total, 0 - 1, ref key, ref iv,
+                            ref hp, ref plain, ref pn_out,
+                            ref hdr_out) {
+        return 2;
+      }
+      let f_off = 0;
+      let f_len = 0;
+      let f_end = total - hdr_out - 16;
+      if !quic_crypto_frame_get(ref plain, 0, f_end, ref f_off,
+                                ref sc_off, ref sc_len) {
+        return 3;
+      }
+      if f_off != 0 || sc_len != 15 { return 4; }
+      let got = plain[sc_off..sc_off + sc_len];
+      let want = bytes("hello-handshake");
+      if !eq_at(got, want) { return 5; }
+      let reply_data = bytes("hello-reply");
+      let resp_plain = buffer(64);
+      let fw = quic_crypto_frame_put(ref resp_plain, 0, 0,
+                                     ref reply_data, 0, len(reply_data));
+      if fw == 0 { return 6; }
+      let resp = buffer(512);
+      let my_scid = unhex("f067a5502a4262b5");
+      let no_token = buffer(0);
+      let rhlen = quic_build_initial_header(ref resp, 0, client_scid,
+                                            my_scid, no_token, fw, 0, 2);
+      if rhlen == 0 { return 7; }
+      fill_at(ref resp, resp_plain[0..fw], rhlen);
+      if !quic_protect(ref resp, rhlen, rhlen + fw, 0, 2, true,
+                       ref tkey, ref tiv, ref thp) {
+        return 8;
+      }
+      let peer = buffer(4);
+      peer[0] = wire[0];
+      peer[1] = wire[1];
+      peer[2] = wire[2];
+      peer[3] = wire[3];
+      let peer_port = wire[4] * 256 + wire[5];
+      let out = resp[0..rhlen + fw + 16];
+      match net_udp_send_to(s, out, peer, peer_port) {
+        Result.Ok(n) => { return 0; }
+        Result.Err(e) => { return 9; }
+      }
+    }
+    Result.Err(e) => { return 10; }
+  }
+}
+
 fn main() {
   let dcid = unhex("8394c8f03e515708");
   let secret = quic_initial_secret(dcid);
@@ -169,6 +258,108 @@ fn main() {
                         ref ckey, ref civ, ref chp, ref plain2),
         "a2 tamper rejected");
 
+
+  // RFC 9000 Appendix A.3 packet-number decoding.
+  check(quic_decode_pn(2821665002, 39730, 2) == 2821692210,
+        "decode pn rfc example");
+  check(quic_decode_pn(0 - 1, 5, 2) == 5, "decode pn first packet");
+  check(quic_decode_pn(65535, 0, 2) == 65536, "decode pn wrap");
+  check(quic_decode_pn(70000, 4464, 2) == 70000, "decode pn same");
+  check(quic_decode_pn(70000, 4000, 2) == 69536, "decode pn delayed");
+
+  // RFC 9001 A.3: build the server Initial header, protect, compare
+  // byte-exact; parse both example headers; open both packets.
+  let a3_payload = unhex(
+
+    "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200" +
+    "130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00" +
+    "020304");
+  check(len(a3_payload) == 99, "a3 payload length");
+  let a3_prot = unhex(
+
+    "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c69797554780bb3" +
+    "8cc5a99f5ede4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84" +
+    "022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee");
+  check(len(a3_prot) == 135, "a3 protected length");
+  let srv_scid = unhex("f067a5502a4262b5");
+  let empty_id = buffer(0);
+  let a3pkt = buffer(135);
+  let a3_hlen = quic_build_initial_header(ref a3pkt, 0, empty_id,
+                                          srv_scid, empty_id, 99, 1, 2);
+  check(a3_hlen == 20, "a3 header length got " + str(a3_hlen));
+  fill_at(ref a3pkt, a3_payload, 20);
+  check(quic_protect(ref a3pkt, 20, 119, 1, 2, true,
+                     ref skey, ref siv, ref shp), "a3 protect runs");
+  let a3_got = a3pkt[0..135];
+  if !eq_at(a3_got, a3_prot) {
+    let d = 0;
+    let dd = 0 - 1;
+    while d < 135 && dd < 0 {
+      if a3_got[d] != a3_prot[d] { dd = d; }
+      d = d + 1;
+    }
+    die("a3 protected packet first diff at " + str(dd) + " got " + str(a3_got[dd]) + " want " + str(a3_prot[dd]));
+  }
+  print("a3 protect ok\n");
+  let p_doff = 0;
+  let p_dlen = 0;
+  let p_soff = 0;
+  let p_slen = 0;
+  let p_toff = 0;
+  let p_tlen = 0;
+  let p_len = 0;
+  let p_pnoff = 0;
+  check(quic_parse_initial_header(ref a3pkt, 0, 135, ref p_doff,
+                                  ref p_dlen, ref p_soff, ref p_slen,
+                                  ref p_toff, ref p_tlen, ref p_len,
+                                  ref p_pnoff) &&
+        p_dlen == 0 && p_slen == 8 && p_tlen == 0 && p_len == 117 &&
+        p_pnoff == 18, "a3 header parse");
+  let a3_wire = buffer(135);
+  fill_at(ref a3_wire, a3_prot, 0);
+  let a3_plain = buffer(99);
+  let a3_pn = 0;
+  let a3_hdr = 0;
+  check(quic_open_initial(ref a3_wire, 135, 0 - 1, ref skey, ref siv,
+                          ref shp, ref a3_plain, ref a3_pn, ref a3_hdr) &&
+        a3_pn == 1 && a3_hdr == 20, "a3 open");
+  check(eq_at(a3_plain, a3_payload), "a3 open payload");
+  check(quic_parse_initial_header(ref pkt, 0, 1200, ref p_doff,
+                                  ref p_dlen, ref p_soff, ref p_slen,
+                                  ref p_toff, ref p_tlen, ref p_len,
+                                  ref p_pnoff) &&
+        p_dlen == 8 && p_slen == 0 && p_tlen == 0 && p_len == 1182 &&
+        p_pnoff == 18, "a2 header parse");
+  let a2_plain = buffer(1162);
+  let a2_pn = 0;
+  let a2_hdr = 0;
+  check(quic_open_initial(ref pkt, 1200, 0 - 1, ref ckey, ref civ,
+                          ref chp, ref a2_plain, ref a2_pn, ref a2_hdr) &&
+        a2_pn == 2 && a2_hdr == 22, "a2 open");
+  check(eq_at(a2_plain, payload), "a2 open payload");
+
+  // CRYPTO frame codec roundtrip.
+  let hs_data = bytes("ClientHello-bytes");
+  let frames = buffer(64);
+  let fw1 = quic_crypto_frame_put(ref frames, 0, 0, ref hs_data, 0,
+                                  len(hs_data));
+  check(fw1 == 20, "crypto frame1 size got " + str(fw1));
+  let fw2 = quic_crypto_frame_put(ref frames, fw1, 17, ref hs_data, 0,
+                                  3);
+  check(fw2 == 6, "crypto frame2 size got " + str(fw2));
+  let f_off = 0;
+  let f_poff = 0;
+  let f_plen = 0;
+  check(quic_crypto_frame_get(ref frames, 0, fw1 + fw2, ref f_off,
+                              ref f_poff, ref f_plen) &&
+        f_off == 0 && f_plen == 17, "crypto frame1 fields");
+  check(quic_crypto_frame_get(ref frames, fw1, fw1 + fw2, ref f_off,
+                              ref f_poff, ref f_plen) &&
+        f_off == 17 && f_plen == 3, "crypto frame2 fields");
+  check(!quic_crypto_frame_get(ref frames, fw1 + fw2, fw1 + fw2,
+                               ref f_off, ref f_poff, ref f_plen),
+        "crypto frame past end refused");
+
   // RFC 9000 Appendix A.1 varint examples, both directions.
   let vcases = buffer(8);
   let vval = 0;
@@ -242,6 +433,104 @@ fn main() {
       close(sock);
     }
     Result.Err(e) => { check(false, "udp bind: " + e); }
+  }
+  // Loopback handshake plumbing: a client Initial carrying one
+  // CRYPTO frame goes to a spawned server task, which derives keys
+  // from the DCID in the packet, opens it, and answers with a
+  // protected server Initial carrying the reply.
+  match net_udp_bind(addr, port + 1) {
+    Result.Ok(server_sock) => {
+      spawn quic_handshake_server(server_sock);
+      sleep_ms(200);
+      match net_udp_bind(addr, port + 2) {
+        Result.Ok(cli_sock) => {
+          let dcid_c = unhex("8394c8f03e515708");
+          let scid_c = unhex("aabbccdd11223344");
+          let ck = buffer(16);
+          let civ2 = buffer(12);
+          let chp2 = buffer(16);
+          check(quic_initial_keys(dcid_c, false, ref ck, ref civ2,
+                                  ref chp2), "loopback client keys");
+          let hello = bytes("hello-handshake");
+          let cbody = buffer(1154);
+          let fw = quic_crypto_frame_put(ref cbody, 0, 0, ref hello, 0,
+                                         len(hello));
+          check(fw == 18, "loopback crypto frame size");
+          let cpkt = buffer(1200);
+          let chlen = quic_build_initial_header(ref cpkt, 0, dcid_c,
+                                                scid_c, empty_id, 1154,
+                                                0, 4);
+          check(chlen == 30, "loopback header length got " +
+                str(chlen));
+          fill_at(ref cpkt, cbody[0..1154], 30);
+          check(quic_protect(ref cpkt, 30, 1184, 0, 4, true, ref ck,
+                             ref civ2, ref chp2), "loopback protect");
+          let cout = cpkt[0..1200];
+          match net_udp_send_to(cli_sock, cout, addr, port + 1) {
+            Result.Ok(n) => {
+              check(n == 1200, "loopback initial sent");
+              match net_udp_recv_from(cli_sock, 2048) {
+                Result.Ok(rmsg) => {
+                  let rwire = bytes(rmsg);
+                  let rtotal = len(rwire) - 6;
+                  let rpkt = buffer(rtotal);
+                  fill_at(ref rpkt, rwire[6..len(rwire)], 0);
+                  let r_doff = 0;
+                  let r_dlen = 0;
+                  let r_soff = 0;
+                  let r_slen = 0;
+                  let r_toff = 0;
+                  let r_tlen = 0;
+                  let r_len = 0;
+                  let r_pnoff = 0;
+                  check(quic_parse_initial_header(ref rpkt, 0, rtotal,
+                                                  ref r_doff, ref r_dlen,
+                                                  ref r_soff, ref r_slen,
+                                                  ref r_toff, ref r_tlen,
+                                                  ref r_len,
+                                                  ref r_pnoff) &&
+                        r_dlen == 8, "loopback reply header");
+                  let rdcid = rpkt[r_doff..r_doff + r_dlen];
+                  check(eq_at(rdcid, scid_c),
+                        "loopback reply dcid is client scid");
+                  let sk2 = buffer(16);
+                  let siv2 = buffer(12);
+                  let shp2 = buffer(16);
+                  check(quic_initial_keys(dcid_c, true, ref sk2,
+                                          ref siv2, ref shp2),
+                        "loopback server keys");
+                  let rplain = buffer(rtotal);
+                  let rpn = 0;
+                  let rhdr = 0;
+                  check(quic_open_initial(ref rpkt, rtotal, 0 - 1,
+                                          ref sk2, ref siv2, ref shp2,
+                                          ref rplain, ref rpn,
+                                          ref rhdr) && rpn == 0,
+                        "loopback reply opens");
+                  let rf_off = 0;
+                  let rf_poff = 0;
+                  let rf_plen = 0;
+                  check(quic_crypto_frame_get(ref rplain, 0,
+                                              rtotal - rhdr - 16,
+                                              ref rf_off, ref rf_poff,
+                                              ref rf_plen) &&
+                        rf_off == 0 && rf_plen == 11,
+                        "loopback reply crypto frame");
+                  let rdata = rplain[rf_poff..rf_poff + rf_plen];
+                  check(eq_at(rdata, bytes("hello-reply")),
+                        "loopback reply data");
+                }
+                Result.Err(e) => { check(false, "loopback recv: " + e); }
+              }
+            }
+            Result.Err(e) => { check(false, "loopback send: " + e); }
+          }
+          close(cli_sock);
+        }
+        Result.Err(e) => { check(false, "loopback client bind: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "loopback server bind: " + e); }
   }
   print("all quic tests passed\n");
 }

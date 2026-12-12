@@ -1,8 +1,9 @@
-// quic.sd — QUIC packet protection (RFC 9000 §17, RFC 9001 §5):
-// Initial-secret derivation and AEAD/header protection for long- and
-// short-header packets. This is the foundation layer of the QUIC
-// stack (PLANO-USHER Phase 8); handshake, streams, loss recovery and
-// QPACK are not here yet.
+// quic.sd — QUIC packet protection and Initial-packet framing
+// (RFC 9000 §16/§17/§19.6, RFC 9001 §5): Initial-secret derivation,
+// AEAD/header protection, packet-number decoding, long-header
+// Initial build/parse, CRYPTO frame codec. This is the foundation
+// layer of the QUIC stack (PLANO-USHER Phase 8); the TLS handshake
+// over CRYPTO streams, streams, loss recovery and QPACK are next.
 //
 // As in the tls lib, one connection's cryptographic state is a caller
 // buffer, not a struct: keys travel as separate `bytes` the caller
@@ -177,9 +178,10 @@ pub fn quic_protect(ref pkt: bytes, header_len: int, plain_end: int,
     pkt[header_len + ci] = sealed[ci];
     ci = ci + 1;
   }
-  let sample = clone(pkt[header_len..header_len + 16]);
-  let mask = aes_encrypt_block(hp, sample);
   let pn_off = header_len - pn_len;
+  if pn_off + 4 + 16 > plain_end + 16 { return false; }
+  let sample = clone(pkt[pn_off + 4..pn_off + 20]);
+  let mask = aes_encrypt_block(hp, sample);
   if long_header {
     pkt[0] = pkt[0] ^ (mask[0] & 15);
   } else {
@@ -210,10 +212,11 @@ pub fn quic_unprotect(ref pkt: bytes, header_len: int, total_len: int,
     return false;
   }
   if len(plain) < total_len - header_len - 16 { return false; }
-  let sample = clone(pkt[header_len..header_len + 16]);
+  let pn_off = header_len - pn_len;
+  if pn_off + 20 > total_len { return false; }
+  let sample = clone(pkt[pn_off + 4..pn_off + 20]);
   let mask = aes_encrypt_block(hp, sample);
   let aad = clone(pkt[0..header_len]);
-  let pn_off = header_len - pn_len;
   if long_header {
     aad[0] = aad[0] ^ (mask[0] & 15);
   } else {
@@ -229,4 +232,242 @@ pub fn quic_unprotect(ref pkt: bytes, header_len: int, total_len: int,
   let ctx = gcm_key(key);
   return gcm_open_at(ref ctx, nonce, ref aad, ref pkt, header_len,
                      total_len - header_len, ref plain, 0);
+}
+
+// ------------------------------------------------- packet numbers
+// RFC 9000 Appendix A.3 decoding, in signed arithmetic (the window
+// comparisons are the pseudocode's; with signed values an expected
+// number below the window half correctly stays put). largest_pn is
+// -1 when nothing has been authenticated in the space yet.
+pub fn quic_decode_pn(largest_pn: int, truncated_pn: int,
+                      pn_len: int) -> int {
+  let pn_win = 1 << (8 * pn_len);
+  let pn_hwin = pn_win / 2;
+  let pn_mask = pn_win - 1;
+  let expected_pn = largest_pn + 1;
+  let inv_mask = 0 - pn_mask - 1;
+  let candidate = (expected_pn & inv_mask) | truncated_pn;
+  if candidate <= expected_pn - pn_hwin &&
+     candidate < 4611686018427387904 - pn_win {
+    return candidate + pn_win;
+  }
+  if candidate > expected_pn + pn_hwin && candidate >= pn_win {
+    return candidate - pn_win;
+  }
+  return candidate;
+}
+
+// ------------------------------------------------------- Initial packets
+// RFC 9000 §17.2.2: form/fixed/type/reserved/pn-length byte, version,
+// DCID and SCID (length-prefixed), Token Length varint + Token,
+// Length varint (packet number + payload + tag), truncated packet
+// number, payload. Only the first byte's low nibble and the packet
+// number bytes are header-protected; everything else parses in the
+// clear even on a protected packet.
+
+fn quic_pn_code(pn_len: int) -> int {
+  if pn_len == 1 { return 0; }
+  if pn_len == 2 { return 1; }
+  if pn_len == 3 { return 2; }
+  if pn_len == 4 { return 3; }
+  return 0 - 1;
+}
+
+// Writes an Initial header (packet number included, unprotected) at
+// pkt[off..]. Returns the header length, or 0 if pn_len is impossible
+// or the header does not fit. payload_len is the payload byte count
+// (without packet number and tag). The caller fills the payload at
+// off+returned and protects the whole packet.
+pub fn quic_build_initial_header(ref pkt: bytes, off: int,
+                                 dcid: bytes, scid: bytes, token: bytes,
+                                 payload_len: int, pn: int,
+                                 pn_len: int) -> int {
+  let code = quic_pn_code(pn_len);
+  if code < 0 || off < 0 || pn < 0 { return 0; }
+  let length = pn_len + payload_len + 16;
+  let total = 1 + 4 + 1 + len(dcid) + 1 + len(scid) +
+              quic_varint_len(len(token)) + len(token) +
+              quic_varint_len(length) + pn_len;
+  if quic_varint_len(len(token)) == 0 || quic_varint_len(length) == 0 ||
+     off + total > len(pkt) {
+    return 0;
+  }
+  let p = off;
+  pkt[p] = 192 | code;
+  p = p + 1;
+  pkt[p] = 0;
+  pkt[p + 1] = 0;
+  pkt[p + 2] = 0;
+  pkt[p + 3] = 1;
+  p = p + 4;
+  pkt[p] = len(dcid);
+  p = p + 1;
+  let i = 0;
+  while i < len(dcid) {
+    pkt[p + i] = dcid[i];
+    i = i + 1;
+  }
+  p = p + len(dcid);
+  pkt[p] = len(scid);
+  p = p + 1;
+  i = 0;
+  while i < len(scid) {
+    pkt[p + i] = scid[i];
+    i = i + 1;
+  }
+  p = p + len(scid);
+  p = p + quic_varint_put(len(token), ref pkt, p);
+  i = 0;
+  while i < len(token) {
+    pkt[p + i] = token[i];
+    i = i + 1;
+  }
+  p = p + len(token);
+  p = p + quic_varint_put(length, ref pkt, p);
+  let v = pn;
+  let j = pn_len - 1;
+  while j >= 0 {
+    pkt[p + j] = v & 255;
+    v = v >> 8;
+    j = j - 1;
+  }
+  return total;
+}
+
+// Parses the cleartext structure of an Initial header at pkt[off..]
+// (protected or not: only the first byte's low nibble and the packet
+// number bytes are masked, and neither is read here). pn_off is where
+// the packet number field starts; its length is for the caller to
+// discover (see quic_open_initial). False on any structural problem.
+pub fn quic_parse_initial_header(ref pkt: bytes, off: int, total: int,
+                                 ref dcid_off: int, ref dcid_len: int,
+                                 ref scid_off: int, ref scid_len: int,
+                                 ref token_off: int, ref token_len: int,
+                                 ref length: int,
+                                 ref pn_off: int) -> bool {
+  if off < 0 || total > len(pkt) || off + 6 > total { return false; }
+  let b0 = pkt[off];
+  if (b0 & 192) != 192 || ((b0 >> 4) & 3) != 0 { return false; }
+  if pkt[off + 1] != 0 || pkt[off + 2] != 0 || pkt[off + 3] != 0 ||
+     pkt[off + 4] != 1 {
+    return false;
+  }
+  let p = off + 5;
+  dcid_len = pkt[p];
+  dcid_off = p + 1;
+  p = p + 1 + dcid_len;
+  if p + 1 > total { return false; }
+  scid_len = pkt[p];
+  scid_off = p + 1;
+  p = p + 1 + scid_len;
+  if p > total { return false; }
+  let tlen = 0;
+  let tval = 0;
+  if !quic_varint_get(ref pkt, p, ref tval, ref tlen) { return false; }
+  token_len = tval;
+  token_off = p + tlen;
+  p = p + tlen + token_len;
+  if p > total { return false; }
+  let llen = 0;
+  let lval = 0;
+  if !quic_varint_get(ref pkt, p, ref lval, ref llen) { return false; }
+  length = lval;
+  pn_off = p + llen;
+  return pn_off <= total;
+}
+
+// Opens a protected Initial packet: discovers the packet-number
+// length by trial (the sample position depends on it), decodes the
+// number against largest_pn (-1 before the first packet), and
+// decrypts into plain. The keys belong to the connection's Initial
+// secrets (derived from the client's chosen DCID — see
+// quic_initial_keys). False if no candidate verifies.
+pub fn quic_open_initial(ref pkt: bytes, total: int, largest_pn: int,
+                         ref key: bytes, ref iv: bytes, ref hp: bytes,
+                         ref plain: bytes, ref pn_out: int,
+                         ref hdr_len_out: int) -> bool {
+  let d_off = 0;
+  let d_len = 0;
+  let s_off = 0;
+  let s_len = 0;
+  let t_off = 0;
+  let t_len = 0;
+  let length = 0;
+  let pn_off = 0;
+  if !quic_parse_initial_header(ref pkt, 0, total, ref d_off, ref d_len,
+                                ref s_off, ref s_len, ref t_off,
+                                ref t_len, ref length, ref pn_off) {
+    return false;
+  }
+  let pn_len = 1;
+  while pn_len <= 4 {
+    let header_len = pn_off + pn_len;
+    if total >= header_len + 16 && length == total - pn_off {
+      if pn_off + 20 > total { pn_len = pn_len + 1; continue; }
+      let sample = clone(pkt[pn_off + 4..pn_off + 20]);
+      let mask = aes_encrypt_block(hp, sample);
+      let trunc = 0;
+      let i = 0;
+      while i < pn_len {
+        trunc = (trunc << 8) | (pkt[pn_off + i] ^ mask[1 + i]);
+        i = i + 1;
+      }
+      let pn = quic_decode_pn(largest_pn, trunc, pn_len);
+      if quic_unprotect(ref pkt, header_len, total, pn, pn_len, true,
+                        ref key, ref iv, ref hp, ref plain) {
+        pn_out = pn;
+        hdr_len_out = header_len;
+        return true;
+      }
+    }
+    pn_len = pn_len + 1;
+  }
+  return false;
+}
+
+// ------------------------------------------------------------ CRYPTO frames
+// RFC 9000 §19.6: type 0x06, offset varint, length varint, data. The
+// handshake byte streams (one per encryption level) are reassembled
+// by offset in the caller; these are just the frame codec.
+
+pub fn quic_crypto_frame_put(ref out: bytes, off: int, offset: int,
+                             ref data: bytes, data_off: int,
+                             data_len: int) -> int {
+  if off < 0 || data_off < 0 || data_len < 0 ||
+     data_off + data_len > len(data) {
+    return 0;
+  }
+  let olen = quic_varint_len(offset);
+  let llen = quic_varint_len(data_len);
+  if olen == 0 || llen == 0 || off + 1 + olen + llen + data_len >
+     len(out) {
+    return 0;
+  }
+  out[off] = 6;
+  let p = off + 1 + quic_varint_put(offset, ref out, off + 1);
+  p = p + quic_varint_put(data_len, ref out, p);
+  let i = 0;
+  while i < data_len {
+    out[p + i] = data[data_off + i];
+    i = i + 1;
+  }
+  return p + data_len - off;
+}
+
+pub fn quic_crypto_frame_get(ref data: bytes, off: int, end: int,
+                             ref offset: int, ref payload_off: int,
+                             ref payload_len: int) -> bool {
+  if off < 0 || off >= end || end > len(data) { return false; }
+  if data[off] != 6 { return false; }
+  let used = 0;
+  let v = 0;
+  if !quic_varint_get(ref data, off + 1, ref v, ref used) {
+    return false;
+  }
+  offset = v;
+  let p = off + 1 + used;
+  if !quic_varint_get(ref data, p, ref v, ref used) { return false; }
+  payload_len = v;
+  payload_off = p + used;
+  return payload_off + payload_len <= end;
 }
