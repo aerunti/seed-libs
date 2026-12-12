@@ -1381,10 +1381,12 @@ fn tls_server_hello(ref s: bytes, body: bytes) -> bytes {
     let v = p + 4;
     if v + el > stop { return why(ref s, "tls: a ServerHello extension runs past the list"); }
     if et == EXT_SUPPORTED_VERSIONS {
+      if said != 0 { return why(ref s, "tls: duplicate supported_versions in ServerHello"); }
       if el != 2 { return why(ref s, "tls: the server's version is not one number"); }
       said = r16(ref body, v);
     }
     if et == EXT_KEY_SHARE && suite == TLS_SUITE {
+      if len(peer) != 0 { return why(ref s, "tls: duplicate key_share in ServerHello"); }
       if el != 36 || r16(ref body, v) != TLS_GROUP || r16(ref body, v + 2) != TLS_SHARE {
         return why(ref s, "tls: the server key share is not x25519");
       }
@@ -1455,6 +1457,10 @@ pub fn tls_encrypted_ok(ref s: bytes, body: bytes) -> int {
     return fail(ref s, "tls: EncryptedExtensions runs past the message");
   }
   let p = 2;
+  let seen_versions = false;
+  let seen_sni = false;
+  let seen_reneg = false;
+  let seen_groups = false;
   while p < stop {
     if p + 4 > stop {
       return fail(ref s, "tls: an EncryptedExtensions entry runs past the list");
@@ -1466,10 +1472,14 @@ pub fn tls_encrypted_ok(ref s: bytes, body: bytes) -> int {
       return fail(ref s, "tls: an EncryptedExtensions entry runs past the list");
     }
     if et == EXT_SUPPORTED_VERSIONS {
+      if seen_versions { return fail(ref s, "tls: duplicate supported_versions"); }
+      seen_versions = true;
       if el != 2 || r16(ref body, v) != TLS_VERSION {
         return fail(ref s, "tls: the server chose a version this client cannot speak");
       }
     } else if et == EXT_SERVER_NAME {
+      if seen_sni { return fail(ref s, "tls: duplicate server_name"); }
+      seen_sni = true;
       // The TLS 1.2 way of saying "I saw the name and I accept it": an empty
       // server_name. TLS 1.3 dropped it, but terminators that grew out of the 1.2
       // world still answer this way, and the answer carries no claim to check —
@@ -1479,13 +1489,18 @@ pub fn tls_encrypted_ok(ref s: bytes, body: bytes) -> int {
         return fail(ref s, "tls: the server sent a name back in EncryptedExtensions");
       }
     } else if et == EXT_RENEGOTIATION {
+      if seen_reneg { return fail(ref s, "tls: duplicate renegotiation_info"); }
+      seen_reneg = true;
       // RFC 5746's acknowledgement, likewise empty. A client that never offered
       // the signalling has nothing to learn from it, and a refusal would turn
       // down the very servers that send it to say renegotiation is not possible.
       if el != 0 {
         return fail(ref s, "tls: renegotiation_info carries content");
       }
-    } else if et != EXT_SUPPORTED_GROUPS {
+    } else if et == EXT_SUPPORTED_GROUPS {
+      if seen_groups { return fail(ref s, "tls: duplicate supported_groups"); }
+      seen_groups = true;
+    } else {
       // The number belongs in the reason: an unexpected extension is the one
       // refusal a caller cannot diagnose from the wire, the records being already
       // encrypted by the time it is seen.
@@ -1670,20 +1685,9 @@ fn tls_verify_cert_verify(ref s: bytes, body: bytes, th: bytes, der: bytes,
     }
     return TLS_OK;
   }
-  if scheme == SIG_RSA_SHA256 {
-    if cert.key_alg != oid_rsa() {
-      return fail(ref s, "tls: an RSA signature needs an RSA public key");
-    }
-    let digest = sha256(content);
-    let pos = 0;
-    let e = 0;
-    let ctx = rsa_read_public(key, ref pos, ref e);
-    if len(ctx) == 0 { return fail(ref s, "tls: the leaf RSA key does not parse"); }
-    if !rsa_verify_sha256(ref ctx, e, digest, sig) {
-      return fail(ref s, "tls: the CertificateVerify signature does not check");
-    }
-    return TLS_OK;
-  }
+  // rsa_pkcs1_sha256 is deliberately absent: RFC 8446 4.4.3 forbids a 1.3
+  // server from selecting it (it remains offered for the TLS 1.2 world in
+  // the ClientHello, whose verification is a different function).
   return fail(ref s, "tls: the server used a signature scheme this client cannot verify");
 }
 
@@ -1840,7 +1844,17 @@ pub fn tls_net_eof(ref s: bytes) {
 // Everything the socket path keeps in a frame while it waits, the state machine
 // keeps in the session, because a step that returns in the middle of a wire has no
 // frame left to keep it in.
+fn tls_wipe_keys(ref s: bytes) {
+  // The long-lived secret storage: both GCM contexts, the IVs, the traffic
+  // and handshake secrets, and the TLS 1.2 area. Local clones a handshake
+  // makes along the way die with their arena; this is the copy that outlives
+  // it, so this is the copy that gets erased.
+  mem_fill_at(ref s, A_RXC, A_EVT - A_RXC, 0);
+  mem_fill_at(ref s, A_K2, TLS_K2_LEN, 0);
+}
+
 fn tls_hs_reset(ref s: bytes) {
+  tls_wipe_keys(ref s);
   si(ref s, S_ERRLEN, 0);
   si(ref s, S_ALERT, 0);
   si(ref s, S_STATE, ST_CLOSED);
@@ -2694,6 +2708,7 @@ pub fn tls_close(ref s: bytes) -> int {
   }
   si(ref s, S_PLAIN, 0);
   si(ref s, S_PLAINLEN, 0);
+  tls_wipe_keys(ref s);
   return TLS_OK;
 }
 
@@ -2891,6 +2906,11 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
   let versions = false;
   let share_ok = false;
   let sig_ok = false;
+  let seen_versions = false;
+  let seen_share = false;
+  let seen_sigalgs = false;
+  let seen_sni = false;
+  let seen_alpn = false;
   while pos + 4 <= end {
     let etype = r16(ref ch, pos);
     let elen = r16(ref ch, pos + 2);
@@ -2899,6 +2919,8 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
       return fail(ref s, "tls: ClientHello extension runs past the message");
     }
     if etype == EXT_SUPPORTED_VERSIONS && elen >= 1 {
+      if seen_versions { return fail(ref s, "tls: duplicate supported_versions"); }
+      seen_versions = true;
       let n = ch[pos];
       if 1 + n > elen {
         return fail(ref s, "tls: supported_versions length runs past the extension");
@@ -2910,6 +2932,8 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
       }
     }
     if etype == EXT_KEY_SHARE && elen >= 2 {
+      if seen_share { return fail(ref s, "tls: duplicate key_share"); }
+      seen_share = true;
       let q = pos + 2;
       let kend = pos + elen;
       while q + 4 <= kend {
@@ -2928,6 +2952,8 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
       }
     }
     if etype == EXT_SIG_ALGS && elen >= 2 {
+      if seen_sigalgs { return fail(ref s, "tls: duplicate signature_algorithms"); }
+      seen_sigalgs = true;
       let q = pos + 2;
       let send = pos + elen;
       while q + 2 <= send {
@@ -2935,8 +2961,14 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
         q = q + 2;
       }
     }
-    if etype == EXT_SERVER_NAME { si(ref s, S_SENT, 1); }
+    if etype == EXT_SERVER_NAME {
+      if seen_sni { return fail(ref s, "tls: duplicate server_name"); }
+      seen_sni = true;
+      si(ref s, S_SENT, 1);
+    }
     if etype == 16 && elen >= 2 {
+      if seen_alpn { return fail(ref s, "tls: duplicate ALPN"); }
+      seen_alpn = true;
       let q = pos + 2;
       let aend = pos + elen;
       while q + 1 <= aend {

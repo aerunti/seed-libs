@@ -220,27 +220,24 @@ pub fn x509_time_ok(ref cert: X509Cert, now: int) -> bool {
   return now >= cert.not_before && now <= cert.not_after;
 }
 
-// Does this certificate name `host`? Subject alternative names decide when they
-// are present, which is what RFC 6125 and every browser does; the common name is
-// consulted only when there is no dNSName at all. A wildcard stands for the
-// whole leftmost label and nothing else.
+// Does this certificate name `host`? Subject alternative names decide, which
+// is what RFC 6125 and every browser does. The common name is not consulted:
+// it is deprecated there, and accepting it silently extends trust to any
+// certificate whose subject was never meant as a name. A wildcard stands for
+// the whole leftmost label and nothing else.
 pub fn x509_matches(ref cert: X509Cert, host: string) -> bool {
   let want = x509_lower(host);
-  if cert.has_san {
-    if cert.dns == "" { return false; }
-    let names = text_split_all(cert.dns, ",");
-    let i = 0;
-    while i < len(names) {
-      let name = x509_lower(get(ref names, i));
-      if name == want { return true; }
-      if x509_wildcard(name, want) { return true; }
-      i = i + 1;
-    }
-    return false;
+  if !cert.has_san { return false; }
+  if cert.dns == "" { return false; }
+  let names = text_split_all(cert.dns, ",");
+  let i = 0;
+  while i < len(names) {
+    let name = x509_lower(get(ref names, i));
+    if name == want { return true; }
+    if x509_wildcard(name, want) { return true; }
+    i = i + 1;
   }
-  let cn = x509_lower(cert.cn);
-  if cn == want { return true; }
-  return x509_wildcard(cn, want);
+  return false;
 }
 
 fn x509_wildcard(name: string, host: string) -> bool {

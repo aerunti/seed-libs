@@ -790,7 +790,7 @@ fn gf_mul_x(ref v: bytes) {
     i = i - 1;
   }
   v[0] = v[0] >> 1;
-  if bot != 0 { v[0] = v[0] ^ 0xE1; }
+  v[0] = v[0] ^ ((0 - bot) & 225);   // masked, not branched: v derives from H
 }
 
 // GHASH nibble table: two 16-entry rows per byte position. This keeps the
@@ -838,14 +838,32 @@ fn ghash_mul(ref acc: bytes, ref tab: bytes, off: int, ref scratch: bytes) {
   let i = 0;
   if !ghash_table_rows_xor_window(ref acc, ref scratch, ref tab, off,
                                   ref scratch, 0, 0) {
+    // Constant-time fallback: every row is read and masked in, so neither
+    // the row chosen nor the number of rows touched depends on acc. It only
+    // runs where the backend has no GHASH intrinsic (the arm64 backend is
+    // such a place), and it costs about sixteen times the table walk - the
+    // price of not leaking the GHASH state through the cache.
     let k = 0;
     while k < 16 { scratch[k] = 0; k = k + 1; }
     i = 0;
     while i < 16 {
-      let o = off + i * 512 + (acc[i] >> 4) * 16;
-      let p = off + i * 512 + 256 + (acc[i] & 15) * 16;
-      k = 0;
-      while k < 16 { scratch[k] = scratch[k] ^ tab[o + k] ^ tab[p + k]; k = k + 1; }
+      let hi = acc[i] >> 4;
+      let lo = acc[i] & 15;
+      let rn = 0;
+      while rn < 16 {
+        let dhi = hi - rn;
+        let mhi = 0 - (1 - (((dhi | (0 - dhi)) >> 63) & 1));
+        let dlo = lo - rn;
+        let mlo = 0 - (1 - (((dlo | (0 - dlo)) >> 63) & 1));
+        let o = off + i * 512 + rn * 16;
+        let p = off + i * 512 + 256 + rn * 16;
+        k = 0;
+        while k < 16 {
+          scratch[k] = scratch[k] ^ (tab[o + k] & mhi) ^ (tab[p + k] & mlo);
+          k = k + 1;
+        }
+        rn = rn + 1;
+      }
       i = i + 1;
     }
     i = 0;
