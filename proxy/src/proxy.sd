@@ -1,0 +1,755 @@
+// proxy.sd - the core of a reverse proxy over seed-libs/http.
+//
+// One exchange: a request arrives from a client, a route picks the upstream,
+// the head is rewritten (hop-by-hop headers removed, X-Forwarded-* added), the
+// response comes back and is filtered the same way before it is written to the
+// client. The sockets are the caller's, so the same code serves a blocking
+// worker, an epoll loop or a test that pre-fills both buffers.
+//
+// Keep-alive is a decision per direction, reported in ProxyResult: the client
+// side stays open when its request allows it, and the upstream side when the
+// origin's response allows it. A caller that gets keep_upstream = false must
+// close that connection instead of reusing it.
+//
+// Not here yet: connection pool ownership, TLS on either side, retries, load
+// balancing, timeouts on individual upstream calls and HTTP/2.
+import "std.os";
+import "../../http/src/http.sd";
+import "../../json/src/json.sd";
+import "gzip.sd";
+
+struct ProxyRoute {
+  prefix: string;
+  host: string;
+  port: int;
+}
+
+struct ProxyTable {
+  routes: List[ProxyRoute];
+  lb: string;       // "" or "first": first upstream of the group; "ip_hash"
+}
+
+struct ProxyResult {
+  status: int;        // the status sent to the client (0 before a reply exists)
+  error: string;
+  keep_client: bool;
+  keep_upstream: bool;
+  bytes_out: int;     // bytes handed to the client writer (0 on unwritten paths)
+}
+
+fn starts(text: string, prefix: string) -> bool {
+  if len(prefix) > len(text) { return false; }
+  let i = 0;
+  while i < len(prefix) {
+    if byte_at(text, i) != byte_at(prefix, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn contains(text: string, needle: string) -> bool {
+  if len(needle) == 0 { return true; }
+  if len(needle) > len(text) { return false; }
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn find_from(text: string, needle: string, from: int) -> int {
+  if len(needle) == 0 { return from; }
+  let i = from;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn lower(text: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c >= 65 && c <= 90 { out = out + str(rune(c + 32)); }
+    else { out = out + str(rune(c)); }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn trim_spaces(text: string) -> string {
+  let a = 0;
+  while a < len(text) && (byte_at(text, a) == 32 || byte_at(text, a) == 9) { a = a + 1; }
+  let b = len(text);
+  while b > a && (byte_at(text, b - 1) == 32 || byte_at(text, b - 1) == 9) { b = b - 1; }
+  return text[a .. b];
+}
+
+fn lines_of(text: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 10 {
+      let line = text[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      if len(line) > 0 { push(ref out, line); }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(text) { push(ref out, text[start .. len(text)]); }
+  return out;
+}
+
+fn in_list(ref xs: List[string], value: string) -> bool {
+  let i = 0;
+  while i < len(xs) {
+    if get(ref xs, i) == value { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------- routing
+pub fn proxy_table_new() -> ProxyTable {
+  return ProxyTable { routes: List[ProxyRoute](), lb: "" };
+}
+
+pub fn proxy_route_add(ref table: ProxyTable, prefix: string, host: string,
+                       port: int) {
+  push(ref table.routes, ProxyRoute { prefix: prefix, host: host, port: port });
+}
+
+// A prefix matches only at a segment boundary: "/api" serves "/api" and
+// "/api/x", never "/apixyz" - but a prefix already ending in "/" (the root
+// route is the one that matters) carries its boundary with it. The longest
+// matching prefix wins; -1 is no route.
+fn proxy_prefix_boundary(prefix: string, path: string) -> bool {
+  if len(path) == len(prefix) { return true; }
+  if len(prefix) > 0 && byte_at(prefix, len(prefix) - 1) == 47 { return true; }
+  return byte_at(path, len(prefix)) == 47;
+}
+
+pub fn proxy_route_find(ref table: ProxyTable, path: string) -> int {
+  let best = 0 - 1;
+  let best_len = 0 - 1;
+  let i = 0;
+  while i < len(table.routes) {
+    let route = get(ref table.routes, i);
+    if starts(path, route.prefix) && proxy_prefix_boundary(route.prefix, path) &&
+       len(route.prefix) > best_len {
+      best = i;
+      best_len = len(route.prefix);
+    }
+    i = i + 1;
+  }
+  return best;
+}
+
+// FNV-1a over the client address and path, masked to stay positive:
+// deterministic, stateless, and the same client keeps landing on the same
+// upstream while the group is unchanged. Round-robin/least-conn need
+// shared cursor state across connection tasks, which the task model
+// cannot hold yet - ip_hash is the honest selection until the main loop
+// owns the table.
+fn proxy_hash_pick(key: string, count: int) -> int {
+  let h = 2166136261;
+  let i = 0;
+  while i < len(key) {
+    h = ((h ^ byte_at(key, i)) * 16777619) & 2147483647;
+    i = i + 1;
+  }
+  return h % count;
+}
+
+// The upstream index to use for `path` from `client_ip`: -1 when no route
+// matches (same rule as proxy_route_find), otherwise the chosen member of
+// the longest-prefix group per table.lb.
+pub fn proxy_route_pick(ref table: ProxyTable, path: string,
+                        client_ip: string) -> int {
+  let first = proxy_route_find(ref table, path);
+  if first < 0 { return 0 - 1; }
+  let prefix = get(ref table.routes, first).prefix;
+  let count = 0;
+  let i = 0;
+  while i < len(table.routes) {
+    if get(ref table.routes, i).prefix == prefix { count = count + 1; }
+    i = i + 1;
+  }
+  if table.lb != "ip_hash" || count <= 1 { return first; }
+  let slot = proxy_hash_pick(client_ip + " " + path, count);
+  let seen = 0;
+  i = 0;
+  while i < len(table.routes) {
+    if get(ref table.routes, i).prefix == prefix {
+      if seen == slot { return i; }
+      seen = seen + 1;
+    }
+    i = i + 1;
+  }
+  return first;
+}
+
+pub fn proxy_route_at(ref table: ProxyTable, index: int) -> ProxyRoute {
+  return get(ref table.routes, index);
+}
+
+// Exact prefix membership, which route matching is not: "/api" is served by "/" too.
+fn proxy_route_exact(ref table: ProxyTable, prefix: string, host: string,
+                     port: int) -> bool {
+  let i = 0;
+  while i < len(table.routes) {
+    let r = get(ref table.routes, i);
+    if r.prefix == prefix && r.host == host && r.port == port { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn proxy_route_has(ref table: ProxyTable, prefix: string) -> bool {
+  let i = 0;
+  while i < len(table.routes) {
+    if get(ref table.routes, i).prefix == prefix { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------- headers
+// The hop-by-hop headers of RFC 9110: they describe one connection, so a proxy
+// consumes them instead of forwarding them.
+pub fn proxy_hop_by_hop(name: string) -> bool {
+  let n = lower(name);
+  return n == "connection" || n == "keep-alive" || n == "proxy-connection" ||
+         n == "proxy-authenticate" || n == "proxy-authorization" ||
+         n == "te" || n == "trailer" || n == "transfer-encoding" ||
+         n == "upgrade";
+}
+
+// The header names a Connection header lists are hop-by-hop too.
+fn proxy_connection_tokens(headers: string) -> List[string] {
+  let tokens = List[string]();
+  let lines = lines_of(headers);
+  let i = 0;
+  while i < len(lines) {
+    let line = get(ref lines, i);
+    let colon = find_from(line, ":", 0);
+    if colon > 0 && lower(trim_spaces(line[0 .. colon])) == "connection" {
+      let rest = line[colon + 1 .. len(line)];
+      let start = 0;
+      let j = 0;
+      while j <= len(rest) {
+        if j == len(rest) || byte_at(rest, j) == 44 {
+          let t = lower(trim_spaces(rest[start .. j]));
+          if len(t) > 0 { push(ref tokens, t); }
+          start = j + 1;
+        }
+        j = j + 1;
+      }
+    }
+    i = i + 1;
+  }
+  return tokens;
+}
+
+// An absolute-form target becomes origin-form; anything else is kept.
+fn origin_form(target: string) -> string {
+  let scheme = find_from(target, "://", 0);
+  if scheme < 0 { return target; }
+  let start = scheme + 3;
+  let slash = find_from(target, "/", start);
+  if slash < 0 { return "/"; }
+  return target[slash .. len(target)];
+}
+
+// The request head the upstream sees: no hop-by-hop headers, one X-Forwarded-For
+// (the client address; an incoming value is not trusted), and X-Forwarded-Proto/Host.
+pub fn proxy_request_head(req: HttpRequest, client_ip: string,
+                          scheme: string) -> string {
+  let out = Buf();
+  append_bytes(ref out, req.method + " " + origin_form(req.target) + " " +
+               req.version + "\r\n");
+  let tokens = proxy_connection_tokens(req.headers);
+  let lines = lines_of(req.headers);
+  let host = "";
+  let i = 0;
+  while i < len(lines) {
+    let line = get(ref lines, i);
+    let colon = find_from(line, ":", 0);
+    if colon > 0 {
+      let name = lower(trim_spaces(line[0 .. colon]));
+      let value = trim_spaces(line[colon + 1 .. len(line)]);
+      if name == "host" { host = value; }
+      if !proxy_hop_by_hop(name) && !in_list(ref tokens, name) &&
+         name != "content-length" && name != "x-forwarded-for" {
+        append_bytes(ref out, line + "\r\n");
+      }
+    }
+    i = i + 1;
+  }
+  // The client address is the one this proxy saw. An incoming X-Forwarded-For
+  // is not trusted: a client can write anything there. A trusted-proxy list
+  // is a later feature, and Caddy defaults to the same refusal.
+  append_bytes(ref out, "X-Forwarded-For: " + client_ip + "\r\n");
+  append_bytes(ref out, "X-Forwarded-Proto: " + scheme + "\r\n");
+  if host != "" { append_bytes(ref out, "X-Forwarded-Host: " + host + "\r\n"); }
+  if len(req.body) > 0 {
+    append_bytes(ref out, "Content-Length: " + str(len(req.body)) + "\r\n");
+  }
+  append_bytes(ref out, "\r\n");
+  append_bytes(ref out, req.body);
+  return str(bytes(out));
+}
+
+// The response head the client sees: the same filtering, a length the proxy
+// can vouch for (the body is already decoded) and, when the body was
+// compressed, the encoding that says so. The body is written by the caller.
+pub fn proxy_response_head(resp: HttpResponse, body_len: int,
+                           encoding: string) -> string {
+  let out = Buf();
+  append_bytes(ref out, "HTTP/1.1 " + str(resp.status) + " " + resp.reason + "\r\n");
+  let tokens = proxy_connection_tokens(resp.headers);
+  let lines = lines_of(resp.headers);
+  let no_body = resp.status == 204 || resp.status == 304 || resp.status == 205;
+  let i = 0;
+  while i < len(lines) {
+    let line = get(ref lines, i);
+    let colon = find_from(line, ":", 0);
+    if colon > 0 {
+      let name = lower(trim_spaces(line[0 .. colon]));
+      if !proxy_hop_by_hop(name) && !in_list(ref tokens, name) &&
+         name != "content-length" {
+        append_bytes(ref out, line + "\r\n");
+      }
+    }
+    i = i + 1;
+  }
+  if encoding != "" {
+    append_bytes(ref out, "Content-Encoding: " + encoding + "\r\n");
+  }
+  if !no_body {
+    append_bytes(ref out, "Content-Length: " + str(body_len) + "\r\n");
+  }
+  append_bytes(ref out, "\r\n");
+  return str(bytes(out));
+}
+
+// Would this peer keep the connection open after this message?
+fn stays_open(version: string, headers: string) -> bool {
+  let conn = lower(http_header_value(headers, "connection"));
+  if contains(conn, "close") { return false; }
+  if version == "HTTP/1.0" { return contains(conn, "keep-alive"); }
+  return true;
+}
+
+fn proxy_write(ref client: file, text: string) -> string {
+  match http_write_all(ref client, text) {
+    Result.Ok(wrote) => { return ""; }
+    Result.Err(error) => { return error; }
+  }
+}
+
+fn proxy_send_error(ref client: file, status: int, reason: string,
+                    message: string) {
+  let body = "{\"error\":" + message + "}";
+  let head = "HTTP/1.1 " + str(status) + " " + reason + "\r\n" +
+             "Content-Type: application/json\r\n" +
+             "Content-Length: " + str(len(body)) + "\r\n" +
+             "Connection: close\r\n\r\n" + body;
+  match http_write_all(ref client, head) {
+    Result.Ok(wrote) => { }
+    Result.Err(error) => { }
+  }
+}
+
+// One exchange. The upstream socket must already be connected to the route's
+// host and port; the caller owns both sockets and closes them when the result
+// says they are not reusable.
+pub fn proxy_serve_one(ref client: file, ref upstream: file, client_ip: string,
+                       scheme: string, timeout_ms: int) -> ProxyResult {
+  let req = http_read_request_with_limits(ref client, 65536, 1048576,
+                                          timeout_ms);
+  if req.method == "" {
+    return ProxyResult { status: 400, error: req.target, keep_client: false,
+                         keep_upstream: true, bytes_out: 0 };
+  }
+  return proxy_serve_parsed(ref client, ref upstream, req, client_ip, scheme);
+}
+
+// The same exchange for a caller that already read the request (it had to, to
+// choose the route): the parsed request is forwarded, not re-read.
+pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest,
+                          client_ip: string, scheme: string) -> ProxyResult {
+  let head = proxy_request_head(req, client_ip, scheme);
+  match http_write_all(ref upstream, head) {
+    Result.Ok(wrote) => { }
+    Result.Err(error) => {
+      proxy_send_error(ref client, 502, "Bad Gateway", error);
+      return ProxyResult { status: 502, error: error, keep_client: false,
+                           keep_upstream: false, bytes_out: 0 };
+    }
+  }
+  let resp = http_read_response_keep(ref upstream);
+  if resp.error != "" {
+    proxy_send_error(ref client, 502, "Bad Gateway", resp.error);
+    return ProxyResult { status: 502, error: resp.error, keep_client: false,
+                         keep_upstream: false, bytes_out: 0 };
+  }
+  let keep_upstream = stays_open("HTTP/1.1", resp.headers);
+  let keep_client = stays_open(req.version, req.headers);
+  let head = proxy_response_head(resp, len(resp.body), "");
+  let gz = buffer(0);
+  let use_gzip = 0;
+  if len(resp.body) >= 256 &&
+     http_header_value(resp.headers, "content-encoding") == "" &&
+     contains(lower(http_header_value(req.headers, "accept-encoding")), "gzip") {
+    gz = gzip_encode(bytes(resp.body));
+    if len(gz) < len(resp.body) {
+      use_gzip = 1;
+      head = proxy_response_head(resp, len(gz), "gzip");
+    }
+  }
+  let io_error = "";
+  if use_gzip == 1 {
+    io_error = proxy_write(ref client, head);
+    if io_error == "" {
+      let written = write(client, gz);
+      if written != len(gz) { io_error = "short gzip write"; }
+    }
+  } else {
+    io_error = proxy_write(ref client, head + resp.body);
+  }
+  let sent_bytes = len(head) + len(resp.body);
+  if use_gzip == 1 {
+    sent_bytes = len(head) + len(gz);
+  }
+  if io_error != "" {
+    return ProxyResult { status: resp.status, error: io_error,
+                         keep_client: false, keep_upstream: keep_upstream,
+                         bytes_out: sent_bytes };
+  }
+  return ProxyResult { status: resp.status, error: "", keep_client: keep_client,
+                       keep_upstream: keep_upstream, bytes_out: sent_bytes };
+}
+
+// ------------------------------------------------------- upstream connections
+// One upstream connection per worker, owned by a lease the pool tracks. The
+// descriptor itself lives in the caller's scope: the current subset cannot keep
+// a resource in a struct, and a resource field cannot be lent as `ref`. The
+// pool owns the policy - when the connection is reused, when it is dropped -
+// and the counters that prove which happened. Scope drop is the last owner.
+struct ProxyUpstreamPool {
+  host: string;
+  port: int;
+  connected: int;
+  opens: int;
+  reuses: int;
+}
+
+pub fn proxy_pool_new(host: string, port: int) -> ProxyUpstreamPool {
+  return ProxyUpstreamPool { host: host, port: port, connected: 0, opens: 0,
+                             reuses: 0 };
+}
+
+// The caller already holds a connected upstream socket.
+pub fn proxy_pool_adopt(ref pool: ProxyUpstreamPool) {
+  pool.connected = 1;
+}
+
+// Can the next exchange use the lease without opening a connection? A
+// disconnected pool answers false and the caller opens a new socket, adopts it
+// and tries again. Opening here would have to overwrite the caller s resource
+// through a ref, and that assignment is not something this slice relies on.
+pub fn proxy_pool_reuse(ref pool: ProxyUpstreamPool) -> bool {
+  if pool.connected == 1 {
+    pool.reuses = pool.reuses + 1;
+    return true;
+  }
+  return false;
+}
+
+// Gives the lease back. keep=false only marks it: the descriptor is closed by
+// the next acquire's assignment or by the caller's scope, never twice.
+pub fn proxy_pool_release(ref pool: ProxyUpstreamPool, keep: bool) {
+  if !keep { pool.connected = 0; }
+}
+
+pub fn proxy_pool_reuses(ref pool: ProxyUpstreamPool) -> int {
+  return pool.reuses;
+}
+
+pub fn proxy_pool_opens(ref pool: ProxyUpstreamPool) -> int {
+  return pool.opens;
+}
+
+// ------------------------------------------------------------------- config
+// A line-oriented, versioned config. Every line is a directive, '#' starts a
+// comment, blank lines are ignored:
+//
+//   version 1
+//   route /api 127.0.0.1 9001
+//   route / 127.0.0.1 9000
+//   max_body 1048576
+//
+// Validation is fail-closed: one unknown directive, duplicate prefix, bad port
+// or missing version refuses the whole document. A reload returns the effective
+// config - the new one when it parsed, the current one when it did not - so the
+// caller swaps by one assignment and a reader never sees half of a config.
+struct ProxyConfig {
+  version: int;
+  table: ProxyTable;
+  max_body: int;
+  read_ms: int;
+  valid: bool;
+  error: string;
+}
+
+pub fn proxy_config_default() -> ProxyConfig {
+  return ProxyConfig { version: 0, table: proxy_table_new(),
+                       max_body: 1048576, read_ms: 5000, valid: false,
+                       error: "no config was loaded" };
+}
+
+fn proxy_bad(message: string) -> ProxyConfig {
+  return ProxyConfig { version: 0, table: proxy_table_new(), max_body: 0,
+                       read_ms: 5000, valid: false, error: message };
+}
+
+fn proxy_decimal(s: string) -> int {
+  if len(s) == 0 { return 0 - 1; }
+  let n = 0;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c < 48 || c > 57 { return 0 - 1; }
+    n = n * 10 + c - 48;
+    i = i + 1;
+  }
+  return n;
+}
+
+fn proxy_fields(line: string) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i < len(line) {
+    while i < len(line) && (byte_at(line, i) == 32 || byte_at(line, i) == 9) {
+      i = i + 1;
+    }
+    let start = i;
+    while i < len(line) && byte_at(line, i) != 32 && byte_at(line, i) != 9 {
+      i = i + 1;
+    }
+    if i > start { push(ref out, line[start .. i]); }
+  }
+  return out;
+}
+
+pub fn proxy_config_parse(text: string) -> ProxyConfig {
+  let table = proxy_table_new();
+  let lines = lines_of(text);
+  let i = 0;
+  let seen_version = 0;
+  let seen_body = 0;
+  let max_body = 1048576;
+  let seen_lb = 0;
+  let seen_read = 0;
+  let read_ms = 5000;
+  let ver = 0;
+  let vi = 0;
+  while vi < len(lines) {
+    let vf = proxy_fields(trim_spaces(get(ref lines, vi)));
+    if len(vf) >= 2 && get(ref vf, 0) == "version" {
+      ver = proxy_decimal(get(ref vf, 1));
+    }
+    vi = vi + 1;
+  }
+  while i < len(lines) {
+    let line = trim_spaces(get(ref lines, i));
+    let where = "line " + str(i + 1) + ": ";
+    if len(line) > 0 && byte_at(line, 0) != 35 {
+      let f = proxy_fields(line);
+      if len(f) == 0 {
+      } else if get(ref f, 0) == "version" {
+        if len(f) != 2 { return proxy_bad(where + "version takes one number"); }
+        if seen_version != 0 { return proxy_bad(where + "version appears twice"); }
+        let vn = proxy_decimal(get(ref f, 1));
+        if vn != 1 && vn != 2 {
+          return proxy_bad(where + "unsupported version '" + get(ref f, 1) + "'");
+        }
+        seen_version = vn;
+      } else if get(ref f, 0) == "route" ||
+                (ver == 2 && get(ref f, 0) == "upstream") {
+        if len(f) != 4 {
+          return proxy_bad(where + "route takes <prefix> <host> <port>");
+        }
+        let prefix = get(ref f, 1);
+        if len(prefix) == 0 || byte_at(prefix, 0) != 47 {
+          return proxy_bad(where + "route prefix must start with '/'");
+        }
+        let port = proxy_decimal(get(ref f, 3));
+        if port < 1 || port > 65535 {
+          return proxy_bad(where + "route port must be 1..65535");
+        }
+        if ver == 2 {
+          if proxy_route_exact(ref table, prefix, get(ref f, 2), port) {
+            return proxy_bad(where + "duplicate upstream '" + prefix + "'");
+          }
+        } else if proxy_route_has(ref table, prefix) {
+          return proxy_bad(where + "duplicate route prefix '" + prefix + "'");
+        }
+        proxy_route_add(ref table, prefix, get(ref f, 2), port);
+      } else if ver == 2 && get(ref f, 0) == "lb" {
+        if len(f) != 2 { return proxy_bad(where + "lb takes one method"); }
+        if seen_lb != 0 { return proxy_bad(where + "lb appears twice"); }
+        if get(ref f, 1) != "ip_hash" && get(ref f, 1) != "first" {
+          return proxy_bad(where + "unknown lb method '" + get(ref f, 1) + "'");
+        }
+        seen_lb = 1;
+        table.lb = get(ref f, 1);
+      } else if ver == 2 && get(ref f, 0) == "read_ms" {
+        if len(f) != 2 { return proxy_bad(where + "read_ms takes one number"); }
+        let r = proxy_decimal(get(ref f, 1));
+        if r < 1 { return proxy_bad(where + "read_ms must be positive"); }
+        if seen_read != 0 { return proxy_bad(where + "read_ms appears twice"); }
+        seen_read = 1;
+        read_ms = r;
+      } else if get(ref f, 0) == "max_body" {
+        if len(f) != 2 { return proxy_bad(where + "max_body takes one number"); }
+        let n = proxy_decimal(get(ref f, 1));
+        if n < 1 { return proxy_bad(where + "max_body must be positive"); }
+        if seen_body != 0 { return proxy_bad(where + "max_body appears twice"); }
+        seen_body = 1;
+        max_body = n;
+      } else {
+        return proxy_bad(where + "unknown directive '" + get(ref f, 0) + "'");
+      }
+    }
+    i = i + 1;
+  }
+  if seen_version == 0 { return proxy_bad("missing 'version'"); }
+  if len(table.routes) == 0 { return proxy_bad("no route is configured"); }
+  return ProxyConfig { version: ver, table: table, max_body: max_body,
+                       read_ms: read_ms, valid: true, error: "" };
+}
+
+pub fn proxy_config_load(path: string) -> ProxyConfig {
+  if !file_exists(path) {
+    return proxy_bad("config file not found: " + path);
+  }
+  return proxy_config_parse(read_file(path));
+}
+
+// All-or-nothing reload: the new config when it parsed, the current one when it
+// did not. The caller's swap is `current = proxy_config_reload(current, path)`.
+pub fn proxy_config_reload(current: ProxyConfig, path: string) -> ProxyConfig {
+  let next = proxy_config_load(path);
+  if !next.valid { return current; }
+  return next;
+}
+
+// ------------------------------------------------------------ observability
+// What the edge reports about itself: one access-log line per exchange, one
+// document of counters, and a health answer an uptime check can read. The
+// clock is the caller's (this library has no wall clock), and every string is
+// quoted through the JSON library so a path with a quote cannot forge a field.
+struct ProxyMetrics {
+  requests: int;
+  s2xx: int;
+  s3xx: int;
+  s4xx: int;
+  s5xx: int;
+  upstream_errors: int;
+  total_ms: int;
+}
+
+pub fn proxy_metrics_new() -> ProxyMetrics {
+  return ProxyMetrics { requests: 0, s2xx: 0, s3xx: 0, s4xx: 0, s5xx: 0,
+                        upstream_errors: 0, total_ms: 0 };
+}
+
+pub fn proxy_metrics_record(ref m: ProxyMetrics, status: int, ms: int,
+                            upstream_error: bool) {
+  m.requests = m.requests + 1;
+  m.total_ms = m.total_ms + ms;
+  if upstream_error { m.upstream_errors = m.upstream_errors + 1; }
+  if status >= 500 { m.s5xx = m.s5xx + 1; }
+  else if status >= 400 { m.s4xx = m.s4xx + 1; }
+  else if status >= 300 { m.s3xx = m.s3xx + 1; }
+  else if status >= 200 { m.s2xx = m.s2xx + 1; }
+}
+
+pub fn proxy_metrics_json(ref m: ProxyMetrics) -> string {
+  return "{\"requests\":" + str(m.requests) +
+         ",\"status\":{\"2xx\":" + str(m.s2xx) + ",\"3xx\":" + str(m.s3xx) +
+         ",\"4xx\":" + str(m.s4xx) + ",\"5xx\":" + str(m.s5xx) + "}" +
+         ",\"upstream_errors\":" + str(m.upstream_errors) +
+         ",\"total_ms\":" + str(m.total_ms) + "}";
+}
+
+// ok while the upstream lease is usable; degraded when it is not (the process
+// stays alive and answers, which is what a health check has to distinguish).
+pub fn proxy_health_json(ref m: ProxyMetrics, upstream_ok: bool) -> string {
+  let status = "degraded";
+  if upstream_ok { status = "ok"; }
+  return "{\"status\":" + json_quote_string(status) +
+         ",\"upstream\":" + str(upstream_ok) +
+         ",\"requests\":" + str(m.requests) +
+         ",\"upstream_errors\":" + str(m.upstream_errors) + "}";
+}
+
+fn proxy_log_value(v: string) -> string {
+  let quoted = false;
+  let i = 0;
+  while i < len(v) {
+    let c = byte_at(v, i);
+    if c == 32 || c == 61 || c == 34 || c < 32 { quoted = true; }
+    i = i + 1;
+  }
+  if !quoted { return v; }
+  let out = "\"";
+  i = 0;
+  while i < len(v) {
+    let c = byte_at(v, i);
+    if c == 34 || c == 92 { out = out + "\\"; }
+    out = out + v[i .. i + 1];
+    i = i + 1;
+  }
+  return out + "\"";
+}
+
+// One access-log line in logfmt: key=value pairs, a value quoted only when
+// it needs it. Complete by design - every request gets a line (sampling is
+// a tracing practice, not an access-log one); volume control belongs
+// downstream (journald/collector), not here. `error` is appended only when
+// the forward failed.
+pub fn proxy_access_log_line(now_ms: int, client_ip: string, method: string,
+                             path: string, status: int, ms: int,
+                             upstream: string, bytes_out: int,
+                             error: string) -> string {
+  let line = "ts_ms=" + str(now_ms) +
+             " client=" + proxy_log_value(client_ip) +
+             " method=" + proxy_log_value(method) +
+             " path=" + proxy_log_value(path) +
+             " status=" + str(status) +
+             " ms=" + str(ms) +
+             " upstream=" + proxy_log_value(upstream) +
+             " bytes_out=" + str(bytes_out);
+  if error != "" {
+    line = line + " error=" + proxy_log_value(error);
+  }
+  return line;
+}

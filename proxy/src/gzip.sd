@@ -1,0 +1,144 @@
+// gzip.sd - one gzip member over the DEFLATE fixed-Huffman block.
+//
+// The edge compresses a response body when the client asked for gzip. This is a
+// real encoder: greedy LZ77 over a hash chain, then the fixed Huffman codes of
+// RFC 1951, wrapped with the CRC-32 and length of RFC 1952. It is not zlib's
+// encoder (no lazy matching, no dynamic trees), so it trades ratio for a small,
+// readable implementation.
+import "../../checksum/src/checksum.sd";
+
+fn rev_bits(value: int, nbits: int) -> int {
+  let out = 0;
+  let i = 0;
+  while i < nbits {
+    out = (out << 1) | ((value >> i) & 1);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn put_bits(ref out: bytes, ref pos: int, value: int, nbits: int) {
+  let i = 0;
+  while i < nbits {
+    if ((value >> i) & 1) != 0 {
+      out[pos / 8] = out[pos / 8] | (1 << (pos % 8));
+    }
+    pos = pos + 1;
+    i = i + 1;
+  }
+}
+
+// Fixed Huffman literal/length code (RFC 1951 §3.2.6).
+// Huffman codes go most significant bit first, so the code is reversed
+// before the LSB-first writer.
+fn put_lit(ref out: bytes, ref pos: int, v: int) {
+  if v <= 143 {
+    put_bits(ref out, ref pos, rev_bits(0x30 + v, 8), 8);
+  } else if v <= 255 {
+    put_bits(ref out, ref pos, rev_bits(0x190 + v - 144, 9), 9);
+  } else if v <= 279 {
+    put_bits(ref out, ref pos, rev_bits(v - 256, 7), 7);
+  } else {
+    put_bits(ref out, ref pos, rev_bits(0xc0 + v - 280, 8), 8);
+  }
+}
+
+fn hash3(data: bytes, at: int) -> int {
+  return ((data[at] * 31 + data[at + 1]) * 31 + data[at + 2]) & 0xffff;
+}
+
+fn put_length(ref out: bytes, ref pos: int, n: int) {
+  let base = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35,
+              43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+  let extra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+               4, 4, 4, 4, 5, 5, 5, 5, 0];
+  let i = 0;
+  while i < 28 && base[i + 1] <= n { i = i + 1; }
+  put_lit(ref out, ref pos, 257 + i);
+  if extra[i] > 0 { put_bits(ref out, ref pos, n - base[i], extra[i]); }
+}
+
+fn put_distance(ref out: bytes, ref pos: int, d: int) {
+  let base = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257,
+              385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289,
+              16385, 24577];
+  let extra = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+               9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+  let i = 0;
+  while i < 29 && base[i + 1] <= d { i = i + 1; }
+  put_bits(ref out, ref pos, rev_bits(i, 5), 5);
+  if extra[i] > 0 { put_bits(ref out, ref pos, d - base[i], extra[i]); }
+}
+
+fn put_u32le(ref out: bytes, at: int, v: int) {
+  out[at] = v & 255;
+  out[at + 1] = (v >> 8) & 255;
+  out[at + 2] = (v >> 16) & 255;
+  out[at + 3] = (v >> 24) & 255;
+}
+
+pub fn gzip_encode(data: bytes) -> bytes {
+  let out = buffer(len(data) * 2 + 128);
+  out[0] = 0x1f;
+  out[1] = 0x8b;
+  out[2] = 8;      // deflate
+  out[3] = 0;      // no flags
+  out[8] = 0;      // XFL
+  out[9] = 3;      // OS: Unix
+  let pos = 10 * 8;
+
+  put_bits(ref out, ref pos, 1, 1);   // BFINAL
+  put_bits(ref out, ref pos, 1, 2);   // BTYPE = fixed Huffman
+
+  let head = List[int]();
+  let i = 0;
+  while i < 65536 { push(ref head, -1); i = i + 1; }
+  let prev = List[int]();
+  i = 0;
+  while i < len(data) { push(ref prev, -1); i = i + 1; }
+
+  let at = 0;
+  while at < len(data) {
+    let best = 0;
+    let best_dist = 0;
+    if at + 2 < len(data) {
+      let h = hash3(data, at);
+      let cand = get(ref head, h);
+      let chain = 0;
+      while cand >= 0 && chain < 32 && at - cand <= 32768 {
+        let l = 0;
+        while l < 258 && at + l < len(data) && data[cand + l] == data[at + l] {
+          l = l + 1;
+        }
+        if l > best { best = l; best_dist = at - cand; }
+        cand = get(ref prev, cand);
+        chain = chain + 1;
+      }
+      set(ref prev, at, get(ref head, h));
+      set(ref head, h, at);
+    }
+    if best >= 3 {
+      put_length(ref out, ref pos, best);
+      put_distance(ref out, ref pos, best_dist);
+      let j = 1;
+      while j < best {
+        if at + j + 2 < len(data) {
+          let h = hash3(data, at + j);
+          set(ref prev, at + j, get(ref head, h));
+          set(ref head, h, at + j);
+        }
+        j = j + 1;
+      }
+      at = at + best;
+    } else {
+      put_lit(ref out, ref pos, data[at]);
+      at = at + 1;
+    }
+  }
+  put_lit(ref out, ref pos, 256);   // end of block
+  let end = (pos + 7) / 8;
+  put_u32le(ref out, end, checksum_crc32(data));
+  put_u32le(ref out, end + 4, len(data));
+  let member = out[0 .. end + 8];
+  return member;
+}

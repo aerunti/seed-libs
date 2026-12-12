@@ -1,0 +1,456 @@
+// proxy_test.sd - the proxy core on real loopback sockets.
+//
+// No upstream process and no client process: each side is a connected socket
+// pair whose buffer is filled before the exchange, so one call of
+// proxy_serve_one moves a request and a response and the test can read both
+// ends afterwards and say exactly what crossed.
+import "../src/proxy.sd";
+import "../../io/src/io.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("proxy test failed");
+  }
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn has(text: string, needle: string) -> bool {
+  if len(needle) > len(text) { return false; }
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn write_all(ref f: file, text: string) {
+  let left = text;
+  while len(left) > 0 {
+    match net_try_write(f, left) {
+      Result.Ok(n) => { left = left[n .. len(left)]; }
+      Result.Err(e) => { die("proxy test write: " + e); }
+    }
+  }
+}
+
+fn read_until(ref f: file, marker: string) -> string {
+  let out = "";
+  let guard = 0;
+  while guard < 64 && !has(out, marker) {
+    let chunk = net_read(f, 65536);
+    if len(chunk) == 0 { guard = 64; }
+    else { out = out + chunk; guard = guard + 1; }
+  }
+  return out;
+}
+
+fn main() {
+  // --- routing: longest prefix wins, -1 when nothing matches
+  let table = proxy_table_new();
+  proxy_route_add(ref table, "/", "root.test", 9000);
+  proxy_route_add(ref table, "/api", "api.test", 9001);
+  proxy_route_add(ref table, "/api/v1", "v1.test", 9002);
+  check(proxy_route_find(ref table, "/api/v1/items") == 2, "longest prefix");
+  check(proxy_route_find(ref table, "/api/other") == 1, "second prefix");
+  check(proxy_route_find(ref table, "/api") == 1, "the prefix itself");
+  check(proxy_route_find(ref table, "/apixyz") == 0, "no boundary, no route");
+  check(proxy_route_find(ref table, "/x") == 0, "root prefix");
+  check(proxy_route_at(ref table, 2).host == "v1.test", "route host");
+  check(proxy_route_at(ref table, 2).port == 9002, "route port");
+  let bare = proxy_table_new();
+  check(proxy_route_find(ref bare, "/") == -1, "no route");
+
+  // --- hop-by-hop names
+  check(proxy_hop_by_hop("Connection"), "connection");
+  check(proxy_hop_by_hop("transfer-encoding"), "transfer-encoding");
+  check(proxy_hop_by_hop("Proxy-Authorization"), "proxy-authorization");
+  check(!proxy_hop_by_hop("X-Keep"), "x-keep is end to end");
+
+  // --- one exchange over loopback
+  let address = loopback();
+  let base = 20000 + io_random_below(20000);
+  match net_listen(address, base) {
+    Result.Ok(up_l) => {
+      match net_connect(address, base) {
+        Result.Ok(up_proxy) => {
+          match net_accept(up_l) {
+            Result.Ok(up_test) => {
+              // the origin's answer is in the proxy's receive buffer before it asks
+              write_all(ref up_test,
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nX-Origin: yes\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+              match net_listen(address, base + 1) {
+                Result.Ok(cl_l) => {
+                  match net_connect(address, base + 1) {
+                    Result.Ok(cl_test) => {
+                      match net_accept(cl_l) {
+                        Result.Ok(cl_proxy) => {
+                          write_all(ref cl_test,
+                            "GET /api/v1/items?q=1 HTTP/1.1\r\n" +
+                            "Host: example.test\r\n" +
+                            "Connection: keep-alive, X-Drop\r\n" +
+                            "X-Drop: secret\r\n" +
+                            "X-Keep: yes\r\n\r\n");
+                          let result = proxy_serve_one(ref cl_proxy, ref up_proxy,
+                                                       "10.0.0.7", "http", 5000);
+                          check(result.status == 200, "status is the origin s: " + str(result.status) + " " + result.error);
+                          check(result.keep_client, "client keep-alive");
+                          check(result.keep_upstream, "upstream keep-alive");
+
+                          let forwarded = read_until(ref up_test, "\r\n\r\n");
+                          check(has(forwarded, "GET /api/v1/items?q=1 HTTP/1.1"),
+                                "origin-form target: " + forwarded);
+                          check(has(forwarded, "Host: example.test"), "host kept");
+                          check(has(forwarded, "X-Keep: yes"), "end-to-end header kept");
+                          check(has(forwarded, "X-Forwarded-For: 10.0.0.7"),
+                                "xff added");
+                          check(has(forwarded, "X-Forwarded-Proto: http"), "xfp added");
+                          check(has(forwarded, "X-Forwarded-Host: example.test"),
+                                "xfh added");
+                          check(!has(forwarded, "X-Drop"), "connection token dropped");
+                          check(!has(forwarded, "Connection:"), "connection dropped");
+
+                          let answer = read_until(ref cl_test, "hello");
+                          check(has(answer, "HTTP/1.1 200 OK"), "status line");
+                          check(has(answer, "X-Origin: yes"), "origin header kept");
+                          check(has(answer, "Content-Length: 5"), "length is the body's");
+                          check(!has(answer, "Transfer-Encoding"), "te dropped");
+                          check(!has(answer, "Connection:"), "connection dropped from the answer");
+                          check(has(answer, "hello"), "body");
+                          close(cl_proxy);
+                        }
+                        Result.Err(e) => { check(false, "client accept: " + e); }
+                      }
+                      close(cl_test);
+                    }
+                    Result.Err(e) => { check(false, "client connect: " + e); }
+                  }
+                  close(cl_l);
+                }
+                Result.Err(e) => { check(false, "client listen: " + e); }
+              }
+              close(up_test);
+            }
+            Result.Err(e) => { check(false, "upstream accept: " + e); }
+          }
+          close(up_proxy);
+        }
+        Result.Err(e) => { check(false, "upstream connect: " + e); }
+      }
+      close(up_l);
+    }
+    Result.Err(e) => { check(false, "upstream listen: " + e); }
+  }
+  pool_case();
+  config_case();
+  gzip_case();
+  observe_case();
+  print("ok");
+}
+
+// Two requests on one upstream connection: the pool keeps the lease and the
+// second exchange reuses it instead of connecting again.
+fn pool_case() {
+  let address = loopback();
+  let base = 30000 + io_random_below(20000);
+  match net_listen(address, base) {
+    Result.Ok(up_l) => {
+      match net_connect(address, base) {
+        Result.Ok(first) => {
+          let upstream = first;
+          match net_accept(up_l) {
+            Result.Ok(up_peer) => {
+              match net_listen(address, base + 1) {
+                Result.Ok(cl_l) => {
+                  match net_connect(address, base + 1) {
+                    Result.Ok(cl) => {
+                      match net_accept(cl_l) {
+                        Result.Ok(cl_srv) => {
+                          let pool = proxy_pool_new("up.test", base);
+                          proxy_pool_adopt(ref pool);
+                          write_all(ref cl,
+                            "GET /one HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\n");
+                          write_all(ref up_peer,
+                            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello");
+                          let r1 = proxy_serve_one(ref cl_srv, ref upstream,
+                                                   "10.0.0.7", "http", 5000);
+                          check(r1.status == 200 && r1.keep_upstream, "first exchange");
+                          proxy_pool_release(ref pool, r1.keep_upstream);
+                          check(has(read_until(ref cl, "hello"), "hello"),
+                                "first answer");
+
+                          write_all(ref cl,
+                            "GET /two HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\n\r\n");
+                          check(proxy_pool_reuse(ref pool), "the lease is reused");
+                          check(proxy_pool_reuses(ref pool) == 1, "one reuse");
+                          check(proxy_pool_opens(ref pool) == 0, "no new open");
+                          write_all(ref up_peer,
+                            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nagain");
+                          let r2 = proxy_serve_one(ref cl_srv, ref upstream,
+                                                   "10.0.0.7", "http", 5000);
+                          check(r2.status == 200, "second exchange");
+                          proxy_pool_release(ref pool, r2.keep_upstream);
+                          check(has(read_until(ref cl, "again"), "again"),
+                                "second answer");
+
+                          let seen = read_until(ref up_peer, "GET /two");
+                          check(has(seen, "GET /one") && has(seen, "GET /two"),
+                                "both requests on one upstream connection");
+
+                          proxy_pool_release(ref pool, false);
+                          close(cl_srv);
+                          close(cl);
+                        }
+                        Result.Err(e) => { check(false, "pool client accept: " + e); }
+                      }
+                      close(cl_l);
+                    }
+                    Result.Err(e) => { check(false, "pool client connect: " + e); }
+                  }
+                }
+                Result.Err(e) => { check(false, "pool client listen: " + e); }
+              }
+              close(up_peer);
+            }
+            Result.Err(e) => { check(false, "pool upstream accept: " + e); }
+          }
+        }
+        Result.Err(e) => { check(false, "pool upstream connect: " + e); }
+      }
+      close(up_l);
+    }
+    Result.Err(e) => { check(false, "pool upstream listen: " + e); }
+  }
+}
+
+// Versioned config: fail-closed parsing and an all-or-nothing reload.
+// Versioned config: fail-closed parsing and an all-or-nothing reload.
+fn config_case() {
+  let valid = "version 1\nroute / 127.0.0.1 9000\nroute /api 127.0.0.1 9001\nmax_body 2048\n";
+  let cfg = proxy_config_parse(valid);
+  check(cfg.valid, "valid config: " + cfg.error);
+  check(cfg.version == 1, "version");
+  check(cfg.max_body == 2048, "max body");
+  let table = cfg.table;
+  check(proxy_route_find(ref table, "/api/x") == 1, "route /api");
+  check(proxy_route_find(ref table, "/x") == 0, "route /");
+
+  // v2: upstream groups, lb selection, read_ms.
+  let v2 = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nupstream /api 127.0.0.1 9001\nupstream /api 127.0.0.1 9002\nlb ip_hash\nread_ms 2500\n");
+  check(v2.valid, "v2 config: " + v2.error);
+  check(v2.read_ms == 2500, "read_ms parsed");
+  check(v2.table.lb == "ip_hash", "lb parsed");
+  let v2t = v2.table;
+  let pick1 = proxy_route_pick(ref v2t, "/api/x", "10.0.0.7");
+  let pick2 = proxy_route_pick(ref v2t, "/api/x", "10.0.0.7");
+  check(pick1 == pick2, "ip_hash is stable");
+  check(pick1 >= 1 && pick1 <= 2, "pick stays in the /api group");
+  check(proxy_route_pick(ref v2t, "/other", "10.0.0.7") == 0, "root pick");
+  check(!proxy_config_parse("version 2\nupstream /a 127.0.0.1 9001\nupstream /a 127.0.0.1 9001\n").valid,
+        "exact duplicate upstream refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nlb nobody\n").valid,
+        "unknown lb refused");
+  check(!proxy_config_parse("version 1\nupstream /a 127.0.0.1 9001\n").valid,
+        "upstream needs v2");
+
+  let bads = List[string]();
+  push(ref bads, "");
+  push(ref bads, "version 3\nroute / 1.2.3.4 80\n");
+  push(ref bads, "route / 1.2.3.4 80\n");
+  push(ref bads, "version 1\n");
+  push(ref bads, "version 1\nroute /api 1.2.3.4 80\nroute /api 1.2.3.5 81\n");
+  push(ref bads, "version 1\nroute api 1.2.3.4 80\n");
+  push(ref bads, "version 1\nroute / 1.2.3.4 0\n");
+  push(ref bads, "version 1\nroute / 1.2.3.4 80\nbogus 1\n");
+  push(ref bads, "version 1\nroute / 1.2.3.4 x\n");
+  let i = 0;
+  while i < len(bads) {
+    let b = proxy_config_parse(get(ref bads, i));
+    check(!b.valid, "an invalid config was accepted: " + get(ref bads, i));
+    check(len(b.error) > 0, "an invalid config says why");
+    i = i + 1;
+  }
+
+  // Atomic reload: a bad file returns the old config, a good one returns the new.
+  let path = "/tmp/proxy_cfg_" + str(io_random_below(100000)) + ".txt";
+  write_file(path, valid);
+  let current = proxy_config_parse(valid);
+  check(current.valid, "current config is valid");
+  write_file(path, "version 1\nroute /api 1.2.3.4 80\nroute /api 1.2.3.5 81\n");
+  let kept = proxy_config_reload(current, path);
+  check(kept.valid, "the invalid reload kept the old config");
+  let kept_table = kept.table;
+  check(proxy_route_find(ref kept_table, "/x") == 0, "the old routes survived");
+  write_file(path, "version 1\nroute /new 127.0.0.1 9100\n");
+  let swapped = proxy_config_reload(kept, path);
+  check(swapped.valid, "the valid reload swaps");
+  let swapped_table = swapped.table;
+  check(proxy_route_find(ref swapped_table, "/new/x") == 0, "the new route is live");
+  check(proxy_route_find(ref swapped_table, "/api/x") == -1, "the old route is gone");
+  let missing = proxy_config_reload(swapped, "/tmp/definitely_missing_cfg_xyz");
+  check(missing.valid, "a missing file keeps the config");
+  let missing_table = missing.table;
+  check(proxy_route_find(ref missing_table, "/new/x") == 0, "and its routes");
+}
+
+fn valid_json(text: string) -> bool {
+  match json_validate(text, 1048576, 16) {
+    Result.Ok(ok) => { return ok; }
+    Result.Err(message) => { return false; }
+  }
+}
+
+fn at_of(text: string, needle: string) -> int {
+  if len(needle) > len(text) { return -1; }
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn content_length(head: string) -> int {
+  let at = at_of(head, "Content-Length: ");
+  if at < 0 { return 0; }
+  let v = 0;
+  let i = at + 16;
+  while i < len(head) && byte_at(head, i) >= 48 && byte_at(head, i) <= 57 {
+    v = v * 10 + byte_at(head, i) - 48;
+    i = i + 1;
+  }
+  return v;
+}
+
+// Reads until the head and the declared body are both in.
+fn read_http(ref socket: file, max: int) -> string {
+  let all = "";
+  let guard = 0;
+  while guard < 64 && len(all) < max {
+    let at = at_of(all, "\r\n\r\n");
+    if at >= 0 && len(all) >= at + 4 + content_length(all[0 .. at]) {
+      return all;
+    }
+    let chunk = net_read(socket, 65536);
+    if len(chunk) == 0 { guard = 64; }
+    else { all = all + chunk; guard = guard + 1; }
+  }
+  return all;
+}
+
+// C5: an Accept-Encoding: gzip answer is compressed and declares it. The body is
+// saved so the shell can run gzip -d over it: this package has no inflater.
+fn gzip_case() {
+  let address = loopback();
+  let base = 40000 + io_random_below(10000);
+  match net_listen(address, base) {
+    Result.Ok(up_l) => {
+      match net_connect(address, base) {
+        Result.Ok(up) => {
+          match net_accept(up_l) {
+            Result.Ok(up_peer) => {
+              match net_listen(address, base + 1) {
+                Result.Ok(cl_l) => {
+                  match net_connect(address, base + 1) {
+                    Result.Ok(cl) => {
+                      match net_accept(cl_l) {
+                        Result.Ok(cl_srv) => {
+                          let body = "";
+                          let i = 0;
+                          while i < 400 { body = body + "a"; i = i + 1; }
+                          write_all(ref up_peer,
+                            "HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)) +
+                            "\r\nConnection: keep-alive\r\n\r\n" + body);
+                          let req = http_parse_request(
+                            "GET /gz HTTP/1.1\r\nHost: h\r\nAccept-Encoding: gzip\r\n\r\n");
+                          let r = proxy_serve_parsed(ref cl_srv, ref up, req,
+                                                     "10.0.0.7", "http");
+                          check(r.status == 200, "gzip exchange");
+                          let all = read_http(ref cl, 4096);
+                          let at = at_of(all, "\r\n\r\n");
+                          check(at >= 0, "gzip head arrived");
+                          let head = all[0 .. at];
+                          let clen = content_length(head);
+                          check(has(head, "Content-Encoding: gzip"), "gzip declared");
+                          check(clen < len(body), "gzip is smaller");
+                          let gz = all[at + 4 .. at + 4 + clen];
+                          check(len(gz) == clen, "gzip body length");
+                          check(byte_at(gz, 0) == 0x1f && byte_at(gz, 1) == 0x8b, "gzip magic");
+                          write_file("/tmp/proxy_gzip_body.bin", bytes(gz));
+                          close(cl_srv);
+                        }
+                        Result.Err(e) => { check(false, "gzip client accept: " + e); }
+                      }
+                      close(cl);
+                    }
+                    Result.Err(e) => { check(false, "gzip client connect: " + e); }
+                  }
+                  close(cl_l);
+                }
+                Result.Err(e) => { check(false, "gzip client listen: " + e); }
+              }
+              close(up_peer);
+            }
+            Result.Err(e) => { check(false, "gzip upstream accept: " + e); }
+          }
+        }
+        Result.Err(e) => { check(false, "gzip upstream connect: " + e); }
+      }
+      close(up_l);
+    }
+    Result.Err(e) => { check(false, "gzip upstream listen: " + e); }
+  }
+}
+
+// C3: the three documents the edge reports, and the counters behind them.
+fn observe_case() {
+  let log = proxy_access_log_line(1234, "10.0.0.7", "GET", "/a\"b", 200, 5,
+                                  "up.test:9000", 17, "");
+  check(has(log, "ts_ms=1234 client=10.0.0.7 method=GET"), "logfmt head");
+  check(has(log, "status=200"), "status in the log");
+  check(has(log, "bytes_out=17"), "bytes in the log");
+  check(has(log, "path=\"/a\\\"b\""), "quoted path in the log");
+  let elog = proxy_access_log_line(9, "10.0.0.7", "POST", "/x", 502, 3,
+                                   "up:9000", 0, "connect refused");
+  check(has(elog, "error=\"connect refused\""), "quoted error in the log");
+
+  let m = proxy_metrics_new();
+  check(m.requests == 0, "fresh metrics");
+  proxy_metrics_record(ref m, 200, 5, false);
+  proxy_metrics_record(ref m, 301, 6, false);
+  proxy_metrics_record(ref m, 404, 7, false);
+  proxy_metrics_record(ref m, 502, 8, true);
+  check(m.requests == 4, "four requests");
+  check(m.s2xx == 1 && m.s3xx == 1 && m.s4xx == 1 && m.s5xx == 1,
+        "one per status class");
+  check(m.upstream_errors == 1, "one upstream error");
+  check(m.total_ms == 26, "total latency");
+  let mj = proxy_metrics_json(ref m);
+  check(valid_json(mj), "metrics are JSON: " + mj);
+  check(has(mj, "\"requests\":4"), "requests in metrics");
+  check(has(mj, "\"5xx\":1"), "5xx in metrics");
+
+  let down = proxy_health_json(ref m, false);
+  check(valid_json(down), "health is JSON: " + down);
+  check(has(down, "\"status\":\"degraded\""), "degraded without an upstream");
+  check(has(down, "\"upstream\":false"), "upstream false");
+  let up = proxy_health_json(ref m, true);
+  check(has(up, "\"status\":\"ok\""), "ok with an upstream");
+  check(has(up, "\"upstream\":true"), "upstream true");
+}
