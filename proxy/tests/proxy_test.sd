@@ -265,6 +265,22 @@ fn config_case() {
   check(!proxy_config_parse("version 1\nupstream /a 127.0.0.1 9001\n").valid,
         "upstream needs v2");
 
+  // v2 statics: typed route, conflicts refused both ways.
+  let st = proxy_config_parse("version 2\nstatic /files /srv/www\nroute / 127.0.0.1 9000\n");
+  check(st.valid, "static config: " + st.error);
+  let stt = st.table;
+  check(proxy_route_at(ref stt, 0).kind == "static", "static kind");
+  check(proxy_route_at(ref stt, 0).root == "/srv/www", "static root");
+  check(proxy_route_find(ref stt, "/files/a.txt") == 0, "static prefix routes");
+  check(!proxy_config_parse("version 2\nstatic /a /srv\nstatic /a /other\n").valid,
+        "duplicate static prefix refused");
+  check(!proxy_config_parse("version 2\nstatic /a /srv\nroute /a 127.0.0.1 9000\n").valid,
+        "route over static refused");
+  check(!proxy_config_parse("version 2\nroute /a 127.0.0.1 9000\nstatic /a /srv\n").valid,
+        "static over route refused");
+  check(!proxy_config_parse("version 1\nstatic /a /srv\n").valid,
+        "static needs v2");
+
   let bads = List[string]();
   push(ref bads, "");
   push(ref bads, "version 3\nroute / 1.2.3.4 80\n");

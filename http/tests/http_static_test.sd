@@ -1,0 +1,173 @@
+import "std.os";
+import "../src/http.sd";
+import "../../io/src/io.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("http static test failed");
+  }
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn has(text: string, needle: string) -> bool {
+  if len(needle) > len(text) { return false; }
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn index_of(text: string, needle: string) -> int {
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn read_until(ref f: file, marker: string) -> string {
+  let out = "";
+  let guard = 0;
+  while guard < 64 && !has(out, marker) {
+    let chunk = net_read(f, 65536);
+    if len(chunk) == 0 { guard = 64; }
+    else { out = out + chunk; guard = guard + 1; }
+  }
+  return out;
+}
+
+fn etag_of(raw: string) -> string {
+  let i = index_of(raw, "ETag: ");
+  if i < 0 { return ""; }
+  let start = i + 6;
+  let rest = raw[start..len(raw)];
+  let end = index_of(rest, "\r");
+  if end < 0 { return ""; }
+  return rest[0..end];
+}
+
+// One choreographed exchange: listen, connect, accept, serve once with the
+// given parsed request parts, read the raw response up to `marker`.
+fn serve_once(port: int, method: string, target: string, version: string,
+              headers: string, root: string, marker: string,
+              ref raw: string) -> HttpStaticResult {
+  let address = loopback();
+  match net_listen(address, port) {
+    Result.Ok(listener) => {
+      match net_connect(address, port) {
+        Result.Ok(client) => {
+          match net_accept(listener) {
+            Result.Ok(sock) => {
+              let r = http_serve_static(ref sock, method, target, version,
+                                        headers, root);
+              raw = read_until(ref client, marker);
+              close(client);
+              close(listener);
+              return r;
+            }
+            Result.Err(e) => { check(false, "accept: " + e); }
+          }
+        }
+        Result.Err(e) => { check(false, "connect: " + e); }
+      }
+      close(listener);
+    }
+    Result.Err(e) => { check(false, "listen: " + e); }
+  }
+  return HttpStaticResult { status: 0, keep_alive: false, bytes_out: 0 };
+}
+
+fn main() {
+  let root = "http_static_fixture";
+  mkdir(root);
+  mkdir(root + "/sub");
+  write_file(root + "/index.html", "<h1>root</h1>");
+  write_file(root + "/style.css", "body{margin:0}");
+  write_file(root + "/data.json", "{\"a\":1}");
+  write_file(root + "/sub/page.txt", "0123456789abcdef");
+  write_file(root + "/sub/index.html", "<p>sub</p>");
+
+  let base = 40000 + io_random_below(10000);
+  let raw = "";
+
+  let r1 = serve_once(base, "GET", "/style.css", "HTTP/1.1", "", root,
+                      "body{margin:0}", ref raw);
+  check(r1.status == 200, "200 on css: " + str(r1.status));
+  check(r1.keep_alive, "http/1.1 default keep-alive");
+  check(has(raw, "Content-Type: text/css"), "css mime: " + raw);
+  check(has(raw, "Accept-Ranges: bytes"), "accept-ranges advertised");
+  let etag = etag_of(raw);
+  check(len(etag) > 2 && byte_at(etag, 0) == 34, "etag present: " + etag);
+  check(r1.bytes_out == len(raw), "bytes_out matches wire bytes");
+
+  let r2 = serve_once(base + 1, "GET", "/style.css", "HTTP/1.1",
+                      "If-None-Match: " + etag, root, "\r\n\r\n", ref raw);
+  check(r2.status == 304, "304 on if-none-match: " + str(r2.status));
+  check(!has(raw, "body{"), "304 has no body");
+
+  let r3 = serve_once(base + 2, "GET", "/sub/page.txt", "HTTP/1.1",
+                      "Range: bytes=2-5", root, "2345", ref raw);
+  check(r3.status == 206, "206 on range: " + str(r3.status));
+  check(has(raw, "Content-Range: bytes 2-5/16"), "content-range: " + raw);
+  check(has(raw, "2345"), "slice body: " + raw);
+
+  let r4 = serve_once(base + 3, "GET", "/sub/page.txt", "HTTP/1.1",
+                      "Range: bytes=-4", root, "cdef", ref raw);
+  check(r4.status == 206 && has(raw, "cdef"), "suffix range: " + raw);
+
+  let r5 = serve_once(base + 4, "GET", "/sub/page.txt", "HTTP/1.1",
+                      "Range: bytes=99-100", root, "\r\n\r\n", ref raw);
+  check(r5.status == 416, "416 on unsatisfiable: " + str(r5.status));
+  check(has(raw, "Content-Range: bytes */16"), "416 content-range: " + raw);
+
+  let r6 = serve_once(base + 5, "HEAD", "/data.json", "HTTP/1.1", "", root,
+                      "\r\n\r\n", ref raw);
+  check(r6.status == 200, "200 on HEAD: " + str(r6.status));
+  check(has(raw, "Content-Length: 7"), "HEAD carries full length: " + raw);
+  check(!has(raw, "{\"a\"}"), "HEAD has no body");
+
+  let r7 = serve_once(base + 6, "POST", "/style.css", "HTTP/1.1", "", root,
+                      "method not allowed", ref raw);
+  check(r7.status == 405, "405 on POST: " + str(r7.status));
+
+  let r8 = serve_once(base + 7, "GET", "/../secret", "HTTP/1.1", "", root,
+                      "invalid path", ref raw);
+  check(r8.status == 400, "400 on parent segment: " + str(r8.status));
+
+  let r9 = serve_once(base + 8, "GET", "/missing.txt", "HTTP/1.1", "", root,
+                      "not found", ref raw);
+  check(r9.status == 404, "404 on missing: " + str(r9.status));
+
+  let r10 = serve_once(base + 9, "GET", "/sub", "HTTP/1.1", "", root,
+                       "<p>sub</p>", ref raw);
+  check(r10.status == 200, "200 on directory index: " + str(r10.status));
+
+  let r11 = serve_once(base + 10, "GET", "/", "HTTP/1.1", "", root,
+                       "<h1>root</h1>", ref raw);
+  check(r11.status == 200, "200 on root index: " + str(r11.status));
+
+  let r12 = serve_once(base + 11, "GET", "/style.css", "HTTP/1.0", "", root,
+                       "body{margin:0}", ref raw);
+  check(r12.status == 200 && !r12.keep_alive, "http/1.0 closes");
+  check(has(raw, "HTTP/1.0 200"), "1.0 status line: " + raw);
+
+  print("ok");
+}

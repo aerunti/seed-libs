@@ -22,6 +22,8 @@ struct ProxyRoute {
   prefix: string;
   host: string;
   port: int;
+  kind: string;       // "proxy" or "static"
+  root: string;       // static only: document root
 }
 
 struct ProxyTable {
@@ -131,7 +133,13 @@ pub fn proxy_table_new() -> ProxyTable {
 
 pub fn proxy_route_add(ref table: ProxyTable, prefix: string, host: string,
                        port: int) {
-  push(ref table.routes, ProxyRoute { prefix: prefix, host: host, port: port });
+  push(ref table.routes, ProxyRoute { prefix: prefix, host: host,
+                                      port: port, kind: "proxy", root: "" });
+}
+
+pub fn proxy_static_add(ref table: ProxyTable, prefix: string, root: string) {
+  push(ref table.routes, ProxyRoute { prefix: prefix, host: "", port: 0,
+                                      kind: "static", root: root });
 }
 
 // A prefix matches only at a segment boundary: "/api" serves "/api" and
@@ -209,6 +217,16 @@ pub fn proxy_route_at(ref table: ProxyTable, index: int) -> ProxyRoute {
 }
 
 // Exact prefix membership, which route matching is not: "/api" is served by "/" too.
+fn proxy_prefix_kind(ref table: ProxyTable, prefix: string) -> string {
+  let i = 0;
+  while i < len(table.routes) {
+    let r = get(ref table.routes, i);
+    if r.prefix == prefix { return r.kind; }
+    i = i + 1;
+  }
+  return "";
+}
+
 fn proxy_route_exact(ref table: ProxyTable, prefix: string, host: string,
                      port: int) -> bool {
   let i = 0;
@@ -604,6 +622,9 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
         if port < 1 || port > 65535 {
           return proxy_bad(where + "route port must be 1..65535");
         }
+        if proxy_prefix_kind(ref table, prefix) == "static" {
+          return proxy_bad(where + "prefix is a static route '" + prefix + "'");
+        }
         if ver == 2 {
           if proxy_route_exact(ref table, prefix, get(ref f, 2), port) {
             return proxy_bad(where + "duplicate upstream '" + prefix + "'");
@@ -612,6 +633,19 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
           return proxy_bad(where + "duplicate route prefix '" + prefix + "'");
         }
         proxy_route_add(ref table, prefix, get(ref f, 2), port);
+      } else if ver == 2 && get(ref f, 0) == "static" {
+        if len(f) != 3 { return proxy_bad(where + "static takes <prefix> <root>"); }
+        let sprefix = get(ref f, 1);
+        if len(sprefix) == 0 || byte_at(sprefix, 0) != 47 {
+          return proxy_bad(where + "static prefix must start with '/'");
+        }
+        if len(get(ref f, 2)) == 0 {
+          return proxy_bad(where + "static root must not be empty");
+        }
+        if proxy_prefix_kind(ref table, sprefix) != "" {
+          return proxy_bad(where + "static prefix already routed '" + sprefix + "'");
+        }
+        proxy_static_add(ref table, sprefix, get(ref f, 2));
       } else if ver == 2 && get(ref f, 0) == "lb" {
         if len(f) != 2 { return proxy_bad(where + "lb takes one method"); }
         if seen_lb != 0 { return proxy_bad(where + "lb appears twice"); }

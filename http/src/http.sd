@@ -1722,6 +1722,266 @@ fn http_path_has_parent_segment(path: string) -> bool {
 // ignored; parent segments and backslashes are rejected. Directories map to
 // index.html. This deliberately does not decode percent escapes or infer MIME
 // types, so deployments should expose only files intended as plain text.
+pub struct HttpStaticResult {
+  status: int;
+  keep_alive: bool;
+  bytes_out: int;
+}
+
+fn http_ends_with(s: string, suffix: string) -> bool {
+  return len(s) >= len(suffix) && s[len(s) - len(suffix) .. len(s)] == suffix;
+}
+
+fn http_mime_type(path: string) -> string {
+  if http_ends_with(path, ".html") || http_ends_with(path, ".htm") {
+    return "text/html; charset=utf-8";
+  }
+  if http_ends_with(path, ".css") { return "text/css; charset=utf-8"; }
+  if http_ends_with(path, ".js") || http_ends_with(path, ".mjs") {
+    return "text/javascript; charset=utf-8";
+  }
+  if http_ends_with(path, ".json") { return "application/json"; }
+  if http_ends_with(path, ".txt") { return "text/plain; charset=utf-8"; }
+  if http_ends_with(path, ".md") { return "text/markdown; charset=utf-8"; }
+  if http_ends_with(path, ".xml") { return "application/xml"; }
+  if http_ends_with(path, ".png") { return "image/png"; }
+  if http_ends_with(path, ".jpg") || http_ends_with(path, ".jpeg") {
+    return "image/jpeg";
+  }
+  if http_ends_with(path, ".gif") { return "image/gif"; }
+  if http_ends_with(path, ".svg") { return "image/svg+xml"; }
+  if http_ends_with(path, ".webp") { return "image/webp"; }
+  if http_ends_with(path, ".avif") { return "image/avif"; }
+  if http_ends_with(path, ".ico") { return "image/x-icon"; }
+  if http_ends_with(path, ".wasm") { return "application/wasm"; }
+  if http_ends_with(path, ".pdf") { return "application/pdf"; }
+  if http_ends_with(path, ".mp3") { return "audio/mpeg"; }
+  if http_ends_with(path, ".mp4") { return "video/mp4"; }
+  if http_ends_with(path, ".webm") { return "video/webm"; }
+  if http_ends_with(path, ".woff") { return "font/woff"; }
+  if http_ends_with(path, ".woff2") { return "font/woff2"; }
+  return "application/octet-stream";
+}
+
+fn http_etag_of(content: string) -> string {
+  let h = 2166136261;
+  let i = 0;
+  while i < len(content) {
+    h = ((h ^ byte_at(content, i)) * 16777619) & 2147483647;
+    i = i + 1;
+  }
+  let hex = "0123456789abcdef";
+  let tail = "";
+  let shift = 28;
+  while shift >= 0 {
+    tail = tail + str(rune(byte_at(hex, (h >> shift) & 15)));
+    shift = shift - 4;
+  }
+  return "\"" + str(len(content)) + "-" + tail + "\"";
+}
+
+fn http_static_trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9) { a = a + 1; }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9) { b = b - 1; }
+  return s[a .. b];
+}
+
+fn http_range_num(s: string) -> int {
+  if len(s) == 0 { return 0 - 1; }
+  let n = 0;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c < 48 || c > 57 { return 0 - 1; }
+    n = n * 10 + (c - 48);
+    i = i + 1;
+  }
+  return n;
+}
+
+// 0 = ignore the header (serve 200), 1 = satisfiable slice, 2 = unsatisfiable (416).
+fn http_parse_range(value: string, total: int, ref start: int,
+                    ref end: int) -> int {
+  let v = http_static_trim(value);
+  if len(v) < 7 || v[0..6] != "bytes=" { return 0; }
+  let rest = v[6..len(v)];
+  if http_find(rest, ",", 0) >= 0 { return 0; }
+  let dash = http_find(rest, "-", 0);
+  if dash < 0 { return 0; }
+  let left = http_static_trim(rest[0..dash]);
+  let right = http_static_trim(rest[dash + 1..len(rest)]);
+  if total == 0 { return 2; }
+  if len(left) == 0 {
+    let n = http_range_num(right);
+    if n <= 0 { return 0; }
+    if n >= total { start = 0; } else { start = total - n; }
+    end = total - 1;
+    return 1;
+  }
+  start = http_range_num(left);
+  if start < 0 { return 0; }
+  if len(right) == 0 {
+    end = total - 1;
+  } else {
+    end = http_range_num(right);
+    if end < 0 { return 0; }
+    if end >= total { end = total - 1; }
+  }
+  if start >= total { return 2; }
+  if end < start { return 0; }
+  return 1;
+}
+
+fn http_static_head(version: string, status: int, reason: string,
+                    ctype: string, clen: int, etag: string,
+                    content_range: string, keep: bool) -> string {
+  let v = "HTTP/1.1";
+  if version == "HTTP/1.0" { v = "HTTP/1.0"; }
+  let head = v + " " + str(status) + " " + reason + "\r\n";
+  if ctype != "" { head = head + "Content-Type: " + ctype + "\r\n"; }
+  head = head + "Content-Length: " + str(clen) + "\r\n";
+  if etag != "" { head = head + "ETag: " + etag + "\r\n"; }
+  if content_range != "" {
+    head = head + "Content-Range: " + content_range + "\r\n";
+  }
+  if status == 200 || status == 206 {
+    head = head + "Accept-Ranges: bytes\r\n";
+  }
+  if keep {
+    head = head + "Connection: keep-alive\r\n";
+  } else {
+    head = head + "Connection: close\r\n";
+  }
+  return head + "\r\n";
+}
+
+fn http_static_finish(ref socket: file, method: string, version: string,
+                      status: int, reason: string, ctype: string,
+                      body: string, etag: string, content_range: string,
+                      keep: bool) -> HttpStaticResult {
+  let head = http_static_head(version, status, reason, ctype, len(body),
+                              etag, content_range, keep);
+  let sent = 0;
+  match http_write_all(ref socket, head) {
+    Result.Ok(n) => { sent = sent + n; }
+    Result.Err(e) => {
+      return HttpStaticResult { status: status, keep_alive: false,
+                                bytes_out: sent };
+    }
+  }
+  if method != "HEAD" && len(body) > 0 {
+    match http_write_all(ref socket, body) {
+      Result.Ok(n) => { sent = sent + n; }
+      Result.Err(e) => {
+        return HttpStaticResult { status: status, keep_alive: false,
+                                  bytes_out: sent };
+      }
+    }
+  }
+  return HttpStaticResult { status: status, keep_alive: keep,
+                            bytes_out: sent };
+}
+
+fn http_static_content(ref socket: file, method: string, version: string,
+                       headers: string, keep: bool, mime_path: string,
+                       content: string) -> HttpStaticResult {
+  let etag = http_etag_of(content);
+  let inm = http_header_value(headers, "if-none-match");
+  if inm == "*" || (inm != "" && inm == etag) {
+    return http_static_finish(ref socket, method, version, 304, "Not Modified",
+                              "", "", etag, "", keep);
+  }
+  let range = http_header_value(headers, "range");
+  let start = 0;
+  let end = len(content) - 1;
+  let rs = 0;
+  if range != "" {
+    rs = http_parse_range(range, len(content), ref start, ref end);
+  }
+  let ctype = http_mime_type(mime_path);
+  if rs == 2 {
+    return http_static_finish(ref socket, method, version, 416,
+                              "Range Not Satisfiable", ctype, "", etag,
+                              "bytes */" + str(len(content)), keep);
+  }
+  if rs == 1 {
+    let slice = content[start .. end + 1];
+    return http_static_finish(ref socket, method, version, 206,
+                              "Partial Content", ctype, slice, etag,
+                              "bytes " + str(start) + "-" + str(end) + "/" +
+                              str(len(content)), keep);
+  }
+  return http_static_finish(ref socket, method, version, 200, "OK", ctype,
+                            content, etag, "", keep);
+}
+
+// Serve one already-parsed GET/HEAD beneath `root`: binary bodies, MIME by
+// extension, ETag conditional requests, single-range requests, directory
+// index.html fallback. The caller keeps the socket when keep_alive comes
+// back true and reads the next request itself. Parent segments, backslashes
+// and NULs are refused; percent escapes are not decoded (same contract as
+// http_serve_static_text_once).
+pub fn http_serve_static(ref socket: file, method: string, target: string,
+                         version: string, headers: string,
+                         root: string) -> HttpStaticResult {
+  let keep = version == "HTTP/1.1";
+  if http_header_has_token(headers, "connection", "close") { keep = false; }
+  if version != "HTTP/1.1" &&
+     http_header_has_token(headers, "connection", "keep-alive") {
+    keep = true;
+  }
+  if method != "GET" && method != "HEAD" {
+    return http_static_finish(ref socket, method, version, 405,
+                              "Method Not Allowed",
+                              "text/plain; charset=utf-8",
+                              "method not allowed", "", "", keep);
+  }
+  let end = http_find(target, "?", 0);
+  if end < 0 { end = len(target); }
+  let relative = "";
+  if end > 1 { relative = target[1..end]; }
+  if len(target) == 0 || byte_at(target, 0) != 47 ||
+     http_path_has_parent_segment(relative) ||
+     http_find(relative, "\\", 0) >= 0 ||
+     http_find(relative, str(rune(0)), 0) >= 0 {
+    return http_static_finish(ref socket, method, version, 400, "Bad Request",
+                              "text/plain; charset=utf-8", "invalid path",
+                              "", "", keep);
+  }
+  if len(relative) == 0 || byte_at(relative, len(relative) - 1) == 47 {
+    relative = relative + "index.html";
+  }
+  match try_read_file_beneath(root, relative) {
+    Result.Ok(content) => {
+      return http_static_content(ref socket, method, version, headers, keep,
+                                 relative, content);
+    }
+    Result.Err(error) => {
+      if error == "file too large" {
+        return http_static_finish(ref socket, method, version, 413,
+                                  "Payload Too Large",
+                                  "text/plain; charset=utf-8",
+                                  "file too large", "", "", keep);
+      }
+      let alt = relative + "/index.html";
+      match try_read_file_beneath(root, alt) {
+        Result.Ok(content) => {
+          return http_static_content(ref socket, method, version, headers, keep,
+                                     alt, content);
+        }
+        Result.Err(e2) => {
+          return http_static_finish(ref socket, method, version, 404,
+                                    "Not Found",
+                                    "text/plain; charset=utf-8",
+                                    "not found", "", "", keep);
+        }
+      }
+    }
+  }
+}
+
 pub fn http_serve_static_text_once(socket: file,
                                    root: string) -> Result[int, string] {
   let request = http_read_request(ref socket);
