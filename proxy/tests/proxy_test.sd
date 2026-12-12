@@ -729,6 +729,23 @@ fn config_case() {
   check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000\nlisten_tls 9443 a.pem b.pem\n").valid,
         "listen_tls needs v2");
 
+  // v2 ACME issuance: domain/email/cert/key (+ optional directory).
+  let acmec = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nacme example.test admin@example.test /etc/usher/cert.pem /etc/usher/key.pem\n");
+  check(acmec.valid, "acme config: " + acmec.error);
+  check(acmec.acme_domain == "example.test", "acme domain parsed");
+  check(acmec.acme_dir == "", "acme directory defaults empty");
+  let acmed = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nacme example.test admin@example.test c.pem k.pem http://127.0.0.1:9/directory\n");
+  check(acmed.valid && acmed.acme_dir == "http://127.0.0.1:9/directory",
+        "acme directory override parsed");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nacme a.test a@b.test c.pem k.pem\nacme b.test a@b.test c.pem k.pem\n").valid,
+        "second acme refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nacme *.example.test a@b.test c.pem k.pem\n").valid,
+        "wildcard acme domain refused");
+  check(!proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nacme example.test not-an-email c.pem k.pem\n").valid,
+        "acme email without @ refused");
+  check(!proxy_config_parse("version 1\nroute / 127.0.0.1 9000\nacme example.test a@b.test c.pem k.pem\n").valid,
+        "acme needs v2");
+
   // v2 header ops + rates parse.
   let ops = proxy_config_parse("version 2\nroute / 127.0.0.1 9000\nreq_header set X-One 1\nreq_header add X-Two 2\nreq_header del X-Three\nresp_header set X-Frame DENY\nrate 100 200\nrate_route /api 5 9\n");
   check(ops.valid, "ops config: " + ops.error);

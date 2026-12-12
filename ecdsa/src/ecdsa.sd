@@ -261,9 +261,7 @@ fn ec_mul_f(ref ctx: List[int], ref d: List[int], ref s: List[int]) {
 }
 
 fn ec_sqr_f(ref ctx: List[int], ref d: List[int]) {
-  let t = bn_list(ref ctx);
-  bn_mov(ref ctx, ref t, ref d);
-  bn_mulmod(ref ctx, ref d, ref t);
+  bn_square(ref ctx, ref d);
 }
 
 fn ec_add_f(ref ctx: List[int], ref d: List[int], ref s: List[int]) {
@@ -1199,35 +1197,30 @@ fn ec_dbl_f_ct(ref ctx: List[int], ref d: List[int]) {
 // vertical tangent to a z=0 result, which every consumer here reads as
 // infinity, so branching on z or y would only buy a timing leak.
 fn ec_double_ct(ref ctx: List[int], ref x: List[int], ref y: List[int],
-                ref z: List[int]) {
-  let zz = bn_list(ref ctx);
+                ref z: List[int], ref zz: List[int], ref yy: List[int],
+                ref m: List[int], ref t: List[int], ref s: List[int],
+                ref z3: List[int], ref x3: List[int]) {
   bn_mov(ref ctx, ref zz, ref z);
   ec_sqr_f(ref ctx, ref zz);
-  let yy = bn_list(ref ctx);
   bn_mov(ref ctx, ref yy, ref y);
   ec_sqr_f(ref ctx, ref yy);
-  let m = bn_list(ref ctx);
   bn_mov(ref ctx, ref m, ref x);
   ec_add_f_ct(ref ctx, ref m, ref zz);
-  let t = bn_list(ref ctx);
   bn_mov(ref ctx, ref t, ref x);
   ec_sub_f_ct(ref ctx, ref t, ref zz);
   ec_mul_f(ref ctx, ref m, ref t);
   bn_mov(ref ctx, ref t, ref m);
   ec_dbl_f_ct(ref ctx, ref t);
   ec_add_f_ct(ref ctx, ref m, ref t);
-  let s = bn_list(ref ctx);
   bn_mov(ref ctx, ref s, ref x);
   ec_mul_f(ref ctx, ref s, ref yy);
   ec_dbl_f_ct(ref ctx, ref s);
   ec_dbl_f_ct(ref ctx, ref s);
-  let z3 = bn_list(ref ctx);
   bn_mov(ref ctx, ref z3, ref y);
   ec_add_f_ct(ref ctx, ref z3, ref z);
   ec_sqr_f(ref ctx, ref z3);
   ec_sub_f_ct(ref ctx, ref z3, ref yy);
   ec_sub_f_ct(ref ctx, ref z3, ref zz);
-  let x3 = bn_list(ref ctx);
   bn_mov(ref ctx, ref x3, ref m);
   ec_sqr_f(ref ctx, ref x3);
   ec_sub_f_ct(ref ctx, ref x3, ref s);
@@ -1255,45 +1248,39 @@ fn ec_double_ct(ref ctx: List[int], ref x: List[int], ref y: List[int],
 fn ec_add_generic_ct(ref ctx: List[int], ref x: List[int], ref y: List[int],
                      ref z: List[int], ref ax: List[int], ref ay: List[int],
                      ref gx: List[int], ref gy: List[int], ref gz: List[int],
-                     ref h_out: List[int], ref r_out: List[int]) {
-  let z1z1 = bn_list(ref ctx);
+                     ref h_out: List[int], ref r_out: List[int],
+                     ref z1z1: List[int], ref h: List[int], ref r: List[int],
+                     ref hh: List[int], ref hhh: List[int], ref v: List[int],
+                     ref u: List[int], ref x3: List[int], ref y3: List[int],
+                     ref z3: List[int]) {
   bn_mov(ref ctx, ref z1z1, ref z);
   ec_sqr_f(ref ctx, ref z1z1);
-  let h = bn_list(ref ctx);
   bn_mov(ref ctx, ref h, ref ax);
   ec_mul_f(ref ctx, ref h, ref z1z1);
   ec_sub_f_ct(ref ctx, ref h, ref x);
-  let r = bn_list(ref ctx);
   bn_mov(ref ctx, ref r, ref ay);
   ec_mul_f(ref ctx, ref r, ref z1z1);
   ec_mul_f(ref ctx, ref r, ref z);
   ec_sub_f_ct(ref ctx, ref r, ref y);
   bn_mov(ref ctx, ref h_out, ref h);
   bn_mov(ref ctx, ref r_out, ref r);
-  let hh = bn_list(ref ctx);
   bn_mov(ref ctx, ref hh, ref h);
   ec_sqr_f(ref ctx, ref hh);
-  let hhh = bn_list(ref ctx);
   bn_mov(ref ctx, ref hhh, ref hh);
   ec_mul_f(ref ctx, ref hhh, ref h);
-  let v = bn_list(ref ctx);
   bn_mov(ref ctx, ref v, ref x);
   ec_mul_f(ref ctx, ref v, ref hh);
-  let u = bn_list(ref ctx);
   bn_mov(ref ctx, ref u, ref v);
   ec_dbl_f_ct(ref ctx, ref v);
-  let x3 = bn_list(ref ctx);
   bn_mov(ref ctx, ref x3, ref r);
   ec_sqr_f(ref ctx, ref x3);
   ec_sub_f_ct(ref ctx, ref x3, ref hhh);
   ec_sub_f_ct(ref ctx, ref x3, ref v);
   ec_sub_f_ct(ref ctx, ref u, ref x3);
   ec_mul_f(ref ctx, ref u, ref r);
-  let y3 = bn_list(ref ctx);
   bn_mov(ref ctx, ref y3, ref y);
   ec_mul_f(ref ctx, ref y3, ref hhh);
   ec_sub_f_ct(ref ctx, ref u, ref y3);
-  let z3 = bn_list(ref ctx);
   bn_mov(ref ctx, ref z3, ref z);
   ec_mul_f(ref ctx, ref z3, ref h);
   bn_mov(ref ctx, ref gx, ref x3);
@@ -1346,30 +1333,54 @@ fn ec_mul_ct(ref ctx: List[int], ref s: List[int], ref px: List[int],
   let x = bn_list(ref ctx);
   let y = bn_list(ref ctx);
   let z = bn_list(ref ctx);
+  let dzz = bn_list(ref ctx);
+  let dyy = bn_list(ref ctx);
+  let dm = bn_list(ref ctx);
+  let dt = bn_list(ref ctx);
+  let ds = bn_list(ref ctx);
+  let dz3 = bn_list(ref ctx);
+  let dx3 = bn_list(ref ctx);
+  let az1z1 = bn_list(ref ctx);
+  let ah = bn_list(ref ctx);
+  let ar = bn_list(ref ctx);
+  let ahh = bn_list(ref ctx);
+  let ahhh = bn_list(ref ctx);
+  let av = bn_list(ref ctx);
+  let au = bn_list(ref ctx);
+  let ax3 = bn_list(ref ctx);
+  let ay3 = bn_list(ref ctx);
+  let az3 = bn_list(ref ctx);
+  let dx = bn_list(ref ctx);
+  let dy = bn_list(ref ctx);
+  let dz = bn_list(ref ctx);
+  let ex = bn_list(ref ctx);
+  let ey = bn_list(ref ctx);
+  let ez = bn_list(ref ctx);
+  let gx = bn_list(ref ctx);
+  let gy = bn_list(ref ctx);
+  let gz = bn_list(ref ctx);
+  let hr = bn_list(ref ctx);
+  let rr = bn_list(ref ctx);
+  let nx = bn_list(ref ctx);
+  let ny = bn_list(ref ctx);
+  let nz = bn_list(ref ctx);
   let bits = ec_bits(c);
   let i = bits - 1;
   while i >= 0 {
-    ec_double_ct(ref ctx, ref x, ref y, ref z);
-    let dx = bn_list(ref ctx);
+    ec_double_ct(ref ctx, ref x, ref y, ref z, ref dzz, ref dyy, ref dm,
+                 ref dt, ref ds, ref dz3, ref dx3);
     bn_mov(ref ctx, ref dx, ref x);
-    let dy = bn_list(ref ctx);
     bn_mov(ref ctx, ref dy, ref y);
-    let dz = bn_list(ref ctx);
     bn_mov(ref ctx, ref dz, ref z);
-    let ex = bn_list(ref ctx);
     bn_mov(ref ctx, ref ex, ref x);
-    let ey = bn_list(ref ctx);
     bn_mov(ref ctx, ref ey, ref y);
-    let ez = bn_list(ref ctx);
     bn_mov(ref ctx, ref ez, ref z);
-    ec_double_ct(ref ctx, ref ex, ref ey, ref ez);
-    let gx = bn_list(ref ctx);
-    let gy = bn_list(ref ctx);
-    let gz = bn_list(ref ctx);
-    let hr = bn_list(ref ctx);
-    let rr = bn_list(ref ctx);
+    ec_double_ct(ref ctx, ref ex, ref ey, ref ez, ref dzz, ref dyy, ref dm,
+                 ref dt, ref ds, ref dz3, ref dx3);
     ec_add_generic_ct(ref ctx, ref x, ref y, ref z, ref ax, ref ay,
-                      ref gx, ref gy, ref gz, ref hr, ref rr);
+                      ref gx, ref gy, ref gz, ref hr, ref rr,
+                      ref az1z1, ref ah, ref ar, ref ahh, ref ahhh, ref av,
+                      ref au, ref ax3, ref ay3, ref az3);
     let is_inf = ec_is_zero_ct(ref z);
     let eq = ec_is_zero_ct(ref hr) & ec_is_zero_ct(ref rr);
     let bit = ec_bit(ref s, i);
@@ -1377,15 +1388,12 @@ fn ec_mul_ct(ref ctx: List[int], ref s: List[int], ref px: List[int],
     let sel_i = bit & is_inf;
     let sel_e = bit & (1 - is_inf) & eq;
     let sel_g = bit & (1 - is_inf) & (1 - eq);
-    let nx = bn_list(ref ctx);
     ec_select_ct(ref nx, ref dx, ref ax, ref ex, ref gx,
                  sel_d, sel_i, sel_e, sel_g);
     bn_mov(ref ctx, ref x, ref nx);
-    let ny = bn_list(ref ctx);
     ec_select_ct(ref ny, ref dy, ref ay, ref ey, ref gy,
                  sel_d, sel_i, sel_e, sel_g);
     bn_mov(ref ctx, ref y, ref ny);
-    let nz = bn_list(ref ctx);
     ec_select_ct(ref nz, ref dz, ref one, ref ez, ref gz,
                  sel_d, sel_i, sel_e, sel_g);
     bn_mov(ref ctx, ref z, ref nz);

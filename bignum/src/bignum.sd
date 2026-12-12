@@ -230,12 +230,9 @@ pub fn bn_cmp_ct(ref a: List[int], ref b: List[int]) -> int {
 // the complement of m when a whole R was crossed, subtract m when the value
 // is simply one m too large - and the right one is selected limb by limb.
 fn bn_tail_ct(ref ctx: List[int], ref a: List[int], carry: int, n: int) {
-  let fold = bn_list(ref ctx);
-  bn_copy(ref fold, 0, ref a, 0, n);
-  bn_fold_back(ref fold, ref ctx, BN_HDR, n);
-  let sub = bn_list(ref ctx);
-  bn_copy(ref sub, 0, ref a, 0, n);
-  bn_sub_at(ref sub, 0, ref ctx, BN_HDR, n);
+  // The fold (a + (R - m)) and subtract (a - m) corrections are computed
+  // limb by limb in the same pass that selects among them, so no
+  // temporary operand lists are allocated on the constant-time path.
   let cmpv = bn_cmp_ct_at(ref a, 0, ref ctx, BN_HDR, n);
   let lt01 = (1 - cmpv) >> 1;
   let sel_fold = carry;
@@ -244,10 +241,18 @@ fn bn_tail_ct(ref ctx: List[int], ref a: List[int], carry: int, n: int) {
   let mf = 0 - sel_fold;
   let ms = 0 - sel_sub;
   let mi = 0 - sel_id;
+  let fc = 1;
+  let fb = 0;
   let i = 0;
   while i < n {
-    set(ref a, i, (get(ref fold, i) & mf) | (get(ref sub, i) & ms) |
-                 (get(ref a, i) & mi));
+    let av = get(ref a, i);
+    let mv = get(ref ctx, BN_HDR + i);
+    let fv = av + (BN_MASK - mv) + fc;
+    fc = fv >> BN_BITS;
+    let sv = av - mv - fb;
+    fb = (sv >> 63) & 1;
+    set(ref a, i, ((fv & BN_MASK) & mf) | ((sv & BN_MASK) & ms) |
+                 (av & mi));
     i = i + 1;
   }
 }
@@ -273,6 +278,78 @@ fn bn_mont(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
     let j = 0;
     while j < n {
       let v = get(ref ctx, tb + i + j) + ai * get(ref b, j) + c;
+      set(ref ctx, tb + i + j, v & BN_MASK);
+      c = v >> BN_BITS;
+      j = j + 1;
+    }
+    let k = i + n;
+    while k < 2 * n + 2 {
+      let v = get(ref ctx, tb + k) + c;
+      set(ref ctx, tb + k, v & BN_MASK);
+      c = v >> BN_BITS;
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  // the reduction: each step adds a multiple of m chosen to zero one low limb
+  i = 0;
+  while i < n {
+    let low = get(ref ctx, tb + i);
+    let u = (low * n0) & BN_MASK;
+    let c = 0;
+    let j = 0;
+    while j < n {
+      let v = get(ref ctx, tb + i + j) + u * get(ref ctx, mb + j) + c;
+      set(ref ctx, tb + i + j, v & BN_MASK);
+      c = v >> BN_BITS;
+      j = j + 1;
+    }
+    let k = i + n;
+    while k < 2 * n + 2 {
+      let v = get(ref ctx, tb + k) + c;
+      set(ref ctx, tb + k, v & BN_MASK);
+      c = v >> BN_BITS;
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  // the product was below m^2 and the reduction added below m*R, so the result
+  // is below 2m and one subtraction finishes it. A limb above the result means
+  // the value crossed the base R, and what comes off then is m measured from R.
+  i = 0;
+  while i < n {
+    set(ref a, i, get(ref ctx, tb + n + i));
+    i = i + 1;
+  }
+  let top = get(ref ctx, tb + 2 * n);
+  let top01 = ((top | (0 - top)) >> 63) & 1;
+  bn_tail_ct(ref ctx, ref a, top01, n);
+}
+
+// bn_square is bn_mont with a == b, kept as its own loop so the
+// square needs no operand copy (the same-variable-two-refs refusal
+// is what forced ec_sqr_f's copy before).
+pub fn bn_square(ref ctx: List[int], ref a: List[int]) {
+  let n = get(ref ctx, BN_LEN);
+  let mb = BN_HDR;
+  let tb = BN_HDR + 2 * n;
+  let n0 = get(ref ctx, BN_N0);
+  let i = 0;
+  while i < 2 * n + 2 {
+    set(ref ctx, tb + i, 0);
+    i = i + 1;
+  }
+  // Constant-time shape: every row is accumulated - a zero limb adds a zero
+  // row - and every carry is walked to the end of the accumulator, so neither
+  // the row count nor the step count depends on the operands. Dense operands
+  // were paying for the rows anyway; sparse ones pay them now too.
+  i = 0;
+  while i < n {
+    let ai = get(ref a, i);
+    let c = 0;
+    let j = 0;
+    while j < n {
+      let v = get(ref ctx, tb + i + j) + ai * get(ref a, j) + c;
       set(ref ctx, tb + i + j, v & BN_MASK);
       c = v >> BN_BITS;
       j = j + 1;
@@ -656,14 +733,15 @@ pub fn bn_submod_ct(ref ctx: List[int], ref a: List[int], ref b: List[int]) {
     borrow = (v >> 63) & 1;
     i = i + 1;
   }
-  let wrapped = bn_list(ref ctx);
-  bn_copy(ref wrapped, 0, ref a, 0, n);
-  bn_add_wrap(ref wrapped, 0, ref ctx, BN_HDR, n);
   let mw = 0 - borrow;
   let mi = 0 - (1 - borrow);
+  let wc = 0;
   i = 0;
   while i < n {
-    set(ref a, i, (get(ref wrapped, i) & mw) | (get(ref a, i) & mi));
+    let av = get(ref a, i);
+    let wv = av + get(ref ctx, BN_HDR + i) + wc;
+    wc = wv >> BN_BITS;
+    set(ref a, i, ((wv & BN_MASK) & mw) | (av & mi));
     i = i + 1;
   }
 }

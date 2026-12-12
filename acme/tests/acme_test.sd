@@ -1,0 +1,501 @@
+// acme_test.sd - unit vectors + a loopback fake ACME server.
+//
+// The fake implements just enough of RFC 8555 over plain HTTP to run
+// the driver's full flow: it verifies every JWS signature with the
+// account key (embedded JWK at creation, stored key afterwards), checks
+// the published key authorization file, forces one badNonce round, and
+// hands back a canned certificate chain.
+import "../src/acme.sd";
+import "../../ecdsa/src/ecdsa.sd";
+import "../../asn1/src/asn1.sd";
+import "../../crypto/src/crypto.sd";
+import "../../fs/src/fs.sd";
+import "../../text/src/text.sd";
+
+fn contains(text: string, needle: string) -> bool {
+  if len(needle) == 0 { return true; }
+  if len(needle) > len(text) { return false; }
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("acme test failed");
+  }
+}
+
+fn scalar_one() -> bytes {
+  let s = buffer(32);
+  s[31] = 1;
+  return s;
+}
+
+fn b64u_decode(s: string) -> bytes {
+  let out = buffer(len(s) * 3 / 4 + 4);
+  let n = 0;
+  if !acme_b64url_decode(s, ref out, ref n) {
+    let empty = buffer(0);
+    return empty;
+  }
+  let r = out[0..n];
+  return r;
+}
+
+fn hex_of(data: bytes) -> string {
+  let digits = "0123456789abcdef";
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    out = out + digits[(data[i] >> 4) .. (data[i] >> 4) + 1];
+    out = out + digits[(data[i] & 15) .. (data[i] & 15) + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn unhex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = hex_val(byte_at(s, i)) * 16 + hex_val(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  return out;
+}
+
+fn hex_val(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  return 0;
+}
+
+// ---------------------------------------------------------------- fake server
+fn fake_cert_pem() -> string {
+  return "-----BEGIN CERTIFICATE-----\nZmFrZWNlcnQ=\n-----END CERTIFICATE-----\n";
+}
+
+fn fake_nonce_next(state_dir: string) -> string {
+  let cur = 0;
+  if file_exists(state_dir + "/nonce.txt") {
+    cur = int(read_file(state_dir + "/nonce.txt"));
+  }
+  cur = cur + 1;
+  write_file(state_dir + "/nonce.txt", str(cur));
+  return "nonce" + str(cur);
+}
+
+fn fake_nonce_current(state_dir: string) -> string {
+  if !file_exists(state_dir + "/nonce.txt") { return ""; }
+  return "nonce" + read_file(state_dir + "/nonce.txt");
+}
+
+fn fake_verify(pre: string, payload: string, sig_b64: string,
+               pub_enc: bytes, expect_nonce: string) -> bool {
+  let head_b = b64u_decode(pre);
+  if len(head_b) == 0 { return false; }
+  let hd = json_new();
+  match json_parse_into(ref hd, str(head_b)) {
+    Result.Ok(ok) => { }
+    Result.Err(e) => { return false; }
+  }
+  let nonce_at = json_object_get(ref hd, 0, "nonce");
+  if nonce_at < 0 || json_string(ref hd, nonce_at) != expect_nonce {
+    return false;
+  }
+  let sig = b64u_decode(sig_b64);
+  if len(sig) != 64 { return false; }
+  let r = sig[0..32];
+  let s = sig[32..64];
+  let point = ecdsa_new_point();
+  if !ecdsa_decode(pub_enc, ref point) { return false; }
+  let input = pre + "." + payload;
+  let digest = sha256(bytes(input));
+  return ecdsa_verify(ref point, digest, r, s);
+}
+
+fn fake_pub_from_jwk(pre: string) -> bytes {
+  let head_b = b64u_decode(pre);
+  let hd = json_new();
+  match json_parse_into(ref hd, str(head_b)) {
+    Result.Ok(ok) => { }
+    Result.Err(e) => { let empty_b = buffer(0);
+    return empty_b; }
+  }
+  let jwk = json_object_get(ref hd, 0, "jwk");
+  if jwk < 0 { let empty_b = buffer(0);
+    return empty_b; }
+  let x_at = json_object_get(ref hd, jwk, "x");
+  let y_at = json_object_get(ref hd, jwk, "y");
+  if x_at < 0 || y_at < 0 { let empty_b = buffer(0);
+    return empty_b; }
+  let xb = b64u_decode(json_string(ref hd, x_at));
+  let yb = b64u_decode(json_string(ref hd, y_at));
+  if len(xb) != 32 || len(yb) != 32 { let empty_b = buffer(0);
+    return empty_b; }
+  let out = buffer(65);
+  out[0] = 4;
+  let i = 0;
+  while i < 32 {
+    out[1 + i] = xb[i];
+    out[33 + i] = yb[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn fake_account_pub(state_dir: string) -> bytes {
+  if !file_exists(state_dir + "/pub.hex") { let empty_b = buffer(0);
+    return empty_b; }
+  let pubb = unhex(read_file(state_dir + "/pub.hex"));
+  return pubb;
+}
+
+fn fake_respond(ref c: file, status: int, reason: string, body: string,
+                location: string, nonce: string) {
+  let head = "HTTP/1.1 " + str(status) + " " + reason + "\r\n" +
+             "Content-Type: application/json\r\n" +
+             "Replay-Nonce: " + nonce + "\r\n";
+  if location != "" { head = head + "Location: " + location + "\r\n"; }
+  head = head + "Content-Length: " + str(len(body)) +
+                "\r\nConnection: close\r\n\r\n";
+  match http_write_all(ref c, head + body) {
+    Result.Ok(wrote) => { }
+    Result.Err(error) => { }
+  }
+}
+
+fn fake_jws_fields(body: string, ref pre: string, ref payload: string,
+                   ref sig: string) -> bool {
+  let d = json_new();
+  match json_parse_into(ref d, body) {
+    Result.Ok(ok) => { }
+    Result.Err(e) => { return false; }
+  }
+  let pa = json_object_get(ref d, 0, "protected");
+  let pl = json_object_get(ref d, 0, "payload");
+  let sa = json_object_get(ref d, 0, "signature");
+  if pa < 0 || pl < 0 || sa < 0 { return false; }
+  pre = json_string(ref d, pa);
+  payload = json_string(ref d, pl);
+  sig = json_string(ref d, sa);
+  return true;
+}
+
+fn fake_server(port: int, state_dir: string, chall_dir: string) -> int {
+  let local = buffer(4);
+  local[0] = 127;
+  local[3] = 1;
+  let base = "http://127.0.0.1:" + str(port);
+  match net_listen(local, port) {
+    Result.Ok(listener) => {
+      write_file(state_dir + "/ready", "1");
+      let count = 0;
+      while count < 40 {
+        match net_accept(listener) {
+          Result.Ok(c) => {
+            let req = http_read_request_with_limits(ref c, 65536, 1048576, 5000);
+            if req.method != "" {
+              let path = http_target_path(req.target);
+              let expect = fake_nonce_current(state_dir);
+              let new_nonce = fake_nonce_next(state_dir);
+              if path == "/directory" {
+                fake_respond(ref c, 200, "OK",
+                  "{\"newAccount\":\"" + base + "/new-account\"," +
+                  "\"newOrder\":\"" + base + "/new-order\"}", "", new_nonce);
+              } else {
+                let pre = "";
+                let pay = "";
+                let sig = "";
+                if !fake_jws_fields(req.body, ref pre, ref pay, ref sig) {
+                  fake_respond(ref c, 400, "Bad Request",
+                    "{\"type\":\"urn:ietf:params:acme:error:malformed\"}",
+                    "", new_nonce);
+                } else if path == "/new-account" {
+                  let pub_enc = fake_pub_from_jwk(pre);
+                  if len(pub_enc) == 65 &&
+                     fake_verify(pre, pay, sig, pub_enc, expect) {
+                    write_file(state_dir + "/pub.hex", hex_of(pub_enc));
+                    fake_respond(ref c, 201, "Created", "{\"status\":\"valid\"}",
+                                 base + "/account/1", new_nonce);
+                  } else {
+                    fake_respond(ref c, 400, "Bad Request",
+                      "{\"type\":\"urn:ietf:params:acme:error:badPublicKey\"}",
+                      "", new_nonce);
+                  }
+                } else if path == "/new-order" {
+                  let pub_enc = fake_account_pub(state_dir);
+                  if !file_exists(state_dir + "/badnonce_done") {
+                    write_file(state_dir + "/badnonce_done", "1");
+                    fake_respond(ref c, 400, "Bad Request",
+                      "{\"type\":\"urn:ietf:params:acme:error:badNonce\"," +
+                      "\"detail\":\"stale nonce\"}", "", new_nonce);
+                  } else if fake_verify(pre, pay, sig, pub_enc, expect) {
+                    fake_respond(ref c, 201, "Created",
+                      "{\"status\":\"pending\",\"authorizations\":[\"" + base +
+                      "/authz/1\"],\"finalize\":\"" + base + "/finalize/1\"}",
+                      base + "/order/1", new_nonce);
+                  } else {
+                    fake_respond(ref c, 403, "Forbidden",
+                      "{\"type\":\"urn:ietf:params:acme:error:unauthorized\"}",
+                      "", new_nonce);
+                  }
+                } else if path == "/authz/1" {
+                  let pub_enc = fake_account_pub(state_dir);
+                  if !fake_verify(pre, pay, sig, pub_enc, expect) {
+                    fake_respond(ref c, 403, "Forbidden",
+                      "{\"type\":\"urn:ietf:params:acme:error:unauthorized\"}",
+                      "", new_nonce);
+                  } else if file_exists(state_dir + "/valid.txt") {
+                    fake_respond(ref c, 200, "OK",
+                      "{\"status\":\"valid\",\"challenges\":[]}", "", new_nonce);
+                  } else {
+                    fake_respond(ref c, 200, "OK",
+                      "{\"status\":\"pending\",\"challenges\":[{\"type\":\"http-01\"," +
+                      "\"status\":\"pending\",\"url\":\"" + base +
+                      "/challenge/1\",\"token\":\"testtoken123\"}]}", "", new_nonce);
+                  }
+                } else if path == "/challenge/1" {
+                  let pub_enc = fake_account_pub(state_dir);
+                  if !fake_verify(pre, pay, sig, pub_enc, expect) {
+                    fake_respond(ref c, 403, "Forbidden",
+                      "{\"type\":\"urn:ietf:params:acme:error:unauthorized\"}",
+                      "", new_nonce);
+                  } else {
+                    let expect_auth = "testtoken123." + acme_thumbprint(pub_enc);
+                    let got = "";
+                    if file_exists(chall_dir + "/testtoken123") {
+                      got = read_file(chall_dir + "/testtoken123");
+                    }
+                    if got == expect_auth {
+                      write_file(state_dir + "/valid.txt", "1");
+                      fake_respond(ref c, 200, "OK",
+                        "{\"type\":\"http-01\",\"status\":\"processing\"}",
+                        "", new_nonce);
+                    } else {
+                      fake_respond(ref c, 403, "Forbidden",
+                        "{\"type\":\"urn:ietf:params:acme:error:unauthorized\"," +
+                        "\"detail\":\"key authorization mismatch\"}",
+                        "", new_nonce);
+                    }
+                  }
+                } else if path == "/finalize/1" {
+                  let pub_enc = fake_account_pub(state_dir);
+                  if !fake_verify(pre, pay, sig, pub_enc, expect) {
+                    fake_respond(ref c, 403, "Forbidden",
+                      "{\"type\":\"urn:ietf:params:acme:error:unauthorized\"}",
+                      "", new_nonce);
+                  } else {
+                    fake_respond(ref c, 200, "OK",
+                      "{\"status\":\"valid\",\"certificate\":\"" + base +
+                      "/cert/1\"}", "", new_nonce);
+                  }
+                } else if path == "/cert/1" {
+                  let pub_enc = fake_account_pub(state_dir);
+                  if !fake_verify(pre, pay, sig, pub_enc, expect) {
+                    fake_respond(ref c, 403, "Forbidden",
+                      "{\"type\":\"urn:ietf:params:acme:error:unauthorized\"}",
+                      "", new_nonce);
+                  } else {
+                    fake_respond(ref c, 200, "OK", fake_cert_pem(), "", new_nonce);
+                    count = 1000;
+                  }
+                } else {
+                  fake_respond(ref c, 404, "Not Found",
+                    "{\"type\":\"urn:ietf:params:acme:error:malformed\"}",
+                    "", new_nonce);
+                }
+              }
+            }
+            close(c);
+          }
+          Result.Err(error) => { }
+        }
+        count = count + 1;
+      }
+      close(listener);
+      return 0;
+    }
+    Result.Err(error) => {
+      io_eprintln("fake acme listen: " + error);
+      return 1;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- unit checks
+fn check_csr(csr: bytes, scalar: bytes) {
+  // Outer SEQ { tbs, alg, bitstring }.
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  let end = 0;
+  if !der_enter(ref csr, ref pos, ref val, ref vlen, ref end) {
+    check(false, "csr outer");
+  }
+  let tbs_start = pos;
+  if !der_read(ref csr, ref pos, ref tag, ref val, ref vlen) {
+    check(false, "csr tbs");
+  }
+  let tbs_der = csr[tbs_start..pos];
+  let tbs_pos = val;
+  let tbs_end = val + vlen;
+  let t2 = 0;
+  let v2 = 0;
+  let l2 = 0;
+  // version
+  if !der_read(ref csr, ref tbs_pos, ref t2, ref v2, ref l2) { check(false, "csr ver"); }
+  // subject name: skip
+  if !der_skip(ref csr, ref tbs_pos) { check(false, "csr name"); }
+  // SPKI
+  let spki_pos = tbs_pos;
+  if !der_read(ref csr, ref tbs_pos, ref t2, ref v2, ref l2) { check(false, "csr spki"); }
+  let spki_inner = v2;
+  let spki_end = v2 + l2;
+  if !der_skip(ref csr, ref spki_inner) { check(false, "csr spki alg"); }
+  let bits_at = tag;
+  if !der_read(ref csr, ref spki_inner, ref t2, ref v2, ref l2) { check(false, "csr spki bits"); }
+  check(v2 + l2 <= spki_end, "csr spki bounds");
+  let pub_enc = csr[v2 + 1 .. v2 + l2];
+  check(len(pub_enc) == 65 && pub_enc[0] == 4, "csr pubkey shape");
+  // signature algorithm + BIT STRING
+  if !der_skip(ref csr, ref pos) { check(false, "csr alg"); }
+  if !der_read(ref csr, ref pos, ref tag, ref val, ref vlen) { check(false, "csr sig"); }
+  let sig_der = csr[val + 1 .. val + vlen];
+  let point = ecdsa_new_point();
+  check(ecdsa_decode(pub_enc, ref point), "csr pubkey decodes");
+  let digest = sha256(tbs_der);
+  check(ecdsa_verify_der(ref point, digest, sig_der), "csr signature verifies");
+}
+
+fn check_sec1(pem: string, scalar: bytes) {
+  let body = "";
+  let lines = List[string]();
+  let cur = "";
+  let i = 0;
+  while i <= len(pem) {
+    if i == len(pem) || byte_at(pem, i) == 10 {
+      push(ref lines, cur);
+      cur = "";
+    } else {
+      cur = cur + pem[i .. i + 1];
+    }
+    i = i + 1;
+  }
+  let li = 0;
+  while li < len(lines) {
+    let line = get(ref lines, li);
+    if len(line) > 0 && byte_at(line, 0) != 45 { body = body + line; }
+    li = li + 1;
+  }
+  let der = buffer(len(body) * 3 / 4 + 4);
+  let n = 0;
+  check(text_b64_decode(body, ref der, ref n), "sec1 pem decodes");
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  let end = 0;
+  check(der_enter(ref der, ref pos, ref val, ref vlen, ref end), "sec1 seq");
+  check(der_read(ref der, ref pos, ref tag, ref val, ref vlen) && tag == 2, "sec1 int");
+  check(der_read(ref der, ref pos, ref tag, ref val, ref vlen) && tag == 4, "sec1 octet");
+  check(vlen == 32, "sec1 scalar len");
+  let got = der[val .. val + vlen];
+  check(hex_of(got) == hex_of(scalar), "sec1 scalar roundtrip");
+}
+
+fn unit_checks() {
+  // base64url vectors (RFC 4648 without padding, URL-safe alphabet).
+  check(acme_b64url(bytes("")) == "", "b64u empty");
+  check(acme_b64url(bytes("f")) == "Zg", "b64u f");
+  check(acme_b64url(bytes("fo")) == "Zm8", "b64u fo");
+  check(acme_b64url(bytes("foo")) == "Zm9v", "b64u foo");
+  let raw = buffer(2);
+  raw[0] = 251;
+  raw[1] = 255;
+  check(acme_b64url(raw) == "-_8", "b64u fbff");
+  let back = b64u_decode("-_8");
+  check(len(back) == 2 && back[0] == 251 && back[1] == 255, "b64u decode");
+
+  // JWK thumbprint for scalar 1 (generator point), computed independently.
+  let ctx = acme_ctx_with_key("http://127.0.0.1/directory", "", scalar_one());
+  check(ctx.error == "", "ctx with key 1: " + ctx.error);
+  check(ctx.thumbprint == "xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M",
+        "thumbprint vector, got " + ctx.thumbprint);
+  check(acme_key_authorization("tok", ctx.thumbprint) ==
+        "tok.xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M", "key authorization");
+
+  // JWS (kid mode) verifies against the generator point.
+  ctx.nonce = "testnonce";
+  ctx.account_url = "http://127.0.0.1/account/1";
+  let body = "";
+  check(acme_jws_sign(ctx, "http://127.0.0.1/challenge/1", "", true, ref body),
+        "jws sign");
+  let pre = "";
+  let pay = "";
+  let sig = "";
+  check(fake_jws_fields(body, ref pre, ref pay, ref sig), "jws fields");
+  let g = ecdsa_new_point();
+  ecdsa_generator(ref g);
+  let pub1 = ecdsa_encode(ref g);
+  check(fake_verify(pre, pay, sig, pub1, "testnonce"),
+        "jws signature verifies");
+
+  // CSR verifies and SEC1 round-trips.
+  let csr = acme_csr("example.test", scalar_one(), pub1);
+  check(len(csr) > 100, "csr built");
+  check_csr(csr, scalar_one());
+  check_sec1(acme_sec1_pem(scalar_one(), pub1), scalar_one());
+  print("unit ok\n");
+}
+
+// ---------------------------------------------------------------- integration
+fn main() {
+  unit_checks();
+  if file_exists("/usr/bin/sw_vers") {
+    // The loopback fake needs task + socket acceptance interplay that
+    // the macOS io overlay does not support yet (see SPECS §10 of the
+    // usher docs); the unit vectors above still run on macOS.
+    print("integration skipped on macOS\n");
+    print("all acme tests passed\n");
+    return;
+  }
+  let port = 49000 + io_random_below(8000);
+  let state_dir = "/tmp/acme_fake_state";
+  let chall_dir = "/tmp/acme_challenge";
+  let cert_out = "/tmp/acme_test_cert.pem";
+  let key_out = "/tmp/acme_test_key.pem";
+  fs_mkdir(state_dir);
+  fs_mkdir(chall_dir);
+  spawn fake_server(port, state_dir, chall_dir);
+  let waited = 0;
+  while !file_exists(state_dir + "/ready") && waited < 5000 {
+    sleep_ms(100);
+    waited = waited + 100;
+  }
+  check(file_exists(state_dir + "/ready"), "fake server ready");
+  let scalar = buffer(32);
+  scalar[31] = 7;
+  let ctx = acme_ctx_with_key("http://127.0.0.1:" + str(port) + "/directory",
+                              "", scalar);
+  let ok = acme_issue(ref ctx, "example.test", "a@example.test",
+                      chall_dir, cert_out, key_out);
+  check(ok, "acme_issue against fake: " + ctx.error);
+  check(read_file(cert_out) == fake_cert_pem(), "cert file content");
+  let key_pem = read_file(key_out);
+  check(contains(key_pem, "BEGIN EC PRIVATE KEY"), "key file is SEC1 PEM");
+  check_sec1(key_pem, scalar);
+  check(!file_exists(chall_dir + "/testtoken123"), "challenge file removed");
+  print("integration ok\n");
+  print("all acme tests passed\n");
+}

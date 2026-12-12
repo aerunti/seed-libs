@@ -1,0 +1,885 @@
+//! ACME (RFC 8555) certificate issuance client, ES256 + HTTP-01.
+//!
+//! The driver speaks to an ACME directory over HTTPS (or plain HTTP
+//! for a loopback fake in tests), signs every request as a flattened
+//! JWS with the account EC P-256 key, walks account → order →
+//! authorization → http-01 challenge → finalize → certificate, and
+//! writes the issued key (SEC1 PEM) and certificate chain (PEM) to
+//! caller-chosen paths. The caller publishes the key authorization at
+//! `/.well-known/acme-challenge/<token>` while `acme_issue` runs and
+//! serves the result however it likes (the usher's TLS listener re-reads
+//! the files per connection).
+//!
+//! Deliberately narrow: EC P-256 account and leaf keys, one dns
+//! identifier, HTTP-01 only (no DNS-01, no wildcards), no revocation,
+//! no account key rollover. Nonce freshness follows the reference
+//! pattern: every response's Replay-Nonce replaces the stored one and
+//! a badNonce problem retries the request once with a fresh nonce.
+
+import "std.os";
+import "../../http/src/http.sd";
+import "../../http/src/http_tls.sd";
+import "../../json/src/json.sd";
+import "../../crypto/src/crypto.sd";
+import "../../ecdsa/src/ecdsa.sd";
+import "../../io/src/io.sd";
+import "../../net/src/net.sd";
+import "../../fs/src/fs.sd";
+import "../../text/src/text.sd";
+
+fn acme_contains(text: string, needle: string) -> bool {
+  if len(needle) == 0 { return true; }
+  if len(needle) > len(text) { return false; }
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn acme_hex_encode(data: bytes) -> string {
+  let digits = "0123456789abcdef";
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    out = out + digits[(data[i] >> 4) .. (data[i] >> 4) + 1];
+    out = out + digits[(data[i] & 15) .. (data[i] & 15) + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn acme_hex_val(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  return 0;
+}
+
+fn acme_unhex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i + 1 < len(s) {
+    out[i / 2] = acme_hex_val(byte_at(s, i)) * 16 +
+                 acme_hex_val(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ context
+pub struct AcmeCtx {
+  dir_url: string;
+  ca_file: string;
+  nonce: string;
+  account_url: string;
+  new_account_url: string;
+  new_order_url: string;
+  scalar_hex: string;
+  pub_hex: string;
+  thumbprint: string;
+  order_url: string;
+  finalize_url: string;
+  authz_url: string;
+  challenge_url: string;
+  token: string;
+  key_auth: string;
+  authz_valid: bool;
+  error: string;
+}
+
+fn acme_pub_from_scalar(scalar: bytes, ref pub_enc: bytes) -> bool {
+  if len(scalar) != 32 { return false; }
+  let g = ecdsa_new_point();
+  ecdsa_generator(ref g);
+  let q = ecdsa_new_point();
+  if !ecdsa_mul(ref g, scalar, ref q) { return false; }
+  let enc = ecdsa_encode(ref q);
+  if len(enc) != 65 || enc[0] != 4 { return false; }
+  let i = 0;
+  while i < 65 {
+    pub_enc[i] = enc[i];
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn acme_ctx_with_key(dir_url: string, ca_file: string,
+                         scalar: bytes) -> AcmeCtx {
+  let pub_enc = buffer(65);
+  let ok = acme_pub_from_scalar(scalar, ref pub_enc);
+  let tp = "";
+  let err = "";
+  if ok {
+    tp = acme_thumbprint(pub_enc);
+  } else {
+    err = "acme: invalid account key scalar";
+  }
+  return AcmeCtx { dir_url: dir_url, ca_file: ca_file, nonce: "",
+                   account_url: "", new_account_url: "", new_order_url: "",
+                   scalar_hex: acme_hex_encode(scalar),
+                   pub_hex: acme_hex_encode(pub_enc),
+                   thumbprint: tp, order_url: "", finalize_url: "",
+                   authz_url: "", challenge_url: "", token: "",
+                   key_auth: "", authz_valid: false, error: err };
+}
+
+pub fn acme_ctx_generate(dir_url: string, ca_file: string) -> AcmeCtx {
+  let scalar = buffer(32);
+  let pub_enc = buffer(65);
+  let ok = false;
+  let tries = 0;
+  while tries < 8 && !ok {
+    io_random(ref scalar);
+    ok = acme_pub_from_scalar(scalar, ref pub_enc);
+    tries = tries + 1;
+  }
+  let tp = "";
+  let err = "";
+  if ok {
+    tp = acme_thumbprint(pub_enc);
+  } else {
+    err = "acme: could not generate an account key";
+  }
+  return AcmeCtx { dir_url: dir_url, ca_file: ca_file, nonce: "",
+                   account_url: "", new_account_url: "", new_order_url: "",
+                   scalar_hex: acme_hex_encode(scalar),
+                   pub_hex: acme_hex_encode(pub_enc),
+                   thumbprint: tp, order_url: "", finalize_url: "",
+                   authz_url: "", challenge_url: "", token: "",
+                   key_auth: "", authz_valid: false, error: err };
+}
+
+// ------------------------------------------------------------------ base64url
+
+fn acme_b64u_at(alpha: string, v: int) -> string {
+  return alpha[v .. v + 1];
+}
+
+pub fn acme_b64url(data: bytes) -> string {
+  let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let out = "";
+  let i = 0;
+  while i + 3 <= len(data) {
+    let n = data[i] * 65536 + data[i + 1] * 256 + data[i + 2];
+    out = out + acme_b64u_at(alpha, (n >> 18) & 63);
+    out = out + acme_b64u_at(alpha, (n >> 12) & 63);
+    out = out + acme_b64u_at(alpha, (n >> 6) & 63);
+    out = out + acme_b64u_at(alpha, n & 63);
+    i = i + 3;
+  }
+  let rem = len(data) - i;
+  if rem == 1 {
+    let n1 = data[i] * 65536;
+    out = out + acme_b64u_at(alpha, (n1 >> 18) & 63);
+    out = out + acme_b64u_at(alpha, (n1 >> 12) & 63);
+  } else if rem == 2 {
+    let n2 = data[i] * 65536 + data[i + 1] * 256;
+    out = out + acme_b64u_at(alpha, (n2 >> 18) & 63);
+    out = out + acme_b64u_at(alpha, (n2 >> 12) & 63);
+    out = out + acme_b64u_at(alpha, (n2 >> 6) & 63);
+  }
+  return out;
+}
+
+pub fn acme_b64url_decode(s: string, ref out: bytes,
+                          ref out_len: int) -> bool {
+  // Standard base64 alphabet translation is avoided: decode via the
+  // text library after translating the two URL-safe characters back.
+  let std = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 45 {
+      std = std + "+";
+    } else if c == 95 {
+      std = std + "/";
+    } else {
+      std = std + s[i .. i + 1];
+    }
+    i = i + 1;
+  }
+  let pad = (4 - len(std) % 4) % 4;
+  let p = 0;
+  while p < pad {
+    std = std + "=";
+    p = p + 1;
+  }
+  return text_b64_decode(std, ref out, ref out_len);
+}
+
+// ------------------------------------------------------------- JWK / thumbprint
+fn acme_jwk_json(pub_enc: bytes) -> string {
+  let xb = pub_enc[1 .. 33];
+  let yb = pub_enc[33 .. 65];
+  return "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"" + acme_b64url(xb) +
+         "\",\"y\":\"" + acme_b64url(yb) + "\"}";
+}
+
+pub fn acme_thumbprint(pub_enc: bytes) -> string {
+  if len(pub_enc) != 65 { return ""; }
+  let canon = acme_jwk_json(pub_enc);
+  return acme_b64url(sha256(bytes(canon)));
+}
+
+pub fn acme_key_authorization(token: string, thumbprint: string) -> string {
+  return token + "." + thumbprint;
+}
+
+// ------------------------------------------------------------------ JWS ES256
+pub fn acme_jws_sign(ctx: AcmeCtx, url: string, payload: string,
+                     use_kid: bool, ref out: string) -> bool {
+  let header = "";
+  if use_kid {
+    header = "{\"alg\":\"ES256\",\"kid\":" + json_quote_string(ctx.account_url) +
+             ",\"nonce\":" + json_quote_string(ctx.nonce) +
+             ",\"url\":" + json_quote_string(url) + "}";
+  } else {
+    header = "{\"alg\":\"ES256\",\"jwk\":" + acme_jwk_json(acme_unhex(ctx.pub_hex)) +
+             ",\"nonce\":" + json_quote_string(ctx.nonce) +
+             ",\"url\":" + json_quote_string(url) + "}";
+  }
+  let signing_input = acme_b64url(bytes(header)) + "." +
+                      acme_b64url(bytes(payload));
+  let digest = sha256(bytes(signing_input));
+  let r = buffer(32);
+  let s = buffer(32);
+  if !ecdsa_sign(acme_unhex(ctx.scalar_hex), digest, ref r, ref s) { return false; }
+  let sig = buffer(64);
+  let i = 0;
+  while i < 32 {
+    sig[i] = r[i];
+    sig[32 + i] = s[i];
+    i = i + 1;
+  }
+  out = "{\"protected\":\"" + acme_b64url(bytes(header)) +
+        "\",\"payload\":\"" + acme_b64url(bytes(payload)) +
+        "\",\"signature\":\"" + acme_b64url(sig) + "\"}";
+  return true;
+}
+
+// ------------------------------------------------------------------ DER build
+fn acme_cat(a: bytes, b: bytes) -> bytes {
+  let out = buffer(len(a) + len(b));
+  let i = 0;
+  while i < len(a) {
+    out[i] = a[i];
+    i = i + 1;
+  }
+  let j = 0;
+  while j < len(b) {
+    out[len(a) + j] = b[j];
+    j = j + 1;
+  }
+  return out;
+}
+
+fn acme_tlv(tag: int, content: bytes) -> bytes {
+  let n = len(content);
+  let hdr = 0;
+  if n < 128 { hdr = 2; }
+  else if n < 256 { hdr = 3; }
+  else { hdr = 4; }
+  let out = buffer(hdr + n);
+  out[0] = tag;
+  if n < 128 {
+    out[1] = n;
+  } else if n < 256 {
+    out[1] = 129;
+    out[2] = n;
+  } else {
+    out[1] = 130;
+    out[2] = (n >> 8) & 255;
+    out[3] = n & 255;
+  }
+  let i = 0;
+  while i < n {
+    out[hdr + i] = content[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn acme_oid(content: bytes) -> bytes {
+  let r = acme_tlv(6, content);
+  return r;
+}
+
+fn acme_bytes_of(vals: List[int]) -> bytes {
+  let out = buffer(len(vals));
+  let i = 0;
+  while i < len(vals) {
+    out[i] = get(ref vals, i);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn acme_oid_ec() -> bytes {
+  let v = List[int]();
+  push(ref v, 42); push(ref v, 134); push(ref v, 72); push(ref v, 206);
+  push(ref v, 61); push(ref v, 2); push(ref v, 1);
+  let r = acme_oid(acme_bytes_of(v));
+  return r;
+}
+
+fn acme_oid_p256() -> bytes {
+  let v = List[int]();
+  push(ref v, 42); push(ref v, 134); push(ref v, 72); push(ref v, 206);
+  push(ref v, 61); push(ref v, 3); push(ref v, 1); push(ref v, 7);
+  let r = acme_oid(acme_bytes_of(v));
+  return r;
+}
+
+fn acme_oid_cn() -> bytes {
+  let v = List[int]();
+  push(ref v, 85); push(ref v, 4); push(ref v, 3);
+  let r = acme_oid(acme_bytes_of(v));
+  return r;
+}
+
+fn acme_oid_ecdsa_sha256() -> bytes {
+  let v = List[int]();
+  push(ref v, 42); push(ref v, 134); push(ref v, 72); push(ref v, 206);
+  push(ref v, 61); push(ref v, 4); push(ref v, 3); push(ref v, 2);
+  let r = acme_oid(acme_bytes_of(v));
+  return r;
+}
+
+fn acme_oid_ext_req() -> bytes {
+  let v = List[int]();
+  push(ref v, 42); push(ref v, 134); push(ref v, 72); push(ref v, 134);
+  push(ref v, 247); push(ref v, 13); push(ref v, 1); push(ref v, 9);
+  push(ref v, 14);
+  let r = acme_oid(acme_bytes_of(v));
+  return r;
+}
+
+fn acme_oid_san() -> bytes {
+  let v = List[int]();
+  push(ref v, 85); push(ref v, 29); push(ref v, 17);
+  let r = acme_oid(acme_bytes_of(v));
+  return r;
+}
+
+fn acme_int_value(v: bytes, start: int, n: int) -> bytes {
+  let first = start;
+  while first < start + n && v[first] == 0 { first = first + 1; }
+  let body = buffer(0);
+  let content_len = 0;
+  if first >= start + n {
+    content_len = 1;
+    body = buffer(1);
+    body[0] = 0;
+  } else {
+    let extra = 0;
+    if (v[first] & 128) != 0 { extra = 1; }
+    content_len = (start + n - first) + extra;
+    body = buffer(content_len);
+    let i = 0;
+    if extra == 1 {
+      body[0] = 0;
+      i = 1;
+    }
+    while first < start + n {
+      body[i] = v[first];
+      i = i + 1;
+      first = first + 1;
+    }
+  }
+  let r = acme_tlv(2, body);
+  return r;
+}
+
+fn acme_spki(pub_enc: bytes) -> bytes {
+  let alg = acme_tlv(48, acme_cat(acme_oid_ec(), acme_oid_p256()));
+  let bits = buffer(66);
+  bits[0] = 0;
+  let i = 0;
+  while i < 65 {
+    bits[1 + i] = pub_enc[i];
+    i = i + 1;
+  }
+  let r = acme_tlv(48, acme_cat(alg, acme_tlv(3, bits)));
+  return r;
+}
+
+pub fn acme_csr(domain: string, scalar: bytes, pub_enc: bytes) -> bytes {
+  let name = acme_tlv(48, acme_tlv(49, acme_tlv(48,
+      acme_cat(acme_oid_cn(), acme_tlv(12, bytes(domain))))));
+  let san_val = acme_tlv(48, acme_tlv(130, bytes(domain)));
+  let san_ext = acme_tlv(48, acme_cat(acme_oid_san(), acme_tlv(4, san_val)));
+  let ext_req = acme_tlv(48, acme_cat(acme_oid_ext_req(), acme_tlv(49, san_ext)));
+  let attrs = acme_tlv(160, ext_req);
+  let int0 = buffer(3);
+  int0[0] = 2;
+  int0[1] = 1;
+  int0[2] = 0;
+  let tbs = acme_tlv(48, acme_cat(acme_cat(acme_cat(int0, name),
+                                           acme_spki(pub_enc)), attrs));
+  let digest = sha256(tbs);
+  let r = buffer(32);
+  let s = buffer(32);
+  if !ecdsa_sign(scalar, digest, ref r, ref s) {
+    let empty = buffer(0);
+    return empty;
+  }
+  let sig = acme_tlv(48, acme_cat(acme_int_value(r, 0, 32),
+                                  acme_int_value(s, 0, 32)));
+  let alg = acme_tlv(48, acme_oid_ecdsa_sha256());
+  let bits = buffer(1 + len(sig));
+  bits[0] = 0;
+  let i = 0;
+  while i < len(sig) {
+    bits[1 + i] = sig[i];
+    i = i + 1;
+  }
+  let r = acme_tlv(48, acme_cat(acme_cat(tbs, alg), acme_tlv(3, bits)));
+  return r;
+}
+
+pub fn acme_sec1_pem(scalar: bytes, pub_enc: bytes) -> string {
+  let int1 = buffer(3);
+  int1[0] = 2;
+  int1[1] = 1;
+  int1[2] = 1;
+  let bits = buffer(66);
+  bits[0] = 0;
+  let i = 0;
+  while i < 65 {
+    bits[1 + i] = pub_enc[i];
+    i = i + 1;
+  }
+  let a0 = acme_tlv(160, acme_oid_p256());
+  let a1 = acme_tlv(161, acme_tlv(3, bits));
+  let der = acme_tlv(48, acme_cat(acme_cat(acme_cat(int1, acme_tlv(4, scalar)), a0), a1));
+  return acme_pem("EC PRIVATE KEY", der);
+}
+
+pub fn acme_pem(label: string, der: bytes) -> string {
+  let b64 = text_b64_encode_string(der);
+  let body = "";
+  let i = 0;
+  while i < len(b64) {
+    let end = i + 64;
+    if end > len(b64) { end = len(b64); }
+    body = body + b64[i .. end] + "\n";
+    i = end;
+  }
+  return "-----BEGIN " + label + "-----\n" + body +
+         "-----END " + label + "-----\n";
+}
+
+// ------------------------------------------------------------------ transport
+fn acme_resolve(host: string, ref addr: bytes) -> bool {
+  match net_ipv4_parse(host) {
+    Result.Ok(ip) => {
+      let i = 0;
+      while i < 4 {
+        addr[i] = net_ipv4_octet(ip, i);
+        i = i + 1;
+      }
+      return true;
+    }
+    Result.Err(error) => { }
+  }
+  match net_dns_ipv4_system(host) {
+    Result.Ok(ip) => {
+      let j = 0;
+      while j < 4 {
+        addr[j] = net_ipv4_octet(ip, j);
+        j = j + 1;
+      }
+      return true;
+    }
+    Result.Err(error) => { return false; }
+  }
+}
+
+fn acme_request(ref ctx: AcmeCtx, method: string, url: string,
+                headers: List[string], body: string,
+                ref resp: HttpResponse) -> bool {
+  let u = http_parse_url(url);
+  if !u.valid {
+    ctx.error = "acme: bad url: " + u.error;
+    return false;
+  }
+  let addr = buffer(4);
+  if !acme_resolve(u.host, ref addr) {
+    ctx.error = "acme: cannot resolve " + u.host;
+    return false;
+  }
+  if u.secure {
+    resp = http_tls_request_ipv4_with_ca(addr, u.port, u.host, method,
+                                        u.path, headers, body, ctx.ca_file);
+  } else {
+    resp = http_request_ipv4(addr, u.port, u.host, method, u.path,
+                             headers, body, 15000);
+  }
+  let nonce = http_header_value(resp.headers, "replay-nonce");
+  if nonce != "" { ctx.nonce = nonce; }
+  if resp.error != "" {
+    ctx.error = "acme: " + resp.error;
+    return false;
+  }
+  return true;
+}
+
+fn acme_problem(ref ctx: AcmeCtx, ref resp: HttpResponse) {
+  let d = json_new();
+  let detail = "";
+  let ptype = "";
+  match json_parse_into(ref d, resp.body) {
+    Result.Ok(ok) => {
+      let t = json_object_get(ref d, 0, "type");
+      if t >= 0 && json_kind(ref d, t) == 4 { ptype = json_string(ref d, t); }
+      let dt = json_object_get(ref d, 0, "detail");
+      if dt >= 0 && json_kind(ref d, dt) == 4 { detail = json_string(ref d, dt); }
+    }
+    Result.Err(e) => { }
+  }
+  ctx.error = "acme: HTTP " + str(resp.status);
+  if ptype != "" { ctx.error = ctx.error + " " + ptype; }
+  if detail != "" { ctx.error = ctx.error + ": " + detail; }
+}
+
+fn acme_post(ref ctx: AcmeCtx, url: string, payload: string,
+             use_kid: bool, ref resp: HttpResponse) -> bool {
+  let attempt = 0;
+  while attempt < 2 {
+    let body = "";
+    if !acme_jws_sign(ctx, url, payload, use_kid, ref body) {
+      ctx.error = "acme: signing failed";
+      return false;
+    }
+    let headers = List[string]();
+    push(ref headers, "Content-Type: application/jose+json");
+    if !acme_request(ref ctx, "POST", url, headers, body, ref resp) {
+      return false;
+    }
+    if acme_contains(resp.body, "badNonce") && attempt == 0 {
+      let empty_headers = List[string]();
+      let ignored = HttpResponse { status: 0, reason: "", headers: "",
+                                   body: "", error: "" };
+      if !acme_request(ref ctx, "GET", ctx.dir_url, empty_headers, "", ref ignored) {
+        return false;
+      }
+      attempt = attempt + 1;
+    } else {
+      return true;
+    }
+  }
+  return true;
+}
+
+fn acme_json_field(resp_body: string, key: string) -> string {
+  let d = json_new();
+  match json_parse_into(ref d, resp_body) {
+    Result.Ok(ok) => { }
+    Result.Err(e) => { return ""; }
+  }
+  let at = json_object_get(ref d, 0, key);
+  if at < 0 || json_kind(ref d, at) != 4 { return ""; }
+  return json_string(ref d, at);
+}
+
+// ------------------------------------------------------------------ steps
+pub fn acme_setup(ref ctx: AcmeCtx) -> bool {
+  if ctx.error != "" && ctx.new_account_url == "" {
+    // A key-derivation failure captured at construction is fatal here.
+    if ctx.thumbprint == "" { return false; }
+  }
+  let headers = List[string]();
+  let resp = HttpResponse { status: 0, reason: "", headers: "", body: "",
+                            error: "" };
+  if !acme_request(ref ctx, "GET", ctx.dir_url, headers, "", ref resp) {
+    return false;
+  }
+  if resp.status != 200 {
+    acme_problem(ref ctx, ref resp);
+    return false;
+  }
+  ctx.new_account_url = acme_json_field(resp.body, "newAccount");
+  ctx.new_order_url = acme_json_field(resp.body, "newOrder");
+  if ctx.new_account_url == "" || ctx.new_order_url == "" {
+    ctx.error = "acme: directory missing newAccount/newOrder";
+    return false;
+  }
+  return true;
+}
+
+pub fn acme_account(ref ctx: AcmeCtx, email: string) -> bool {
+  let payload = "{\"termsOfServiceAgreed\":true,\"contact\":[" +
+                json_quote_string("mailto:" + email) + "]}";
+  let resp = HttpResponse { status: 0, reason: "", headers: "", body: "",
+                            error: "" };
+  if !acme_post(ref ctx, ctx.new_account_url, payload, false, ref resp) {
+    return false;
+  }
+  if resp.status != 201 && resp.status != 200 {
+    acme_problem(ref ctx, ref resp);
+    return false;
+  }
+  ctx.account_url = http_header_value(resp.headers, "location");
+  if ctx.account_url == "" {
+    ctx.error = "acme: account response without Location";
+    return false;
+  }
+  return true;
+}
+
+pub fn acme_order(ref ctx: AcmeCtx, domain: string) -> bool {
+  let payload = "{\"identifiers\":[{\"type\":\"dns\",\"value\":" +
+                json_quote_string(domain) + "}]}";
+  let resp = HttpResponse { status: 0, reason: "", headers: "", body: "",
+                            error: "" };
+  if !acme_post(ref ctx, ctx.new_order_url, payload, true, ref resp) {
+    return false;
+  }
+  if resp.status != 201 {
+    acme_problem(ref ctx, ref resp);
+    return false;
+  }
+  ctx.order_url = http_header_value(resp.headers, "location");
+  ctx.finalize_url = acme_json_field(resp.body, "finalize");
+  let d = json_new();
+  match json_parse_into(ref d, resp.body) {
+    Result.Ok(ok) => { }
+    Result.Err(e) => {
+      ctx.error = "acme: order response is not JSON";
+      return false;
+    }
+  }
+  let arr = json_object_get(ref d, 0, "authorizations");
+  if arr < 0 || json_kind(ref d, arr) != 5 || json_array_len(ref d, arr) < 1 {
+    ctx.error = "acme: order without authorizations";
+    return false;
+  }
+  ctx.authz_url = json_string(ref d, json_array_at(ref d, arr, 0));
+  if ctx.finalize_url == "" || ctx.authz_url == "" {
+    ctx.error = "acme: order missing finalize/authorizations";
+    return false;
+  }
+  return true;
+}
+
+pub fn acme_challenge(ref ctx: AcmeCtx) -> bool {
+  let resp = HttpResponse { status: 0, reason: "", headers: "", body: "",
+                            error: "" };
+  if !acme_post(ref ctx, ctx.authz_url, "", true, ref resp) {
+    return false;
+  }
+  if resp.status != 200 {
+    acme_problem(ref ctx, ref resp);
+    return false;
+  }
+  return acme_parse_authz(ref ctx, resp.body);
+}
+
+fn acme_parse_authz(ref ctx: AcmeCtx, body: string) -> bool {
+  let d = json_new();
+  match json_parse_into(ref d, body) {
+    Result.Ok(ok) => { }
+    Result.Err(e) => {
+      ctx.error = "acme: authorization is not JSON";
+      return false;
+    }
+  }
+  let status_at = json_object_get(ref d, 0, "status");
+  let status = "";
+  if status_at >= 0 && json_kind(ref d, status_at) == 4 {
+    status = json_string(ref d, status_at);
+  }
+  if status == "valid" {
+    ctx.authz_valid = true;
+    return true;
+  }
+  if status == "invalid" {
+    ctx.error = "acme: authorization invalid";
+    let err_at = json_object_get(ref d, 0, "error");
+    if err_at >= 0 && json_kind(ref d, err_at) == 6 {
+      let det_at = json_object_get(ref d, err_at, "detail");
+      if det_at >= 0 && json_kind(ref d, det_at) == 4 {
+        ctx.error = ctx.error + ": " + json_string(ref d, det_at);
+      }
+    }
+    return false;
+  }
+  let chs = json_object_get(ref d, 0, "challenges");
+  if chs < 0 || json_kind(ref d, chs) != 5 {
+    ctx.error = "acme: authorization without challenges";
+    return false;
+  }
+  let i = 0;
+  while i < json_array_len(ref d, chs) {
+    let ch = json_array_at(ref d, chs, i);
+    let type_at = json_object_get(ref d, ch, "type");
+    if type_at >= 0 && json_kind(ref d, type_at) == 4 &&
+       json_string(ref d, type_at) == "http-01" {
+      let url_at = json_object_get(ref d, ch, "url");
+      let tok_at = json_object_get(ref d, ch, "token");
+      if url_at < 0 || tok_at < 0 ||
+         json_kind(ref d, url_at) != 4 || json_kind(ref d, tok_at) != 4 {
+        ctx.error = "acme: http-01 challenge malformed";
+        return false;
+      }
+      ctx.challenge_url = json_string(ref d, url_at);
+      ctx.token = json_string(ref d, tok_at);
+      ctx.key_auth = acme_key_authorization(ctx.token, ctx.thumbprint);
+      return true;
+    }
+    i = i + 1;
+  }
+  ctx.error = "acme: no http-01 challenge offered";
+  return false;
+}
+
+pub fn acme_trigger(ref ctx: AcmeCtx) -> bool {
+  let resp = HttpResponse { status: 0, reason: "", headers: "", body: "",
+                            error: "" };
+  if !acme_post(ref ctx, ctx.challenge_url, "", true, ref resp) {
+    return false;
+  }
+  if resp.status != 200 && resp.status != 202 {
+    acme_problem(ref ctx, ref resp);
+    return false;
+  }
+  return true;
+}
+
+pub fn acme_wait_authz(ref ctx: AcmeCtx) -> bool {
+  let tries = 0;
+  while tries < 30 {
+    if ctx.authz_valid { return true; }
+    if !acme_challenge(ref ctx) { return false; }
+    if ctx.authz_valid { return true; }
+    sleep_ms(2000);
+    tries = tries + 1;
+  }
+  ctx.error = "acme: authorization not valid after polling";
+  return false;
+}
+
+pub fn acme_finalize(ref ctx: AcmeCtx, domain: string,
+                     ref cert_pem: string) -> bool {
+  let csr = acme_csr(domain, acme_unhex(ctx.scalar_hex), acme_unhex(ctx.pub_hex));
+  if len(csr) == 0 {
+    ctx.error = "acme: csr signing failed";
+    return false;
+  }
+  let payload = "{\"csr\":\"" + acme_b64url(csr) + "\"}";
+  let resp = HttpResponse { status: 0, reason: "", headers: "", body: "",
+                            error: "" };
+  if !acme_post(ref ctx, ctx.finalize_url, payload, true, ref resp) {
+    return false;
+  }
+  if resp.status != 200 {
+    acme_problem(ref ctx, ref resp);
+    return false;
+  }
+  let cert_url = acme_json_field(resp.body, "certificate");
+  if cert_url != "" {
+    return acme_download(ref ctx, cert_url, ref cert_pem);
+  }
+  let tries = 0;
+  while tries < 30 {
+    sleep_ms(2000);
+    let poll = HttpResponse { status: 0, reason: "", headers: "", body: "",
+                              error: "" };
+    if !acme_post(ref ctx, ctx.order_url, "", true, ref poll) {
+      return false;
+    }
+    if poll.status != 200 {
+      acme_problem(ref ctx, ref poll);
+      return false;
+    }
+    let st = acme_json_field(poll.body, "status");
+    let cu = acme_json_field(poll.body, "certificate");
+    if cu != "" {
+      return acme_download(ref ctx, cu, ref cert_pem);
+    }
+    if st == "invalid" {
+      ctx.error = "acme: order invalid";
+      return false;
+    }
+    tries = tries + 1;
+  }
+  ctx.error = "acme: certificate not ready after polling";
+  return false;
+}
+
+fn acme_download(ref ctx: AcmeCtx, cert_url: string,
+                 ref cert_pem: string) -> bool {
+  let resp = HttpResponse { status: 0, reason: "", headers: "", body: "",
+                            error: "" };
+  if !acme_post(ref ctx, cert_url, "", true, ref resp) {
+    return false;
+  }
+  if resp.status != 200 {
+    acme_problem(ref ctx, ref resp);
+    return false;
+  }
+  cert_pem = resp.body;
+  if cert_pem == "" {
+    ctx.error = "acme: empty certificate download";
+    return false;
+  }
+  return true;
+}
+
+// One-shot issuance: account (new or existing for this key) through to
+// the PEM files on disk. The challenge file is published under
+// challenge_dir before validation is triggered and removed afterwards
+// (best effort). Errors leave any previous cert/key files untouched.
+pub fn acme_issue(ref ctx: AcmeCtx, domain: string, email: string,
+                  challenge_dir: string, cert_out: string,
+                  key_out: string) -> bool {
+  if ctx.thumbprint == "" {
+    if ctx.error == "" { ctx.error = "acme: no account key"; }
+    return false;
+  }
+  // The directory may not be reachable yet at process start (listener
+  // races, transient DNS); retry the fetch a few times before failing.
+  let setup_ok = false;
+  let setup_tries = 0;
+  let setup_err = "";
+  while setup_tries < 4 && !setup_ok {
+    setup_ok = acme_setup(ref ctx);
+    if !setup_ok {
+      setup_err = ctx.error;
+      ctx.error = "";
+      sleep_ms(1000);
+    }
+    setup_tries = setup_tries + 1;
+  }
+  if !setup_ok {
+    ctx.error = setup_err;
+    return false;
+  }
+  if !acme_account(ref ctx, email) { return false; }
+  if !acme_order(ref ctx, domain) { return false; }
+  if !acme_challenge(ref ctx) { return false; }
+  if !ctx.authz_valid {
+    fs_mkdir(challenge_dir);
+    let path = challenge_dir + "/" + ctx.token;
+    write_file(path, ctx.key_auth);
+    if !acme_trigger(ref ctx) {
+      fs_remove(path);
+      return false;
+    }
+    if !acme_wait_authz(ref ctx) {
+      fs_remove(path);
+      return false;
+    }
+    fs_remove(path);
+  }
+  let cert_pem = "";
+  if !acme_finalize(ref ctx, domain, ref cert_pem) { return false; }
+  write_file(cert_out, cert_pem);
+  write_file(key_out, acme_sec1_pem(acme_unhex(ctx.scalar_hex), acme_unhex(ctx.pub_hex)));
+  return true;
+}
