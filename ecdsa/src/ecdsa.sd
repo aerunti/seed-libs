@@ -1,4 +1,4 @@
-// ecdsa.sd - ECDSA signature verification over the NIST curves P-256 and P-384.
+// ecdsa.sd - ECDSA verification over P-256 and P-384, plus P-256 signing.
 //
 // A certificate signed with ecdsa-with-SHA256, and a TLS 1.3 CertificateVerify
 // with ecdsa_secp256r1_sha256, both claim the same thing: given the digest that
@@ -19,9 +19,10 @@
 // (not Montgomery) domain, so a caller can read a coordinate back with
 // `ecdsa_encode`. Both limbs of both coordinates zero is the point at infinity,
 // and it is on no curve, so it verifies nothing.
-// - verification only. There is no signing here, and no constant-time anything:
-// a scalar multiplication's shape depends on the scalar, which is fine when the
-// scalar came from a public key and a digest and would not be for a private one.
+// - verification, plus experimental P-256 signing (`ecdsa_sign`, RFC 6979): a
+// scalar multiplication's shape depends on the scalar, which is fine when the
+// scalar came from a public key and a digest, and is a timing leak when it is
+// a signing nonce or key - signing is not constant-time (see `ecdsa_sign`).
 // - a bad signature is a false, never a panic or a die: r or s outside
 // [1, n-1], a digest longer than any hash, a point off the curve, a DER integer
 // that is negative or not minimal, a public key on a third curve or on none of
@@ -49,6 +50,7 @@
 
 import "../../bignum/src/bignum.sd";
 import "../../asn1/src/asn1.sd";
+import "../../crypto/src/crypto.sd";
 
 const EC_P256 = 0;
 const EC_P384 = 1;
@@ -1144,5 +1146,110 @@ pub fn ecdsa_read_public(der: bytes, ref pos: int, ref point: List[int]) -> bool
   }
   ec_fit(ref point, c);
   ec_join(ref point, ref x, ref y);
+  return true;
+}
+
+// ------------------------------------------------------------ signing (P-256)
+fn ec_sign_cat(a: bytes, b: bytes) -> bytes {
+  let out = buffer(len(a) + len(b));
+  let i = 0;
+  while i < len(a) { out[i] = a[i]; i = i + 1; }
+  while i < len(a) + len(b) { out[i] = b[i - len(a)]; i = i + 1; }
+  return out;
+}
+
+fn ec_sign_tagged(ref kk: bytes, ref v: bytes, tag: int, ref bx: bytes) -> bytes {
+  let t = buffer(1);
+  t[0] = tag;
+  let tagged = ec_sign_cat(v, t);
+  return hmac_sha256(kk, ec_sign_cat(tagged, bx));
+}
+
+// Deterministic ECDSA over P-256 with a SHA-256 digest (RFC 6979, HMAC-SHA256
+// DRBG): the nonce is derived from the secret and the digest, so signing the
+// same digest twice gives the same pair, and there is no randomness to get
+// wrong. Wrong lengths, a zero secret and a secret at or past the order are
+// a false, never a panic.
+//
+// shortcut: this signer is not constant-time - the windowed ec_mul2 reads a
+// table by the nonce's secret digits, bn_invmod walks a shape set by k, and
+// bn_mont skips zero limbs of secret operands. It exists so the TLS 1.3
+// server has a signer at all (see AUDITORIA-RELATORIO.md F-04); upgrade when
+// a constant-time scalar multiplication and a Fermat inversion over a
+// constant-time Montgomery multiply land, and not before exposing it.
+pub fn ecdsa_sign(secret: bytes, digest: bytes, ref r: bytes, ref s: bytes) -> bool {
+  if len(secret) != 32 || len(digest) != 32 || len(r) != 32 || len(s) != 32 {
+    return false;
+  }
+  let c = EC_P256;
+  let grp = ec_group(c);
+  let ctx = ec_field(c);
+  // bn_load itself refuses a value at or past the modulus, which is the
+  // secret range check: zero is the only other refusal.
+  let d = bn_list(ref grp);
+  if !bn_load(ref grp, secret, ref d) || bn_is_zero(ref grp, ref d) {
+    return false;
+  }
+  let zmod = bn_list(ref grp);
+  if !bn_load_reduce(ref grp, digest, ref zmod) { return false; }
+  let zb = buffer(32);
+  bn_store(ref grp, ref zmod, ref zb);
+  let bx = ec_sign_cat(secret, zb);
+  let v = buffer(32);
+  let i = 0;
+  while i < 32 { v[i] = 1; i = i + 1; }
+  let kk = buffer(32);
+  kk = ec_sign_tagged(ref kk, ref v, 0, ref bx);
+  v = hmac_sha256(kk, v);
+  kk = ec_sign_tagged(ref kk, ref v, 1, ref bx);
+  v = hmac_sha256(kk, v);
+  let g = ecdsa_new_point_curve(c);
+  ecdsa_generator(ref g);
+  let g2 = ecdsa_new_point_curve(c);
+  ecdsa_generator(ref g2);
+  let zero = bn_list(ref ctx);
+  let done = false;
+  while !done {
+    v = hmac_sha256(kk, v);
+    let k = bn_list(ref grp);
+    let usable = bn_load(ref grp, v, ref k) && !bn_is_zero(ref grp, ref k);
+    if usable {
+      let acc = ecdsa_new_point_curve(c);
+      ec_mul2(ref ctx, ref k, ref g, ref zero, ref g2, ref acc);
+      let ax = bn_list(ref ctx);
+      let ay = bn_list(ref ctx);
+      ec_split(ref acc, ref ax, ref ay);
+      bn_reduce(ref grp, ref ax);
+      if !bn_is_zero(ref grp, ref ax) {
+        let kinv = bn_list(ref grp);
+        if bn_invmod(ref grp, ref k, ref kinv) {
+          let rd = bn_list(ref grp);
+          bn_mov(ref grp, ref rd, ref ax);
+          bn_to_mont(ref grp, ref rd);
+          bn_to_mont(ref grp, ref d);
+          ec_mul_f(ref grp, ref rd, ref d);
+          bn_from_mont(ref grp, ref rd);
+          bn_from_mont(ref grp, ref d);
+          let acc_s = bn_list(ref grp);
+          bn_mov(ref grp, ref acc_s, ref zmod);
+          bn_addmod(ref grp, ref acc_s, ref rd);
+          bn_to_mont(ref grp, ref acc_s);
+          bn_to_mont(ref grp, ref kinv);
+          ec_mul_f(ref grp, ref acc_s, ref kinv);
+          bn_from_mont(ref grp, ref acc_s);
+          if !bn_is_zero(ref grp, ref acc_s) {
+            bn_store(ref grp, ref ax, ref r);
+            bn_store(ref grp, ref acc_s, ref s);
+            done = true;
+          }
+        }
+      }
+    }
+    if !done {
+      let t = buffer(1);
+      kk = hmac_sha256(kk, ec_sign_cat(v, t));
+      v = hmac_sha256(kk, v);
+    }
+  }
   return true;
 }
