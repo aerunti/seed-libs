@@ -74,8 +74,10 @@ pub fn proc_which(name: string) -> string {
   return "";
 }
 
-fn proc_resolve(ref args: List[string]) -> List[string] {
-  let out = List[string]();
+// Out-param instead of a List return: this dialect's List return form is
+// not safe to hand to the runtime argv builders (a returned descriptor is
+// read with a stale data pointer), so resolution stays in the caller.
+fn proc_resolve_into(args: List[string], ref out: List[string]) {
   let i = 0;
   while i < len(args) {
     push(ref out, args[i]);
@@ -85,7 +87,6 @@ fn proc_resolve(ref args: List[string]) -> List[string] {
     let found = proc_which(out[0]);
     if len(found) > 0 { out[0] = found; }
   }
-  return out;
 }
 
 fn proc_unresolved(ref args: List[string]) -> bool {
@@ -95,21 +96,24 @@ fn proc_unresolved(ref args: List[string]) -> bool {
 }
 
 pub fn proc_run(args: List[string]) -> int {
-  let resolved = proc_resolve(ref args);
+  let resolved = List[string]();
+  proc_resolve_into(args, ref resolved);
   if proc_unresolved(ref resolved) { return 127; }
   process_run(resolved);
   return process_status();
 }
 
 pub fn proc_run_timeout(args: List[string], timeout_ms: int) -> int {
-  let resolved = proc_resolve(ref args);
+  let resolved = List[string]();
+  proc_resolve_into(args, ref resolved);
   if proc_unresolved(ref resolved) { return 127; }
   process_run_timeout(resolved, timeout_ms);
   return process_status();
 }
 
 pub fn proc_capture(args: List[string], ref o: ProcOptions) -> ProcResult {
-  let resolved = proc_resolve(ref args);
+  let resolved = List[string]();
+  proc_resolve_into(args, ref resolved);
   let r = ProcResult { stdout: "", stderr: "", status: 127, truncated: false };
   if proc_unresolved(ref resolved) { return r; }
   r.status = process_capture2(resolved, o.cwd, o.cap);
