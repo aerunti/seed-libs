@@ -790,14 +790,21 @@ pub fn quic_space_on_received(ref sp: QuicSpace, pn: int,
 // encoded in units of 2^3 microseconds (the default exponent).
 pub fn quic_ack_frame_put(ref sp: QuicSpace, ref out: bytes, off: int,
                           ack_delay_ms: int) -> int {
+  return quic_ack_frame_put_ex(ref sp, ref out, off, ack_delay_ms, 3);
+}
+
+// Same, with the peer's ack_delay_exponent (transport parameter
+// 0x0a): the delay field counts units of 2^exp microseconds.
+pub fn quic_ack_frame_put_ex(ref sp: QuicSpace, ref out: bytes, off: int,
+                            ack_delay_ms: int, exp: int) -> int {
   let n = len(sp.intervals);
-  if n == 0 || off < 0 { return 0; }
+  if n == 0 || off < 0 || exp < 0 || exp > 20 { return 0; }
   let largest = get(ref sp.intervals, n - 1);
   let p = off;
   out[p] = 2;
   p = p + 1;
   p = p + quic_varint_put(largest, ref out, p);
-  p = p + quic_varint_put(ack_delay_ms * 1000 / 8, ref out, p);
+  p = p + quic_varint_put(ack_delay_ms * 1000 / (1 << exp), ref out, p);
   p = p + quic_varint_put(n / 2 - 1, ref out, p);
   let hi = get(ref sp.intervals, n - 1);
   let lo = get(ref sp.intervals, n - 2);
@@ -823,6 +830,15 @@ pub fn quic_ack_frame_get(ref data: bytes, off: int, end: int,
                           ref intervals_out: List[int],
                           ref largest_out: int,
                           ref delay_ms_out: int) -> bool {
+  return quic_ack_frame_get_ex(ref data, off, end, ref intervals_out,
+                               ref largest_out, ref delay_ms_out, 3);
+}
+
+pub fn quic_ack_frame_get_ex(ref data: bytes, off: int, end: int,
+                             ref intervals_out: List[int],
+                             ref largest_out: int,
+                             ref delay_ms_out: int,
+                             exp: int) -> bool {
   if off < 0 || off >= end || end > len(data) { return false; }
   let ftype = data[off];
   if ftype != 2 && ftype != 3 { return false; }
@@ -836,7 +852,8 @@ pub fn quic_ack_frame_get(ref data: bytes, off: int, end: int,
   let delay = 0;
   if !quic_varint_get(ref data, p, ref delay, ref used) { return false; }
   p = p + used;
-  delay_ms_out = delay * 8 / 1000;
+  if exp < 0 || exp > 20 { return false; }
+  delay_ms_out = delay * (1 << exp) / 1000;
   let count = 0;
   if !quic_varint_get(ref data, p, ref count, ref used) { return false; }
   p = p + used;
@@ -1129,6 +1146,16 @@ pub fn quic_stream_sent(ref st: QuicStreams, sid: int, n: int) -> bool {
 // limit, and the connection high-water sum must fit its limit —
 // buffered gap bytes count, delivered bytes keep counting (limits
 // are on offsets, and only MAX_* frames raise them).
+// Moves a stream's send offset back (loss requeue): the next
+// packetize resumes from `to_off`. Never moves it forward.
+pub fn quic_stream_rewind(ref st: QuicStreams, sid: int, to_off: int) {
+  let idx = quic_stream_find(ref st, sid);
+  if idx < 0 { return; }
+  if to_off < get(ref st.send_off, idx) {
+    set(ref st.send_off, idx, to_off);
+  }
+}
+
 pub fn quic_stream_on_data(ref st: QuicStreams, ref pool: bytes,
                            sid: int, offset: int, ref data: bytes,
                            data_off: int, n: int, fin: bool) -> bool {

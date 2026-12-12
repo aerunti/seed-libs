@@ -1,0 +1,1528 @@
+// conn.sd — QUIC connection driver: packet<->stream glue over the
+// packet-protection, packet-number-space, stream and congestion
+// layers, driving the tls QUIC message pump over CRYPTO frames.
+//
+// One packet is built per quic_conn_send call (no coalescing yet),
+// chosen by priority: Initial CRYPTO, Handshake CRYPTO, ACK,
+// STREAM data, PTO probe (PING). Loss detection runs on ACK receipt
+// and at send time; lost stream segments rewind to their packet's
+// stream offset and crypto send pointers rewind to the lost
+// packet's crypto offset, so retransmission is just resending.
+//
+// Caller-owned buffers (the subset cannot reseat ref bytes
+// parameters or hold bytes in structs):
+//   crypto_pool  >= 16384 bytes, fixed slots:
+//     [0,4096) retained Initial crypto to send,
+//     [4096,8192) retained Handshake crypto to send,
+//     [8192,12288) received Initial crypto,
+//     [12288,16384) received Handshake crypto.
+//   send_pool    queued stream bytes (quic_conn_queue_stream).
+//   recv_pool    reassembly pool for received streams
+//                (quic_stream_pool_size of the receive limit).
+//   pkt          one datagram being built or fed.
+//
+// Foundation limits, stated plainly: coalesced datagrams are
+// walked by length and each packet copied to a scratch buffer,
+// Retry and 0-RTT packets are refused, key updates are not done,
+// and sender flow control is enforced by refusing to packetize
+// beyond QuicStreams/CC windows at send time (queueing itself is
+// the caller's pacing).
+
+import "../../tls/src/tls.sd";
+import "quic.sd";
+
+pub struct QuicConn {
+  is_server: bool;
+  dcid_c: List[int];
+  our_scid: List[int];
+  peer_scid: List[int];
+  name_s: string;
+  anchor_s: List[int];
+  entropy_s: List[int];
+  cert_s: List[int];
+  secret_s: List[int];
+  sec_init_c: List[int];
+  sec_init_s: List[int];
+  sec_hs_c: List[int];
+  sec_hs_s: List[int];
+  sec_app_c: List[int];
+  sec_app_s: List[int];
+  hs_keys_ready: bool;
+  app_keys_ready: bool;
+  hs_done: bool;
+  closed: bool;
+  sent_split_done: bool;
+  crypto_init_len: int;
+  crypto_hs_len: int;
+  crypto_init_sent: int;
+  crypto_hs_sent: int;
+  crypto_in_init: int;
+  crypto_in_hs: int;
+  crypto_bufend_init: int;
+  crypto_bufend_hs: int;
+  fed_init: int;
+  fed_hs: int;
+  ack_due_init: bool;
+  ack_due_hs: bool;
+  ack_due_app: bool;
+  tp_done: bool;
+  peer_tp_data: int;
+  peer_tp_bidi_remote: int;
+  peer_tp_uni: int;
+  peer_ack_exp: int;
+  peer_max_ack_delay: int;
+  peer_max_dgram: int;
+  max_dgram: int;
+  sq_sid: List[int];
+  sq_off: List[int];
+  sq_len: List[int];
+  sq_pos: List[int];
+  sq_sent: List[int];
+  sq_acked: List[int];
+  sq_used: int;
+  rec_pn: List[int];
+  rec_kind: List[int];        // 0 init crypto, 1 hs crypto, 2 stream
+  rec_sid: List[int];
+  rec_off: List[int];
+  rec_len: List[int];
+  err: string;
+}
+
+const CONN_SLOT = 4096;
+const CONN_RECV_INIT = 8192;
+const CONN_RECV_HS = 12288;
+
+fn conn_b2i(b: bytes) -> List[int] {
+  let out = List[int]();
+  let i = 0;
+  while i < len(b) {
+    push(ref out, b[i]);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn conn_i2b(ints: List[int]) -> bytes {
+  let out = buffer(len(ints));
+  let i = 0;
+  while i < len(ints) {
+    out[i] = get(ref ints, i);
+    i = i + 1;
+  }
+  let r = out[0..len(ints)];
+  return r;
+}
+
+pub fn quic_conn_new(is_server: bool, our_scid: bytes,
+                     client_dcid: bytes, server_name: string,
+                     anchor_der: bytes, entropy: bytes, cert_der: bytes,
+                     secret: bytes, conn_recv_max: int,
+                     def_recv_max: int, def_send_max: int,
+                     conn_send_max: int, max_datagram: int) -> QuicConn {
+  let dcid_s = List[int]();
+  if !is_server { dcid_s = conn_b2i(client_dcid); }
+  let sec_c = List[int]();
+  let sec_s = List[int]();
+  if !is_server {
+    let dcid_b = conn_i2b(dcid_s);
+    let init_sec = quic_initial_secret(dcid_b);
+    sec_c = conn_b2i(quic_expand_secret(init_sec, "client in", 32));
+    sec_s = conn_b2i(quic_expand_secret(init_sec, "server in", 32));
+  }
+  let our_scid_i = conn_b2i(our_scid);
+  let anchor_i = conn_b2i(anchor_der);
+  let entropy_i = conn_b2i(entropy);
+  let cert_i = conn_b2i(cert_der);
+  let secret_i = conn_b2i(secret);
+  return QuicConn {
+    is_server: is_server, dcid_c: dcid_s, our_scid: our_scid_i,
+    peer_scid: List[int](), name_s: server_name,
+    anchor_s: anchor_i, entropy_s: entropy_i,
+    cert_s: cert_i, secret_s: secret_i,
+    sec_init_c: sec_c, sec_init_s: sec_s, sec_hs_c: List[int](),
+    sec_hs_s: List[int](), sec_app_c: List[int](),
+    sec_app_s: List[int](),
+    hs_keys_ready: false, app_keys_ready: false, hs_done: false,
+    closed: false, sent_split_done: false, crypto_init_len: 0,
+    crypto_hs_len: 0, crypto_init_sent: 0, crypto_hs_sent: 0,
+    crypto_in_init: 0, crypto_in_hs: 0, fed_init: 0, fed_hs: 0,
+    crypto_bufend_init: 0, crypto_bufend_hs: 0,
+    ack_due_init: false, ack_due_hs: false, ack_due_app: false,
+    tp_done: false, peer_tp_data: 0, peer_tp_bidi_remote: 0,
+    peer_tp_uni: 0, peer_ack_exp: 3, peer_max_ack_delay: 25,
+    peer_max_dgram: 1200, max_dgram: max_datagram,
+    sq_sid: List[int](), sq_off: List[int](), sq_len: List[int](),
+    sq_pos: List[int](), sq_sent: List[int](), sq_acked: List[int](),
+    sq_used: 0, rec_pn: List[int](), rec_kind: List[int](),
+    rec_sid: List[int](), rec_off: List[int](), rec_len: List[int](),
+    err: "" };
+}
+
+fn conn_keys(secret: List[int], ref key: bytes, ref iv: bytes,
+             ref hp: bytes) -> bool {
+  let sb = conn_i2b(secret);
+  return quic_packet_keys(sb, ref key, ref iv, ref hp);
+}
+
+fn conn_pn_len(pn: int) -> int {
+  if pn < 256 { return 1; }
+  if pn < 65536 { return 2; }
+  if pn < 16777216 { return 3; }
+  return 4;
+}
+
+fn conn_effective_dgram(ref conn: QuicConn) -> int {
+  let d = conn.max_dgram;
+  if conn.peer_max_dgram > 0 && conn.peer_max_dgram < d {
+    d = conn.peer_max_dgram;
+  }
+  if d < 1200 { d = 1200; }
+  return d;
+}
+
+// ------------------------------------------------------------ transport params
+
+fn conn_tp_walk(ref conn: QuicConn, ref streams: QuicStreams,
+                ref sp_init: QuicSpace, ref sp_hs: QuicSpace,
+                ref sp_app: QuicSpace, ref tp: bytes, tp_off: int,
+                tp_len: int) {
+  let p = tp_off;
+  let tp_end = tp_off + tp_len;
+  while p < tp_end {
+    let used = 0;
+    let id = 0;
+    if !quic_varint_get(ref tp, p, ref id, ref used) { return; }
+    p = p + used;
+    let vlen = 0;
+    if !quic_varint_get(ref tp, p, ref vlen, ref used) { return; }
+    p = p + used;
+    if p + vlen > tp_end { return; }
+    if id == 4 || id == 5 || id == 6 || id == 7 || id == 8 || id == 9 ||
+       id == 10 || id == 11 || id == 3 {
+      let v = 0;
+      let u2 = 0;
+      if quic_varint_get(ref tp, p, ref v, ref u2) {
+        if id == 4 {
+          conn.peer_tp_data = v;
+          streams.conn_send_max = v;
+        } else if id == 6 {
+          conn.peer_tp_bidi_remote = v;
+          streams.def_send_max = v;
+        } else if id == 7 {
+          conn.peer_tp_uni = v;
+        } else if id == 8 {
+          quic_stream_apply_max_streams(ref streams, v);
+        } else if id == 10 {
+          conn.peer_ack_exp = v;
+        } else if id == 11 {
+          conn.peer_max_ack_delay = v;
+          sp_init.max_ack_delay = v;
+          sp_hs.max_ack_delay = v;
+          sp_app.max_ack_delay = v;
+        } else if id == 3 && v >= 1200 {
+          conn.peer_max_dgram = v;
+        }
+      }
+    }
+    p = p + vlen;
+  }
+}
+
+// Finds and parses the transport-parameters extension (0x39) of a
+// ClientHello (full handshake message incl. 4-byte header) or of an
+// EncryptedExtensions body. Returns true when found and applied.
+fn conn_parse_tp_client(ref conn: QuicConn, ref streams: QuicStreams,
+                        ref sp_init: QuicSpace, ref sp_hs: QuicSpace,
+                        ref sp_app: QuicSpace, ref msg: bytes,
+                        msg_len: int) -> bool {
+  if msg_len < 4 + 2 + 32 + 1 { return false; }
+  let p = 4 + 2 + 32;
+  let sidlen = msg[p];
+  p = p + 1 + sidlen;
+  if p + 2 > msg_len { return false; }
+  let cslen = msg[p] * 256 + msg[p + 1];
+  p = p + 2 + cslen;
+  if p >= msg_len { return false; }
+  let complen = msg[p];
+  p = p + 1 + complen;
+  if p + 2 > msg_len { return false; }
+  let extlen = msg[p] * 256 + msg[p + 1];
+  p = p + 2;
+  let stop = p + extlen;
+  if stop > msg_len { return false; }
+  while p + 4 <= stop {
+    let et = msg[p] * 256 + msg[p + 1];
+    let el = msg[p + 2] * 256 + msg[p + 3];
+    p = p + 4;
+    if p + el > stop { return false; }
+    if et == 57 {
+      conn_tp_walk(ref conn, ref streams, ref sp_init, ref sp_hs,
+                   ref sp_app, ref msg, p, el);
+      return true;
+    }
+    p = p + el;
+  }
+  return false;
+}
+
+fn conn_parse_tp_server(ref conn: QuicConn, ref streams: QuicStreams,
+                        ref sp_init: QuicSpace, ref sp_hs: QuicSpace,
+                        ref sp_app: QuicSpace, ref body: bytes,
+                        body_len: int) -> bool {
+  if body_len < 2 { return false; }
+  let stop = 2 + body[0] * 256 + body[1];
+  if stop > body_len { return false; }
+  let p = 2;
+  while p + 4 <= stop {
+    let et = body[p] * 256 + body[p + 1];
+    let el = body[p + 2] * 256 + body[p + 3];
+    p = p + 4;
+    if p + el > stop { return false; }
+    if et == 57 {
+      conn_tp_walk(ref conn, ref streams, ref sp_init, ref sp_hs,
+                   ref sp_app, ref body, p, el);
+      return true;
+    }
+    p = p + el;
+  }
+  return false;
+}
+
+// Builds our server transport parameters value (RFC 9000 §18.2):
+// original DCID, our SCID, flow-control and stream limits.
+fn conn_tp_int(ref out: bytes, ref olen: int, id: int, v: int) {
+  olen = olen + quic_varint_put(id, ref out, olen);
+  olen = olen + quic_varint_put(quic_varint_len(v), ref out, olen);
+  olen = olen + quic_varint_put(v, ref out, olen);
+}
+
+fn conn_tp_bytes(ref out: bytes, ref olen: int, id: int, ref val: bytes) {
+  olen = olen + quic_varint_put(id, ref out, olen);
+  olen = olen + quic_varint_put(len(val), ref out, olen);
+  let i = 0;
+  while i < len(val) {
+    out[olen + i] = val[i];
+    i = i + 1;
+  }
+  olen = olen + len(val);
+}
+
+fn conn_build_server_tp(ref conn: QuicConn,
+                        ref streams: QuicStreams) -> bytes {
+  let out = buffer(256);
+  let olen = 0;
+  let odcid = conn_i2b(conn.dcid_c);
+  conn_tp_bytes(ref out, ref olen, 0, ref odcid);
+  let scid_b = conn_i2b(conn.our_scid);
+  conn_tp_bytes(ref out, ref olen, 15, ref scid_b);
+  conn_tp_int(ref out, ref olen, 4, streams.conn_recv_max);
+  conn_tp_int(ref out, ref olen, 5, streams.def_recv_max);
+  conn_tp_int(ref out, ref olen, 6, streams.def_recv_max);
+  conn_tp_int(ref out, ref olen, 7, streams.def_recv_max);
+  conn_tp_int(ref out, ref olen, 8, 100);
+  conn_tp_int(ref out, ref olen, 9, 100);
+  conn_tp_int(ref out, ref olen, 14, 2);
+  let r = out[0..olen];
+  return r;
+}
+
+// ------------------------------------------------------------ tls pump glue
+
+
+fn conn_hex2(data: bytes) -> string {
+  let digits = "0123456789abcdef";
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    out = out + digits[(data[i] >> 4) .. (data[i] >> 4) + 1];
+    out = out + digits[(data[i] & 15) .. (data[i] & 15) + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn conn_hex_of(data: bytes) -> string {
+  let digits = "0123456789abcdef";
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    out = out + digits[(data[i] >> 4) .. (data[i] >> 4) + 1];
+    out = out + digits[(data[i] & 15) .. (data[i] & 15) + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn conn_now_s(now_ms: int) -> int {
+  return now_ms / 1000;
+}
+
+fn conn_append_crypto(ref conn: QuicConn, ref pool: bytes, slot: int,
+                      ref src: bytes, src_off: int, n: int) -> bool {
+  if n < 0 { return false; }
+  let cur = conn.crypto_init_len;
+  if slot == CONN_SLOT { cur = conn.crypto_hs_len; }
+  if cur + n > CONN_SLOT { return false; }
+  let i = 0;
+  while i < n {
+    pool[slot + cur + i] = src[src_off + i];
+    i = i + 1;
+  }
+  if slot == 0 {
+    conn.crypto_init_len = cur + n;
+  } else {
+    conn.crypto_hs_len = cur + n;
+  }
+  return true;
+}
+
+// Drains the tls pump's staged bytes into the retained crypto
+// buffers. Server side: the first drained batch splits at the
+// ServerHello message boundary (Initial level vs Handshake level).
+fn conn_drain(ref conn: QuicConn, ref tls: bytes,
+              ref crypto_pool: bytes) -> bool {
+  let tmp = buffer(16384);
+  if conn.is_server && !conn.sent_split_done {
+    let tlen = 0;
+    while true {
+      let n = tls_net_out(ref tls, ref tmp, tlen, len(tmp) - tlen);
+      if n <= 0 { break; }
+      tlen = tlen + n;
+    }
+    if tlen == 0 { return true; }
+    if tlen < 4 { return false; }
+    let sh_len = 4 + tmp[1] * 65536 + tmp[2] * 256 + tmp[3];
+    if sh_len > tlen { return false; }
+    if !conn_append_crypto(ref conn, ref crypto_pool, 0, ref tmp, 0,
+                           sh_len) {
+      return false;
+    }
+    conn.sent_split_done = true;
+    if tlen > sh_len {
+      return conn_append_crypto(ref conn, ref crypto_pool, CONN_SLOT,
+                                ref tmp, sh_len, tlen - sh_len);
+    }
+    return true;
+  }
+  let slot = CONN_SLOT;
+  if !conn.is_server && !conn.hs_keys_ready { slot = 0; }
+  if conn.is_server { slot = CONN_SLOT; }
+  while true {
+    let cur = conn.crypto_hs_len;
+    if slot == 0 { cur = conn.crypto_init_len; }
+    let n = tls_net_out(ref tls, ref crypto_pool, slot + cur,
+                        CONN_SLOT - cur);
+    if n <= 0 { return true; }
+    if slot == 0 {
+      conn.crypto_init_len = cur + n;
+    } else {
+      conn.crypto_hs_len = cur + n;
+    }
+    if n < 1 { return true; }
+  }
+  return true;
+}
+
+fn conn_refresh_keys(ref conn: QuicConn, ref tls: bytes) {
+  let ready = tls_quic_secrets_ready(ref tls);
+  if ready >= 1 && !conn.hs_keys_ready {
+    let c_hs = buffer(48);
+    let s_hs = buffer(48);
+    let c_ap = buffer(48);
+    let s_ap = buffer(48);
+    tls_quic_secrets(ref tls, ref c_hs, ref s_hs, ref c_ap, ref s_ap);
+    conn.sec_hs_c = conn_b2i(c_hs);
+    conn.sec_hs_s = conn_b2i(s_hs);
+    conn.hs_keys_ready = true;
+  }
+  if ready >= 2 && !conn.app_keys_ready {
+    let c_hs = buffer(48);
+    let s_hs = buffer(48);
+    let c_ap = buffer(48);
+    let s_ap = buffer(48);
+    tls_quic_secrets(ref tls, ref c_hs, ref s_hs, ref c_ap, ref s_ap);
+    conn.sec_app_c = conn_b2i(c_ap);
+    conn.sec_app_s = conn_b2i(s_ap);
+    conn.app_keys_ready = true;
+  }
+}
+
+// One pump turn: run the tls handshake machine once, drain what it
+// staged, refresh derived secrets. -1 on failure (conn.closed).
+fn conn_pump(ref conn: QuicConn, ref tls: bytes,
+             ref crypto_pool: bytes, ref streams: QuicStreams,
+             now_ms: int) -> int {
+  let rc = 0;
+  if conn.is_server {
+    let tp = conn_build_server_tp(ref conn, ref streams);
+    let cert = conn_i2b(conn.cert_s);
+    let secret = conn_i2b(conn.secret_s);
+    rc = tls_quic_server_handshake(ref tls, cert, secret, tp,
+                                   conn_now_s(now_ms));
+  } else {
+    let anchor = conn_i2b(conn.anchor_s);
+    let entropy = conn_i2b(conn.entropy_s);
+    let scid = conn_i2b(conn.our_scid);
+    rc = tls_quic_client_handshake(ref tls, conn.name_s, anchor, entropy,
+                                   conn_now_s(now_ms), scid);
+  }
+  if rc != 0 && rc != 0 - 2 {
+    conn.closed = true;
+    conn.err = tls_error(ref tls);
+    return 0 - 1;
+  }
+  if !conn_drain(ref conn, ref tls, ref crypto_pool) {
+    conn.closed = true;
+    conn.err = "quic: crypto retention overflow";
+    return 0 - 1;
+  }
+  conn_refresh_keys(ref conn, ref tls);
+  if rc == 0 { conn.hs_done = true; }
+  return 0;
+}
+
+fn conn_feed_crypto(ref conn: QuicConn, ref tls: bytes,
+                    ref crypto_pool: bytes) -> bool {
+  while conn.fed_init < conn.crypto_in_init {
+    let n = tls_quic_feed(ref tls, ref crypto_pool,
+                          CONN_RECV_INIT + conn.fed_init,
+                          conn.crypto_in_init - conn.fed_init);
+    if n <= 0 { break; }
+    conn.fed_init = conn.fed_init + n;
+  }
+  while conn.fed_hs < conn.crypto_in_hs {
+    let n = tls_quic_feed(ref tls, ref crypto_pool,
+                          CONN_RECV_HS + conn.fed_hs,
+                          conn.crypto_in_hs - conn.fed_hs);
+    if n <= 0 { break; }
+    conn.fed_hs = conn.fed_hs + n;
+  }
+  return true;
+}
+
+// ------------------------------------------------------------ records/requeue
+
+fn conn_rec_add(ref conn: QuicConn, pn: int, kind: int, sid: int,
+                off: int, len: int) {
+  push(ref conn.rec_pn, pn);
+  push(ref conn.rec_kind, kind);
+  push(ref conn.rec_sid, sid);
+  push(ref conn.rec_off, off);
+  push(ref conn.rec_len, len);
+}
+
+fn conn_sq_find(ref conn: QuicConn, sid: int, off: int) -> int {
+  let i = 0;
+  while i < len(conn.sq_sid) {
+    if get(ref conn.sq_sid, i) == sid && off >= get(ref conn.sq_off, i) &&
+       off < get(ref conn.sq_off, i) + get(ref conn.sq_len, i) {
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn conn_recompute_send_off(ref conn: QuicConn, ref streams: QuicStreams,
+                           sid: int) {
+  let resume = 0 - 1;
+  let i = 0;
+  while i < len(conn.sq_sid) {
+    if get(ref conn.sq_sid, i) == sid &&
+       get(ref conn.sq_sent, i) < get(ref conn.sq_len, i) {
+      let at = get(ref conn.sq_off, i) + get(ref conn.sq_sent, i);
+      if resume < 0 || at < resume { resume = at; }
+    }
+    i = i + 1;
+  }
+  if resume >= 0 {
+    quic_stream_rewind(ref streams, sid, resume);
+  }
+}
+
+// Applies acked/lost send records: acked stream bytes retire their
+// segments when covered; lost bytes rewind send pointers and the
+// stream accounting.
+fn conn_apply_records(ref conn: QuicConn, ref streams: QuicStreams,
+                      ref pns: List[int], lost: bool) {
+  let i = 0;
+  while i < len(pns) {
+    let pn = get(ref pns, i);
+    let r = 0 - 1;
+    let j = 0;
+    while j < len(conn.rec_pn) {
+      if get(ref conn.rec_pn, j) == pn { r = j; }
+      j = j + 1;
+    }
+    if r >= 0 {
+      let kind = get(ref conn.rec_kind, r);
+      let off = get(ref conn.rec_off, r);
+      let len = get(ref conn.rec_len, r);
+      if kind == 2 {
+        let sid = get(ref conn.rec_sid, r);
+        let si = conn_sq_find(ref conn, sid, off);
+        if si >= 0 {
+          if lost {
+            let rel = off - get(ref conn.sq_off, si);
+            if rel < get(ref conn.sq_sent, si) {
+              set(ref conn.sq_sent, si, rel);
+            }
+            conn_recompute_send_off(ref conn, ref streams, sid);
+          } else {
+            let cov = off + len - get(ref conn.sq_off, si);
+            if cov > get(ref conn.sq_acked, si) {
+              set(ref conn.sq_acked, si, cov);
+            }
+          }
+        }
+      } else if lost {
+        if kind == 0 {
+          if off < conn.crypto_init_sent {
+            conn.crypto_init_sent = off;
+          }
+        } else if off < conn.crypto_hs_sent {
+          conn.crypto_hs_sent = off;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  // Drop records for pns just processed; drop fully-acked segments.
+  let rp = List[int]();
+  let rk = List[int]();
+  let rs = List[int]();
+  let ro = List[int]();
+  let rl = List[int]();
+  let j = 0;
+  while j < len(conn.rec_pn) {
+    let pn = get(ref conn.rec_pn, j);
+    let drop = false;
+    let i2 = 0;
+    while i2 < len(pns) {
+      if get(ref pns, i2) == pn { drop = true; }
+      i2 = i2 + 1;
+    }
+    if !drop {
+      push(ref rp, pn);
+      push(ref rk, get(ref conn.rec_kind, j));
+      push(ref rs, get(ref conn.rec_sid, j));
+      push(ref ro, get(ref conn.rec_off, j));
+      push(ref rl, get(ref conn.rec_len, j));
+    }
+    j = j + 1;
+  }
+  conn.rec_pn = rp;
+  conn.rec_kind = rk;
+  conn.rec_sid = rs;
+  conn.rec_off = ro;
+  conn.rec_len = rl;
+  if !lost {
+    let ns = List[int]();
+    let no = List[int]();
+    let nl = List[int]();
+    let np = List[int]();
+    let nt = List[int]();
+    let na = List[int]();
+    let m = 0;
+    while m < len(conn.sq_sid) {
+      let done = get(ref conn.sq_sent, m) >= get(ref conn.sq_len, m) &&
+                 get(ref conn.sq_acked, m) >= get(ref conn.sq_len, m);
+      if !done {
+        push(ref ns, get(ref conn.sq_sid, m));
+        push(ref no, get(ref conn.sq_off, m));
+        push(ref nl, get(ref conn.sq_len, m));
+        push(ref np, get(ref conn.sq_pos, m));
+        push(ref nt, get(ref conn.sq_sent, m));
+        push(ref na, get(ref conn.sq_acked, m));
+      }
+      m = m + 1;
+    }
+    conn.sq_sid = ns;
+    conn.sq_off = no;
+    conn.sq_len = nl;
+    conn.sq_pos = np;
+    conn.sq_sent = nt;
+    conn.sq_acked = na;
+  }
+}
+
+fn conn_detect_loss_all(ref conn: QuicConn, ref sp_init: QuicSpace,
+                        ref sp_hs: QuicSpace, ref sp_app: QuicSpace,
+                        ref streams: QuicStreams, ref cc: QuicCC,
+                        now_ms: int) {
+  let lost = List[int]();
+  let lms = List[int]();
+  let lsz = List[int]();
+  if quic_space_detect_loss(ref sp_init, now_ms, ref lost, ref lms,
+                            ref lsz) > 0 {
+    quic_cc_on_lost_packets(ref cc, ref sp_init, ref lms, ref lsz, now_ms);
+    conn_apply_records(ref conn, ref streams, ref lost, true);
+  }
+  if quic_space_detect_loss(ref sp_hs, now_ms, ref lost, ref lms,
+                            ref lsz) > 0 {
+    quic_cc_on_lost_packets(ref cc, ref sp_hs, ref lms, ref lsz, now_ms);
+    conn_apply_records(ref conn, ref streams, ref lost, true);
+  }
+  if quic_space_detect_loss(ref sp_app, now_ms, ref lost, ref lms,
+                            ref lsz) > 0 {
+    quic_cc_on_lost_packets(ref cc, ref sp_app, ref lms, ref lsz, now_ms);
+    conn_apply_records(ref conn, ref streams, ref lost, true);
+  }
+}
+
+// ------------------------------------------------------------ feeding
+
+fn conn_ack_frame_end(ref data: bytes, off: int, end: int) -> int {
+  let used = 0;
+  let v = 0;
+  let ftype = data[off];
+  let p = off + 1;
+  if !quic_varint_get(ref data, p, ref v, ref used) { return 0 - 1; }
+  p = p + used;
+  if !quic_varint_get(ref data, p, ref v, ref used) { return 0 - 1; }
+  p = p + used;
+  let count = 0;
+  if !quic_varint_get(ref data, p, ref count, ref used) { return 0 - 1; }
+  p = p + used;
+  if !quic_varint_get(ref data, p, ref v, ref used) { return 0 - 1; }
+  p = p + used;
+  let i = 0;
+  while i < count {
+    if !quic_varint_get(ref data, p, ref v, ref used) { return 0 - 1; }
+    p = p + used;
+    if !quic_varint_get(ref data, p, ref v, ref used) { return 0 - 1; }
+    p = p + used;
+    i = i + 1;
+  }
+  if ftype == 3 {
+    let e = 0;
+    while e < 3 {
+      if !quic_varint_get(ref data, p, ref v, ref used) { return 0 - 1; }
+      p = p + used;
+      e = e + 1;
+    }
+  }
+  if p > end { return 0 - 1; }
+  return p;
+}
+
+fn conn_process_ack(ref conn: QuicConn, ref sp: QuicSpace,
+                    ref streams: QuicStreams, ref cc: QuicCC,
+                    ref plain: bytes, off: int, end: int,
+                    now_ms: int) -> int {
+  let intervals = List[int]();
+  let largest = 0;
+  let delay_ms = 0;
+  if !quic_ack_frame_get_ex(ref plain, off, end, ref intervals,
+                            ref largest, ref delay_ms,
+                            conn.peer_ack_exp) {
+    conn.err = "quic: bad ack frame";
+    return 0 - 1;
+  }
+  let apn = List[int]();
+  let ams = List[int]();
+  let asz = List[int]();
+  quic_space_on_ack(ref sp, ref intervals, largest, delay_ms, now_ms,
+                    ref apn, ref ams, ref asz);
+  let i = 0;
+  while i < len(apn) {
+    quic_cc_on_acked_packet(ref cc, get(ref asz, i),
+                            get(ref ams, i));
+    i = i + 1;
+  }
+  conn_apply_records(ref conn, ref streams, ref apn, false);
+  let lost = List[int]();
+  let lms = List[int]();
+  let lsz = List[int]();
+  if quic_space_detect_loss(ref sp, now_ms, ref lost, ref lms,
+                            ref lsz) > 0 {
+    quic_cc_on_lost_packets(ref cc, ref sp, ref lms, ref lsz, now_ms);
+    conn_apply_records(ref conn, ref streams, ref lost, true);
+  }
+  return conn_ack_frame_end(ref plain, off, end);
+}
+
+// Walks one decrypted payload. level: 0 init, 1 handshake, 2 app.
+// Returns -1 on error (conn.err set); eliciting_out accumulates.
+fn conn_walk_frames(ref conn: QuicConn, ref sp: QuicSpace,
+                    ref streams: QuicStreams, ref cc: QuicCC,
+                    ref tls: bytes, ref crypto_pool: bytes,
+                    ref recv_pool: bytes, ref plain: bytes,
+                    plain_len: int, level: int, now_ms: int,
+                    ref eliciting_out: bool) -> int {
+  let p = 0;
+  while p < plain_len {
+    let ft = plain[p];
+    if ft == 0 {
+      p = p + 1;
+      continue;
+    }
+    if ft == 1 {
+      eliciting_out = true;
+      p = p + 1;
+      continue;
+    }
+    if ft == 2 || ft == 3 {
+      let nxt = conn_process_ack(ref conn, ref sp, ref streams, ref cc,
+                                 ref plain, p, plain_len, now_ms);
+      if nxt < 0 { return 0 - 1; }
+      p = nxt;
+      continue;
+    }
+    if ft == 6 {
+      eliciting_out = true;
+      let foff = 0;
+      let fpoff = 0;
+      let fplen = 0;
+      if !quic_crypto_frame_get(ref plain, p, plain_len, ref foff,
+                                ref fpoff, ref fplen) {
+        conn.err = "quic: bad crypto frame";
+        return 0 - 1;
+      }
+      if level == 2 {
+        conn.err = "quic: crypto frame at application level";
+        return 0 - 1;
+      }
+      let slot = CONN_RECV_INIT;
+      if level == 1 { slot = CONN_RECV_HS; }
+      if foff + fplen > CONN_SLOT {
+        conn.err = "quic: crypto frame exceeds retention";
+        return 0 - 1;
+      }
+      let i = 0;
+      while i < fplen {
+        crypto_pool[slot + foff + i] = plain[fpoff + i];
+        i = i + 1;
+      }
+      if level == 0 {
+        if foff + fplen > conn.crypto_bufend_init {
+          conn.crypto_bufend_init = foff + fplen;
+        }
+        if foff <= conn.crypto_in_init {
+          conn.crypto_in_init = conn.crypto_bufend_init;
+        }
+      } else {
+        if foff + fplen > conn.crypto_bufend_hs {
+          conn.crypto_bufend_hs = foff + fplen;
+        }
+        if foff <= conn.crypto_in_hs {
+          conn.crypto_in_hs = conn.crypto_bufend_hs;
+        }
+      }
+      p = fpoff + fplen;
+      continue;
+    }
+    if (ft & 248) == 8 {
+      eliciting_out = true;
+      let sid = 0;
+      let soff = 0;
+      let sfin = false;
+      let spoff = 0;
+      let splen = 0;
+      if !quic_stream_frame_get(ref plain, p, plain_len, ref sid,
+                                ref soff, ref sfin, ref spoff,
+                                ref splen) {
+        conn.err = "quic: bad stream frame";
+        return 0 - 1;
+      }
+      if !quic_stream_on_data(ref streams, ref recv_pool, sid, soff,
+                              ref plain, spoff, splen, sfin) {
+        conn.err = "quic: stream data refused";
+        return 0 - 1;
+      }
+      p = spoff + splen;
+      continue;
+    }
+    if ft == 16 {
+      eliciting_out = true;
+      let v = 0;
+      let used = 0;
+      if !quic_varint_get(ref plain, p + 1, ref v, ref used) {
+        conn.err = "quic: bad max_data";
+        return 0 - 1;
+      }
+      quic_stream_apply_max_data(ref streams, v);
+      p = p + 1 + used;
+      continue;
+    }
+    if ft == 17 {
+      eliciting_out = true;
+      let sid = 0;
+      let v = 0;
+      let used = 0;
+      if !quic_varint_get(ref plain, p + 1, ref sid, ref used) {
+        conn.err = "quic: bad max_stream_data";
+        return 0 - 1;
+      }
+      if !quic_varint_get(ref plain, p + 1 + used, ref v, ref used) {
+        conn.err = "quic: bad max_stream_data";
+        return 0 - 1;
+      }
+      quic_stream_apply_max_stream_data(ref streams, sid, v);
+      p = p + 1 + used;
+      continue;
+    }
+    if ft == 18 || ft == 19 {
+      eliciting_out = true;
+      let v = 0;
+      let used = 0;
+      if !quic_varint_get(ref plain, p + 1, ref v, ref used) {
+        conn.err = "quic: bad max_streams";
+        return 0 - 1;
+      }
+      if ft == 18 {
+        quic_stream_apply_max_streams(ref streams, v);
+      }
+      p = p + 1 + used;
+      continue;
+    }
+    if ft == 28 || ft == 29 {
+      conn.closed = true;
+      conn.err = "quic: peer closed the connection";
+      return 0;
+    }
+    conn.err = "quic: unknown frame type";
+    return 0 - 1;
+  }
+  return 0;
+}
+
+fn conn_try_parse_client_tp(ref conn: QuicConn, ref streams: QuicStreams,
+                            ref sp_init: QuicSpace, ref sp_hs: QuicSpace,
+                            ref sp_app: QuicSpace,
+                            ref crypto_pool: bytes) {
+  if conn.tp_done { return; }
+  if conn.crypto_in_init < 4 { return; }
+  let total = 4 + crypto_pool[CONN_RECV_INIT + 1] * 65536 +
+              crypto_pool[CONN_RECV_INIT + 2] * 256 +
+              crypto_pool[CONN_RECV_INIT + 3];
+  if conn.crypto_in_init < total { return; }
+  let scratch = buffer(total);
+  let i = 0;
+  while i < total {
+    scratch[i] = crypto_pool[CONN_RECV_INIT + i];
+    i = i + 1;
+  }
+  if conn_parse_tp_client(ref conn, ref streams, ref sp_init, ref sp_hs,
+                          ref sp_app, ref scratch, total) {
+    conn.tp_done = true;
+  }
+}
+
+fn conn_try_parse_server_tp(ref conn: QuicConn, ref streams: QuicStreams,
+                            ref sp_init: QuicSpace, ref sp_hs: QuicSpace,
+                            ref sp_app: QuicSpace,
+                            ref crypto_pool: bytes) {
+  if conn.tp_done { return; }
+  if conn.crypto_in_hs < 4 { return; }
+  let total = 4 + crypto_pool[CONN_RECV_HS + 1] * 65536 +
+              crypto_pool[CONN_RECV_HS + 2] * 256 +
+              crypto_pool[CONN_RECV_HS + 3];
+  if conn.crypto_in_hs < total { return; }
+  let scratch = buffer(total - 4);
+  let i = 0;
+  while i < total - 4 {
+    scratch[i] = crypto_pool[CONN_RECV_HS + 4 + i];
+    i = i + 1;
+  }
+  if conn_parse_tp_server(ref conn, ref streams, ref sp_init, ref sp_hs,
+                          ref sp_app, ref scratch, total - 4) {
+    conn.tp_done = true;
+  }
+}
+
+// Feeds one received datagram (coalesced packets walked by their
+// length fields). Returns 0 on success (conn.closed may be set),
+// -1 on error (conn.err set).
+pub fn quic_conn_feed(ref conn: QuicConn, ref sp_init: QuicSpace,
+                      ref sp_hs: QuicSpace, ref sp_app: QuicSpace,
+                      ref streams: QuicStreams, ref cc: QuicCC,
+                      ref tls: bytes, ref crypto_pool: bytes,
+                      ref recv_pool: bytes, ref pkt: bytes,
+                      total: int, now_ms: int) -> int {
+  conn.err = "";
+  let scratch = buffer(4096);
+  let off = 0;
+  while off < total {
+    let b0 = pkt[off];
+    if (b0 & 128) != 0 {
+      let ptype = (b0 >> 4) & 3;
+      if ptype == 1 {
+        conn.err = "quic: 0-rtt unsupported";
+        return 0 - 1;
+      }
+      if ptype == 3 {
+        conn.err = "quic: retry unsupported";
+        return 0 - 1;
+      }
+      // Long header: determine this packet's extent, copy it out.
+      let d_off = 0;
+      let d_len = 0;
+      let s_off = 0;
+      let s_len = 0;
+      let t_off = 0;
+      let t_len = 0;
+      let length = 0;
+      let pn_off = 0;
+      let parsed = false;
+      if ptype == 0 {
+        parsed = quic_parse_initial_header(ref pkt, off, total,
+                                           ref d_off, ref d_len,
+                                           ref s_off, ref s_len,
+                                           ref t_off, ref t_len,
+                                           ref length, ref pn_off);
+      } else {
+        parsed = quic_parse_handshake_header(ref pkt, off, total,
+                                             ref d_off, ref d_len,
+                                             ref s_off, ref s_len,
+                                             ref length, ref pn_off);
+      }
+      if !parsed {
+        conn.err = "quic: bad long header";
+        return 0 - 1;
+      }
+      let pkt_len = pn_off - off + length;
+      if pkt_len <= 0 || off + pkt_len > total {
+        conn.err = "quic: packet runs past datagram";
+        return 0 - 1;
+      }
+      if pkt_len > len(scratch) {
+        conn.err = "quic: packet exceeds scratch";
+        return 0 - 1;
+      }
+      let i = 0;
+      while i < pkt_len {
+        scratch[i] = pkt[off + i];
+        i = i + 1;
+      }
+      if len(conn.peer_scid) == 0 {
+        conn.peer_scid = conn_b2i(scratch[s_off..s_off + s_len]);
+      }
+      if conn.is_server && len(conn.dcid_c) == 0 && ptype == 0 {
+        conn.dcid_c = conn_b2i(scratch[d_off..d_off + d_len]);
+        let dcid_b = conn_i2b(conn.dcid_c);
+        let init_sec = quic_initial_secret(dcid_b);
+        conn.sec_init_c = conn_b2i(quic_expand_secret(
+          init_sec, "client in", 32));
+        conn.sec_init_s = conn_b2i(quic_expand_secret(
+          init_sec, "server in", 32));
+      }
+      let plain = buffer(pkt_len);
+      let pn_out = 0;
+      let hdr_out = 0;
+      let opened = false;
+      let eliciting = false;
+      if ptype == 0 {
+        let key = buffer(16);
+        let iv = buffer(12);
+        let hp = buffer(16);
+        let sec = conn.sec_init_s;
+        if conn.is_server { sec = conn.sec_init_c; }
+        if conn_keys(sec, ref key, ref iv, ref hp) {
+          opened = quic_open_initial(ref scratch, pkt_len,
+                                     sp_init.largest_recv, ref key,
+                                     ref iv, ref hp, ref plain, ref pn_out,
+                                     ref hdr_out);
+        }
+        if opened {
+          let rc = conn_walk_frames(ref conn, ref sp_init, ref streams,
+                                    ref cc, ref tls, ref crypto_pool,
+                                    ref recv_pool, ref plain,
+                                    pkt_len - hdr_out - 16, 0, now_ms,
+                                    ref eliciting);
+          if rc < 0 { return 0 - 1; }
+          if quic_space_on_received(ref sp_init, pn_out, eliciting) ||
+             eliciting {
+            conn.ack_due_init = true;
+          }
+          conn_feed_crypto(ref conn, ref tls, ref crypto_pool);
+          if conn.is_server {
+            conn_try_parse_client_tp(ref conn, ref streams, ref sp_init,
+                                     ref sp_hs, ref sp_app,
+                                     ref crypto_pool);
+          }
+          if conn_pump(ref conn, ref tls, ref crypto_pool, ref streams,
+                       now_ms) < 0 {
+            return 0 - 1;
+          }
+        }
+      } else {
+        let key = buffer(16);
+        let iv = buffer(12);
+        let hp = buffer(16);
+        let sec = conn.sec_hs_s;
+        if conn.is_server { sec = conn.sec_hs_c; }
+        if conn.hs_keys_ready && conn_keys(sec, ref key, ref iv, ref hp) {
+          opened = quic_open_handshake(ref scratch, pkt_len,
+                                       sp_hs.largest_recv, ref key,
+                                       ref iv, ref hp, ref plain,
+                                       ref pn_out, ref hdr_out);
+        }
+        if opened {
+          let rc = conn_walk_frames(ref conn, ref sp_hs, ref streams,
+                                    ref cc, ref tls, ref crypto_pool,
+                                    ref recv_pool, ref plain,
+                                    pkt_len - hdr_out - 16, 1, now_ms,
+                                    ref eliciting);
+          if rc < 0 { return 0 - 1; }
+          if quic_space_on_received(ref sp_hs, pn_out, eliciting) ||
+             eliciting {
+            conn.ack_due_hs = true;
+          }
+          conn_feed_crypto(ref conn, ref tls, ref crypto_pool);
+          if !conn.is_server {
+            conn_try_parse_server_tp(ref conn, ref streams, ref sp_init,
+                                     ref sp_hs, ref sp_app,
+                                     ref crypto_pool);
+          }
+          if conn_pump(ref conn, ref tls, ref crypto_pool, ref streams,
+                       now_ms) < 0 {
+            return 0 - 1;
+          }
+        }
+      }
+      if !opened {
+        conn.err = "quic: packet failed authentication";
+        return 0 - 1;
+      }
+      if conn.closed { return 0; }
+      off = off + pkt_len;
+    } else {
+      let remain = total - off;
+      if remain > len(scratch) {
+        conn.err = "quic: packet exceeds scratch";
+        return 0 - 1;
+      }
+      let i = 0;
+      while i < remain {
+        scratch[i] = pkt[off + i];
+        i = i + 1;
+      }
+      let dcid_len = len(conn.our_scid);
+      let plain = buffer(remain);
+      let pn_out = 0;
+      let hdr_out = 0;
+      let key = buffer(16);
+      let iv = buffer(12);
+      let hp = buffer(16);
+      let sec = conn.sec_app_s;
+      if conn.is_server { sec = conn.sec_app_c; }
+      if !conn.app_keys_ready ||
+         !conn_keys(sec, ref key, ref iv, ref hp) ||
+         !quic_open_short(ref scratch, remain, dcid_len,
+                          sp_app.largest_recv, ref key, ref iv, ref hp,
+                          ref plain, ref pn_out, ref hdr_out) {
+        conn.err = "quic: short packet failed authentication";
+        return 0 - 1;
+      }
+      let eliciting = false;
+      let rc = conn_walk_frames(ref conn, ref sp_app, ref streams,
+                                ref cc, ref tls, ref crypto_pool,
+                                ref recv_pool, ref plain,
+                                remain - hdr_out - 16, 2, now_ms,
+                                ref eliciting);
+      if rc < 0 { return 0 - 1; }
+      if quic_space_on_received(ref sp_app, pn_out, eliciting) ||
+         eliciting {
+        conn.ack_due_app = true;
+      }
+      if conn.closed { return 0; }
+      off = total;
+    }
+  }
+  return 0;
+}
+
+fn conn_long_hdr_est(ref conn: QuicConn, initial: bool, dcid_len: int,
+                     scid_len: int, token_len: int, length: int,
+                     pn_len: int) -> int {
+  let total = 1 + 4 + 1 + dcid_len + 1 + scid_len +
+              quic_varint_len(length) + pn_len;
+  if initial {
+    total = total + quic_varint_len(token_len) + token_len;
+  }
+  return total;
+}
+
+fn conn_pick_pn_len(next_pn: int) -> int {
+  if next_pn < 256 { return 1; }
+  if next_pn < 65536 { return 2; }
+  if next_pn < 16777216 { return 3; }
+  return 4;
+}
+
+// Builds the next datagram into pkt and returns its length, or 0
+// when nothing is sendable right now, or -1 on error (closed).
+pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
+                      ref sp_hs: QuicSpace, ref sp_app: QuicSpace,
+                      ref streams: QuicStreams, ref cc: QuicCC,
+                      ref tls: bytes, ref crypto_pool: bytes,
+                      ref send_pool: bytes, ref pkt: bytes,
+                      now_ms: int) -> int {
+  if conn.closed { return 0; }
+  if conn_pump(ref conn, ref tls, ref crypto_pool, ref streams,
+               now_ms) < 0 {
+    return 0 - 1;
+  }
+  conn_detect_loss_all(ref conn, ref sp_init, ref sp_hs, ref sp_app,
+                       ref streams, ref cc, now_ms);
+  let budget = conn_effective_dgram(ref conn);
+  let dcid_b = conn_i2b(conn.dcid_c);
+  let peer_scid_b = conn_i2b(conn.peer_scid);
+  let our_scid_b = conn_i2b(conn.our_scid);
+  if conn.crypto_init_sent < conn.crypto_init_len {
+    let pn = sp_init.next_pn;
+    let pn_len = 4;
+    let dcid_send = dcid_b;
+    if conn.is_server { dcid_send = peer_scid_b; }
+    let room = budget - conn_long_hdr_est(ref conn, true,
+                                          len(dcid_send),
+                                          len(our_scid_b), 0,
+                                          pn_len + 1200, pn_len) - 16;
+    if room < 8 { return 0; }
+    let chunk = conn.crypto_init_len - conn.crypto_init_sent;
+    if chunk > room - 8 { chunk = room - 8; }
+    let fw = 1 + quic_varint_len(conn.crypto_init_sent) +
+             quic_varint_len(chunk) + chunk;
+    let pad = 0;
+    let hdr_len = quic_build_initial_header(ref pkt, 0, dcid_send,
+                                            our_scid_b, buffer(0), fw,
+                                            pn, pn_len);
+    if hdr_len == 0 { return 0 - 1; }
+    if !conn.is_server && conn.crypto_init_sent == 0 {
+      pad = 1200 - hdr_len - pn_len - fw - 16;
+      if pad < 0 { pad = 0; }
+    }
+    let fw2 = quic_crypto_frame_put(ref pkt, hdr_len,
+                                    conn.crypto_init_sent,
+                                    ref crypto_pool, conn.crypto_init_sent,
+                                    chunk);
+    if fw2 != fw { return 0 - 1; }
+    let z = 0;
+    while z < pad {
+      pkt[hdr_len + fw + z] = 0;
+      z = z + 1;
+    }
+    let key = buffer(16);
+    let iv = buffer(12);
+    let hp = buffer(16);
+    let sec = conn.sec_init_c;
+    if conn.is_server { sec = conn.sec_init_s; }
+    if !conn_keys(sec, ref key, ref iv, ref hp) { return 0 - 1; }
+    let total = hdr_len + fw + pad + 16;
+    if !quic_protect(ref pkt, hdr_len, hdr_len + fw + pad, pn, pn_len,
+                     true, ref key, ref iv, ref hp) {
+      return 0 - 1;
+    }
+    quic_space_on_sent(ref sp_init, now_ms, true, total);
+    quic_cc_on_sent(ref cc, total);
+    conn_rec_add(ref conn, pn, 0, 0 - 1, conn.crypto_init_sent, chunk);
+    conn.crypto_init_sent = conn.crypto_init_sent + chunk;
+    return total;
+  }
+  if conn.crypto_hs_sent < conn.crypto_hs_len && conn.hs_keys_ready {
+    let pn = sp_hs.next_pn;
+    let pn_len = conn_pick_pn_len(pn);
+    let dcid_send = peer_scid_b;
+    let room = budget - conn_long_hdr_est(ref conn, false,
+                                          len(dcid_send),
+                                          len(our_scid_b), 0,
+                                          pn_len + 1200, pn_len) - 16;
+    if room < 8 { return 0; }
+    let chunk = conn.crypto_hs_len - conn.crypto_hs_sent;
+    if chunk > room - 8 { chunk = room - 8; }
+    let fw = 1 + quic_varint_len(conn.crypto_hs_sent) +
+             quic_varint_len(chunk) + chunk;
+    let hdr_len = quic_build_handshake_header(ref pkt, 0, dcid_send,
+                                              our_scid_b, fw, pn, pn_len);
+    if hdr_len == 0 { return 0 - 1; }
+    let fw2 = quic_crypto_frame_put(ref pkt, hdr_len,
+                                    conn.crypto_hs_sent, ref crypto_pool,
+                                    CONN_SLOT + conn.crypto_hs_sent, chunk);
+    if fw2 != fw { return 0 - 1; }
+    let key = buffer(16);
+    let iv = buffer(12);
+    let hp = buffer(16);
+    let sec = conn.sec_hs_c;
+    if conn.is_server { sec = conn.sec_hs_s; }
+    if !conn_keys(sec, ref key, ref iv, ref hp) { return 0 - 1; }
+    let total = hdr_len + fw + 16;
+    if !quic_protect(ref pkt, hdr_len, hdr_len + fw, pn, pn_len, true,
+                     ref key, ref iv, ref hp) {
+      return 0 - 1;
+    }
+    quic_space_on_sent(ref sp_hs, now_ms, true, total);
+    quic_cc_on_sent(ref cc, total);
+    conn_rec_add(ref conn, pn, 1, 0 - 1, conn.crypto_hs_sent, chunk);
+    conn.crypto_hs_sent = conn.crypto_hs_sent + chunk;
+    return total;
+  }
+  if conn.ack_due_app && conn.app_keys_ready {
+    return conn_send_ack(ref conn, ref sp_app, ref pkt, 2, now_ms,
+                         ref cc);
+  }
+  if conn.ack_due_hs && conn.hs_keys_ready {
+    return conn_send_ack(ref conn, ref sp_hs, ref pkt, 1, now_ms, ref cc);
+  }
+  if conn.ack_due_init {
+    return conn_send_ack(ref conn, ref sp_init, ref pkt, 0, now_ms,
+                         ref cc);
+  }
+  if conn.app_keys_ready {
+    let built = conn_try_stream_packet(ref conn, ref sp_app, ref streams,
+                                       ref cc, ref send_pool, ref pkt,
+                                       budget, now_ms);
+    if built != 0 { return built; }
+  }
+  if quic_space_pto_expired(ref sp_app, now_ms) && conn.app_keys_ready {
+    quic_space_on_probe(ref sp_app, now_ms);
+    return conn_send_ping(ref conn, ref sp_app, ref pkt, 2, now_ms,
+                          ref cc);
+  }
+  if quic_space_pto_expired(ref sp_hs, now_ms) && conn.hs_keys_ready {
+    quic_space_on_probe(ref sp_hs, now_ms);
+    return conn_send_ping(ref conn, ref sp_hs, ref pkt, 1, now_ms,
+                          ref cc);
+  }
+  if quic_space_pto_expired(ref sp_init, now_ms) {
+    quic_space_on_probe(ref sp_init, now_ms);
+    return conn_send_ping(ref conn, ref sp_init, ref pkt, 0, now_ms,
+                          ref cc);
+  }
+  return 0;
+}
+
+fn conn_send_ack(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
+                 level: int, now_ms: int, ref cc: QuicCC) -> int {
+  let ackbuf = buffer(512);
+  let ackw = quic_ack_frame_put_ex(ref sp, ref ackbuf, 0, 0,
+                                   conn.peer_ack_exp);
+  if ackw <= 0 { return 0; }
+  let pn = sp.next_pn;
+  let pn_len = conn_pick_pn_len(pn);
+  let dcid_b = conn_i2b(conn.dcid_c);
+  let peer_scid_b = conn_i2b(conn.peer_scid);
+  let our_scid_b = conn_i2b(conn.our_scid);
+  let dcid_send = peer_scid_b;
+  if level == 0 && !conn.is_server && len(peer_scid_b) == 0 {
+    dcid_send = dcid_b;
+  }
+  let hdr_len = 0;
+  if level == 2 {
+    hdr_len = quic_build_short_header(ref pkt, 0, dcid_send, pn, pn_len);
+  } else if level == 1 {
+    hdr_len = quic_build_handshake_header(ref pkt, 0, dcid_send,
+                                          our_scid_b, ackw, pn, pn_len);
+  } else {
+    hdr_len = quic_build_initial_header(ref pkt, 0, dcid_send,
+                                        our_scid_b, buffer(0), ackw, pn,
+                                        pn_len);
+  }
+  if hdr_len == 0 { return 0 - 1; }
+  let i = 0;
+  while i < ackw {
+    pkt[hdr_len + i] = ackbuf[i];
+    i = i + 1;
+  }
+  let key = buffer(16);
+  let iv = buffer(12);
+  let hp = buffer(16);
+  let sec = conn.sec_init_c;
+  if level == 1 { sec = conn.sec_hs_c; }
+  if level == 2 { sec = conn.sec_app_c; }
+  if conn.is_server {
+    if level == 0 { sec = conn.sec_init_s; }
+    if level == 1 { sec = conn.sec_hs_s; }
+    if level == 2 { sec = conn.sec_app_s; }
+  }
+  if !conn_keys(sec, ref key, ref iv, ref hp) { return 0 - 1; }
+  let total = hdr_len + ackw + 16;
+  if !quic_protect(ref pkt, hdr_len, hdr_len + ackw, pn, pn_len,
+                   level != 2, ref key, ref iv, ref hp) {
+    return 0 - 1;
+  }
+  quic_space_on_sent(ref sp, now_ms, false, total);
+  let _cc = cc;
+  if level == 0 { conn.ack_due_init = false; }
+  if level == 1 { conn.ack_due_hs = false; }
+  if level == 2 { conn.ack_due_app = false; }
+  return total;
+}
+
+fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
+                  level: int, now_ms: int, ref cc: QuicCC) -> int {
+  let pn = sp.next_pn;
+  let pn_len = conn_pick_pn_len(pn);
+  let dcid_b = conn_i2b(conn.dcid_c);
+  let peer_scid_b = conn_i2b(conn.peer_scid);
+  let our_scid_b = conn_i2b(conn.our_scid);
+  let dcid_send = peer_scid_b;
+  if level == 0 && !conn.is_server && len(peer_scid_b) == 0 {
+    dcid_send = dcid_b;
+  }
+  // Payload: one PING plus PADDING to the 20-byte sample minimum;
+  // a client Initial probe also pads the datagram to 1200 bytes.
+  let payload_len = 20 - pn_len;
+  if payload_len < 1 { payload_len = 1; }
+  if level == 0 && !conn.is_server {
+    let est = conn_long_hdr_est(ref conn, true, len(dcid_send),
+                                len(our_scid_b), 0,
+                                pn_len + payload_len + 16, pn_len);
+    let want = 1200 - est - pn_len - 16;
+    if want > payload_len { payload_len = want; }
+  }
+  let hdr_len = 0;
+  if level == 2 {
+    hdr_len = quic_build_short_header(ref pkt, 0, dcid_send, pn, pn_len);
+  } else if level == 1 {
+    hdr_len = quic_build_handshake_header(ref pkt, 0, dcid_send,
+                                          our_scid_b, payload_len, pn,
+                                          pn_len);
+  } else {
+    hdr_len = quic_build_initial_header(ref pkt, 0, dcid_send,
+                                        our_scid_b, buffer(0),
+                                        payload_len, pn, pn_len);
+  }
+  if hdr_len == 0 { return 0 - 1; }
+  pkt[hdr_len] = 1;
+  let z = 1;
+  while z < payload_len {
+    pkt[hdr_len + z] = 0;
+    z = z + 1;
+  }
+  let key = buffer(16);
+  let iv = buffer(12);
+  let hp = buffer(16);
+  let sec = conn.sec_init_c;
+  if level == 1 { sec = conn.sec_hs_c; }
+  if level == 2 { sec = conn.sec_app_c; }
+  if conn.is_server {
+    if level == 0 { sec = conn.sec_init_s; }
+    if level == 1 { sec = conn.sec_hs_s; }
+    if level == 2 { sec = conn.sec_app_s; }
+  }
+  if !conn_keys(sec, ref key, ref iv, ref hp) { return 0 - 1; }
+  let total = hdr_len + payload_len + 16;
+  if !quic_protect(ref pkt, hdr_len, hdr_len + payload_len, pn, pn_len,
+                   level != 2, ref key, ref iv, ref hp) {
+    return 0 - 1;
+  }
+  quic_space_on_sent(ref sp, now_ms, true, total);
+  quic_cc_on_sent(ref cc, total);
+  conn_rec_add(ref conn, pn, 2, 0 - 1, 0, 0);
+  return total;
+}
+
+fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
+                          ref streams: QuicStreams, ref cc: QuicCC,
+                          ref send_pool: bytes, ref pkt: bytes,
+                          budget: int, now_ms: int) -> int {
+  let idx = 0;
+  while idx < len(conn.sq_sid) {
+    let sid = get(ref conn.sq_sid, idx);
+    let remaining = get(ref conn.sq_len, idx) - get(ref conn.sq_sent, idx);
+    if remaining > 0 {
+      let sendable = quic_stream_sendable(ref streams, sid, remaining);
+      if sendable > 0 {
+        let pn = sp_app.next_pn;
+        let pn_len = conn_pick_pn_len(pn);
+        let dcid_b = conn_i2b(conn.dcid_c);
+        let peer_scid_b = conn_i2b(conn.peer_scid);
+        let dcid_send = peer_scid_b;
+        let hdr_len = 1 + len(dcid_send) + pn_len;
+        let chunk = sendable;
+        let frame_room = budget - hdr_len - 16;
+        if frame_room < 8 { return 0; }
+        if chunk > frame_room - 8 { chunk = frame_room - 8; }
+        if chunk <= 0 { return 0; }
+        let total_est = hdr_len + 8 + chunk + 16;
+        if !quic_cc_can_send(ref cc, total_est) { return 0; }
+        let fw = quic_stream_frame_put(ref pkt, hdr_len, sid,
+                                       get(ref conn.sq_off, idx) +
+                                         get(ref conn.sq_sent, idx),
+                                       ref send_pool,
+                                       get(ref conn.sq_pos, idx) +
+                                         get(ref conn.sq_sent, idx),
+                                       chunk, false);
+        if fw <= 0 { return 0 - 1; }
+        let real_hdr = quic_build_short_header(ref pkt, 0, dcid_send, pn,
+                                               pn_len);
+        if real_hdr != hdr_len { return 0 - 1; }
+        let key = buffer(16);
+        let iv = buffer(12);
+        let hp = buffer(16);
+        let sec = conn.sec_app_c;
+        if conn.is_server { sec = conn.sec_app_s; }
+        if !conn_keys(sec, ref key, ref iv, ref hp) { return 0 - 1; }
+        let total = hdr_len + fw + 16;
+        if !quic_protect(ref pkt, hdr_len, hdr_len + fw, pn, pn_len,
+                         false, ref key, ref iv, ref hp) {
+          return 0 - 1;
+        }
+        quic_space_on_sent(ref sp_app, now_ms, true, total);
+        quic_cc_on_sent(ref cc, total);
+        quic_stream_sent(ref streams, sid, chunk);
+        conn_rec_add(ref conn, pn, 2, sid,
+                     get(ref conn.sq_off, idx) +
+                       get(ref conn.sq_sent, idx), chunk);
+        set(ref conn.sq_sent, idx, get(ref conn.sq_sent, idx) + chunk);
+        return total;
+      }
+    }
+    idx = idx + 1;
+  }
+  return 0;
+}
+
+// Queues stream bytes for transmission (flow-control checked at
+// packetize time). Returns false when the send pool is full.
+pub fn quic_conn_queue_stream(ref conn: QuicConn, ref send_pool: bytes,
+                              sid: int, ref data: bytes, off: int,
+                              len: int) -> bool {
+  if len < 0 || off + len > len(data) { return false; }
+  if conn.sq_used + len > len(send_pool) { return false; }
+  let stream_end = 0;
+  let i = 0;
+  while i < len(conn.sq_sid) {
+    if get(ref conn.sq_sid, i) == sid {
+      let e = get(ref conn.sq_off, i) + get(ref conn.sq_len, i);
+      if e > stream_end { stream_end = e; }
+    }
+    i = i + 1;
+  }
+  let pos = conn.sq_used;
+  let j = 0;
+  while j < len {
+    send_pool[pos + j] = data[off + j];
+    j = j + 1;
+  }
+  conn.sq_used = conn.sq_used + len;
+  push(ref conn.sq_sid, sid);
+  push(ref conn.sq_off, stream_end);
+  push(ref conn.sq_len, len);
+  push(ref conn.sq_pos, pos);
+  push(ref conn.sq_sent, 0);
+  push(ref conn.sq_acked, 0);
+  return true;
+}
+
+pub fn quic_conn_take_stream(ref conn: QuicConn, ref streams: QuicStreams,
+                             ref recv_pool: bytes, sid: int,
+                             ref out: bytes, out_off: int,
+                             max: int) -> int {
+  let _c = conn;
+  return quic_stream_read(ref streams, ref recv_pool, sid, ref out,
+                          out_off, max);
+}
+
+pub fn quic_conn_stream_ready(ref conn: QuicConn,
+                              ref streams: QuicStreams,
+                              sid: int) -> int {
+  let _c = conn;
+  return quic_stream_recv_ready(ref streams, sid);
+}
+
+pub fn quic_conn_negotiated_alpn(ref conn: QuicConn, ref tls: bytes) -> string {
+  let _c = conn;
+  return tls_server_alpn(ref tls);
+}

@@ -4,8 +4,10 @@
 import "std.os";
 import "../src/quic.sd";
 import "../src/qpack.sd";
+import "../src/conn.sd";
 import "../../io/src/io.sd";
 import "../../tls/src/tls.sd";
+import "../../crypto/src/crypto.sd";
 
 fn check(ok: bool, msg: string) {
   if !ok {
@@ -267,7 +269,7 @@ fn quic_hs_server(sock: file) -> int {
   let staged = false;
   while rounds < 200 && !staged {
     rounds = rounds + 1;
-    let rc = tls_quic_server_handshake(ref srv, cert, secret, 1797200000);
+    let rc = tls_quic_server_handshake(ref srv, cert, secret, buffer(0), 1797200000);
     let dn = tls_net_out(ref srv, ref flight, flight_len,
                          len(flight) - flight_len);
     flight_len = flight_len + dn;
@@ -373,7 +375,7 @@ fn quic_hs_server(sock: file) -> int {
       while rounds2 < 200 && !done {
         rounds2 = rounds2 + 1;
         let rc3 = tls_quic_server_handshake(ref srv, cert, secret,
-                                            1797200000);
+                                            buffer(0), 1797200000);
         if rc3 == 0 { done = true; }
         else if rc3 != 0 - 2 {
           print("hs srv: finish failed " + tls_error(ref srv) + "\n");
@@ -1004,6 +1006,82 @@ fn main() {
                            ref wv2, ref qreq) == 1 && qreq == 9 &&
         get(ref wn2, 0) == "k8", "wrap decode reconstructs 9");
 
+
+  // Short-header protect/open roundtrip (1-RTT, pn_len 1 and 2).
+  let rt_key = buffer(16);
+  let rt_iv = buffer(12);
+  let rt_hp = buffer(16);
+  let rti = 0;
+  while rti < 16 {
+    rt_key[rti] = rti;
+    rt_hp[rti] = 240 - rti;
+    rti = rti + 1;
+  }
+  rti = 0;
+  while rti < 12 {
+    rt_iv[rti] = 100 + rti;
+    rti = rti + 1;
+  }
+  let rt_dcid = unhex("f067a5502a4262b5");
+  let rt_pkt = buffer(128);
+  let rt_h = quic_build_short_header(ref rt_pkt, 0, rt_dcid, 5, 2);
+  check(rt_h == 11, "short header length");
+  rt_pkt[rt_h] = 1;
+  let rt_z = 1;
+  while rt_z < 19 {
+    rt_pkt[rt_h + rt_z] = 0;
+    rt_z = rt_z + 1;
+  }
+  check(quic_protect(ref rt_pkt, rt_h, rt_h + 19, 5, 2, false, ref rt_key,
+                     ref rt_iv, ref rt_hp), "short protect");
+  let rt_out = buffer(rt_h + 19 + 16);
+  let rt_c = 0;
+  while rt_c < rt_h + 19 + 16 {
+    rt_out[rt_c] = rt_pkt[rt_c];
+    rt_c = rt_c + 1;
+  }
+  let rt_plain = buffer(19);
+  let rt_pn = 0;
+  let rt_hdr = 0;
+  check(quic_open_short(ref rt_out, rt_h + 19 + 16, 8, 0 - 1, ref rt_key,
+                        ref rt_iv, ref rt_hp, ref rt_plain, ref rt_pn,
+                        ref rt_hdr) && rt_pn == 5 && rt_hdr == rt_h &&
+        rt_plain[0] == 1, "short open roundtrip");
+  // Same, at pn_len 1 with pn 0 (the driver's first 1-RTT packet).
+  let rt2_pkt = buffer(128);
+  let rt2_h = quic_build_short_header(ref rt2_pkt, 0, rt_dcid, 0, 1);
+  check(rt2_h == 10, "short header len pn1");
+  let rt2_frame = bytes("streamdata!!");
+  let rt2_fw = quic_stream_frame_put(ref rt2_pkt, rt2_h, 0, 0,
+                                     ref rt2_frame, 0, len(rt2_frame),
+                                     false);
+  check(rt2_fw > 0, "short frame put");
+  check(quic_protect(ref rt2_pkt, rt2_h, rt2_h + rt2_fw, 0, 1, false,
+                     ref rt_key, ref rt_iv, ref rt_hp),
+        "short protect pn1");
+  let rt2_out = buffer(rt2_h + rt2_fw + 16);
+  let rt2_c = 0;
+  while rt2_c < rt2_h + rt2_fw + 16 {
+    rt2_out[rt2_c] = rt2_pkt[rt2_c];
+    rt2_c = rt2_c + 1;
+  }
+  let rt2_plain = buffer(rt2_fw);
+  let rt2_pn = 0;
+  let rt2_hdr = 0;
+  check(quic_open_short(ref rt2_out, rt2_h + rt2_fw + 16, 8, 0 - 1,
+                        ref rt_key, ref rt_iv, ref rt_hp, ref rt2_plain,
+                        ref rt2_pn, ref rt2_hdr) && rt2_pn == 0 &&
+        rt2_hdr == rt2_h, "short open pn1");
+  let rt2_sid = 0;
+  let rt2_off = 0;
+  let rt2_fin = false;
+  let rt2_poff = 0;
+  let rt2_plen = 0;
+  check(quic_stream_frame_get(ref rt2_plain, 0, rt2_fw, ref rt2_sid,
+                              ref rt2_off, ref rt2_fin, ref rt2_poff,
+                              ref rt2_plen) &&
+        rt2_sid == 0 && rt2_plen == 12, "short stream frame fields");
+
   // Packet-number space: ACK ranges, RTT estimation, packet+time
   // loss thresholds, and the PTO timer (RFC 9002 §5/§6).
   let sp = quic_space_new(false);
@@ -1351,6 +1429,194 @@ fn main() {
                                ref lsz5) == 2, "non-pc losses declared");
   quic_cc_on_lost_packets(ref cc5, ref sp5, ref lms5, ref lsz5, 4000);
   check(cc5.cwnd == 7800, "non-pc just halves got " + str(cc5.cwnd));
+
+
+  // Connection driver loopback in memory: two QuicConns shuttle
+  // datagram buffers (no sockets) through a full handshake into a
+  // 1-RTT STREAM exchange. Skipped where the AES gate refuses
+  // secret keys (macOS targets today).
+  if crypto_aesni_available() {
+    let cert = unhex(
+"3082019330820139a0030201020214031227bd396dafb0a16ae909a263bba6b925754c300a06082a8648ce3d04030230" +
+        "143112301006035504030c096c6f63616c686f7374301e170d3236313231323037353130385a170d3336313230393037" +
+        "353130385a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03" +
+        "01070342000496daf0179fdc83f35ffb48330279fb365be3c2cf7e0382e5d6264bd94ff5328d88d9f7d493769417b583" +
+        "ec361124ff184fcb6191da9e53163add1b76556353e1a3693067301d0603551d0e041604149bc7e47b642a2bca3193f2" +
+        "d2d138e0be365be36c301f0603551d230418301680149bc7e47b642a2bca3193f2d2d138e0be365be36c300f0603551d" +
+        "130101ff040530030101ff30140603551d11040d300b82096c6f63616c686f7374300a06082a8648ce3d040302034800" +
+        "3045022100aa72ad7d942eb1c8db4374257efefdd4d62e82d17cd41e9df9058045c6cfa79b022057a3b975b9fdd4d243" +
+        "61f79cf27f4d968e0d2aa275e66bbd310f38c6c6ce6a32");
+    let secret = unhex("919a7177f844b30712c8cfcac8e2219542d8cd5cb16217efb2272f3b5dea62dc");
+    let entropy = buffer(144);
+    let ei3 = 0;
+    while ei3 < 144 {
+      entropy[ei3] = (ei3 * 13 + 5) % 251;
+      ei3 = ei3 + 1;
+    }
+    let dcid_c = unhex("8394c8f03e515708");
+    let scid_c = unhex("aabbccdd11223344");
+    let scid_s = unhex("f067a5502a4262b5");
+    let cli_conn = quic_conn_new(false, scid_c, dcid_c, "localhost",
+                                 cert, entropy, buffer(0), buffer(0),
+                                 1048576, 262144, 262144, 1048576, 1200);
+    let srv_conn = quic_conn_new(true, scid_s, buffer(0), "", buffer(0),
+                                 buffer(0), cert, secret, 1048576,
+                                 262144, 262144, 1048576, 1200);
+    let cs_i = quic_space_new(true);
+    let cs_h = quic_space_new(true);
+    let cs_a = quic_space_new(false);
+    let ss_i = quic_space_new(true);
+    let ss_h = quic_space_new(true);
+    let ss_a = quic_space_new(false);
+    let cli_st = quic_streams_new(262144, 262144, 1048576, 1048576);
+    let srv_st = quic_streams_new(262144, 262144, 1048576, 1048576);
+    let cli_cc = quic_cc_new(1200);
+    let srv_cc = quic_cc_new(1200);
+    let cli_tls = tls_quic_new();
+    let srv_tls = tls_quic_new();
+    let cli_crypto = buffer(16384);
+    let srv_crypto = buffer(16384);
+    let cli_spool = buffer(65536);
+    let srv_spool = buffer(65536);
+    let cli_rpool = buffer(quic_stream_pool_size(1048576));
+    let srv_rpool = buffer(quic_stream_pool_size(1048576));
+    let cli_pkt = buffer(4096);
+    let srv_pkt = buffer(4096);
+    let now_ms = 1797200000000;
+    let rounds = 0;
+    while rounds < 500 && !(cli_conn.hs_done && srv_conn.hs_done) {
+      rounds = rounds + 1;
+      now_ms = now_ms + 10;
+      let n1 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                              ref cli_st, ref cli_cc, ref cli_tls,
+                              ref cli_crypto, ref cli_spool, ref cli_pkt,
+                              now_ms);
+      check(n1 >= 0, "drv client send: " + cli_conn.err);
+      if n1 > 0 {
+        check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                             ref srv_st, ref srv_cc, ref srv_tls,
+                             ref srv_crypto, ref srv_rpool, ref cli_pkt,
+                             n1, now_ms) == 0,
+              "drv srv feed: " + srv_conn.err);
+      }
+      let n2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                              ref srv_st, ref srv_cc, ref srv_tls,
+                              ref srv_crypto, ref srv_spool, ref srv_pkt,
+                              now_ms);
+      check(n2 >= 0, "drv srv send: " + srv_conn.err);
+      if n2 > 0 {
+        check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                             ref cli_st, ref cli_cc, ref cli_tls,
+                             ref cli_crypto, ref cli_rpool, ref srv_pkt,
+                             n2, now_ms) == 0,
+              "drv cli feed: " + cli_conn.err);
+      }
+    }
+    check(cli_conn.hs_done && srv_conn.hs_done, "drv handshake both done");
+    let x_c1 = buffer(48);
+    let x_s1 = buffer(48);
+    let x_ca = buffer(48);
+    let x_sa = buffer(48);
+    tls_quic_secrets(ref cli_tls, ref x_c1, ref x_s1, ref x_ca, ref x_sa);
+    let y_c1 = buffer(48);
+    let y_s1 = buffer(48);
+    let y_ca = buffer(48);
+    let y_sa = buffer(48);
+    tls_quic_secrets(ref srv_tls, ref y_c1, ref y_s1, ref y_ca, ref y_sa);
+    if !eq_at(x_ca, y_ca) {
+      die("drv c_ap mismatch cli " + hex_of(x_ca) + " srv " + hex_of(y_ca));
+    }
+    if !eq_at(x_sa, y_sa) {
+      die("drv s_ap mismatch");
+    }
+    check(cli_conn.peer_tp_data == 1048576, "drv client learned server tp");
+    check(srv_conn.peer_tp_data == 1048576, "drv server learned client tp");
+    // STREAM exchange over the established connection.
+    let hello = bytes("hello-stream");
+    check(quic_conn_queue_stream(ref cli_conn, ref cli_spool, 0,
+                                 ref hello, 0, len(hello)),
+          "drv queue client stream");
+    let got = buffer(64);
+    let got_len = 0;
+    let rounds2 = 0;
+    while rounds2 < 500 && got_len < 12 {
+      rounds2 = rounds2 + 1;
+      now_ms = now_ms + 10;
+      let n1 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                              ref cli_st, ref cli_cc, ref cli_tls,
+                              ref cli_crypto, ref cli_spool, ref cli_pkt,
+                              now_ms);
+      check(n1 >= 0, "drv client stream send: " + cli_conn.err);
+      if n1 > 0 {
+        check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                             ref srv_st, ref srv_cc, ref srv_tls,
+                             ref srv_crypto, ref srv_rpool, ref cli_pkt,
+                             n1, now_ms) == 0,
+              "drv srv stream feed: " + srv_conn.err);
+      }
+      got_len = got_len + quic_conn_take_stream(ref srv_conn, ref srv_st,
+                                                ref srv_rpool, 0,
+                                                ref got, got_len, 64);
+      let n2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                              ref srv_st, ref srv_cc, ref srv_tls,
+                              ref srv_crypto, ref srv_spool, ref srv_pkt,
+                              now_ms);
+      check(n2 >= 0, "drv srv stream send: " + srv_conn.err);
+      if n2 > 0 {
+        check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                             ref cli_st, ref cli_cc, ref cli_tls,
+                             ref cli_crypto, ref cli_rpool, ref srv_pkt,
+                             n2, now_ms) == 0,
+              "drv cli stream feed: " + cli_conn.err);
+      }
+    }
+    check(got_len == 12 && eq_at(got[0..12], hello),
+          "drv server received stream bytes");
+    check(cs_a.largest_acked >= 0, "drv client stream acked");
+    let reply = bytes("reply-data");
+    check(quic_conn_queue_stream(ref srv_conn, ref srv_spool, 0,
+                                 ref reply, 0, len(reply)),
+          "drv queue server reply");
+    let got2 = buffer(64);
+    let got2_len = 0;
+    let rounds3 = 0;
+    while rounds3 < 500 && got2_len < 10 {
+      rounds3 = rounds3 + 1;
+      now_ms = now_ms + 10;
+      let n2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                              ref srv_st, ref srv_cc, ref srv_tls,
+                              ref srv_crypto, ref srv_spool, ref srv_pkt,
+                              now_ms);
+      check(n2 >= 0, "drv srv reply send: " + srv_conn.err);
+      if n2 > 0 {
+        check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                             ref cli_st, ref cli_cc, ref cli_tls,
+                             ref cli_crypto, ref cli_rpool, ref srv_pkt,
+                             n2, now_ms) == 0,
+              "drv cli reply feed: " + cli_conn.err);
+      }
+      got2_len = got2_len + quic_conn_take_stream(ref cli_conn, ref cli_st,
+                                                  ref cli_rpool, 0,
+                                                  ref got2, got2_len, 64);
+      let n1 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                              ref cli_st, ref cli_cc, ref cli_tls,
+                              ref cli_crypto, ref cli_spool, ref cli_pkt,
+                              now_ms);
+      check(n1 >= 0, "drv cli ack send: " + cli_conn.err);
+      if n1 > 0 {
+        check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                             ref srv_st, ref srv_cc, ref srv_tls,
+                             ref srv_crypto, ref srv_rpool, ref cli_pkt,
+                             n1, now_ms) == 0,
+              "drv srv ack feed: " + srv_conn.err);
+      }
+    }
+    check(got2_len == 10 && eq_at(got2[0..10], reply),
+          "drv client received reply bytes");
+    check(ss_a.largest_acked >= 0, "drv server stream acked");
+  } else {
+    print("conn driver loopback skipped: no AES-NI\n");
+  }
 
   if file_exists("/usr/bin/sw_vers") {
     print("udp loopback skipped on macOS (net_udp_send_to errors there)\n");

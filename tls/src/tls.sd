@@ -1464,6 +1464,20 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
     q = tls_tp_entry(ref s, q, 7, 262144);
     q = tls_tp_entry(ref s, q, 8, 100);
     q = tls_tp_entry(ref s, q, 9, 100);
+    // initial_source_connection_id (0x0f) is mandatory for both
+    // endpoints; the QUIC layer stashes our SCID at A_K2+K_PEER with
+    // its length in S_LEAFLEN before the first pump.
+    let scid_len = gi(ref s, S_LEAFLEN);
+    if scid_len > 0 && scid_len <= 20 {
+      q = q + tls_varint_put_at(ref s, q, 15);
+      q = q + tls_varint_put_at(ref s, q, scid_len);
+      let sci = 0;
+      while sci < scid_len {
+        s[q + sci] = s[A_K2 + K_PEER + sci];
+        sci = sci + 1;
+      }
+      q = q + scid_len;
+    }
     let tpb = clone(s[A_OUT..q]);
     p = w16(ref s, p, 57);
     p = w16(ref s, p, q - A_OUT);
@@ -1600,6 +1614,7 @@ pub fn tls_encrypted_ok(ref s: bytes, body: bytes) -> int {
   let seen_sni = false;
   let seen_reneg = false;
   let seen_groups = false;
+  let seen_tp = false;
   while p < stop {
     if p + 4 > stop {
       return fail(ref s, "tls: an EncryptedExtensions entry runs past the list");
@@ -1639,6 +1654,12 @@ pub fn tls_encrypted_ok(ref s: bytes, body: bytes) -> int {
     } else if et == EXT_SUPPORTED_GROUPS {
       if seen_groups { return fail(ref s, "tls: duplicate supported_groups"); }
       seen_groups = true;
+    } else if et == 57 && is_quic(ref s) {
+      // quic_transport_parameters (RFC 9001 §8.2): the QUIC layer
+      // parses it out of the EE body itself; here it is simply a
+      // known extension that must not appear twice.
+      if seen_tp { return fail(ref s, "tls: duplicate quic_transport_parameters"); }
+      seen_tp = true;
     } else {
       // The number belongs in the reason: an unexpected extension is the one
       // refusal a caller cannot diagnose from the wire, the records being already
@@ -2022,6 +2043,44 @@ pub fn tls_quic_secrets(ref s: bytes, ref c_hs: bytes, ref s_hs: bytes,
     i = i + 1;
   }
   return true;
+}
+
+/// 0 = neither level derived yet, 1 = handshake secrets stored,
+/// 2 = application secrets stored too. Lets a QUIC layer know when
+/// packet keys become derivable without peeking at step numbers.
+pub fn tls_quic_secrets_ready(ref s: bytes) -> int {
+  let hs = 0;
+  let ap = 0;
+  let i = 0;
+  while i < TLS_HASH {
+    if s[A_HS + TLS_SHARE + i] != 0 { hs = 1; }
+    if s[A_SEC + i] != 0 || s[A_SEC + TLS_HASH + i] != 0 { ap = 1; }
+    i = i + 1;
+  }
+  return hs + ap;
+}
+
+/// The QUIC client pump entry: like tls_net_handshake, plus the
+/// connection ID this endpoint will put in its Initial packets,
+/// which the ClientHello's transport parameters must carry.
+pub fn tls_quic_client_handshake(ref s: bytes, server_name: string,
+                                 anchor_der: bytes, entropy: bytes,
+                                 now_seconds: int,
+                                 scid: bytes) -> int {
+  if !is_quic(ref s) {
+    return fail(ref s, "tls: this session was not made for QUIC");
+  }
+  if gi(ref s, S_HSTEP) == 0 { tls_reset_preserve_plain(ref s); }
+  if len(scid) > 0 && len(scid) <= 20 {
+    let i = 0;
+    while i < len(scid) {
+      s[A_K2 + K_PEER + i] = scid[i];
+      i = i + 1;
+    }
+    si(ref s, S_LEAFLEN, len(scid));
+  }
+  return tls_hs_run(ref s, server_name, anchor_der, entropy, now_seconds,
+                    TLS_NOW);
 }
 
 pub fn tls_net_eof(ref s: bytes) {
@@ -3272,6 +3331,7 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
       let q = pos + 2;
       let aend = pos + elen;
       let has_h2 = false;
+      let has_h3 = false;
       let has_h11 = false;
       while q + 1 <= aend {
         let plen = ch[q];
@@ -3281,6 +3341,9 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
           if plen == 2 && const_eq(ch[q .. q + plen], bytes("h2")) {
             has_h2 = true;
           }
+          if plen == 2 && const_eq(ch[q .. q + plen], bytes("h3")) {
+            has_h3 = true;
+          }
           if plen == 8 && const_eq(ch[q .. q + plen], bytes("http/1.1")) {
             has_h11 = true;
           }
@@ -3288,7 +3351,8 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
         }
       }
       let chosen = "";
-      if has_h2 { chosen = "h2"; }
+      if is_quic(ref s) && has_h3 { chosen = "h3"; }
+      else if has_h2 { chosen = "h2"; }
       else if has_h11 { chosen = "http/1.1"; }
       if chosen != "" {
         let cb = bytes(chosen);
@@ -3344,6 +3408,34 @@ fn srv_encrypted_extensions_body(alpn: bytes, sni: int) -> bytes {
   if sni != 0 {
     at = w16(ref b, at, EXT_SERVER_NAME);
     at = w16(ref b, at, 0);
+  }
+  w16(ref b, 0, at - 2);
+  let out = b[0 .. at];
+  return out;
+}
+
+// EncryptedExtensions with the QUIC transport-parameters extension
+// appended (RFC 9001 §8.2): the server MUST send its parameters, the
+// value is built by the QUIC layer. Empty tp omits the extension.
+fn srv_encrypted_extensions_body_quic(alpn: bytes, sni: int,
+                                      tp: bytes) -> bytes {
+  let b = buffer(2 + 64 + len(tp) + 4);
+  let at = w16(ref b, 0, 0);
+  if len(alpn) > 0 {
+    at = w16(ref b, at, 16);
+    at = w16(ref b, at, 2 + 1 + len(alpn));
+    at = w16(ref b, at, 1 + len(alpn));
+    at = w8(ref b, at, len(alpn));
+    at = wval(ref b, at, alpn, len(alpn));
+  }
+  if sni != 0 {
+    at = w16(ref b, at, EXT_SERVER_NAME);
+    at = w16(ref b, at, 0);
+  }
+  if len(tp) > 0 {
+    at = w16(ref b, at, 57);
+    at = w16(ref b, at, len(tp));
+    at = wval(ref b, at, tp, len(tp));
   }
   w16(ref b, 0, at - 2);
   let out = b[0 .. at];
@@ -3607,7 +3699,8 @@ fn srvq_append(ref s: bytes, mtype: int, body: bytes) -> int {
   return TLS_OK;
 }
 
-fn srvq_hello(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {
+fn srvq_hello(ref s: bytes, cert_der: bytes, secret: bytes, tp: bytes,
+              dl: int) -> int {
   if gi(ref s, S_CURVE) == 0 {
     let ch = tls_next_message(ref s, dl);
     if len(ch) == 0 { return last_or(ref s, "tls: no ClientHello"); }
@@ -3702,7 +3795,8 @@ fn srvq_hello(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {
   if gi(ref s, S_CURVE) == 2 {
     let alpn_len = gi(ref s, S_KEXLEN);
     let alpn = clone(s[A_NAME .. A_NAME + alpn_len]);
-    let ee = srv_encrypted_extensions_body(alpn, gi(ref s, S_SENT));
+    let ee = srv_encrypted_extensions_body_quic(alpn, gi(ref s, S_SENT),
+                                                 tp);
     let ac = srvq_append(ref s, HS_ENCRYPTED, ee);
     if ac != TLS_OK { return ac; }
     si(ref s, S_CURVE, 3);
@@ -3807,7 +3901,8 @@ fn srvq_finished(ref s: bytes, dl: int) -> int {
 /// verifies the client Finished. TLS_AGAIN means it needs more fed
 /// bytes or its staged output taken first.
 pub fn tls_quic_server_handshake(ref s: bytes, cert_der: bytes,
-                                 secret: bytes, now_seconds: int) -> int {
+                                 secret: bytes, tp: bytes,
+                                 now_seconds: int) -> int {
   if !is_quic(ref s) {
     return fail(ref s, "tls: this session was not made for QUIC");
   }
@@ -3825,7 +3920,7 @@ pub fn tls_quic_server_handshake(ref s: bytes, cert_der: bytes,
     if step == STEP_DONE { return TLS_OK; }
     let c = TLS_AGAIN;
     if step == STEP_SRV_HELLO {
-      c = srvq_hello(ref s, cert_der, secret, TLS_NOW);
+      c = srvq_hello(ref s, cert_der, secret, tp, TLS_NOW);
     }
     if step == STEP_SRV_FINISHED {
       c = srvq_finished(ref s, TLS_NOW);
