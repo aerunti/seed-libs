@@ -684,9 +684,11 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
                           cache_on: bool) -> ProxyResult {
   let no_defer = 0;
   let no_fd = 0 - 1;
+  let no_pfx = 0;
   return proxy_serve_parsed_h2(ref client, ref upstream, req, client_ip,
                                scheme, req_ops, resp_ops, cors, ref cache,
-                               cache_on, false, ref no_defer, ref no_fd);
+                               cache_on, false, ref no_defer, ref no_fd,
+                               ref no_pfx);
 }
 
 // One HTTP/2 exchange against the upstream socket: the header block
@@ -720,7 +722,8 @@ pub fn proxy_serve_parsed_h2(ref client: file, ref upstream: file,
                              cache_on: bool,
                              h2_upstream: bool,
                              ref defer_remaining: int,
-                             ref defer_fd: int) -> ProxyResult {
+                             ref defer_fd: int,
+                             ref defer_prefix: int) -> ProxyResult {
   let cacheable = cache_on && req.method == "GET" &&
                   http_header_value(req.headers, "authorization") == "";
   let req_cc = lower(http_header_value(req.headers, "cache-control"));
@@ -785,23 +788,40 @@ pub fn proxy_serve_parsed_h2(ref client: file, ref upstream: file,
         let serr = proxy_write(ref client, shead);
         let scopy = 0;
         if serr == "" {
-          if defer_remaining >= 0 {
-            // Hand the body to the caller: duplicate the socket so the
-            // descriptor outlives this scope, and report how much is left.
-            let ufd = 0;
-            unsafe { ufd = file_fd(upstream); }
-            defer_fd = io_dup_fd(ufd);
-            if defer_fd < 0 {
-              serr = "stream body dup failed";
+          // The head scan reads in chunks, so it can carry body bytes
+          // over the header boundary. They are already out of the
+          // upstream socket; re-emit them on the client leg so no
+          // caller loses the first chunk of the body.
+          let pfx = peek_read - peek_len;
+          if pfx > peek_blen { pfx = peek_blen; }
+          if pfx > 0 {
+            let pv3 = clone(peek[peek_len .. peek_len + pfx]);
+            serr = proxy_write(ref client, str(pv3));
+          }
+          if serr == "" {
+            if defer_remaining >= 0 {
+              // Hand the body to the caller: duplicate the socket so the
+              // descriptor outlives this scope, and report how much is left.
+              let ufd = 0;
+              unsafe { ufd = file_fd(upstream); }
+              defer_fd = io_dup_fd(ufd);
+              if defer_fd < 0 {
+                serr = "stream body dup failed";
+              } else {
+                defer_prefix = pfx;
+                defer_remaining = peek_blen;
+                scopy = peek_blen;
+              }
             } else {
-              defer_remaining = peek_blen;
-              scopy = peek_blen;
+              let scratch = buffer(16384);
+              let copied = http_body_copy(ref upstream, ref client,
+                                          peek_blen - pfx, ref scratch);
+              if copied < 0 {
+                serr = "stream body copy failed";
+              } else {
+                scopy = pfx + copied;
+              }
             }
-          } else {
-            let scratch = buffer(16384);
-            scopy = http_body_copy(ref upstream, ref client, peek_blen,
-                                   ref scratch);
-            if scopy < 0 { serr = "stream body copy failed"; }
           }
         }
         return ProxyResult { status: sresp.status, error: serr,

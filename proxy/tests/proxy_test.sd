@@ -307,6 +307,142 @@ fn cache_case() {
   }
 }
 
+// The head scan reads in chunks, so it can carry body bytes past the
+// header boundary. When that happens they must reach the client (copy
+// path) or the deferred caller (prefix count), never be dropped.
+fn big_responder(f: file, text: string) -> int {
+  write_all(ref f, text);
+  return 0;
+}
+
+fn read_head1(fd: int, ref out: bytes) -> int {
+  let hn = 0;
+  let p3 = 0;
+  let p2 = 0;
+  let p1 = 0;
+  let one = buffer(1);
+  while hn < len(out) {
+    let n = io_read_into(fd, ref one, 0, 1);
+    if n <= 0 { return 0; }
+    out[hn] = one[0];
+    hn = hn + 1;
+    if p3 == 13 && p2 == 10 && p1 == 13 && one[0] == 10 { return hn; }
+    p3 = p2;
+    p2 = p1;
+    p1 = one[0];
+  }
+  return 0;
+}
+
+fn read_fd_exact(fd: int, ref out: bytes, n: int) -> int {
+  let got = 0;
+  while got < n {
+    let r = io_read_into(fd, ref out, got, n - got);
+    if r <= 0 { return got; }
+    got = got + r;
+  }
+  return got;
+}
+
+fn deferred_case() {
+  let n = 100000;
+  let body = buffer(n);
+  let i = 0;
+  while i < n {
+    body[i] = 97 + (i % 26);
+    i = i + 1;
+  }
+  let head_text = "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n" +
+                  "Connection: close\r\n\r\n";
+  let payload = head_text + str(body);
+  let address = loopback();
+  let base = 47000 + io_random_below(6000);
+  match net_listen(address, base) {
+    Result.Ok(up_l) => {
+      match net_connect(address, base) {
+        Result.Ok(up) => {
+          match net_accept(up_l) {
+            Result.Ok(up_peer) => {
+              match net_listen(address, base + 1) {
+                Result.Ok(cl_l) => {
+                  match net_connect(address, base + 1) {
+                    Result.Ok(cl) => {
+                      match net_accept(cl_l) {
+                        Result.Ok(cl_srv) => {
+                          spawn big_responder(up_peer, payload);
+                          sleep_ms(100);
+                          let req = http_parse_request(
+                            "GET /big HTTP/1.1\r\nHost: h\r\n\r\n");
+                          let cache = httpcache_new(65536);
+                          let ops = List[HeaderOp]();
+                          let d_rem = 0;   // ask for the deferred handoff
+                          let d_fd = 0 - 1;
+                          let d_pfx = 0;
+                          let r = proxy_serve_parsed_h2(
+                            ref cl_srv, ref up, req, "10.0.0.7", "http",
+                            ops, ops, proxy_empty_cors(), ref cache, false,
+                            false, ref d_rem, ref d_fd, ref d_pfx);
+                          check(r.status == 200,
+                                "deferred status got " + str(r.status) +
+                                " err " + r.error);
+                          check(d_rem == n,
+                                "deferred length got " + str(d_rem));
+                          check(d_fd >= 0, "deferred descriptor");
+                          check(d_pfx > 0,
+                                "head scan prefetched body bytes: " +
+                                str(d_pfx));
+                          let hbuf = buffer(8192);
+                          let cfd = io_fd(ref cl);
+                          let hn = read_head1(cfd, ref hbuf);
+                          check(hn > 0, "deferred client head");
+                          let hv = clone(hbuf[0..hn]);
+                          let htext = str(hv);
+                          check(has(htext, "200"), "deferred head status");
+                          let pbuf = buffer(n);
+                          let got = read_fd_exact(cfd, ref pbuf, d_pfx);
+                          check(got == d_pfx,
+                                "prefix read got " + str(got));
+                          let rbuf = buffer(n);
+                          let got2 = read_fd_exact(d_fd, ref rbuf, n - d_pfx);
+                          check(got2 == n - d_pfx,
+                                "rest read got " + str(got2));
+                          let j = 0;
+                          while j < d_pfx {
+                            check(pbuf[j] == body[j], "prefix byte " + str(j));
+                            j = j + 1;
+                          }
+                          let k = 0;
+                          while k < n - d_pfx {
+                            check(rbuf[k] == body[d_pfx + k],
+                                  "rest byte " + str(k));
+                            k = k + 1;
+                          }
+                          io_close(d_fd);
+                          close(cl_srv);
+                          close(cl);
+                          close(up);
+                          close(cl_l);
+                        }
+                        Result.Err(e) => { check(false, "deferred client accept: " + e); }
+                      }
+                    }
+                    Result.Err(e) => { check(false, "deferred client connect: " + e); }
+                  }
+                }
+                Result.Err(e) => { check(false, "deferred client listen: " + e); }
+              }
+              close(up_l);
+            }
+            Result.Err(e) => { check(false, "deferred upstream accept: " + e); }
+          }
+        }
+        Result.Err(e) => { check(false, "deferred upstream connect: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "deferred upstream listen: " + e); }
+  }
+}
+
 fn eq_bytes(a: bytes, b: bytes) -> bool {
   if len(a) != len(b) { return false; }
   let i = 0;
@@ -574,6 +710,7 @@ fn main() {
   header_ops_case();
   health_case();
   h2_case();
+  deferred_case();
   jwt_case();
   cors_case();
   cache_case();
@@ -667,11 +804,12 @@ fn h2_case() {
                                   let no_ops = List[HeaderOp]();
                                   let d_rem = 0 - 1;
                                   let d_fd = 0 - 1;
+                                  let d_pfx = 0;
                                   let r = proxy_serve_parsed_h2(
                                     ref cl_srv, ref up, req, "10.0.0.7",
                                     "http", no_ops, no_ops,
                                     proxy_empty_cors(), ref nocache, false,
-                                    true, ref d_rem, ref d_fd);
+                                    true, ref d_rem, ref d_fd, ref d_pfx);
                                   check(r.status == 201,
                                         "h2 exchange status got " +
                                         str(r.status) + " err " + r.error);
