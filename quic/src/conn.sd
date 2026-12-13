@@ -1563,18 +1563,31 @@ fn conn_pick_pn_len(next_pn: int) -> int {
 pub fn quic_conn_pacing_blocked(ref conn: QuicConn, ref cc: QuicCC,
                                 ref sp_app: QuicSpace, size: int,
                                 now_ms: int) -> bool {
+  // rtt_min is milliseconds; a sub-millisecond path (loopback) samples
+  // 0, which is a real RTT, not "no sample". Treating it as 25 ms let
+  // one cwnd through per 25 ms and capped bulk transfers near 5 MiB/s.
   let win = sp_app.rtt_min;
-  if win <= 0 { win = 25; }
+  if win < 0 { win = 25; }
+  if win == 0 { win = 1; }
   if now_ms >= conn.pace_win_start_ms + win { return false; }
   if conn.pace_win_bytes == 0 { return false; }
-  return conn.pace_win_bytes + size > cc.cwnd;
+  let burst = cc.cwnd;
+  // A 1 ms window on a sub-millisecond path would otherwise release the
+  // whole cwnd (1 MiB) as one burst and overflow the peer's UDP buffer;
+  // measured stalls mid-transfer. WAN windows keep the cwnd-sized burst.
+  if win == 1 && burst > 65536 { burst = 65536; }
+  return conn.pace_win_bytes + size > burst;
 }
 
 pub fn quic_conn_pacing_after_send(ref conn: QuicConn,
                                    ref sp_app: QuicSpace, total: int,
                                    now_ms: int) {
+  // rtt_min is milliseconds; a sub-millisecond path (loopback) samples
+  // 0, which is a real RTT, not "no sample". Treating it as 25 ms let
+  // one cwnd through per 25 ms and capped bulk transfers near 5 MiB/s.
   let win = sp_app.rtt_min;
-  if win <= 0 { win = 25; }
+  if win < 0 { win = 25; }
+  if win == 0 { win = 1; }
   if now_ms >= conn.pace_win_start_ms + win {
     conn.pace_win_start_ms = now_ms;
     conn.pace_win_bytes = total;
