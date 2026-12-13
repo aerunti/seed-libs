@@ -665,11 +665,13 @@ fn h2_case() {
                                     "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
                                   let nocache = httpcache_new(65536);
                                   let no_ops = List[HeaderOp]();
+                                  let d_rem = 0 - 1;
+                                  let d_fd = 0 - 1;
                                   let r = proxy_serve_parsed_h2(
                                     ref cl_srv, ref up, req, "10.0.0.7",
                                     "http", no_ops, no_ops,
                                     proxy_empty_cors(), ref nocache, false,
-                                    true);
+                                    true, ref d_rem, ref d_fd);
                                   check(r.status == 201,
                                         "h2 exchange status got " +
                                         str(r.status) + " err " + r.error);

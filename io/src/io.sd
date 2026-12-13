@@ -22,6 +22,7 @@ const SYS_WRITE = 1;
 const SYS_CLOSE = 3;
 const SYS_SOCKET = 41;
 const SYS_CONNECT = 42;
+const SYS_DUP = 32;
 const SYS_BIND = 49;
 const SYS_LISTEN = 50;
 const SYS_GETSOCKNAME = 51;
@@ -428,6 +429,14 @@ pub fn io_is_hup(bits: int) -> bool {
 // `unsafe` out of hot loops: the compiler refuses to arm a function that
 // contains unsafe machinery, and an unarmed loop never reclaims its
 // iteration garbage (task arena caps then kill long-lived connections).
+// Duplicate a descriptor. The caller owns the copy and closes it with
+// io_close; the original handle keeps its own lifetime.
+pub fn io_dup_fd(fd: int) -> int {
+  let rc = 0;
+  unsafe { rc = syscall(SYS_DUP, fd, 0, 0, 0, 0, 0); }
+  return rc;
+}
+
 pub fn io_fd(ref f: file) -> int {
   let fd = 0;
   unsafe { fd = file_fd(f); }
