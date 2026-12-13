@@ -1,0 +1,93 @@
+// pg_worker.sd - the one connection a pg-api worker owns.
+//
+// The pg-api architecture is N processes and one dedicated Postgres
+// connection per worker (roadmap §5.4), so the "pool" is a lease of one: a
+// request borrows the handle, runs, and gives it back in a state the next
+// request can use. This module owns the hygiene around that lease - the
+// per-request timeout, the rollback that clears an aborted transaction, and
+// the health probe that tells the caller whether the handle is still the
+// connection it was.
+//
+// The socket is the caller's `file`: it is a resource, so the pool state that
+// outlives it (counters) is a plain struct of ints and the handle itself lives
+// in the caller's scope. A dead handle is discarded with pg_close and replaced
+// by a new pg_worker_open.
+import "./postgres.sd";
+
+struct PgWorkerStats {
+  queries: int;
+  errors: int;
+  rollbacks: int;
+}
+
+pub fn pg_worker_stats_new() -> PgWorkerStats {
+  return PgWorkerStats { queries: 0, errors: 0, rollbacks: 0 };
+}
+
+pub fn pg_worker_open(host: string, port: int, user: string, password: string,
+                      database: string) -> Result[file, string] {
+  return pg_connect(host, port, user, password, database);
+}
+
+// "" when the socket now carries the timeout, otherwise the reason.
+pub fn pg_worker_timeout(ref socket: file, timeout_ms: int) -> string {
+  if timeout_ms <= 0 { return ""; }
+  match net_set_timeout(socket, timeout_ms) {
+    Result.Ok(ignored) => { return ""; }
+    Result.Err(message) => { return message; }
+  }
+}
+
+// One request on the worker's connection. An error is not hidden: the result
+// carries it, and the connection is rolled back before the next request so a
+// failed statement cannot leave the session in an aborted transaction. A
+// timeout or a broken socket stays broken - pg_worker_healthy is how the caller
+// finds out - because half a message cannot be un-read.
+pub fn pg_worker_run(ref socket: file, sql: string, params: List[DbValue],
+                     timeout_ms: int, ref stats: PgWorkerStats) -> DbResult {
+  let why = pg_worker_timeout(ref socket, timeout_ms);
+  if why != "" {
+    let result = db_result_empty();
+    db_result_set_error(ref result, "pg worker: " + why);
+    stats.errors = stats.errors + 1;
+    return result;
+  }
+  let result = pg_run_timeout(ref socket, sql, params, timeout_ms);
+  stats.queries = stats.queries + 1;
+  if !db_result_ok(ref result) {
+    stats.errors = stats.errors + 1;
+    let rolled = pg_query_timeout(ref socket, "ROLLBACK", timeout_ms);
+    if db_result_ok(ref rolled) { stats.rollbacks = stats.rollbacks + 1; }
+  }
+  return result;
+}
+
+// A simple query with no parameters, through the same lease.
+pub fn pg_worker_query(ref socket: file, sql: string, timeout_ms: int,
+                       ref stats: PgWorkerStats) -> DbResult {
+  let none = List[DbValue]();
+  return pg_worker_run(ref socket, sql, none, timeout_ms, ref stats);
+}
+
+// Is the handle still a live, in-sync connection? The probe is an ordinary
+// round trip, so a handle left mid-message by a timeout answers false.
+pub fn pg_worker_healthy(ref socket: file, timeout_ms: int) -> bool {
+  if pg_worker_timeout(ref socket, timeout_ms) != "" { return false; }
+  let probe = pg_query_timeout(ref socket, "SELECT 1", timeout_ms);
+  if !db_result_ok(ref probe) { return false; }
+  if db_result_row_count(ref probe) != 1 { return false; }
+  if db_result_column_count(ref probe) != 1 { return false; }
+  let value = db_result_value(ref probe, 0, 0);
+  return db_is_int(value) && db_as_int(value) == 1;
+}
+
+// Session state reset for a handle that is healthy but was used by another
+// request: end any transaction and drop cached state. False means the handle
+// should be discarded.
+pub fn pg_worker_recycle(ref socket: file, timeout_ms: int) -> bool {
+  if pg_worker_timeout(ref socket, timeout_ms) != "" { return false; }
+  let rolled = pg_query_timeout(ref socket, "ROLLBACK", timeout_ms);
+  if !db_result_ok(ref rolled) { return false; }
+  let discarded = pg_query_timeout(ref socket, "DISCARD ALL", timeout_ms);
+  return db_result_ok(ref discarded);
+}

@@ -1475,24 +1475,26 @@ fn main() {
                                 262144, 1048576, 1200);
   let pace_cc = quic_cc_new(1200);
   let pace_sp = quic_space_new(false);
+  // Pacing is microsecond-based: a 100 ms rtt_min is a 100 ms
+  // window, and the clock arguments are microseconds.
   pace_sp.rtt_min = 100;
   check(!quic_conn_pacing_blocked(ref pace_conn, ref pace_cc,
-                                  ref pace_sp, 1200, 1000),
+                                  ref pace_sp, 1200, 1000000),
         "pace: empty window open");
-  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 12000, 1000);
+  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 12000, 1000000);
   check(quic_conn_pacing_blocked(ref pace_conn, ref pace_cc,
-                                 ref pace_sp, 1, 1050),
+                                 ref pace_sp, 1, 1050000),
         "pace: full cwnd window blocks");
   check(!quic_conn_pacing_blocked(ref pace_conn, ref pace_cc,
-                                  ref pace_sp, 1, 1100),
+                                  ref pace_sp, 1, 1100000),
         "pace: window rolls at rtt_min");
-  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 6000, 1100);
+  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 6000, 1100000);
   check(pace_conn.pace_win_bytes == 6000 &&
-        pace_conn.pace_win_start_ms == 1100,
+        pace_conn.pace_win_start_us == 1100000,
         "pace: window restamps after roll");
   let pace_sp2 = quic_space_new(false);
-  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp2, 100, 2000);
-  check(pace_conn.pace_win_start_ms == 2000 &&
+  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp2, 100, 2000000);
+  check(pace_conn.pace_win_start_us == 2000000 &&
         pace_conn.pace_win_bytes == 100,
         "pace: unsampled rtt still stamps window");
 
@@ -1561,7 +1563,7 @@ fn main() {
       let n1 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                               ref cli_st, ref cli_cc, ref cli_tls,
                               ref cli_crypto, ref cli_spool, ref cli_pkt,
-                              now_ms, ref txctx, ref tb);
+                              now_ms, now_ms * 1000, ref txctx, ref tb);
       check(n1 >= 0, "drv client send: " + cli_conn.err);
       if n1 > 0 {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
@@ -1573,7 +1575,7 @@ fn main() {
       let n2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                               ref srv_st, ref srv_cc, ref srv_tls,
                               ref srv_crypto, ref srv_spool, ref srv_pkt,
-                              now_ms, ref txctx, ref tb);
+                              now_ms, now_ms * 1000, ref txctx, ref tb);
       check(n2 >= 0, "drv srv send: " + srv_conn.err);
       if n2 > 0 {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
@@ -1618,7 +1620,7 @@ fn main() {
       let n1 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                               ref cli_st, ref cli_cc, ref cli_tls,
                               ref cli_crypto, ref cli_spool, ref cli_pkt,
-                              now_ms, ref txctx, ref tb);
+                              now_ms, now_ms * 1000, ref txctx, ref tb);
       check(n1 >= 0, "drv client stream send: " + cli_conn.err);
       if n1 > 0 {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
@@ -1633,7 +1635,7 @@ fn main() {
       let n2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                               ref srv_st, ref srv_cc, ref srv_tls,
                               ref srv_crypto, ref srv_spool, ref srv_pkt,
-                              now_ms, ref txctx, ref tb);
+                              now_ms, now_ms * 1000, ref txctx, ref tb);
       check(n2 >= 0, "drv srv stream send: " + srv_conn.err);
       if n2 > 0 {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
@@ -1659,7 +1661,7 @@ fn main() {
       let n2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                               ref srv_st, ref srv_cc, ref srv_tls,
                               ref srv_crypto, ref srv_spool, ref srv_pkt,
-                              now_ms, ref txctx, ref tb);
+                              now_ms, now_ms * 1000, ref txctx, ref tb);
       check(n2 >= 0, "drv srv reply send: " + srv_conn.err);
       if n2 > 0 {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
@@ -1674,7 +1676,7 @@ fn main() {
       let n1 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                               ref cli_st, ref cli_cc, ref cli_tls,
                               ref cli_crypto, ref cli_spool, ref cli_pkt,
-                              now_ms, ref txctx, ref tb);
+                              now_ms, now_ms * 1000, ref txctx, ref tb);
       check(n1 >= 0, "drv cli ack send: " + cli_conn.err);
       if n1 > 0 {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
@@ -1705,7 +1707,7 @@ fn main() {
       let na = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                               ref cli_st, ref cli_cc, ref cli_tls,
                               ref cli_crypto, ref cli_spool, ref cli_pkt,
-                              now_ms, ref txctx, ref tb);
+                              now_ms, now_ms * 1000, ref txctx, ref tb);
       check(na >= 0, "drv phase2 cli send: " + cli_conn.err);
       if na > 0 {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
@@ -1720,7 +1722,7 @@ fn main() {
       let nb = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                               ref srv_st, ref srv_cc, ref srv_tls,
                               ref srv_crypto, ref srv_spool, ref srv_pkt,
-                              now_ms, ref txctx, ref tb);
+                              now_ms, now_ms * 1000, ref txctx, ref tb);
       check(nb >= 0, "drv phase2 srv send: " + srv_conn.err);
       if nb > 0 {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
@@ -1747,7 +1749,7 @@ fn main() {
       let nb2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                                ref srv_st, ref srv_cc, ref srv_tls,
                                ref srv_crypto, ref srv_spool, ref srv_pkt,
-                               now_ms, ref txctx, ref tb);
+                               now_ms, now_ms * 1000, ref txctx, ref tb);
       check(nb2 >= 0, "drv phase2 srv send2: " + srv_conn.err);
       if nb2 > 0 {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
@@ -1762,7 +1764,7 @@ fn main() {
       let na2 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                                ref cli_st, ref cli_cc, ref cli_tls,
                                ref cli_crypto, ref cli_spool, ref cli_pkt,
-                               now_ms, ref txctx, ref tb);
+                               now_ms, now_ms * 1000, ref txctx, ref tb);
       check(na2 >= 0, "drv phase2 cli send2: " + cli_conn.err);
       if na2 > 0 {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,

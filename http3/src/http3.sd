@@ -22,6 +22,7 @@
 // limits, to be lifted with the connection driver.
 
 import "../../quic/src/quic.sd";
+import "../../io/src/io.sd";
 import "../../quic/src/qpack.sd";
 
 pub const H3_FRAME_DATA = 0;
@@ -310,21 +311,13 @@ fn h3_out_append(ref ep: H3Endpoint, ref pool: bytes, sid: int,
   if last >= 0 && get(ref ep.out_sid, last) == sid &&
      get(ref ep.out_start, last) + get(ref ep.out_len, last) ==
        ep.out_used {
-    let i = 0;
-    while i < n {
-      pool[ep.out_used + i] = src[src_off + i];
-      i = i + 1;
-    }
+    let _c = io_bytes_copy(ref pool, ep.out_used, ref src, src_off, n);
     set(ref ep.out_len, last, get(ref ep.out_len, last) + n);
     ep.out_used = ep.out_used + n;
     return true;
   }
   let start = ep.out_used;
-  let i = 0;
-  while i < n {
-    pool[start + i] = src[src_off + i];
-    i = i + 1;
-  }
+  let _c = io_bytes_copy(ref pool, start, ref src, src_off, n);
   push(ref ep.out_sid, sid);
   push(ref ep.out_start, seg_start);
   push(ref ep.out_len, n + extra);
@@ -358,11 +351,7 @@ pub fn h3_take(ref ep: H3Endpoint, ref pool: bytes, sid: int,
   let take = avail;
   if take > max { take = max; }
   let start = get(ref ep.out_start, idx);
-  let k = 0;
-  while k < take {
-    dst[dst_off + k] = pool[start + k];
-    k = k + 1;
-  }
+  let _c = io_bytes_copy(ref dst, dst_off, ref pool, start, take);
   if take == avail {
     // Remove the consumed segment in place: fresh lists escaping
     // into the endpoint per chunk pin the task arena (see the

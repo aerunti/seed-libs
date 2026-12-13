@@ -1,0 +1,55 @@
+// server_app.sd - one-connection TLS 1.3 server for the interop gate.
+//
+//   server_app <port> <cert.der> <secret-hex>
+//
+// It prints "ready <port>", accepts one connection, completes the handshake,
+// answers one HTTP request with a fixed body and closes. The gate drives it
+// with openssl s_client; the private scalar is passed as hex because a shell
+// harness can read it out of a PEM key without another tool.
+import "../src/tls.sd";
+import "../../io/src/io.sd";
+
+fn nybble(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 65 && c <= 70 { return c - 55; }
+  return c - 87;
+}
+
+fn hx(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = nybble(byte_at(s, i)) * 16 + nybble(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  return out;
+}
+
+fn main() {
+  let a = args();
+  if len(a) < 3 { die("usage: server_app <port> <cert.der> <secret-hex>"); }
+  let port = int(get(ref a, 0));
+  let cert = bytes(read_file(get(ref a, 1)));
+  let secret = hx(get(ref a, 2));
+  let lfd = io_listen_tcp(port, 16, false);
+  io_eprintln("ready " + str(io_listen_port(lfd)));
+  let ep = io_epoll_new();
+  io_epoll_add(ep, lfd, true, false, 1);
+  let evs = buffer(12 * 4);
+  io_epoll_wait(ep, ref evs, 4, 10000);
+  let fd = io_accept(ep, lfd, 2);
+  if fd < 0 { die("accept failed"); }
+  io_close(lfd);
+  io_close(ep);
+
+  let s = tls_new();
+  let rc = tls_server_handshake(ref s, fd, cert, secret, 10000);
+  if rc != 0 { die("handshake failed: " + tls_error(ref s)); }
+  let req = tls_read(ref s, 5000);
+  print(str(req));
+  let response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+  tls_write(ref s, bytes(response), 5000);
+  tls_close(ref s);
+  io_close(fd);
+  io_eprintln("server done");
+}

@@ -1,0 +1,72 @@
+// pg_worker_test.sd - the worker lease against a live PostgreSQL.
+//
+// The point is the hygiene, not the wire (postgres_test covers that): a failed
+// statement must not poison the next one, the counters must say what happened,
+// and a handle that timed out mid-message must be treated as dead rather than
+// reused. Needs a server at 127.0.0.1:5432 with user/password/database
+// seed/seed/seed, the same fixture postgres_test uses.
+import "../src/pg_worker.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("postgres worker test failed");
+  }
+}
+
+fn main() {
+  match pg_worker_open("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let stats = pg_worker_stats_new();
+      let drop0 = pg_worker_query(ref socket, "drop table if exists seed_worker_test",
+                                  5000, ref stats);
+      check(db_result_ok(ref drop0), "drop");
+      let ddl = pg_worker_query(ref socket,
+        "create table seed_worker_test (id serial primary key, name text)",
+        5000, ref stats);
+      check(db_result_ok(ref ddl), "create");
+
+      let params = List[DbValue]();
+      push(ref params, db_text("ana"));
+      let ins = pg_worker_run(ref socket,
+        "insert into seed_worker_test (name) values ($1)", params, 5000, ref stats);
+      check(db_result_ok(ref ins) && ins.affected == 1, "insert");
+
+      // A failing statement aborts the transaction; the lease rolls it back.
+      let bad = pg_worker_query(ref socket, "select * from no_such_table",
+                                5000, ref stats);
+      check(!db_result_ok(ref bad), "the bad query is an error");
+      let after = pg_worker_query(ref socket, "select name from seed_worker_test",
+                                  5000, ref stats);
+      check(db_result_ok(ref after), "the handle survives a failed statement");
+      check(db_result_row_count(ref after) == 1, "one row");
+      check(db_as_text(db_result_value(ref after, 0, 0)) == "ana", "value");
+      check(stats.errors == 1, "one error counted");
+      check(stats.rollbacks == 1, "one rollback");
+      check(pg_worker_healthy(ref socket, 5000), "healthy");
+
+      // A read timeout leaves half a message in the socket. The lease reports
+      // the error, the handle is discarded, and a fresh one is healthy.
+      let slow = pg_worker_query(ref socket, "select pg_sleep(2)", 100, ref stats);
+      check(!db_result_ok(ref slow), "the slow query times out");
+      check(stats.errors == 2, "the timeout is an error");
+      pg_close(socket);
+
+      match pg_worker_open("127.0.0.1", 5432, "seed", "seed", "seed") {
+        Result.Ok(fresh) => {
+          check(pg_worker_healthy(ref fresh, 5000), "a fresh handle is healthy");
+          check(pg_worker_recycle(ref fresh, 5000), "recycle resets the session");
+          let drop1 = pg_worker_query(ref fresh,
+            "drop table if exists seed_worker_test", 5000, ref stats);
+          check(db_result_ok(ref drop1), "drop");
+          pg_close(fresh);
+        }
+        Result.Err(message) => { check(false, "reconnect: " + message); }
+      }
+    }
+    Result.Err(message) => {
+      check(false, "connect: " + message);
+    }
+  }
+  print("ok");
+}

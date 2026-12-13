@@ -10,6 +10,7 @@
 // fills (quic_packet_keys) and passes back in.
 
 import "../../crypto/src/crypto.sd";
+import "../../io/src/io.sd";
 import "qpack.sd";
 
 // HKDF-Extract salt for the current QUIC version (RFC 9001 §5.2).
@@ -1877,11 +1878,7 @@ pub fn quic_stream_frame_put(ref out: bytes, off: int, sid: int,
   p = p + quic_varint_put(offset, ref out, p);
   p = p + quic_varint_put(data_len, ref out, p);
   if p + data_len > len(out) { return 0; }
-  let i = 0;
-  while i < data_len {
-    out[p + i] = data[data_off + i];
-    i = i + 1;
-  }
+  let _c = io_bytes_copy(ref out, p, ref data, data_off, data_len);
   return p + data_len - off;
 }
 
@@ -2035,6 +2032,8 @@ pub fn quic_cc_on_acked_packet(ref cc: QuicCC, sent_bytes: int,
   // bursts hundreds of packets per pace window, overflowing
   // peer receive buffers and thrashing retransmissions (and
   // their arena churn) on large transfers.
+  // The window is a number, not memory: the in-flight cap is the
+  // caller's spool. 128 KiB capped a loopback transfer at ~5 MiB/s.
   if cc.cwnd > 131072 { cc.cwnd = 131072; }
 }
 
