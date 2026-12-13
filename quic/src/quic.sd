@@ -973,7 +973,8 @@ pub struct QuicSpace {
   sent_pn: List[int];         // ack-eliciting packets in flight, ascending
   sent_ms: List[int];         // parallel send times
   sent_sz: List[int];         // parallel sent sizes (congestion control)
-  acked_ms_hist: List[int];   // send times of every acked packet (PC rule)
+  acked_ms_hist: List[int];   // recent acked send times (PC rule)
+  acked_hist_full: bool;      // oldest acked times were dropped
   gone_bits: List[int];       // reusable ACK-pruning bitmap
   since_ack: int;             // ack-eliciting received since last ACK sent
   pto_backoff: int;
@@ -999,6 +1000,7 @@ pub fn quic_space_new(handshake_level: bool) -> QuicSpace {
                      largest_acked: 0 - 1, intervals: List[int](32),
                      sent_pn: List[int](512), sent_ms: List[int](512),
                      sent_sz: List[int](512), acked_ms_hist: List[int](4096),
+                     acked_hist_full: false,
                      gone_bits: List[int](),
                      since_ack: 0, pto_backoff: 0, pto_time: 0 - 1,
                      loss_time: 0 - 1, handshake_level: handshake_level,
@@ -1254,6 +1256,24 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
           push(ref acked_pn, pn);
           push(ref acked_ms, t);
           push(ref acked_sz, get(ref sp.sent_sz, si));
+          // Persistent-congestion detection only needs acks at times
+          // near the lost packets. Keeping every acked send time made
+          // the list grow for the whole transfer; each backing-array
+          // growth stranded the old array in the task arena and bulk
+          // transfers died (doubling steps at 8/16/32/64 MiB). Keep a
+          // fixed window and remember that it is no longer complete.
+          if len(sp.acked_ms_hist) >= 4096 {
+            let hw = 0;
+            while hw < 2048 {
+              set(ref sp.acked_ms_hist, hw,
+                  get(ref sp.acked_ms_hist, hw + 2048));
+              hw = hw + 1;
+            }
+            while len(sp.acked_ms_hist) > 2048 {
+              pop(ref sp.acked_ms_hist);
+            }
+            sp.acked_hist_full = true;
+          }
           push(ref sp.acked_ms_hist, t);
           set(ref sp.gone_bits, si / 32, get(ref sp.gone_bits, si / 32) | (1 << (si % 32)));
           if pn == largest {
@@ -2053,6 +2073,12 @@ fn quic_cc_persistent_congestion(ref sp: QuicSpace,
   if var4 < 1 { var4 = 1; }
   let duration = (sp.rtt_smoothed + var4 + sp.max_ack_delay) * 3;
   if last - first <= duration { return false; }
+  // A truncated history cannot prove that nothing was acked between
+  // the first and last loss; under-report rather than over-react.
+  if sp.acked_hist_full && len(sp.acked_ms_hist) > 0 &&
+     get(ref sp.acked_ms_hist, 0) > first {
+    return false;
+  }
   let j = 0;
   while j < len(sp.acked_ms_hist) {
     let t = get(ref sp.acked_ms_hist, j);
