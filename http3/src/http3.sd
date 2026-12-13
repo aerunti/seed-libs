@@ -265,11 +265,7 @@ fn h3_out_compact(ref ep: H3Endpoint, ref pool: bytes) {
     let st = get(ref ep.out_start, i);
     let ln = get(ref ep.out_len, i);
     if st != w {
-      let k = 0;
-      while k < ln {
-        pool[w + k] = pool[st + k];
-        k = k + 1;
-      }
+      let _c = io_bytes_copy_inplace(ref pool, w, st, ln);
       set(ref ep.out_start, i, w);
     }
     w = w + ln;

@@ -192,6 +192,13 @@ fn udp_h3_loopback() {
   let srv_rpool = buffer(quic_stream_pool_size(1048576));
   let cli_pkt = buffer(4096);
   let feed_scratch = buffer(4096);
+  let ack_iv = List[int](256);
+  let ack_pn = List[int](256);
+  let ack_ms = List[int](256);
+  let ack_sz = List[int](256);
+  let loss_pn = List[int](64);
+  let loss_us = List[int](64);
+  let loss_sz = List[int](64);
   let feed_plain = buffer(4096);
   let txctx = buffer(16384);
   let rxctx = buffer(16384);
@@ -267,7 +274,7 @@ fn udp_h3_loopback() {
                                        ref ss_a, ref srv_st, ref srv_cc,
                                        ref srv_tls, ref srv_crypto,
                                        ref srv_rpool, ref srv_pkt, plen,
-                                       now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                                       now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
                         "udp srv feed: " + srv_conn.err);
                 }
                 Result.Err(e) => { check(false, "udp srv recv: " + e); }
@@ -314,7 +321,7 @@ fn udp_h3_loopback() {
                                        ref cs_a, ref cli_st, ref cli_cc,
                                        ref cli_tls, ref cli_crypto,
                                        ref cli_rpool, ref cli_pkt, plen,
-                                       now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                                       now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
                         "udp cli feed: " + cli_conn.err);
                 }
                 Result.Err(e) => { check(false, "udp cli recv: " + e); }

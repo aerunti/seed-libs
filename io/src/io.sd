@@ -465,6 +465,31 @@ pub fn io_bytes_copy(ref dst: bytes, dst_off: int,
   }
 }
 
+// Same-buffer slide-left copy (dst_off <= src_off) for pool
+// compaction: one process_vm_readv against our own pid instead
+// of an interpreted byte loop over up to a whole pool. Forward
+// page copies are safe for dst <= src. Returns n, or -1 when the
+// ranges do not fit; dst_off > src_off is rejected.
+pub fn io_bytes_copy_inplace(ref buf: bytes, dst_off: int,
+                             src_off: int, n: int) -> int {
+  if n <= 0 { return 0; }
+  if dst_off < 0 || src_off < dst_off ||
+     src_off + n > len(buf) || dst_off + n > len(buf) {
+    return 0 - 1;
+  }
+  if dst_off == src_off { return n; }
+  let iov = buffer(32);
+  unsafe {
+    put_u64(ref iov, 0, bytes_ptr(buf) + dst_off);
+    put_u64(ref iov, 8, n);
+    put_u64(ref iov, 16, bytes_ptr(buf) + src_off);
+    put_u64(ref iov, 24, n);
+    let pid = syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0);
+    return syscall(SYS_PROCESS_VM_READV, pid, bytes_ptr(iov), 1,
+                   bytes_ptr(iov) + 16, 1, 0);
+  }
+}
+
 pub fn io_fd(ref f: file) -> int {
   let fd = 0;
   unsafe { fd = file_fd(f); }

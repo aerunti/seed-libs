@@ -842,6 +842,33 @@ pub fn quic_build_short_header(ref pkt: bytes, off: int, dcid: bytes,
 // Same, with the key-phase bit (bit 2) set from `phase` (0/1):
 // after a 1-RTT key update the sender flips it on every packet
 // protected with the next key generation (RFC 9001 §6.1).
+// Short-header builder taking the connection ID as an int list:
+// the send path keeps peer_scid as List[int], and converting it
+// to a fresh bytes buffer per packet was pure allocation churn
+// in long-lived tasks (measured arena growth on lossy transfers).
+pub fn quic_build_short_header_phl(ref pkt: bytes, off: int,
+                                   dcid: List[int], pn: int,
+                                   pn_len: int, phase: int) -> int {
+  let code = quic_pn_code(pn_len);
+  if code < 0 || off < 0 || pn < 0 { return 0; }
+  let total = 1 + len(dcid) + pn_len;
+  if off + total > len(pkt) { return 0; }
+  pkt[off] = 64 | code | ((phase & 1) << 2);
+  let i = 0;
+  while i < len(dcid) {
+    pkt[off + 1 + i] = get(ref dcid, i);
+    i = i + 1;
+  }
+  let v = pn;
+  let j = pn_len - 1;
+  while j >= 0 {
+    pkt[off + 1 + len(dcid) + j] = v & 255;
+    v = v >> 8;
+    j = j - 1;
+  }
+  return total;
+}
+
 pub fn quic_build_short_header_ph(ref pkt: bytes, off: int, dcid: bytes,
                                   pn: int, pn_len: int,
                                   phase: int) -> int {
@@ -1014,7 +1041,15 @@ fn quic_pto_period(ref sp: QuicSpace) -> int {
   if var4 < 1000 { var4 = 1000; }
   let base = sp.rtt_smoothed_us + var4;
   if sp.handshake_level { return base; }
-  return base + sp.max_ack_delay_us;
+  // Early probe on sub-max_ack_delay paths: cap the ACK-delay
+  // term at one smoothed RTT. The RFC period floors tail-loss
+  // recovery at ~26 ms on loopback (measured RTT ~200 us), paid
+  // by every tail loss. An early PING is harmless (congestion-
+  // exempt, only solicits an ACK); on WAN paths smoothed >=
+  // max_ack_delay and the period is the RFC one.
+  let ad = sp.max_ack_delay_us;
+  if sp.rtt_smoothed_us < ad { ad = sp.rtt_smoothed_us; }
+  return base + ad;
 }
 
 fn quic_rearm_pto(ref sp: QuicSpace, now_us: int) {
@@ -1181,7 +1216,9 @@ pub fn quic_ack_frame_get_ex(ref data: bytes, off: int, end: int,
   if !quic_varint_get(ref data, p, ref first, ref used) { return false; }
   p = p + used;
   largest_out = largest;
-  intervals_out = List[int]();
+  // Clear in place: callers pass reused scratch lists (a fresh
+  // list per ACK frame stranded backing arrays in the arena).
+  while len(intervals_out) > 0 { pop(ref intervals_out); }
   let hi = largest;
   let lo = largest - first;
   if lo < 0 { return false; }
@@ -1198,18 +1235,29 @@ pub fn quic_ack_frame_get_ex(ref data: bytes, off: int, end: int,
     let nhi = lo - gap - 2;
     let nlo = nhi - lenr;
     if nlo < 0 { return false; }
-    // Prepend by rebuilding: ranges arrive newest-first.
-    let front = List[int]();
-    push(ref front, nlo);
-    push(ref front, nhi);
-    let j = 0;
-    while j < len(intervals_out) {
-      push(ref front, get(ref intervals_out, j));
-      j = j + 1;
-    }
-    intervals_out = front;
+    // Ranges arrive newest-first: append now, reverse in place
+    // at the end. The old prepend-by-rebuilding allocated a
+    // fresh list per range (stranded arena backings per ACK
+    // frame on lossy transfers — measured arena growth).
+    push(ref intervals_out, nlo);
+    push(ref intervals_out, nhi);
     lo = nlo;
     r = r + 1;
+  }
+  let nranges = len(intervals_out) / 2;
+  let ai = 0;
+  while ai < nranges {
+    let bi = nranges - 1 - ai;
+    if ai < bi {
+      let t0 = get(ref intervals_out, ai * 2);
+      let t1 = get(ref intervals_out, ai * 2 + 1);
+      set(ref intervals_out, ai * 2, get(ref intervals_out, bi * 2));
+      set(ref intervals_out, ai * 2 + 1,
+          get(ref intervals_out, bi * 2 + 1));
+      set(ref intervals_out, bi * 2, t0);
+      set(ref intervals_out, bi * 2 + 1, t1);
+    }
+    ai = ai + 1;
   }
   return true;
 }
@@ -1548,8 +1596,33 @@ pub fn quic_stream_rewind(ref st: QuicStreams, sid: int, to_off: int) {
   let idx = quic_stream_find(ref st, sid);
   if idx < 0 { return; }
   if to_off < get(ref st.send_off, idx) {
+    // Release the connection-level offset by the same delta:
+    // quic_stream_sent counted the bytes at both levels, and
+    // rewinding only the stream leaked conn_send_off on every
+    // loss+resend until sendable stuck at 0 with everything
+    // acked (measured deadlock under injected loss).
+    st.conn_send_off = st.conn_send_off -
+      (get(ref st.send_off, idx) - to_off);
+    if st.conn_send_off < 0 { st.conn_send_off = 0; }
     set(ref st.send_off, idx, to_off);
   }
+}
+
+// Gives back n bytes of send accounting at both levels (loss
+// declared for an in-flight packet): the bytes become a resend
+// hole whose later quic_stream_sent re-counts them exactly once.
+// Per-stream send_off is the next-to-send offset; unaccounting
+// lowers it by n (clamped), conn_send_off by the same delta.
+pub fn quic_stream_unaccount(ref st: QuicStreams, sid: int, n: int) -> bool {
+  let idx = quic_stream_find(ref st, sid);
+  if idx < 0 || n < 0 { return false; }
+  let cur = get(ref st.send_off, idx);
+  let dec = n;
+  if dec > cur { dec = cur; }
+  set(ref st.send_off, idx, cur - dec);
+  st.conn_send_off = st.conn_send_off - dec;
+  if st.conn_send_off < 0 { st.conn_send_off = 0; }
+  return true;
 }
 
 // Slides live segments' bytes to the front of the receive pool
@@ -1999,7 +2072,12 @@ pub fn quic_cc_new(max_datagram: int) -> QuicCC {
   return QuicCC { cwnd: iw, ssthresh: 4611686018427387903,
                   recovery_start_us: 0, bytes_in_flight: 0,
                   max_datagram: max_datagram,
-                  min_window: 2 * max_datagram, limited: false };
+                  // 10 datagrams floor (like TCP's min cwnd):
+                  // at 2 the window collapsed to 2 packets under
+                  // sustained ~5% loss and throughput fell to
+                  // ~1 MB/s on loopback (measured); 10 datagrams
+                  // is still far below any real BDP.
+                  min_window: 10 * max_datagram, limited: false };
 }
 
 pub fn quic_cc_on_sent(ref cc: QuicCC, sent_bytes: int) {
@@ -2036,7 +2114,7 @@ pub fn quic_cc_on_acked_packet(ref cc: QuicCC, sent_bytes: int,
   // their arena churn) on large transfers.
   // The window is a number, not memory: the in-flight cap is the
   // caller's spool. 128 KiB capped a loopback transfer at ~5 MiB/s.
-  if cc.cwnd > 131072 { cc.cwnd = 131072; }
+  if cc.cwnd > 262144 { cc.cwnd = 262144; }
 }
 
 // A congestion event at the packet sent at sent_us (§B.6): no-op

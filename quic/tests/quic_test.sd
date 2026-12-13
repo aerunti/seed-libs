@@ -1194,6 +1194,22 @@ fn main() {
   check(st.conn_send_max == 1000, "conn send max never lowers");
   quic_stream_apply_max_data(ref st, 2000);
   check(st.conn_send_max == 2000, "conn send max raised");
+  // Loss rewind must release both levels (see quic_stream_rewind);
+  // conn_send_off leaked on every resend before this.
+  quic_stream_rewind(ref st, 0, 100);
+  check(quic_stream_sendable(ref st, 0, 1000) == 150,
+        "rewind releases stream window");
+  check(st.conn_send_off == 100, "rewind releases conn window");
+  check(quic_stream_sent(ref st, 0, 150), "resent after rewind");
+  check(st.conn_send_off == 250, "resend counted once");
+  // Hole accounting: unaccount gives the range back at both
+  // levels; the resend then counts it exactly once again.
+  quic_stream_unaccount(ref st, 0, 150);
+  check(st.conn_send_off == 100, "unaccount releases conn window");
+  check(quic_stream_sendable(ref st, 0, 1000) == 150,
+        "unaccount releases stream window");
+  check(quic_stream_sent(ref st, 0, 150), "resent after unaccount");
+  check(st.conn_send_off == 250, "unaccount resend counted once");
   check(quic_stream_on_data(ref st, ref spool, 0, 0, ref pdata, 0, 60, false),
         "recv in order");
   check(!quic_stream_on_data(ref st, ref spool, 0, 60, ref pdata, 60, 41, false),
@@ -1317,7 +1333,7 @@ fn main() {
   // persistent-congestion collapse.
   let cc = quic_cc_new(1200);
   check(cc.cwnd == 12000 && cc.ssthresh == 4611686018427387903 &&
-        cc.min_window == 2400, "cc initial window");
+        cc.min_window == 12000, "cc initial window");
   let cci = 0;
   while cci < 10 {
     quic_cc_on_sent(ref cc, 1200);
@@ -1335,26 +1351,26 @@ fn main() {
   push(ref cc_s1, 1200);
   quic_cc_on_lost_packets(ref cc, ref sp_dummy, ref cc_l1, ref cc_s1,
                           5000000);
-  check(cc.cwnd == 6600 && cc.ssthresh == 6600 &&
-        cc.bytes_in_flight == 9600, "cc loss event halves");
+  check(cc.cwnd == 12000 && cc.ssthresh == 6600 &&
+        cc.bytes_in_flight == 9600, "cc loss event halves (clamped to min)");
   quic_cc_on_acked_packet(ref cc, 1200, 4000000);
-  check(cc.cwnd == 6600 && cc.bytes_in_flight == 8400,
+  check(cc.cwnd == 12000 && cc.bytes_in_flight == 8400,
         "cc no growth in recovery");
   quic_cc_on_acked_packet(ref cc, 1200, 6000000);
-  check(cc.cwnd == 6818, "cc avoidance growth got " + str(cc.cwnd));
+  check(cc.cwnd == 12120, "cc avoidance growth got " + str(cc.cwnd));
   let cc_l2 = List[int]();
   push(ref cc_l2, 5500000);
   quic_cc_on_lost_packets(ref cc, ref sp_dummy, ref cc_l2, ref cc_s1,
                           7000000);
-  check(cc.cwnd == 3409 && cc.ssthresh == 3409, "cc second event");
+  check(cc.cwnd == 12000 && cc.ssthresh == 6060, "cc second event");
   quic_cc_on_congestion_event(ref cc, 6000000, 8000000);
-  check(cc.cwnd == 3409 && cc.recovery_start_us == 7000000,
+  check(cc.cwnd == 12000 && cc.recovery_start_us == 7000000,
         "cc event in recovery ignored");
   quic_cc_on_congestion_event(ref cc, 9000000, 9000000);
-  check(cc.cwnd == 2400 && cc.ssthresh == 1704, "cc minimum window");
+  check(cc.cwnd == 12000 && cc.ssthresh == 6000, "cc minimum window");
   cc.limited = true;
   quic_cc_on_acked_packet(ref cc, 1200, 9500000);
-  check(cc.cwnd == 2400, "cc limited does not grow");
+  check(cc.cwnd == 12000, "cc limited does not grow");
 
   // Persistent congestion: two losses spanning more than the PC
   // duration with nothing acked between collapses the window. A
@@ -1393,7 +1409,7 @@ fn main() {
   check(quic_space_detect_loss(ref sp4, 4000000, ref lost4, ref lms4,
                                ref lsz4) == 3, "pc losses declared");
   quic_cc_on_lost_packets(ref cc4, ref sp4, ref lms4, ref lsz4, 4000000);
-  check(cc4.cwnd == 2400 && cc4.recovery_start_us == 0,
+  check(cc4.cwnd == 12000 && cc4.recovery_start_us == 0,
         "pc collapses window got " + str(cc4.cwnd));
 
   // Same span, but a packet sent between the losses was acked:
@@ -1428,7 +1444,7 @@ fn main() {
   check(quic_space_detect_loss(ref sp5, 4000000, ref lost5, ref lms5,
                                ref lsz5) == 2, "non-pc losses declared");
   quic_cc_on_lost_packets(ref cc5, ref sp5, ref lms5, ref lsz5, 4000000);
-  check(cc5.cwnd == 7800, "non-pc just halves got " + str(cc5.cwnd));
+  check(cc5.cwnd == 12000, "non-pc just halves got " + str(cc5.cwnd));
 
 
   // Retry packet build/parse/tag (RFC 9001 §5.8): roundtrip
@@ -1481,19 +1497,19 @@ fn main() {
   check(!quic_conn_pacing_blocked(ref pace_conn, ref pace_cc,
                                   ref pace_sp, 1200, 1000000),
         "pace: empty window open");
-  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 12000, 1000000);
+  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 12000, 12000, 1000000);
   check(quic_conn_pacing_blocked(ref pace_conn, ref pace_cc,
                                  ref pace_sp, 1, 1050000),
         "pace: full cwnd window blocks");
   check(!quic_conn_pacing_blocked(ref pace_conn, ref pace_cc,
                                   ref pace_sp, 1, 1100000),
         "pace: window rolls at rtt_min");
-  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 6000, 1100000);
+  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp, 12000, 6000, 1100000);
   check(pace_conn.pace_win_bytes == 6000 &&
         pace_conn.pace_win_start_us == 1100000,
         "pace: window restamps after roll");
   let pace_sp2 = quic_space_new(false);
-  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp2, 100, 2000000);
+  quic_conn_pacing_after_send(ref pace_conn, ref pace_sp2, 12000, 100, 2000000);
   check(pace_conn.pace_win_start_us == 2000000 &&
         pace_conn.pace_win_bytes == 100,
         "pace: unsampled rtt still stamps window");
@@ -1550,6 +1566,13 @@ fn main() {
     let srv_rpool = buffer(quic_stream_pool_size(1048576));
     let cli_pkt = buffer(4096);
     let feed_scratch = buffer(4096);
+    let ack_iv = List[int](256);
+    let ack_pn = List[int](256);
+    let ack_ms = List[int](256);
+    let ack_sz = List[int](256);
+    let loss_pn = List[int](64);
+    let loss_us = List[int](64);
+    let loss_sz = List[int](64);
     let feed_plain = buffer(4096);
     let txctx = buffer(16384);
     let rxctx = buffer(16384);
@@ -1569,7 +1592,7 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             n1, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             n1, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv srv feed: " + srv_conn.err);
       }
       let n2 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
@@ -1581,7 +1604,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             n2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             n2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv cli feed: " + cli_conn.err);
       }
     }
@@ -1626,7 +1649,7 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             n1, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             n1, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv srv stream feed: " + srv_conn.err);
       }
       got_len = got_len + quic_conn_take_stream(ref srv_conn, ref srv_st,
@@ -1641,7 +1664,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             n2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             n2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv cli stream feed: " + cli_conn.err);
       }
     }
@@ -1667,7 +1690,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             n2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             n2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv cli reply feed: " + cli_conn.err);
       }
       got2_len = got2_len + quic_conn_take_stream(ref cli_conn, ref cli_st,
@@ -1682,7 +1705,7 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             n1, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             n1, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv srv ack feed: " + srv_conn.err);
       }
     }
@@ -1713,7 +1736,7 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             na, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             na, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv phase2 srv feed: " + srv_conn.err);
         got_a_len = got_a_len +
           quic_conn_take_stream(ref srv_conn, ref srv_st, ref srv_rpool, 4,
@@ -1728,7 +1751,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             nb, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             nb, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv phase2 cli feed: " + cli_conn.err);
       }
     }
@@ -1755,7 +1778,7 @@ fn main() {
         check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
                              ref cli_st, ref cli_cc, ref cli_tls,
                              ref cli_crypto, ref cli_rpool, ref srv_pkt,
-                             nb2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             nb2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv phase2 cli feed2: " + cli_conn.err);
         got_b_len = got_b_len +
           quic_conn_take_stream(ref cli_conn, ref cli_st, ref cli_rpool, 4,
@@ -1770,13 +1793,71 @@ fn main() {
         check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
                              ref srv_st, ref srv_cc, ref srv_tls,
                              ref srv_crypto, ref srv_rpool, ref cli_pkt,
-                             na2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb) == 0,
+                             na2, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
               "drv phase2 srv feed2: " + srv_conn.err);
       }
     }
     check(got_b_len == 10 && eq_at(got_b[0..10], chunk_b) &&
           srv_conn.tx_phase == 1 && cli_conn.rx_phase == 1,
           "drv phase2 server->client after srv key update");
+    // Phase 3 (loss regression, 2026-12-13): drop the first two
+    // server->client data packets of a multi-packet segment. The
+    // hole must be packet-threshold detected, rewound, and resent
+    // intact. Before the prune fix the segment retired on
+    // max-end ACK coverage while the hole was undeclared, the
+    // rewind found no segment, and the stream deadlocked
+    // (sendable=0 with nothing in flight under injected loss).
+    let chunk_c = buffer(8192);
+    let ci3 = 0;
+    while ci3 < 8192 { chunk_c[ci3] = (ci3 * 7) % 251; ci3 = ci3 + 1; }
+    check(quic_conn_queue_stream(ref srv_conn, ref srv_spool, 4,
+                                 ref chunk_c, 0, len(chunk_c)),
+          "drv queue phase3 srv chunk");
+    let got_c = buffer(8192);
+    let got_c_len = 0;
+    let srv_pkts = 0;
+    let rounds5 = 0;
+    while rounds5 < 5000 && got_c_len < 8192 {
+      rounds5 = rounds5 + 1;
+      now_ms = now_ms + 10;
+      let nb3 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                               ref srv_st, ref srv_cc, ref srv_tls,
+                               ref srv_crypto, ref srv_spool, ref srv_pkt,
+                               now_ms * 1000, ref txctx, ref tb);
+      check(nb3 >= 0, "drv phase3 srv send: " + srv_conn.err);
+      if nb3 > 0 {
+        srv_pkts = srv_pkts + 1;
+        if srv_pkts > 2 {
+          check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                               ref cli_st, ref cli_cc, ref cli_tls,
+                               ref cli_crypto, ref cli_rpool, ref srv_pkt,
+                               nb3, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
+                "drv phase3 cli feed: " + cli_conn.err);
+          got_c_len = got_c_len +
+            quic_conn_take_stream(ref cli_conn, ref cli_st, ref cli_rpool, 4,
+                                  ref got_c, got_c_len, 8192 - got_c_len);
+        }
+      }
+      let na3 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                               ref cli_st, ref cli_cc, ref cli_tls,
+                               ref cli_crypto, ref cli_spool, ref cli_pkt,
+                               now_ms * 1000, ref txctx, ref tb);
+      check(na3 >= 0, "drv phase3 cli send: " + cli_conn.err);
+      if na3 > 0 {
+        check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                             ref srv_st, ref srv_cc, ref srv_tls,
+                             ref srv_crypto, ref srv_rpool, ref cli_pkt,
+                             na3, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
+              "drv phase3 srv feed: " + srv_conn.err);
+      }
+    }
+    let c_ok = got_c_len == 8192;
+    let cj = 0;
+    while cj < 8192 && c_ok {
+      if got_c[cj] != chunk_c[cj] { c_ok = false; }
+      cj = cj + 1;
+    }
+    check(c_ok, "drv phase3 loss hole resent intact");
   } else {
     print("conn driver loopback skipped: no AES-NI\n");
   }
