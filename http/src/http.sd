@@ -2441,6 +2441,9 @@ pub fn http_body_copy(ref from: file, ref to: file, body_len: int,
   unsafe { ffd = file_fd(from); }
   let tfd = 0;
   unsafe { tfd = file_fd(to); }
+  // Idle deadline, not a total one: a 20 GiB transfer at 100 MB/s is
+  // legitimate and a fixed total budget would kill it. The deadline slides
+  // forward on every byte that arrives.
   let deadline = clock_monotonic_ms() + HTTP_IO_TIMEOUT_MS;
   let remaining = body_len;
   let copied = 0;
@@ -2472,6 +2475,7 @@ pub fn http_body_copy(ref from: file, ref to: file, body_len: int,
     }
     remaining = remaining - n;
     copied = copied + n;
+    deadline = clock_monotonic_ms() + HTTP_IO_TIMEOUT_MS;
   }
   return copied;
 }
