@@ -424,6 +424,16 @@ pub fn io_is_hup(bits: int) -> bool {
 // Used by the HTTP/3 edge's loopback pair: the sequential
 // translate writes the whole proxied response into the pair
 // before reading it back, so the pair buffers must hold it.
+// The descriptor behind a borrowed file. Wrapping the builtin here keeps
+// `unsafe` out of hot loops: the compiler refuses to arm a function that
+// contains unsafe machinery, and an unarmed loop never reclaims its
+// iteration garbage (task arena caps then kill long-lived connections).
+pub fn io_fd(ref f: file) -> int {
+  let fd = 0;
+  unsafe { fd = file_fd(f); }
+  return fd;
+}
+
 pub fn io_set_sock_buffers(fd: int, snd_bytes: int,
                            rcv_bytes: int) -> int {
   let r1 = sock_set_int(fd, 7, snd_bytes);
