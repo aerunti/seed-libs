@@ -93,7 +93,13 @@ pub struct QuicConn {
   q_next_off: List[int];
   gcm_tx_key: List[int];      // last TX key the ctx cache was built for
   gcm_rx_key: List[int];
-  last_detect_ms: int;        // last loss-detect sweep in conn_send
+  last_detect_ms: int;
+  // Reused loss-sweep results: the sweep runs every 25 ms and three
+  // fresh lists per call stranded ~192 KiB per GiB in the task arena
+  // (the 20 GiB bulk transfer hit the 8 MiB cap near the end).
+  loss_pn: List[int];
+  loss_ms: List[int];
+  loss_sz: List[int];        // last loss-detect sweep in conn_send
   keys_tx_sec: List[int];     // conn_keys memo, TX: secret -> key||iv||hp
   keys_tx_out: List[int];
   keys_rx_sec: List[int];     // conn_keys memo, RX
@@ -186,6 +192,8 @@ pub fn quic_conn_new(is_server: bool, our_scid: bytes,
     gcm_tx_key: List[int](), gcm_rx_key: List[int](),
     keys_tx_sec: List[int](), keys_tx_out: List[int](),
     last_detect_ms: 0 - 1,
+    loss_pn: List[int](64), loss_ms: List[int](64),
+    loss_sz: List[int](64),
     keys_rx_sec: List[int](), keys_rx_out: List[int](),
     sq_sid: List[int](128), sq_off: List[int](128), sq_len: List[int](128),
     sq_pos: List[int](128), sq_sent: List[int](128), sq_acked: List[int](128),
@@ -817,9 +825,12 @@ fn conn_detect_loss_all(ref conn: QuicConn, ref sp_init: QuicSpace,
                         ref sp_hs: QuicSpace, ref sp_app: QuicSpace,
                         ref streams: QuicStreams, ref cc: QuicCC,
                         now_ms: int) {
-  let lost = List[int]();
-  let lms = List[int]();
-  let lsz = List[int]();
+  let lost = conn.loss_pn;
+  let lms = conn.loss_ms;
+  let lsz = conn.loss_sz;
+  while len(lost) > 0 { pop(ref lost); }
+  while len(lms) > 0 { pop(ref lms); }
+  while len(lsz) > 0 { pop(ref lsz); }
   if quic_space_detect_loss(ref sp_init, now_ms, ref lost, ref lms,
                             ref lsz) > 0 {
     quic_cc_on_lost_packets(ref cc, ref sp_init, ref lms, ref lsz, now_ms);
@@ -835,6 +846,9 @@ fn conn_detect_loss_all(ref conn: QuicConn, ref sp_init: QuicSpace,
     quic_cc_on_lost_packets(ref cc, ref sp_app, ref lms, ref lsz, now_ms);
     conn_apply_records(ref conn, ref streams, ref lost, true);
   }
+  conn.loss_pn = lost;
+  conn.loss_ms = lms;
+  conn.loss_sz = lsz;
 }
 
 // ------------------------------------------------------------ feeding
