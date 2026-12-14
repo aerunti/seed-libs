@@ -355,6 +355,15 @@ fn run_units(ref seedc: string) {
       G_SKIP = G_SKIP + 1;
       continue;
     }
+    // The io substrate is epoll+signalfd; neither has a macOS
+    // emulation in the arm64/x86-64 syscall trampolines yet (they
+    // return ENOSYS), so the suite cannot run on Darwin. Skipped
+    // honestly here rather than failing the gate every run.
+    if pkg == "io" && trim(cap("uname -s 2>/dev/null")) == "Darwin" {
+      print("SKIP io (epoll/signalfd substrate is Linux-only for now)");
+      G_SKIP = G_SKIP + 1;
+      continue;
+    }
     let src = G_ROOT + "/" + pkg + "/tests/" + pkg + "_test.sd";
     if len(overlay) > 0 {
       let osrc = overlay + "/" + pkg + "/tests/" + pkg + "_test.sd";
