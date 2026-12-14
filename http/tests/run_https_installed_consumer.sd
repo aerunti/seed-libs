@@ -245,8 +245,11 @@ fn main() {
     exit(1);
   }
   let project = G_TMP + "/https-consumer";
+  // http.sd also imports ../../io/src/io.sd (since 696bcab), and the
+  // units walker requires every import to stay inside the project.
   let setup = "mkdir -p " + q(project + "/src/http/src") + " " +
-              q(project + "/src/net/src") + " && cp " +
+              q(project + "/src/net/src") + " " +
+              q(project + "/src/io/src") + " && cp " +
               q(G_ROOT + "/examples/https/seed.toml") + " " +
               q(project + "/seed.toml") + " && cp " +
               q(G_ROOT + "/examples/https/src/main.sd") + " " +
@@ -260,7 +263,11 @@ fn main() {
               q(G_ROOT + "/net/seed.toml") + " " +
               q(project + "/src/net/seed.toml") + " && cp " +
               q(G_ROOT + "/net/src/net.sd") + " " +
-              q(project + "/src/net/src/net.sd");
+              q(project + "/src/net/src/net.sd") + " && cp " +
+              q(G_ROOT + "/io/seed.toml") + " " +
+              q(project + "/src/io/seed.toml") + " && cp " +
+              q(G_ROOT + "/io/src/io.sd") + " " +
+              q(project + "/src/io/src/io.sd");
   if sh(setup) != 0 {
     sh("rm -rf " + q(G_TMP));
     errln("https-consumer: project setup failed");
