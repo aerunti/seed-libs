@@ -1715,7 +1715,13 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
     (conn.crypto_hs_sent < conn.crypto_hs_len &&
      conn.hs_keys_ready) ||
     conn.ack_due_app || conn.ack_due_hs || conn.ack_due_init ||
-    (conn.app_keys_ready && conn_flow_due(ref streams) != 0 - 1);
+    (conn.app_keys_ready && conn_flow_due(ref streams) != 0 - 1) ||
+    // Unacked packets are work too: the loss sweep below sits behind
+    // this gate, and with everything sent but not yet acked the old
+    // gate returned first — losses were then only recoverable by PTO
+    // (50-165 ms measured), which is what throttled bulk transfer
+    // under a 9% burst-loss pattern to ~110 packets/s.
+    (conn.app_keys_ready && len(sp_app.sent_pn) > 0);
   if !has_work {
     let qi = 0;
     while qi < len(conn.sq_sid) {
@@ -1735,23 +1741,7 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
     // skipped loss detection until PTO. Sweeping here rewinds
     // time-threshold losses at their expiry; anything rewound
     // falls through to the send path below.
-    if sp_app.loss_time_us >= 0 && now_us >= sp_app.loss_time_us {
-      conn_detect_loss_all(ref conn, ref sp_init, ref sp_hs, ref sp_app,
-                           ref streams, ref cc, now_us);
-      conn.last_detect_us = now_us;
-      if len(conn.hole_sid) > 0 { has_work = true; }
-      let qi = 0;
-      while qi < len(conn.sq_sid) {
-        if get(ref conn.sq_sent, qi) < get(ref conn.sq_len, qi) {
-          has_work = true;
-          break;
-        }
-        qi = qi + 1;
-      }
-      if !has_work { return 0; }
-    } else {
-      return 0;
-    }
+    return 0;
   }
   if conn_pump(ref conn, ref tls, ref crypto_pool, ref streams,
                now_us) < 0 {
@@ -1759,10 +1749,11 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
   }
   conn_refresh_keys(ref conn, ref tls);
   // Callers flush in a loop with the same now_us (and polling
-  // callers every few ms), so sweep at most once per 25 ms of
-  // connection time (loss timing is RTT-scale; ACK processing also
-  // sweeps on advance, and PTO still fires on its own path).
-  if now_us - conn.last_detect_us >= 25000 {
+  // callers every few ms), so bound the sweep rate. The scan is
+  // over the in-flight lists with reused scratch, and the loss time
+  // threshold is 1 ms, so 1 ms is affordable: at 25 ms a declared
+  // loss waited a full window before being retransmitted.
+  if now_us - conn.last_detect_us >= 1000 {
     conn.last_detect_us = now_us;
     conn_detect_loss_all(ref conn, ref sp_init, ref sp_hs, ref sp_app,
                          ref streams, ref cc, now_us);
@@ -1913,6 +1904,15 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
     if built != 0 { return built; }
   }
   if quic_space_pto_expired(ref sp_app, now_us) && conn.app_keys_ready {
+    // While stream bytes are still owed the RFC's 2^7 ceiling is too
+    // slow: the PTO period here is ~1.6 ms, so 128x is a 208 ms wait
+    // per probe, and under a 9% burst-loss pattern most 64 KiB
+    // segments have an unacked tail that can only be recovered by a
+    // probe. Cap the backoff at 2^3 (12.8 ms) while data is owed;
+    // an idle connection keeps the full ceiling.
+    if sp_app.pto_backoff > 3 && conn_data_owed(ref conn) {
+      sp_app.pto_backoff = 3;
+    }
     quic_space_on_probe(ref sp_app, now_us);
     let pd = conn_pto_probe_data(ref conn, ref sp_app, ref streams, ref cc,
                                  ref send_pool, ref pkt, budget, now_us,
@@ -2221,6 +2221,22 @@ fn conn_pto_probe_data(ref conn: QuicConn, ref sp_app: QuicSpace,
   return conn_try_hole_packet(ref conn, ref sp_app, ref streams, ref cc,
                               ref send_pool, ref pkt, budget, now_us,
                               ref txctx, ref tb, true);
+}
+
+// Stream bytes the peer still does not have: unsent queue bytes or
+// records for packets that were sent but never acknowledged.
+fn conn_data_owed(ref conn: QuicConn) -> bool {
+  let qi = 0;
+  while qi < len(conn.sq_sid) {
+    if get(ref conn.sq_sent, qi) < get(ref conn.sq_len, qi) { return true; }
+    qi = qi + 1;
+  }
+  let ri = 0;
+  while ri < len(conn.rec_pn) {
+    if get(ref conn.rec_kind, ri) == 2 { return true; }
+    ri = ri + 1;
+  }
+  return false;
 }
 
 fn conn_hole_drop_front(ref conn: QuicConn) {
