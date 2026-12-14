@@ -1914,6 +1914,10 @@ pub fn quic_conn_send(ref conn: QuicConn, ref sp_init: QuicSpace,
   }
   if quic_space_pto_expired(ref sp_app, now_us) && conn.app_keys_ready {
     quic_space_on_probe(ref sp_app, now_us);
+    let pd = conn_pto_probe_data(ref conn, ref sp_app, ref streams, ref cc,
+                                 ref send_pool, ref pkt, budget, now_us,
+                                 ref txctx, ref tb);
+    if pd > 0 { return pd; }
     return conn_send_ping(ref conn, ref sp_app, ref pkt, 2, now_us,
                           ref cc, ref txctx, ref tb);
   }
@@ -2168,6 +2172,57 @@ fn conn_send_ping(ref conn: QuicConn, ref sp: QuicSpace, ref pkt: bytes,
   return total;
 }
 
+// PTO probe carrying data (RFC 9002 §6.2.4: a probe SHOULD send new
+// or retransmitted data, not only a PING). A PING-only probe can
+// never recover a lost tail: loss is declared only when largest_acked
+// advances, and with the last data packets lost nothing advances, so
+// the tail stayed missing until the idle timeout closed the
+// connection (measured truncation at the end of a 20 GiB transfer).
+// Returns the probe packet length, or 0 when there is no unacked
+// stream data (the caller falls back to PING).
+fn conn_pto_probe_data(ref conn: QuicConn, ref sp_app: QuicSpace,
+                       ref streams: QuicStreams, ref cc: QuicCC,
+                       ref send_pool: bytes, ref pkt: bytes,
+                       budget: int, now_us: int,
+                       ref txctx: bytes, ref tb: bytes) -> int {
+  if len(conn.hole_sid) == 0 {
+    // Oldest unacked stream record (records are append-ordered).
+    let r = 0;
+    while r < len(conn.rec_pn) {
+      if get(ref conn.rec_kind, r) == 2 {
+        let sid = get(ref conn.rec_sid, r);
+        let off = get(ref conn.rec_off, r);
+        let len = get(ref conn.rec_len, r);
+        if len > 0 && conn_sq_find(ref conn, sid, off) >= 0 {
+          // Queue it as a hole so the regular packetizer (and a later
+          // loss declaration) share one code path; the record stays
+          // in flight, so the next PTO probes it again.
+          let dup = false;
+          let h = 0;
+          while h < len(conn.hole_sid) {
+            if get(ref conn.hole_sid, h) == sid &&
+               get(ref conn.hole_off, h) == off {
+              dup = true;
+            }
+            h = h + 1;
+          }
+          if !dup {
+            push(ref conn.hole_sid, sid);
+            push(ref conn.hole_off, off);
+            push(ref conn.hole_len, len);
+            break;
+          }
+        }
+      }
+      r = r + 1;
+    }
+  }
+  if len(conn.hole_sid) == 0 { return 0; }
+  return conn_try_hole_packet(ref conn, ref sp_app, ref streams, ref cc,
+                              ref send_pool, ref pkt, budget, now_us,
+                              ref txctx, ref tb, true);
+}
+
 fn conn_hole_drop_front(ref conn: QuicConn) {
   let n = len(conn.hole_sid);
   let i = 1;
@@ -2193,7 +2248,8 @@ fn conn_try_hole_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
                         ref streams: QuicStreams, ref cc: QuicCC,
                         ref send_pool: bytes, ref pkt: bytes,
                         budget: int, now_us: int,
-                        ref txctx: bytes, ref tb: bytes) -> int {
+                        ref txctx: bytes, ref tb: bytes,
+                        probe: bool) -> int {
   let sid = get(ref conn.hole_sid, 0);
   let hoff = get(ref conn.hole_off, 0);
   let hlen = get(ref conn.hole_len, 0);
@@ -2213,9 +2269,13 @@ fn conn_try_hole_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
   if chunk > frame_room - 8 { chunk = frame_room - 8; }
   if chunk <= 0 { return 0; }
   let total_est = hdr_len + 8 + chunk + 16;
-  if !quic_cc_can_send(ref cc, total_est) { return 0; }
-  if quic_conn_pacing_blocked(ref conn, ref cc, ref sp_app,
-                             total_est, now_us) { return 0; }
+  // PTO probes are congestion- and pacing-exempt (RFC 9002 §6.2.4 /
+  // §7.5): they exist precisely because nothing else is moving.
+  if !probe {
+    if !quic_cc_can_send(ref cc, total_est) { return 0; }
+    if quic_conn_pacing_blocked(ref conn, ref cc, ref sp_app,
+                               total_est, now_us) { return 0; }
+  }
   let seg_off = get(ref conn.sq_off, si);
   let seg_end = seg_off + get(ref conn.sq_len, si);
   let seg_fin = get(ref conn.sq_fin, si) == 1 && hoff + chunk >= seg_end;
@@ -2250,8 +2310,15 @@ fn conn_try_hole_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
   }
   quic_space_on_sent(ref sp_app, now_us, true, total);
   quic_cc_on_sent(ref cc, total);
-  quic_stream_sent(ref streams, sid, chunk);
-  quic_conn_pacing_after_send(ref conn, ref sp_app, cc.cwnd, total, now_us);
+  // A probe resends already-accounted offsets: counting them again
+  // would inflate the stream/connection send offsets (flow-control
+  // credit is per offset, not per transmission). A hole resend is a
+  // fresh send and does count.
+  if !probe {
+    quic_stream_sent(ref streams, sid, chunk);
+    quic_conn_pacing_after_send(ref conn, ref sp_app, cc.cwnd, total,
+                                now_us);
+  }
   conn_rec_add(ref conn, pn, 2, sid, hoff, chunk);
   if chunk >= hlen {
     conn_hole_drop_front(ref conn);
@@ -2270,7 +2337,7 @@ fn conn_try_stream_packet(ref conn: QuicConn, ref sp_app: QuicSpace,
   if len(conn.hole_sid) > 0 {
     return conn_try_hole_packet(ref conn, ref sp_app, ref streams,
                                 ref cc, ref send_pool, ref pkt,
-                                budget, now_us, ref txctx, ref tb);
+                                budget, now_us, ref txctx, ref tb, false);
   }
   let idx = 0;
   while idx < len(conn.sq_sid) {

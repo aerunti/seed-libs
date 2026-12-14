@@ -1858,6 +1858,63 @@ fn main() {
       cj = cj + 1;
     }
     check(c_ok, "drv phase3 loss hole resent intact");
+    // Phase 4 (PTO data probe, 2026-12-13): lose an entire segment's
+    // first transmission. Every data packet has pn > largest_acked,
+    // so neither loss rule can declare it lost — only a PTO probe can
+    // recover it, and a PING-only probe never delivers the bytes
+    // (measured tail truncation at the end of long transfers).
+    let chunk_d = buffer(8192);
+    let di4 = 0;
+    while di4 < 8192 { chunk_d[di4] = (di4 * 11 + 3) % 251; di4 = di4 + 1; }
+    check(quic_conn_queue_stream(ref srv_conn, ref srv_spool, 4,
+                                 ref chunk_d, 0, len(chunk_d)),
+          "drv queue phase4 srv chunk");
+    let got_d = buffer(8192);
+    let got_d_len = 0;
+    let srv_pkts4 = 0;
+    let rounds6 = 0;
+    while rounds6 < 5000 && got_d_len < 8192 {
+      rounds6 = rounds6 + 1;
+      now_ms = now_ms + 10;
+      let nb4 = quic_conn_send(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                               ref srv_st, ref srv_cc, ref srv_tls,
+                               ref srv_crypto, ref srv_spool, ref srv_pkt,
+                               now_ms * 1000, ref txctx, ref tb);
+      check(nb4 >= 0, "drv phase4 srv send: " + srv_conn.err);
+      if nb4 > 0 {
+        srv_pkts4 = srv_pkts4 + 1;
+        // Drop the whole first transmission of the segment.
+        if srv_pkts4 > 8 {
+          check(quic_conn_feed(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                               ref cli_st, ref cli_cc, ref cli_tls,
+                               ref cli_crypto, ref cli_rpool, ref srv_pkt,
+                               nb4, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
+                "drv phase4 cli feed: " + cli_conn.err);
+          got_d_len = got_d_len +
+            quic_conn_take_stream(ref cli_conn, ref cli_st, ref cli_rpool, 4,
+                                  ref got_d, got_d_len, 8192 - got_d_len);
+        }
+      }
+      let na4 = quic_conn_send(ref cli_conn, ref cs_i, ref cs_h, ref cs_a,
+                               ref cli_st, ref cli_cc, ref cli_tls,
+                               ref cli_crypto, ref cli_spool, ref cli_pkt,
+                               now_ms * 1000, ref txctx, ref tb);
+      check(na4 >= 0, "drv phase4 cli send: " + cli_conn.err);
+      if na4 > 0 {
+        check(quic_conn_feed(ref srv_conn, ref ss_i, ref ss_h, ref ss_a,
+                             ref srv_st, ref srv_cc, ref srv_tls,
+                             ref srv_crypto, ref srv_rpool, ref cli_pkt,
+                             na4, now_ms * 1000, ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz) == 0,
+              "drv phase4 srv feed: " + srv_conn.err);
+      }
+    }
+    let d_ok = got_d_len == 8192;
+    let dj = 0;
+    while dj < 8192 && d_ok {
+      if got_d[dj] != chunk_d[dj] { d_ok = false; }
+      dj = dj + 1;
+    }
+    check(d_ok, "drv phase4 PTO probe delivers lost tail");
   } else {
     print("conn driver loopback skipped: no AES-NI\n");
   }
