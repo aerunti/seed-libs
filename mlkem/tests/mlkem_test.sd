@@ -45,15 +45,9 @@ fn roundtrip(k: int, tag: string) {
   let ct = buffer(mlkem_ct_len(k));
   let ss1 = buffer(32);
   let ss2 = buffer(32);
-  print(tag + " keygen start\n");
   check(mlkem_keygen(k, ref pk, ref sk), tag + " keygen");
-  print(tag + " keygen done\n");
-  print(tag + " encaps start\n");
   check(mlkem_encaps(pk, k, ref ct, ref ss1), tag + " encaps");
-  print(tag + " encaps done\n");
-  print(tag + " decaps start\n");
   check(mlkem_decaps(sk, ct, k, ref ss2), tag + " decaps");
-  print(tag + " decaps done\n");
   check(eq_bytes(ss1, ss2), tag + " shared secret matches");
   // Seeded determinism: same seed -> same keypair.
   let seed = buffer(64);
@@ -62,11 +56,8 @@ fn roundtrip(k: int, tag: string) {
   let sk2 = buffer(mlkem_sk_len(k));
   let pk3 = buffer(mlkem_pk_len(k));
   let sk3 = buffer(mlkem_sk_len(k));
-  print(tag + " seeded1\n");
   check(mlkem_keygen_seeded(seed, k, ref pk2, ref sk2), tag + " seeded keygen 1");
-  print(tag + " seeded2\n");
   check(mlkem_keygen_seeded(seed, k, ref pk3, ref sk3), tag + " seeded keygen 2");
-  print(tag + " seeded cmp\n");
   check(eq_bytes(pk2, pk3) && eq_bytes(sk2, sk3), tag + " seeded deterministic");
   // Seeded encaps determinism + decaps agreement.
   let m = buffer(32);
@@ -74,9 +65,7 @@ fn roundtrip(k: int, tag: string) {
   let ct2 = buffer(mlkem_ct_len(k));
   let ss3 = buffer(32);
   let ss4 = buffer(32);
-  print(tag + " seeded encaps\n");
   check(mlkem_encaps_seeded(pk2, m, k, ref ct2, ref ss3), tag + " seeded encaps");
-  print(tag + " seeded decaps\n");
   check(mlkem_decaps(sk2, ct2, k, ref ss4), tag + " seeded decaps");
   check(eq_bytes(ss3, ss4), tag + " seeded secret matches");
   // Tampered ciphertext: implicit rejection yields a different secret
@@ -85,9 +74,7 @@ fn roundtrip(k: int, tag: string) {
   bad[100] = bad[100] ^ 1;
   let ss5 = buffer(32);
   check(mlkem_decaps(sk2, bad, k, ref ss5), tag + " tampered decaps returns");
-  print(tag + " tamper cmp\n");
   check(!eq_bytes(ss3, ss5), tag + " tampered secret differs");
-  print("ok " + tag + "\n");
 }
 
 fn main() {
@@ -110,9 +97,8 @@ fn main() {
         "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd" +
         "75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be",
         "shake256 empty");
-  print("keccak ok\n");
   roundtrip(2, "ML-KEM-512");
   roundtrip(3, "ML-KEM-768");
   roundtrip(4, "ML-KEM-1024");
-  print("all mlkem tests passed\n");
+  print("ok");
 }

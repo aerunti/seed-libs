@@ -217,27 +217,33 @@ pub fn quic_protect_ctx(ref pkt: bytes, header_len: int, plain_end: int,
     quic_nonce(ref iv, pn, ref ctx[11456..11468]);
     let need_states = ((plain_end - header_len + 15) / 16) * 16;
     let sealed_ok = false;
-    if len(ctx) >= 11500 + need_states {
-      sealed_ok = gcm_seal_at_rs(ref ctx, ref ctx[11456..11468],
-                                 ref pkt[0..header_len],
-                                 ref pkt, header_len,
-                                 plain_end - header_len,
-                                 ref ctx[9216..9216 + plain_end - header_len + 16], 0,
-                                 ref ctx[11500..11500 + need_states]);
-    } else {
-      sealed_ok = gcm_seal_at_r(ref ctx, ref ctx[11456..11468],
-                                ref pkt[0..header_len],
-                                ref pkt, header_len,
-                                plain_end - header_len,
-                                ref ctx[9216..9216 + plain_end - header_len + 16], 0);
+    if len(ctx) >= 13000 + need_states && len(pkt) >= plain_end + 16 {
+      sealed_ok = gcm_seal_inplace(ref ctx, ref ctx[11456..11468], ref pkt,
+                                   header_len, plain_end,
+                                   ref ctx[13000..13000 + need_states]);
     }
     if !sealed_ok {
-      return false;
-    }
-    let ci = 0;
-    while ci < plain_end - header_len + 16 {
-      pkt[header_len + ci] = ctx[9216 + ci];
-      ci = ci + 1;
+      if len(ctx) >= 13000 + need_states {
+        sealed_ok = gcm_seal_at_rs(ref ctx, ref ctx[11456..11468],
+                                   ref pkt[0..header_len],
+                                   ref pkt, header_len,
+                                   plain_end - header_len,
+                                   ref ctx[9216..9216 + plain_end - header_len + 16], 0,
+                                   ref ctx[13000..13000 + need_states]);
+      } else {
+        sealed_ok = gcm_seal_at_r(ref ctx, ref ctx[11456..11468],
+                                  ref pkt[0..header_len],
+                                  ref pkt, header_len,
+                                  plain_end - header_len,
+                                  ref ctx[9216..9216 + plain_end - header_len + 16], 0);
+      }
+      if !sealed_ok {
+        return false;
+      }
+      if io_bytes_copy(ref pkt, header_len, ref ctx, 9216,
+                       plain_end - header_len + 16) < 0 {
+        return false;
+      }
     }
   } else {
     let nonce = buffer(12);
@@ -253,12 +259,43 @@ pub fn quic_protect_ctx(ref pkt: bytes, header_len: int, plain_end: int,
       ci = ci + 1;
     }
   }
+  return quic_protect_tail(ref pkt, header_len, plain_end + 16, pn_len,
+                           long_header, ref ctx, ref hp, ref tb);
+}
+
+// Header protection shared by in-place and separate-source protection.
+fn quic_protect_tail(ref pkt: bytes, header_len: int, total_len: int,
+                     pn_len: int, long_header: bool,
+                     ref ctx: bytes, ref hp: bytes, ref tb: bytes) -> bool {
   let pn_off = header_len - pn_len;
-  if pn_off + 4 + 16 > plain_end + 16 { return false; }
+  if pn_off + 4 + 16 > total_len { return false; }
+  let hp_nk = ctx[0];
+  let hp_rk_len = 16 * (hp_nk + 7);
+  let hp_cached = false;
+  if len(ctx) >= 11941 && len(hp) >= 16 * hp_nk && hp_rk_len >= 176 &&
+     ctx[11076] == hp_nk {
+    hp_cached = true;
+  }
+  if len(ctx) >= 11941 && len(hp) >= 16 * hp_nk && hp_rk_len >= 176 &&
+     !hp_cached {
+    let hp_key = clone(hp[0..16 * hp_nk]);
+    if !aes_expand_into(hp_key, ref tb,
+                        ref ctx[11200..11200 + hp_rk_len]) {
+      return false;
+    }
+    ctx[11076] = hp_nk;
+    hp_cached = true;
+  }
   if len(ctx) >= 11456 {
-    if !aes_encrypt_into(hp, ref pkt[pn_off + 4..pn_off + 20],
-                         ref tb, ref ctx[11200..11440],
-                         ref ctx[11440..11456]) {
+    if hp_cached {
+      if !aes_encrypt_rk_into(ref pkt[pn_off + 4..pn_off + 20],
+                              ref ctx[11200..11200 + hp_rk_len], ref tb,
+                              ref ctx[11440..11456]) {
+        return false;
+      }
+    } else if !aes_encrypt_into(hp, ref pkt[pn_off + 4..pn_off + 20],
+                                ref tb, ref ctx[11200..11440],
+                                ref ctx[11440..11456]) {
       return false;
     }
     if long_header {
@@ -288,6 +325,58 @@ pub fn quic_protect_ctx(ref pkt: bytes, header_len: int, plain_end: int,
   return true;
 }
 
+// Protect a packet whose payload is not in pkt: pkt[0..header_len) holds the
+// QUIC header and frame headers (the AAD), src[src_off..src_off+src_len) is
+// the plaintext, and ciphertext + tag are written at pkt[header_len..].
+// Protect a packet whose payload is split: pkt[header_len..header_len+prefix_len)
+// already holds the frame header plaintext, src[src_off..] holds the payload,
+// and ciphertext + tag replace/continue at pkt[header_len..]. Only the QUIC
+// header pkt[0..header_len) is AAD; the frame header is encrypted with the
+// payload, exactly like the in-place path.
+pub fn quic_protect_ctx_from(ref pkt: bytes, header_len: int,
+                             prefix_len: int,
+                             ref src: bytes, src_off: int, src_len: int,
+                             pn: int, pn_len: int, long_header: bool,
+                             ref ctx: bytes, ref iv: bytes,
+                             ref hp: bytes, ref tb: bytes) -> bool {
+  if pn_len < 1 || pn_len > 4 || header_len < 1 + pn_len { return false; }
+  if prefix_len < 0 || src_off < 0 || src_len < 0 ||
+     src_off + src_len > len(src) { return false; }
+  let total_len = header_len + prefix_len + src_len + 16;
+  if total_len > len(pkt) { return false; }
+  let need_states = ((prefix_len + src_len + 15) / 16) * 16;
+  if len(ctx) >= 13000 + need_states && len(ctx) >= 11468 {
+    quic_nonce(ref iv, pn, ref ctx[11456..11468]);
+    if !gcm_seal_split(ref ctx, ref ctx[11456..11468], ref pkt,
+                       header_len, prefix_len, ref src, src_off, src_len,
+                       ref ctx[13000..13000 + need_states]) {
+      return false;
+    }
+  } else {
+    let nonce = buffer(12);
+    quic_nonce(ref iv, pn, ref nonce);
+    let plain = buffer(prefix_len + src_len);
+    let pi = 0;
+    while pi < prefix_len { plain[pi] = pkt[header_len + pi]; pi = pi + 1; }
+    while pi < prefix_len + src_len {
+      plain[pi] = src[src_off + pi - prefix_len];
+      pi = pi + 1;
+    }
+    let sealed = buffer(prefix_len + src_len + 16);
+    let aad = clone(pkt[0..header_len]);
+    if !gcm_seal_at(ref ctx, nonce, ref aad, ref plain, 0,
+                    prefix_len + src_len, ref sealed, 0) {
+      return false;
+    }
+    let ci = 0;
+    while ci < len(sealed) {
+      pkt[header_len + ci] = sealed[ci];
+      ci = ci + 1;
+    }
+  }
+  return quic_protect_tail(ref pkt, header_len, total_len, pn_len,
+                           long_header, ref ctx, ref hp, ref tb);
+}
 // Opens the protected packet pkt[0..total_len) whose packet number the
 // caller already knows (the §5.5 window search that recovers a number
 // from its truncated encoding belongs to connection state, not here).
@@ -318,13 +407,36 @@ pub fn quic_unprotect_ctx(ref pkt: bytes, header_len: int, total_len: int,
   if len(plain) < total_len - header_len - 16 { return false; }
   let pn_off = header_len - pn_len;
   if pn_off + 20 > total_len { return false; }
+  let hp_nk = ctx[0];
+  let hp_rk_len = 16 * (hp_nk + 7);
+  let hp_cached = false;
+  if len(ctx) >= 11941 && len(hp) >= 16 * hp_nk && hp_rk_len >= 176 &&
+     ctx[11076] == hp_nk {
+    hp_cached = true;
+  }
+  if len(ctx) >= 11941 && len(hp) >= 16 * hp_nk && hp_rk_len >= 176 &&
+     !hp_cached {
+    let hp_key = clone(hp[0..16 * hp_nk]);
+    if !aes_expand_into(hp_key, ref tb,
+                        ref ctx[11200..11200 + hp_rk_len]) {
+      return false;
+    }
+    ctx[11076] = hp_nk;
+    hp_cached = true;
+  }
   if len(ctx) >= 11468 {
     // Caller-owned ctx buffer with tail room: mask, nonce and
     // round keys live in the tail scratch (rk 11200..11440, mask
     // 11440..11456, nonce 11456..11468) — zero allocation.
-    if !aes_encrypt_into(hp, ref pkt[pn_off + 4..pn_off + 20],
-                         ref tb, ref ctx[11200..11440],
-                         ref ctx[11440..11456]) {
+    if hp_cached {
+      if !aes_encrypt_rk_into(ref pkt[pn_off + 4..pn_off + 20],
+                              ref ctx[11200..11200 + hp_rk_len], ref tb,
+                              ref ctx[11440..11456]) {
+        return false;
+      }
+    } else if !aes_encrypt_into(hp, ref pkt[pn_off + 4..pn_off + 20],
+                                ref tb, ref ctx[11200..11440],
+                                ref ctx[11440..11456]) {
       return false;
     }
     let aad2 = clone(pkt[0..header_len]);
@@ -340,11 +452,11 @@ pub fn quic_unprotect_ctx(ref pkt: bytes, header_len: int, total_len: int,
     }
     quic_nonce(ref iv, pn, ref ctx[11456..11468]);
     let need_states2 = ((total_len - header_len - 16 + 15) / 16) * 16;
-    if len(ctx) >= 11500 + need_states2 {
+    if len(ctx) >= 13000 + need_states2 {
       return gcm_open_at_rs(ref ctx, ref ctx[11456..11468], ref aad2,
                             ref pkt, header_len,
                             total_len - header_len, ref plain, 0,
-                            ref ctx[11500..11500 + need_states2]);
+                            ref ctx[13000..13000 + need_states2]);
     }
     return gcm_open_at_r(ref ctx, ref ctx[11456..11468], ref aad2, ref pkt,
                        header_len, total_len - header_len, ref plain, 0);
@@ -1281,88 +1393,63 @@ pub fn quic_space_on_ack(ref sp: QuicSpace, ref intervals: List[int],
   let newly = 0;
   let largest_sent = 0 - 1;
   let largest_was_eliciting = false;
-  // Mark-and-compact once (the per-packet remove_sent rebuild of
-  // the three sent lists was O(n) allocations per acked packet —
-  // pure arena churn on bulk transfers). Marks are a bitset
-  // (one word per 32 sent packets): a per-entry list allocated
-  // len(sent) ints per ACK frame.
-  let nwords = (len(sp.sent_pn) + 31) / 32;
-  while len(sp.gone_bits) < nwords { push(ref sp.gone_bits, 0); }
-  let gi = 0;
-  while gi < nwords { set(ref sp.gone_bits, gi, 0); gi = gi + 1; }
-  let i = 0;
-  while i < len(intervals) {
-    let lo = get(ref intervals, i);
-    let hi = get(ref intervals, i + 1);
-    let pn = lo;
-    while pn <= hi {
-      let si = 0;
-      while si < len(sp.sent_pn) {
-        if get(ref sp.sent_pn, si) == pn &&
-           (get(ref sp.gone_bits, si / 32) & (1 << (si % 32))) == 0 {
-          let t = get(ref sp.sent_us, si);
-          newly = newly + 1;
-          push(ref acked_pn, pn);
-          push(ref acked_us, t);
-          push(ref acked_sz, get(ref sp.sent_sz, si));
-          // Persistent-congestion detection only needs acks at times
-          // near the lost packets. Keeping every acked send time made
-          // the list grow for the whole transfer; each backing-array
-          // growth stranded the old array in the task arena and bulk
-          // transfers died (doubling steps at 8/16/32/64 MiB). Keep a
-          // fixed window and remember that it is no longer complete.
-          if len(sp.acked_us_hist) >= 4096 {
-            let hw = 0;
-            while hw < 2048 {
-              set(ref sp.acked_us_hist, hw,
-                  get(ref sp.acked_us_hist, hw + 2048));
-              hw = hw + 1;
-            }
-            while len(sp.acked_us_hist) > 2048 {
-              pop(ref sp.acked_us_hist);
-            }
-            sp.acked_hist_full = true;
-          }
-          push(ref sp.acked_us_hist, t);
-          set(ref sp.gone_bits, si / 32, get(ref sp.gone_bits, si / 32) | (1 << (si % 32)));
-          if pn == largest {
-            largest_was_eliciting = true;
-            largest_sent = t;
-          }
+  // sent_pn is ascending and the ACK intervals are ascending, so one
+  // linear merge both collects newly-acked packets and compacts
+  // survivors in place. The old per-range/per-packet nested scan was
+  // quadratic in the in-flight window on every ACK.
+  let sn = len(sp.sent_pn);
+  let nint = len(intervals);
+  let si = 0;
+  let ii = 0;
+  let w = 0;
+  while si < sn {
+    let pn = get(ref sp.sent_pn, si);
+    while ii < nint && get(ref intervals, ii + 1) < pn { ii = ii + 2; }
+    let acked = ii < nint && get(ref intervals, ii) <= pn &&
+                pn <= get(ref intervals, ii + 1);
+    if acked {
+      let t = get(ref sp.sent_us, si);
+      newly = newly + 1;
+      push(ref acked_pn, pn);
+      push(ref acked_us, t);
+      push(ref acked_sz, get(ref sp.sent_sz, si));
+      // Persistent-congestion detection only needs acks at times
+      // near the lost packets. Keeping every acked send time made
+      // the list grow for the whole transfer; each backing-array
+      // growth stranded the old array in the task arena and bulk
+      // transfers died (doubling steps at 8/16/32/64 MiB). Keep a
+      // fixed window and remember that it is no longer complete.
+      if len(sp.acked_us_hist) >= 4096 {
+        let hw = 0;
+        while hw < 2048 {
+          set(ref sp.acked_us_hist, hw,
+              get(ref sp.acked_us_hist, hw + 2048));
+          hw = hw + 1;
         }
-        si = si + 1;
-      }
-      pn = pn + 1;
-    }
-    i = i + 2;
-  }
-  let any_gone = false;
-  let ci = 0;
-  while ci < nwords {
-    if get(ref sp.gone_bits, ci) != 0 { any_gone = true; }
-    ci = ci + 1;
-  }
-  if any_gone {
-    // In-place compaction (no fresh lists per ACK).
-    let sn = len(sp.sent_pn);
-    let w = 0;
-    let ki = 0;
-    while ki < sn {
-      if (get(ref sp.gone_bits, ki / 32) & (1 << (ki % 32))) == 0 {
-        if w != ki {
-          set(ref sp.sent_pn, w, get(ref sp.sent_pn, ki));
-          set(ref sp.sent_us, w, get(ref sp.sent_us, ki));
-          set(ref sp.sent_sz, w, get(ref sp.sent_sz, ki));
+        while len(sp.acked_us_hist) > 2048 {
+          pop(ref sp.acked_us_hist);
         }
-        w = w + 1;
+        sp.acked_hist_full = true;
       }
-      ki = ki + 1;
+      push(ref sp.acked_us_hist, t);
+      if pn == largest {
+        largest_was_eliciting = true;
+        largest_sent = t;
+      }
+    } else {
+      if w != si {
+        set(ref sp.sent_pn, w, pn);
+        set(ref sp.sent_us, w, get(ref sp.sent_us, si));
+        set(ref sp.sent_sz, w, get(ref sp.sent_sz, si));
+      }
+      w = w + 1;
     }
-    while len(sp.sent_pn) > w {
-      pop(ref sp.sent_pn);
-      pop(ref sp.sent_us);
-      pop(ref sp.sent_sz);
-    }
+    si = si + 1;
+  }
+  while len(sp.sent_pn) > w {
+    pop(ref sp.sent_pn);
+    pop(ref sp.sent_us);
+    pop(ref sp.sent_sz);
   }
   if largest > sp.largest_acked { sp.largest_acked = largest; }
   sp.pto_backoff = 0;
@@ -1504,6 +1591,10 @@ pub struct QuicStreams {
   def_recv_max: int;
   peer_streams_max: int;     // -1 = unlimited (no MAX_STREAMS yet)
   streams_opened: int;
+  flow_dirty: bool;            // recv windows need a MAX_DATA/MAX_STREAM_DATA check
+  flow_due: int;               // cached conn_flow_due result
+  hint_sid: int;               // last stream slot lookup (hot send/recv path)
+  hint_idx: int;
 }
 
 pub fn quic_streams_new(def_send_max: int, def_recv_max: int,
@@ -1520,7 +1611,9 @@ pub fn quic_streams_new(def_send_max: int, def_recv_max: int,
                        conn_recv_init: conn_recv_max, conn_recv_off: 0,
                        def_send_max: def_send_max,
                        def_recv_max: def_recv_max,
-                       peer_streams_max: 0 - 1, streams_opened: 0 };
+                       peer_streams_max: 0 - 1, streams_opened: 0,
+                       flow_dirty: true, flow_due: 0 - 1,
+                       hint_sid: 0 - 1, hint_idx: 0 - 1 };
 }
 
 // Suggested caller pool size for a connection receive limit: the
@@ -1532,9 +1625,14 @@ pub fn quic_stream_pool_size(conn_recv_max: int) -> int {
 }
 
 fn quic_stream_find(ref st: QuicStreams, sid: int) -> int {
+  if st.hint_sid == sid { return st.hint_idx; }
   let i = 0;
   while i < len(st.ids) {
-    if get(ref st.ids, i) == sid { return i; }
+    if get(ref st.ids, i) == sid {
+      st.hint_sid = sid;
+      st.hint_idx = i;
+      return i;
+    }
     i = i + 1;
   }
   return 0 - 1;
@@ -1557,7 +1655,11 @@ fn quic_stream_slot(ref st: QuicStreams, sid: int) -> int {
   push(ref st.recv_high, 0);
   push(ref st.fin_off, 0 - 1);
   st.streams_opened = st.streams_opened + 1;
-  return len(st.ids) - 1;
+  st.flow_dirty = true;
+  let ni = len(st.ids) - 1;
+  st.hint_sid = sid;
+  st.hint_idx = ni;
+  return ni;
 }
 
 // How many more bytes may be sent on sid right now (0 when blocked,
@@ -1685,6 +1787,7 @@ pub fn quic_stream_on_data(ref st: QuicStreams, ref pool: bytes,
   if end <= want {
     if fin && get(ref st.fin_off, idx) < 0 {
       set(ref st.fin_off, idx, end);
+      st.flow_dirty = true;
     }
     return true;
   }
@@ -1827,6 +1930,7 @@ pub fn quic_stream_on_data(ref st: QuicStreams, ref pool: bytes,
   }
   if fin && get(ref st.fin_off, idx) < 0 {
     set(ref st.fin_off, idx, end);
+    st.flow_dirty = true;
   }
   return true;
 }
@@ -1909,7 +2013,10 @@ pub fn quic_stream_read(ref st: QuicStreams, ref pool: bytes, sid: int,
       set(ref st.seg_pos, found, base + take);
     }
   }
-  set(ref st.recv_off, idx, want);
+  if copied > 0 {
+    set(ref st.recv_off, idx, want);
+    st.flow_dirty = true;
+  }
   return copied;
 }
 
@@ -1934,6 +2041,24 @@ pub fn quic_stream_apply_max_stream_data(ref st: QuicStreams, sid: int,
 
 pub fn quic_stream_apply_max_streams(ref st: QuicStreams, v: int) {
   if v > st.peer_streams_max { st.peer_streams_max = v; }
+}
+
+// STREAM frame header only (type with OFF/LEN always set, FIN per flag):
+// the caller protects the payload straight out of the send pool.
+pub fn quic_stream_frame_header_put(ref out: bytes, off: int, sid: int,
+                                    offset: int, data_len: int,
+                                    fin: bool) -> int {
+  if off < 0 || data_len < 0 || sid < 0 || offset < 0 { return 0; }
+  if off + 17 > len(out) { return 0; }
+  let ftype = 14;
+  if fin { ftype = 15; }
+  let p = off;
+  out[p] = ftype;
+  p = p + 1;
+  p = p + quic_varint_put(sid, ref out, p);
+  p = p + quic_varint_put(offset, ref out, p);
+  p = p + quic_varint_put(data_len, ref out, p);
+  return p - off;
 }
 
 // STREAM frame: type with OFF/LEN always set, FIN per flag.

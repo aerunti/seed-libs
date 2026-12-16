@@ -128,18 +128,23 @@ pub fn text_to_int(s: string) -> Option[int] {
     return Option.None;
   }
   let value = 0;
+  let last_digit = 7;
+  if negative { last_digit = 8; }
   let j = i;
   while j < len(t) {
     let c = byte_at(t, j);
     if c < 48 || c > 57 {
       return Option.None;
     }
-    value = value * 10 + (c - 48);
+    let digit = c - 48;
+    if value > 922337203685477580 ||
+       (value == 922337203685477580 && digit > last_digit) {
+      return Option.None;
+    }
+    value = value * 10 + digit;
     j = j + 1;
   }
-  if negative {
-    value = 0 - value;
-  }
+  if negative { value = 0 - value; }
   return Option.Some(value);
 }
 
@@ -151,17 +156,20 @@ pub fn text_split_all(s: string, sep: string) -> List[string] {
     push(ref out, s);
     return out;
   }
+  let n = len(s);
+  let m = len(sep);
   let start = 0;
-  let at = text_find(s, sep);
-  while at >= 0 {
-    push(ref out, s[start..at]);
-    start = at + len(sep);
-    at = text_find(s[start..len(s)], sep);
-    if at >= 0 {
-      at = at + start;
+  let i = 0;
+  while i + m <= n {
+    if text_match_at(s, i, sep) {
+      push(ref out, s[start..i]);
+      start = i + m;
+      i = start;
+    } else {
+      i = i + 1;
     }
   }
-  push(ref out, s[start..len(s)]);
+  push(ref out, s[start..n]);
   return out;
 }
 

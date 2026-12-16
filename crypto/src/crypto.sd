@@ -798,6 +798,18 @@ pub fn aes_encrypt_into(key: bytes, ref src: bytes, ref tb: bytes,
   return true;
 }
 
+// The same with an already expanded round-key schedule. Header protection
+// uses one key for the life of a packet-number generation; expanding it on
+// every packet was a measurable part of the QUIC send cost.
+pub fn aes_encrypt_rk_into(ref src: bytes, ref rk: bytes, ref tb: bytes,
+                           ref io: bytes) -> bool {
+  if len(src) < 16 || len(io) < 16 || len(rk) < 176 { return false; }
+  let i = 0;
+  while i < 16 { io[i] = src[i]; i = i + 1; }
+  aes_block(ref io, ref rk, ref tb);
+  return true;
+}
+
 fn aes_block_soft(ref io: bytes, ref rk: bytes, ref tb: bytes) {
   let rounds = len(rk) / 16 - 1;
   let i = 0;
@@ -1073,6 +1085,61 @@ fn gcm_tag(ref rk: bytes, ref tb: bytes, ref ctx: bytes, tab_off: int,
   return acc;
 }
 
+// gcm_tag with caller-owned scratch and the tag written to the end of the
+// same record buffer. The per-packet QUIC path cannot afford four fresh
+// 16-byte blocks per packet; the ctx tail already has room for them.
+fn gcm_tag_write(ref ctx: bytes, ref nonce: bytes, ref buf: bytes,
+                 header_len: int, ct_off: int, ct_len: int, tag_off: int) {
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  let tab_off = ctx_tab_off(ref ctx);
+  let i = 0;
+  while i < 16 { ctx[12800 + i] = 0; i = i + 1; }
+  let alen = header_len * 8;
+  let clen = ct_len * 8;
+  ctx[12832] = (alen >> 56) & 255; ctx[12833] = (alen >> 48) & 255; ctx[12834] = (alen >> 40) & 255; ctx[12835] = (alen >> 32) & 255;
+  ctx[12836] = (alen >> 24) & 255; ctx[12837] = (alen >> 16) & 255; ctx[12838] = (alen >> 8) & 255; ctx[12839] = alen & 255;
+  ctx[12840] = (clen >> 56) & 255; ctx[12841] = (clen >> 48) & 255; ctx[12842] = (clen >> 40) & 255; ctx[12843] = (clen >> 32) & 255;
+  ctx[12844] = (clen >> 24) & 255; ctx[12845] = (clen >> 16) & 255; ctx[12846] = (clen >> 8) & 255; ctx[12847] = clen & 255;
+  let n = header_len / 16;
+  ghash_window_mul(ref ctx[12800..12816], ref ctx, tab_off,
+                   ref ctx[12816..12832], ref buf[0..header_len], 0, n);
+  if n * 16 < header_len {
+    i = 0;
+    while n * 16 + i < header_len {
+      ctx[12800 + i] = ctx[12800 + i] ^ buf[n * 16 + i];
+      i = i + 1;
+    }
+    ghash_mul(ref ctx[12800..12816], ref ctx, tab_off, ref ctx[12816..12832]);
+  }
+  n = ct_len / 16;
+  ghash_window_mul(ref ctx[12800..12816], ref ctx, tab_off,
+                   ref ctx[12816..12832], ref buf, ct_off, n);
+  if n * 16 < ct_len {
+    i = 0;
+    while n * 16 + i < ct_len {
+      ctx[12800 + i] = ctx[12800 + i] ^ buf[ct_off + n * 16 + i];
+      i = i + 1;
+    }
+    ghash_mul(ref ctx[12800..12816], ref ctx, tab_off, ref ctx[12816..12832]);
+  }
+  i = 0;
+  while i < 16 {
+    ctx[12800 + i] = ctx[12800 + i] ^ ctx[12832 + i];
+    i = i + 1;
+  }
+  ghash_mul(ref ctx[12800..12816], ref ctx, tab_off, ref ctx[12816..12832]);
+  i = 0;
+  while i < 12 { ctx[12848 + i] = nonce[i]; i = i + 1; }
+  ctx[12860] = 0; ctx[12861] = 0; ctx[12862] = 0; ctx[12863] = 1;
+  aes_block(ref ctx[12848..12864], ref ctx[1..key_end],
+            ref ctx[key_end..key_end + 768]);
+  i = 0;
+  while i < 16 {
+    buf[tag_off + i] = ctx[12800 + i] ^ ctx[12848 + i];
+    i = i + 1;
+  }
+}
+
 // Per-key state, built once and reused for every record of a connection:
 // nk, round keys, AES tables, GHASH table, packed in one buffer because v0.1
 // structs cannot hold `bytes` fields and globals cannot hold tables.
@@ -1141,6 +1208,40 @@ pub fn gcm_seal_at_rs(ref ctx: bytes, ref nonce: bytes, ref aad: bytes,
                           ref dst, dst_off, ref states);
 }
 
+// Seal one record in place: the plaintext sits in buf[header_len..plain_end)
+// and the ciphertext + tag replace it. The QUIC packet path used to seal into
+// a scratch tail and copy the result over; this is the same operation with one
+// buffer and no copy. The header stays as the AAD and is never written.
+pub fn gcm_seal_inplace(ref ctx: bytes, ref nonce: bytes, ref buf: bytes,
+                        header_len: int, plain_end: int,
+                        ref states: bytes) -> bool {
+  if header_len < 0 || plain_end < header_len || plain_end + 16 > len(buf) {
+    return false;
+  }
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  let count = plain_end - header_len;
+  if !gcm_stream_s(ref buf[header_len..plain_end + 16],
+                   ref ctx[1..key_end],
+                   ref ctx[key_end..key_end + 768],
+                   nonce, ref buf[header_len..plain_end], count,
+                   ref states) {
+    return false;
+  }
+  // The tag scratch lives at ctx[12800..12864]; callers that keep states
+  // inside ctx (QUIC) place them past that range.
+  if len(ctx) >= 12864 {
+    gcm_tag_write(ref ctx, ref nonce, ref buf, header_len, header_len, count,
+                  plain_end);
+    return true;
+  }
+  let tag = gcm_tag(ref ctx[1..key_end], ref ctx[key_end..key_end + 768],
+                    ref ctx, ctx_tab_off(ref ctx), nonce,
+                    ref buf[0..header_len], ref buf, header_len, count);
+  let i = 0;
+  while i < 16 { buf[plain_end + i] = tag[i]; i = i + 1; }
+  return true;
+}
+
 // gcm_seal_at with the nonce by reference, so callers can pass a
 // view into a reused buffer (views cannot cross by-value params).
 pub fn gcm_seal_at_r(ref ctx: bytes, ref nonce: bytes, ref aad: bytes,
@@ -1171,11 +1272,11 @@ fn gcm_seal_views(ref ctx: bytes, ref rk: bytes, ref tb: bytes,
 // hold ceil(count/16)*16 bytes): the allocating form buffers the
 // whole keystream per record, pure arena churn on per-packet
 // callers in long-lived tasks.
-fn gcm_stream_s(ref out: bytes, ref rk: bytes, ref tb: bytes,
-                nonce: bytes, ref src: bytes, count: int,
-                ref states: bytes) -> bool {
-  if len(out) < count { die("gcm_stream: output too short"); }
-  if count == 0 { return true; }
+// Fills states with the AES-CTR keystream for count bytes starting at
+// counter 2 (GCM starts CTR at J0 + 1 = 2).
+fn gcm_keystream_s(ref states: bytes, ref rk: bytes, ref tb: bytes,
+                   nonce: bytes, count: int) -> bool {
+  if count <= 0 { return true; }
   let block_count = (count + 15) / 16;
   if len(states) < block_count * 16 { return false; }
   let n = 0;
@@ -1203,10 +1304,71 @@ fn gcm_stream_s(ref out: bytes, ref rk: bytes, ref tb: bytes,
       n = n + 1;
     }
   }
+  return true;
+}
+
+fn gcm_stream_s(ref out: bytes, ref rk: bytes, ref tb: bytes,
+                nonce: bytes, ref src: bytes, count: int,
+                ref states: bytes) -> bool {
+  if len(out) < count { die("gcm_stream: output too short"); }
+  if count == 0 { return true; }
+  if !gcm_keystream_s(ref states, ref rk, ref tb, nonce, count) {
+    return false;
+  }
   if !xor_bytes3(ref out, ref src, ref states, count) {
     let i = 0;
     while i < count { out[i] = src[i] ^ states[i]; i = i + 1; }
   }
+  return true;
+}
+
+fn gcm_xor_views(ref out: bytes, ref src: bytes, ref ks: bytes, n: int) {
+  if !xor_bytes3(ref out, ref src, ref ks, n) {
+    let i = 0;
+    while i < n { out[i] = src[i] ^ ks[i]; i = i + 1; }
+  }
+}
+
+// Seal with a plaintext split between dst (then prefix_len bytes already in
+// place after aad_len) and src (src_len bytes). The QUIC stream path keeps its
+// frame header in the packet and its payload in the send pool, so neither is
+// copied together first.
+pub fn gcm_seal_split(ref ctx: bytes, ref nonce: bytes, ref dst: bytes,
+                      aad_len: int, prefix_len: int, ref src: bytes,
+                      src_off: int, src_len: int,
+                      ref states: bytes) -> bool {
+  if aad_len < 0 || prefix_len < 0 || src_off < 0 || src_len < 0 {
+    return false;
+  }
+  if src_off + src_len > len(src) { return false; }
+  let total = prefix_len + src_len;
+  let end = aad_len + total + 16;
+  if end > len(dst) { return false; }
+  let key_end = 1 + 16 * (ctx[0] + 7);
+  if !gcm_keystream_s(ref states, ref ctx[1..key_end],
+                      ref ctx[key_end..key_end + 768], nonce, total) {
+    return false;
+  }
+  if prefix_len > 0 {
+    gcm_xor_views(ref dst[aad_len..aad_len + prefix_len],
+                  ref dst[aad_len..aad_len + prefix_len],
+                  ref states[0..prefix_len], prefix_len);
+  }
+  if src_len > 0 {
+    gcm_xor_views(ref dst[aad_len + prefix_len..aad_len + total],
+                  ref src[src_off..src_off + src_len],
+                  ref states[prefix_len..total], src_len);
+  }
+  if len(ctx) >= 12864 {
+    gcm_tag_write(ref ctx, ref nonce, ref dst, aad_len, aad_len, total,
+                  aad_len + total);
+    return true;
+  }
+  let tag = gcm_tag(ref ctx[1..key_end], ref ctx[key_end..key_end + 768],
+                    ref ctx, ctx_tab_off(ref ctx), nonce,
+                    ref dst[0..aad_len], ref dst, aad_len, total);
+  let ti = 0;
+  while ti < 16 { dst[aad_len + total + ti] = tag[ti]; ti = ti + 1; }
   return true;
 }
 

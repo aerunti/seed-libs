@@ -21,6 +21,7 @@ import "std.os";
 import "../../db/src/db.sd";
 import "../../net/src/net.sd";
 import "../../crypto/src/crypto.sd";
+import "../../text/src/text.sd";
 
 const MYSQL_CLIENT_LONG_PASSWORD = 1;
 const MYSQL_CLIENT_CONNECT_WITH_DB = 8;
@@ -514,7 +515,13 @@ fn mysql_is_blob(kind: int) -> bool {
 fn mysql_value(raw: bytes, kind: int, charset: int) -> DbValue {
   if mysql_is_integer(kind) {
     if len(raw) == 0 { return db_int(0); }
-    return db_int(int(string_from_bytes(raw, len(raw))));
+    let value = string_from_bytes(raw, len(raw));
+    let parsed = 0;
+    match text_to_int(value) {
+      Option.Some(v) => { parsed = v; }
+      Option.None => { return db_text(value); }
+    }
+    return db_int(parsed);
   }
   if mysql_is_float(kind) {
     return db_float(string_from_bytes(raw, len(raw)));
@@ -709,49 +716,25 @@ fn mysql_hex_text(value: string) -> string {
   return db_hex_encode(raw);
 }
 
-fn mysql_hex_ok(text: string) -> bool {
-  if len(text) % 2 != 0 { return false; }
-  let i = 0;
-  while i < len(text) {
-    let c = byte_at(text, i);
-    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) ||
-         (c >= 97 && c <= 102)) {
-      return false;
-    }
-    i = i + 1;
-  }
-  return true;
-}
-
-fn mysql_numeric_ok(text: string) -> bool {
-  if len(text) == 0 { return false; }
-  let i = 0;
-  while i < len(text) {
-    let c = byte_at(text, i);
-    if !(c >= 48 && c <= 57) && c != 43 && c != 45 && c != 46 &&
-       c != 69 && c != 101 {
-      return false;
-    }
-    i = i + 1;
-  }
-  return true;
-}
-
-fn mysql_literal(value: DbValue) -> string {
+fn mysql_literal(value: DbValue, ref error: string) -> string {
   if value.kind == 0 { return "NULL"; }
   if value.kind == 1 { return str(value.integer); }
   if value.kind == 2 {
-    if mysql_numeric_ok(value.text) { return value.text; }
+    if db_numeric_ok(value.text) { return value.text; }
     return "CONVERT(X'" + mysql_hex_text(value.text) + "' USING utf8mb4)";
   }
   if value.kind == 4 {
-    if !mysql_hex_ok(value.text) { return "NULL"; }
+    if !db_hex_ok(value.text) {
+      error = "mysql: invalid blob parameter";
+      return "NULL";
+    }
     return "X'" + value.text + "'";
   }
   return "CONVERT(X'" + mysql_hex_text(value.text) + "' USING utf8mb4)";
 }
 
-fn mysql_build_sql(sql: string, params: List[DbValue]) -> string {
+fn mysql_build_sql(sql: string, params: List[DbValue],
+                    ref error: string) -> string {
   let out = "";
   let start = 0;
   let i = 0;
@@ -759,7 +742,9 @@ fn mysql_build_sql(sql: string, params: List[DbValue]) -> string {
   while i < len(sql) {
     if byte_at(sql, i) == 63 { // '?'
       if index < len(params) {
-        out = out + sql[start..i] + mysql_literal(get(ref params, index));
+        out = out + sql[start..i] + mysql_literal(get(ref params, index),
+                                                   ref error);
+        if error != "" { return ""; }
         start = i + 1;
       }
       index = index + 1;
@@ -773,5 +758,12 @@ fn mysql_build_sql(sql: string, params: List[DbValue]) -> string {
 // Placeholders inside a quoted SQL string are substituted too; keep literal
 // question marks out of the template.
 pub fn mysql_run(ref socket: file, sql: string, params: List[DbValue]) -> DbResult {
-  return mysql_query(ref socket, mysql_build_sql(sql, params));
+  let error = "";
+  let built = mysql_build_sql(sql, params, ref error);
+  if error != "" {
+    let result = db_result_empty();
+    db_result_set_error(ref result, error);
+    return result;
+  }
+  return mysql_query(ref socket, built);
 }

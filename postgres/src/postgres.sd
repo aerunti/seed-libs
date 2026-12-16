@@ -532,7 +532,12 @@ fn pg_value(raw: bytes, oid: int) -> DbValue {
   let value = string_from_bytes(raw, len(raw));
   if pg_is_int(oid) {
     if len(value) == 0 { return db_int(0); }
-    return db_int(int(value));
+    let parsed = 0;
+    match text_to_int(value) {
+      Option.Some(v) => { parsed = v; }
+      Option.None => { return db_text(value); }
+    }
+    return db_int(parsed);
   }
   if pg_is_float(oid) { return db_float(value); }
   if oid == PG_TYPE_BYTEA {
@@ -684,41 +689,13 @@ fn pg_read_result(ref socket: file, ref result: DbResult) {
 }
 
 // --------------------------------------------------------------- parameters
-fn pg_numeric_ok(text: string) -> bool {
-  if len(text) == 0 { return false; }
-  let i = 0;
-  while i < len(text) {
-    let c = byte_at(text, i);
-    if !(c >= 48 && c <= 57) && c != 43 && c != 45 && c != 46 &&
-       c != 69 && c != 101 {
-      return false;
-    }
-    i = i + 1;
-  }
-  return true;
-}
-
-fn pg_hex_ok(text: string) -> bool {
-  if len(text) % 2 != 0 { return false; }
-  let i = 0;
-  while i < len(text) {
-    let c = byte_at(text, i);
-    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) ||
-         (c >= 97 && c <= 102)) {
-      return false;
-    }
-    i = i + 1;
-  }
-  return true;
-}
-
 fn pg_param_bytes(value: DbValue, ref error: string) -> bytes {
   if value.kind == 1 {
     let out = bytes(str(value.integer));
     return out;
   }
   if value.kind == 2 {
-    if !pg_numeric_ok(value.text) {
+    if !db_numeric_ok(value.text) {
       error = "postgres: invalid numeric parameter";
       let empty = buffer(0);
       return empty;
@@ -727,7 +704,7 @@ fn pg_param_bytes(value: DbValue, ref error: string) -> bytes {
     return out;
   }
   if value.kind == 4 {
-    if !pg_hex_ok(value.text) {
+    if !db_hex_ok(value.text) {
       error = "postgres: invalid bytea parameter";
       let empty = buffer(0);
       return empty;

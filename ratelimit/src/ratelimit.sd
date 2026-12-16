@@ -14,6 +14,7 @@
 //! is a memory vector, which is worse.
 
 import "std.os";
+import "../../sync/src/sync.sd";
 
 pub struct RateBucket {
   key: string;
@@ -121,4 +122,146 @@ pub fn ratelimit_retry_after_ms(ref lim: RateLimiter, key: string,
   if b.tokens_milli >= 1000 { return 0; }
   let missing = 1000 - b.tokens_milli;
   return (missing + rate_per_sec - 1) / rate_per_sec;
+}
+
+// ---------------------------------------------------------------- shared page
+// Cross-task buckets in a sync page (seed-libs/sync): the address is an int,
+// so a spawned connection task can take from the same buckets as every other
+// task. Layout (bytes): buckets start at 128, stride 24 bytes { hash64,
+// tokens_milli, last_ms } written with sync_get64/sync_set64; the bucket mutex
+// sits at byte 6272 (separate from the proxy shared-page lock at byte 0, so
+// rate limiting does not contend with health/metrics). The page must hold at
+// least 6288 bytes and is owned by the caller (open once at process start).
+const RL_SHARED_BASE = 128;
+const RL_SHARED_BUCKETS = 256;
+const RL_SHARED_STRIDE = 24;
+const RL_SHARED_LOCK_OFFSET = 6272;
+
+fn ratelimit_shared_hash(key: string, rate_per_sec: int, burst: int) -> int {
+  let h = 1469598103934665603;
+  let i = 0;
+  while i < len(key) {
+    h = ((h ^ byte_at(key, i)) * 1099511628211) & 9223372036854775807;
+    i = i + 1;
+  }
+  let b = 0;
+  while b < 8 {
+    h = ((h ^ ((rate_per_sec >> (b * 8)) & 255)) * 1099511628211) &
+        9223372036854775807;
+    b = b + 1;
+  }
+  b = 0;
+  while b < 8 {
+    h = ((h ^ ((burst >> (b * 8)) & 255)) * 1099511628211) &
+        9223372036854775807;
+    b = b + 1;
+  }
+  if h == 0 { h = 1; }
+  return h;
+}
+
+fn ratelimit_shared_slot(page: int, i: int) -> int {
+  return page + RL_SHARED_BASE + i * RL_SHARED_STRIDE;
+}
+
+// Spend one token for `key` from the shared page, or false when dry. A page
+// of 0 (or a misconfigured rate/burst) always refuses: fail closed, exactly
+// like the in-memory limiter.
+pub fn ratelimit_shared_take(page: int, key: string, rate_per_sec: int,
+                             burst: int, now_ms: int) -> bool {
+  if page <= 0 || rate_per_sec < 1 || burst < 1 { return false; }
+  let h = ratelimit_shared_hash(key, rate_per_sec, burst);
+  let lock = page + RL_SHARED_LOCK_OFFSET;
+  sync_lock(lock);
+  let found = 0 - 1;
+  let empty = 0 - 1;
+  let oldest = 0;
+  let oldest_ms = 0;
+  let i = 0;
+  while i < RL_SHARED_BUCKETS {
+    let at = ratelimit_shared_slot(page, i);
+    let stored = sync_get64(at);
+    if stored == h {
+      found = i;
+      i = RL_SHARED_BUCKETS;
+    } else {
+      if stored == 0 && empty < 0 { empty = i; }
+      let last = sync_get64(at + 16);
+      if i == 0 || last < oldest_ms {
+        oldest_ms = last;
+        oldest = i;
+      }
+      i = i + 1;
+    }
+  }
+  let slot = found;
+  if slot < 0 { slot = empty; }
+  if slot < 0 { slot = oldest; }
+  let at2 = ratelimit_shared_slot(page, slot);
+  let last = sync_get64(at2 + 16);
+  let tokens = sync_get64(at2 + 8);
+  let result = false;
+  if found < 0 {
+    sync_set64(at2, h);
+    sync_set64(at2 + 8, burst * 1000 - 1000);
+    sync_set64(at2 + 16, now_ms);
+    result = true;
+  } else {
+    let elapsed = now_ms - last;
+    let refilled = tokens;
+    let new_last = last;
+    if elapsed > 0 {
+      refilled = tokens + elapsed * rate_per_sec;
+      let cap = burst * 1000;
+      if refilled > cap { refilled = cap; }
+      new_last = now_ms;
+    }
+    if refilled >= 1000 {
+      refilled = refilled - 1000;
+      result = true;
+    }
+    sync_set64(at2 + 8, refilled);
+    sync_set64(at2 + 16, new_last);
+  }
+  sync_unlock(lock);
+  return result;
+}
+
+// Milliseconds until `key` next affords one token on the shared page.
+pub fn ratelimit_shared_retry_after_ms(page: int, key: string,
+                                       rate_per_sec: int, burst: int,
+                                       now_ms: int) -> int {
+  if page <= 0 || rate_per_sec < 1 || burst < 1 { return 0; }
+  let h = ratelimit_shared_hash(key, rate_per_sec, burst);
+  let lock = page + RL_SHARED_LOCK_OFFSET;
+  sync_lock(lock);
+  let found = 0 - 1;
+  let i = 0;
+  while i < RL_SHARED_BUCKETS && found < 0 {
+    if sync_get64(ratelimit_shared_slot(page, i)) == h { found = i; }
+    i = i + 1;
+  }
+  let wait = 0;
+  if found >= 0 {
+    let at = ratelimit_shared_slot(page, found);
+    let last = sync_get64(at + 16);
+    let tokens = sync_get64(at + 8);
+    let elapsed = now_ms - last;
+    let refilled = tokens;
+    let new_last = last;
+    if elapsed > 0 {
+      refilled = tokens + elapsed * rate_per_sec;
+      let cap = burst * 1000;
+      if refilled > cap { refilled = cap; }
+      new_last = now_ms;
+    }
+    if refilled < 1000 {
+      let missing = 1000 - refilled;
+      wait = (missing + rate_per_sec - 1) / rate_per_sec;
+    }
+    sync_set64(at + 8, refilled);
+    sync_set64(at + 16, new_last);
+  }
+  sync_unlock(lock);
+  return wait;
 }

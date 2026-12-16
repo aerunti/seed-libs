@@ -22,6 +22,9 @@ const SYS_WRITE = 1;
 const SYS_CLOSE = 3;
 const SYS_SOCKET = 41;
 const SYS_CONNECT = 42;
+const SYS_SENDTO = 44;
+const SYS_RECVFROM = 45;
+const SYS_SENDMSG = 46;
 const SYS_DUP = 32;
 const SYS_GETPID = 39;
 const SYS_PROCESS_VM_READV = 310;
@@ -31,6 +34,7 @@ const SYS_GETSOCKNAME = 51;
 const SYS_GETPEERNAME = 52;
 const SYS_FCNTL = 72;
 const SYS_SETSOCKOPT = 54;
+const SYS_GETSOCKOPT = 55;
 const SYS_SHUTDOWN = 48;
 const SYS_CLOCK_GETTIME = 228;
 const SYS_EPOLL_WAIT = 232;
@@ -47,6 +51,14 @@ const AF_INET = 2;
 const AF_INET6 = 10;
 const SOCK_STREAM = 1;
 const SOL_SOCKET = 1;
+const SOL_UDP = 17;
+const UDP_SEGMENT = 103;
+const SOL_IP = 0;
+const IP_MTU = 14;
+const IPPROTO_IPV6 = 41;
+const IPV6_MTU = 24;
+const IPPROTO_TCP = 6;
+const TCP_NODELAY = 1;
 const SO_REUSEADDR = 2;
 const SO_REUSEPORT = 15;
 const O_NONBLOCK = 2048;
@@ -75,6 +87,8 @@ const SIGHUP = 1;
 const SIGTERM = 15;
 const CLOCK_MONOTONIC = 1;
 const SHUT_WR = 1;
+const MSG_PEEK = 2;
+const MSG_DONTWAIT = 64;
 
 // errno comes back as the negated value in rax; there is no libc errno here.
 // These are magnitudes on purpose: the parser reads a `const` initializer as an
@@ -498,21 +512,23 @@ pub fn io_fd(ref f: file) -> int {
 
 pub fn io_set_sock_buffers(fd: int, snd_bytes: int,
                            rcv_bytes: int) -> int {
-  let r1 = sock_set_int(fd, 7, snd_bytes);
-  let r2 = sock_set_int(fd, 8, rcv_bytes);
+  let r1 = sock_set_int(fd, SOL_SOCKET, 7, snd_bytes);
+  let r2 = sock_set_int(fd, SOL_SOCKET, 8, rcv_bytes);
   if r1 == 0 && r2 == 0 { return 0; }
   return 0 - 1;
 }
 
-fn sock_set_int(fd: int, opt: int, value: int) -> int {
+fn sock_set_int(fd: int, level: int, opt: int, value: int) -> int {
   let word = buffer(4);
   put_u32(ref word, 0, value);
   let rc = 0;
   unsafe {
-    rc = syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET, opt, bytes_ptr(word), 4, 0);
+    rc = syscall(SYS_SETSOCKOPT, fd, level, opt, bytes_ptr(word), 4, 0);
   }
   return rc;
 }
+
+
 
 // A listening socket on IPv4, nonblocking from the first instant, with
 // SO_REUSEPORT when several processes are meant to share the port (each one
@@ -529,10 +545,10 @@ pub fn io_listen_tcp_at(address: int, port: int, backlog: int,
   if fd < 0 {
     die("io: socket failed: " + io_error_name(fd));
   }
-  if sock_set_int(fd, SO_REUSEADDR, 1) != 0 {
+  if sock_set_int(fd, SOL_SOCKET, SO_REUSEADDR, 1) != 0 {
     die("io: SO_REUSEADDR failed");
   }
-  if share_port && sock_set_int(fd, SO_REUSEPORT, 1) != 0 {
+  if share_port && sock_set_int(fd, SOL_SOCKET, SO_REUSEPORT, 1) != 0 {
     die("io: SO_REUSEPORT failed");
   }
   let sa = buffer(16);
@@ -564,10 +580,10 @@ pub fn io_listen_tcp6(port: int, backlog: int, share_port: bool) -> int {
   if fd < 0 {
     die("io: socket6 failed: " + io_error_name(fd));
   }
-  if sock_set_int(fd, SO_REUSEADDR, 1) != 0 {
+  if sock_set_int(fd, SOL_SOCKET, SO_REUSEADDR, 1) != 0 {
     die("io: SO_REUSEADDR failed");
   }
-  if share_port && sock_set_int(fd, SO_REUSEPORT, 1) != 0 {
+  if share_port && sock_set_int(fd, SOL_SOCKET, SO_REUSEPORT, 1) != 0 {
     die("io: SO_REUSEPORT failed");
   }
   let sa = buffer(28);
@@ -601,6 +617,10 @@ pub fn io_accept(ep: int, listen_fd: int, token: int) -> int {
   if rc < 0 {
     die("io: accept4 failed: " + io_error_name(rc));
   }
+  // Same TCP_NODELAY contract as the native accept stub; without it a
+  // response written as two small segments (h2 HEADERS then DATA) waits
+  // on Nagle + delayed ACK (~40 ms per request).
+  sock_set_int(rc, IPPROTO_TCP, TCP_NODELAY, 1);
   let armed = epoll_ctl(EPOLL_CTL_ADD, ep, rc, EPOLLIN | EPOLLERR | EPOLLHUP,
                         token);
   if armed != 0 {
@@ -620,6 +640,7 @@ pub fn io_connect_tcp(address: int, port: int) -> int {
   if fd < 0 {
     die("io: socket failed: " + io_error_name(fd));
   }
+  sock_set_int(fd, IPPROTO_TCP, TCP_NODELAY, 1);
   let sa = buffer(16);
   sa[0] = AF_INET % 256;
   sa[1] = AF_INET / 256;
@@ -637,12 +658,12 @@ pub fn io_connect_tcp(address: int, port: int) -> int {
   return rc;
 }
 
-// The port the peer came from, or -1. The sockaddr is 16 bytes and the port is
-// the two big-endian bytes at +2.
+// The port the peer came from, or -1. The sockaddr is 16 bytes for IPv4 and
+// 28 for IPv6; the port is at +2 in both layouts.
 pub fn io_peer_port(fd: int) -> int {
-  let sa = buffer(16);
+  let sa = buffer(28);
   let len = buffer(4);
-  put_u32(ref len, 0, 16);
+  put_u32(ref len, 0, 28);
   let rc = 0;
   unsafe {
     rc = syscall(SYS_GETPEERNAME, fd, bytes_ptr(sa), bytes_ptr(len),
@@ -652,11 +673,117 @@ pub fn io_peer_port(fd: int) -> int {
   return sa[2] * 256 + sa[3];
 }
 
+fn io_fmt_ipv6(ref b: bytes, off: int) -> string {
+  let groups = List[int](8);
+  let i = 0;
+  while i < 8 {
+    push(ref groups, b[off + i * 2] * 256 + b[off + i * 2 + 1]);
+    i = i + 1;
+  }
+  let best = 0 - 1;
+  let best_len = 1;
+  i = 0;
+  while i < 8 {
+    if get(ref groups, i) == 0 {
+      let e = i;
+      while e < 8 && get(ref groups, e) == 0 { e = e + 1; }
+      if e - i > best_len { best = i; best_len = e - i; }
+      i = e;
+    } else { i = i + 1; }
+  }
+  let digits = "0123456789abcdef";
+  let out = "";
+  if best < 0 {
+    i = 0;
+    while i < 8 {
+      if i > 0 { out = out + ":"; }
+      let v = get(ref groups, i);
+      let rev = "";
+      if v == 0 { out = out + "0"; }
+      else {
+        while v > 0 { rev = rev + digits[v % 16..v % 16 + 1]; v = v / 16; }
+        let r = len(rev) - 1;
+        while r >= 0 { out = out + rev[r..r + 1]; r = r - 1; }
+      }
+      i = i + 1;
+    }
+    return out;
+  }
+  i = 0;
+  while i < best {
+    if i > 0 { out = out + ":"; }
+    let v = get(ref groups, i);
+    let rev = "";
+    if v == 0 { out = out + "0"; }
+    else {
+      while v > 0 { rev = rev + digits[v % 16..v % 16 + 1]; v = v / 16; }
+      let r = len(rev) - 1;
+      while r >= 0 { out = out + rev[r..r + 1]; r = r - 1; }
+    }
+    i = i + 1;
+  }
+  out = out + "::";
+  i = best + best_len;
+  let first = true;
+  while i < 8 {
+    if !first { out = out + ":"; }
+    first = false;
+    let v = get(ref groups, i);
+    let rev = "";
+    if v == 0 { out = out + "0"; }
+    else {
+      while v > 0 { rev = rev + digits[v % 16..v % 16 + 1]; v = v / 16; }
+      let r = len(rev) - 1;
+      while r >= 0 { out = out + rev[r..r + 1]; r = r - 1; }
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// The peer's address in dotted IPv4 or compressed IPv6 form, or "0.0.0.0"
+// when the descriptor is not a connected IP socket. Used by the edge for
+// access logs, XFF, rate limits and ip_hash selection.
+pub fn io_peer_ip(fd: int) -> string {
+  let sa = buffer(28);
+  let len = buffer(4);
+  put_u32(ref len, 0, 28);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_GETPEERNAME, fd, bytes_ptr(sa), bytes_ptr(len),
+                 0, 0, 0);
+  }
+  if rc != 0 { return "0.0.0.0"; }
+  let family = sa[0] + sa[1] * 256;
+  if family == AF_INET6 {
+    return io_fmt_ipv6(ref sa, 8);
+  }
+  return str(sa[4]) + "." + str(sa[5]) + "." + str(sa[6]) + "." +
+         str(sa[7]);
+}
+
 // ----------------------------------------------------------------- byte paths
 // read into one connection's window of the arena. The window is the only
 // address the kernel ever sees, and it comes from a view, so nothing is copied
 // and nothing is allocated: off + want must stay inside the arena, which the
 // caller guarantees by construction (slot index * capacity + capacity).
+// True when a kept-alive TCP connection still looks reusable: a nonblocking
+// MSG_PEEK finds no EOF, no unsolicited bytes and no socket error (EAGAIN is
+// the healthy idle case). Keeps stale pooled upstream sockets from turning
+// the next request into a 502.
+pub fn io_tcp_idle_alive(fd: int, ref scratch: bytes) -> bool {
+  if fd < 0 || len(scratch) < 1 { return false; }
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_RECVFROM, fd, bytes_ptr(scratch), 1,
+                 MSG_PEEK | MSG_DONTWAIT, 0, 0);
+  }
+  if rc < 0 {
+    return rc == 0 - EAGAIN || rc == 0 - EINTR;
+  }
+  return false;
+}
+
 pub fn io_read_into(fd: int, ref arena: bytes, off: int, want: int) -> int {
   if want == 0 { return 0; }
   if off < 0 || off + want > len(arena) {
@@ -706,6 +833,172 @@ pub fn io_udp_connect(fd: int, addr: bytes, port: int) -> int {
   let rc = 0;
   unsafe {
     rc = syscall(SYS_CONNECT, fd, bytes_ptr(sa), 16, 0, 0, 0);
+  }
+  return rc;
+}
+
+// UDP generic segmentation offload: send `total` bytes from buf[off..] as
+// datagrams of seg_size bytes (the final datagram may be shorter) in one
+// sendmsg with the UDP_SEGMENT control message. Falls back to one write per
+// datagram on kernels/sockets that refuse the control message. Returns the
+// bytes sent or a negative errno.
+pub fn io_udp_send_gso(fd: int, ref buf: bytes, off: int,
+                       total: int, seg_size: int) -> int {
+  if total <= 0 || seg_size <= 0 || off < 0 || off + total > len(buf) {
+    return 0 - EINVAL;
+  }
+  let iov = buffer(16);
+  let cmsg = buffer(24);
+  let msg = buffer(56);
+  put_u64(ref iov, 8, total);
+  put_u64(ref cmsg, 0, 18);          // CMSG_LEN(2)
+  put_u32(ref cmsg, 8, SOL_UDP);
+  put_u32(ref cmsg, 12, UDP_SEGMENT);
+  cmsg[16] = seg_size % 256;
+  cmsg[17] = (seg_size / 256) % 256;
+  put_u64(ref msg, 24, 1);
+  put_u64(ref msg, 40, 24);          // CMSG_SPACE(2)
+  let rc = 0;
+  unsafe {
+    put_u64(ref iov, 0, bytes_ptr(buf) + off);
+    put_u64(ref msg, 16, bytes_ptr(iov));
+    put_u64(ref msg, 32, bytes_ptr(cmsg));
+    rc = syscall(SYS_SENDMSG, fd, bytes_ptr(msg), 0, 0, 0, 0);
+  }
+  if rc >= 0 { return rc; }
+  if rc == 0 - EINVAL || rc == 0 - ENOSYS || rc == 0 - 5 ||
+     rc == 0 - 92 || rc == 0 - 95 {
+    let sent = 0;
+    while sent < total {
+      let n = total - sent;
+      if n > seg_size { n = seg_size; }
+      let w = io_write_from(fd, ref buf, off + sent, n);
+      if w != n { return w; }
+      sent = sent + n;
+    }
+    return total;
+  }
+  return rc;
+}
+
+// Receive one datagram into caller-owned storage; fills sa with the raw
+// sockaddr (16 bytes IPv4 or 28 bytes IPv6) and salen with its actual size.
+// Returns the payload length or a negative errno.
+pub fn io_udp_recv_from_into(fd: int, ref buf: bytes, off: int, want: int,
+                             ref sa: bytes, ref salen: int) -> int {
+  if want <= 0 || off < 0 || off + want > len(buf) || len(sa) < 28 {
+    return 0 - EINVAL;
+  }
+  let cap = buffer(4);
+  put_u32(ref cap, 0, 28);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_RECVFROM, fd, bytes_ptr(buf) + off, want, 0,
+                 bytes_ptr(sa), bytes_ptr(cap));
+  }
+  if rc >= 0 { salen = u32_at(ref cap, 0); }
+  return rc;
+}
+
+pub fn io_udp_connect6(fd: int, ref addr: bytes, port: int) -> int {
+  if len(addr) < 16 { return 0 - EINVAL; }
+  let sa = buffer(28);
+  sa[0] = AF_INET6 % 256;
+  sa[1] = AF_INET6 / 256;
+  put_port(ref sa, 2, port);
+  let i = 0;
+  while i < 16 { sa[8 + i] = addr[i]; i = i + 1; }
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_CONNECT, fd, bytes_ptr(sa), 28, 0, 0, 0);
+  }
+  return rc;
+}
+
+// Kernel path MTU for a connected UDP socket in bytes (0 when unknown).
+pub fn io_udp_path_mtu(fd: int) -> int {
+  let word = buffer(4);
+  let len = buffer(4);
+  put_u32(ref len, 0, 4);
+  let rc = 0;
+  unsafe {
+    rc = syscall(SYS_GETSOCKOPT, fd, SOL_IP, IP_MTU, bytes_ptr(word),
+                 bytes_ptr(len), 0);
+  }
+  if rc == 0 { return u32_at(ref word, 0); }
+  put_u32(ref len, 0, 4);
+  unsafe {
+    rc = syscall(SYS_GETSOCKOPT, fd, IPPROTO_IPV6, IPV6_MTU,
+                 bytes_ptr(word), bytes_ptr(len), 0);
+  }
+  if rc == 0 { return u32_at(ref word, 0); }
+  return 0;
+}
+
+// Send one datagram (seg_size == 0) or a UDP GSO batch to an explicit peer
+// on an unconnected socket.
+pub fn io_udp_send_gso_to(fd: int, ref buf: bytes, off: int, total: int,
+                          seg_size: int, is_v6: bool, ref addr: bytes,
+                          port: int) -> int {
+  if total <= 0 || off < 0 || off + total > len(buf) { return 0 - EINVAL; }
+  if seg_size < 0 { return 0 - EINVAL; }
+  let sa = buffer(28);
+  let salen = 16;
+  if is_v6 {
+    if len(addr) < 16 { return 0 - EINVAL; }
+    salen = 28;
+    sa[0] = AF_INET6 % 256;
+    sa[1] = AF_INET6 / 256;
+    let ai = 0;
+    while ai < 16 { sa[8 + ai] = addr[ai]; ai = ai + 1; }
+  } else {
+    if len(addr) < 4 { return 0 - EINVAL; }
+    sa[0] = AF_INET % 256;
+    sa[1] = AF_INET / 256;
+    let ai = 0;
+    while ai < 4 { sa[4 + ai] = addr[ai]; ai = ai + 1; }
+  }
+  put_port(ref sa, 2, port);
+  let iov = buffer(16);
+  let cmsg = buffer(24);
+  let msg = buffer(56);
+  put_u64(ref iov, 8, total);
+  put_u64(ref msg, 24, 1);
+  if seg_size > 0 {
+    put_u64(ref cmsg, 0, 18);
+    put_u32(ref cmsg, 8, SOL_UDP);
+    put_u32(ref cmsg, 12, UDP_SEGMENT);
+    cmsg[16] = seg_size % 256;
+    cmsg[17] = (seg_size / 256) % 256;
+    put_u64(ref msg, 40, 24);
+  }
+  let rc = 0;
+  unsafe {
+    put_u32(ref msg, 8, salen);
+    put_u64(ref msg, 0, bytes_ptr(sa));
+    put_u64(ref iov, 0, bytes_ptr(buf) + off);
+    put_u64(ref msg, 16, bytes_ptr(iov));
+    if seg_size > 0 { put_u64(ref msg, 32, bytes_ptr(cmsg)); }
+    rc = syscall(SYS_SENDMSG, fd, bytes_ptr(msg), 16384, 0, 0, 0);
+  }
+  if rc >= 0 { return rc; }
+  if rc == 0 - EINVAL || rc == 0 - ENOSYS || rc == 0 - 5 ||
+     rc == 0 - 92 || rc == 0 - 95 {
+    let step = total;
+    if seg_size > 0 && seg_size < total { step = seg_size; }
+    let sent = 0;
+    while sent < total {
+      let n = total - sent;
+      if n > step { n = step; }
+      let w = 0;
+      unsafe {
+        w = syscall(SYS_SENDTO, fd, bytes_ptr(buf) + off + sent, n, 16384,
+                    bytes_ptr(sa), salen);
+      }
+      if w != n { return w; }
+      sent = sent + n;
+    }
+    return total;
   }
   return rc;
 }
@@ -832,12 +1125,17 @@ pub fn io_table(slots: int) -> List[int] {
 // `die` writes to stderr but exits the process. A CLI that must report a usage
 // error and still choose its exit status uses these instead. The unsafe trap is
 // confined to this module, as the file header promises.
-pub fn io_eprint(s: string) {
-  let b = bytes(s);
+fn write_err_raw(ref b: bytes) -> int {
   let rc = 0;
   unsafe {
     rc = syscall(SYS_WRITE, 2, bytes_ptr(b), len(b), 0, 0, 0);
   }
+  return rc;
+}
+
+pub fn io_eprint(s: string) {
+  let b = bytes(s);
+  let rc = write_err_raw(ref b);
   if rc == 0 - 2 { }
 }
 

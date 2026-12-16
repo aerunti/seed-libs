@@ -32,6 +32,13 @@ fn main() {
   check(db_is_blob(b), "blob kind");
   check(len(db_hex_decode(db_as_text(b))) == 3, "blob length");
   check(db_as_text(b) == "616263", "blob hex");
+  check(db_hex_ok("01af"), "hex ok");
+  check(!db_hex_ok("0g") && !db_hex_ok("abc"), "hex rejected");
+  check(len(db_hex_decode("0g")) == 0 && len(db_hex_decode("abc")) == 0,
+        "invalid hex decodes to empty");
+  check(db_numeric_ok("-1.5e-3") && db_numeric_ok("42"), "numeric ok");
+  check(!db_numeric_ok(".") && !db_numeric_ok("+") && !db_numeric_ok("1e") &&
+        !db_numeric_ok("1.2.3"), "numeric rejected");
 
   let result = db_result_empty();
   check(db_result_column_count(ref result) == 0, "empty columns");

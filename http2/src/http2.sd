@@ -99,71 +99,26 @@ fn hpack_int_write(ref out: bytes, ref olen: int, prefix: int,
   olen = olen + 1;
 }
 
-fn hpack_buf_grow(out: bytes, olen: int, need: int) -> bytes {
-  let cur = out;
-  while olen + need > len(cur) {
-    let bigger = buffer(len(cur) * 2 + 1024);
-    let i = 0;
-    while i < olen {
-      bigger[i] = cur[i];
-      i = i + 1;
-    }
-    cur = bigger;
+fn hpack_write_string(ref out: bytes, ref olen: int, s: string) {
+  hpack_int_write(ref out, ref olen, 7, 0, len(s));
+  let i = 0;
+  while i < len(s) {
+    out[olen] = byte_at(s, i);
+    olen = olen + 1;
+    i = i + 1;
   }
-  return cur;
 }
-
 
 // ------------------------------------------------------------------ Huffman
-fn hpack_huff_decode(data: bytes, ref codes: List[int], ref lens: List[int],
-                     ref out: bytes, ref olen: int) -> bool {
-  let code = 0;
-  let clen = 0;
-  let last_end = 0;
-  let bitpos = 0;
-  let total = len(data) * 8;
-  while bitpos < total {
-    let bit = (data[bitpos / 8] >> (7 - bitpos % 8)) & 1;
-    code = (code << 1) | bit;
-    clen = clen + 1;
-    bitpos = bitpos + 1;
-    let sym = 0;
-    let found = 0 - 1;
-    while sym <= 256 {
-      if get(ref lens, sym) == clen && get(ref codes, sym) == code {
-        found = sym;
-        sym = 257;
-      } else {
-        sym = sym + 1;
-      }
-    }
-    if found >= 0 {
-      if found == 256 { return false; }
-      if olen + 1 > len(out) { return false; }
-      out[olen] = found;
-      olen = olen + 1;
-      code = 0;
-      clen = 0;
-      last_end = bitpos;
-    } else if clen > 30 {
-      return false;
-    }
-  }
-  if clen > 0 {
-    // Padding: fewer than 8 bits, all ones (EOS prefix).
-    if clen > 7 { return false; }
-    if code != (1 << clen) - 1 { return false; }
-    if last_end == 0 && olen > 0 { return false; }
-  }
-  return true;
-}
-
 // ------------------------------------------------------------------ HPACK
 pub struct HpackDyn {
   names: List[string];
   values: List[string];
   static_names: List[string];
   static_values: List[string];
+  huff_left: List[int];
+  huff_right: List[int];
+  huff_sym: List[int];
   size: int;
   max_size: int;
   limit: int;
@@ -175,6 +130,10 @@ pub fn hpack_dyn_new(max_size: int) -> HpackDyn {
   let values = List[string]();
   let snames = List[string]();
   let svalues = List[string]();
+  let hleft = List[int]();
+  let hright = List[int]();
+  let hsym = List[int]();
+  hpack_huff_build(ref hleft, ref hright, ref hsym);
   let packed = hpack_static_packed();
   let cur = "";
   let field = 0;
@@ -196,7 +155,8 @@ pub fn hpack_dyn_new(max_size: int) -> HpackDyn {
     i = i + 1;
   }
   return HpackDyn { names: names, values: values, static_names: snames,
-                    static_values: svalues, size: 0, max_size: max_size,
+                    static_values: svalues, huff_left: hleft, huff_right: hright,
+                    huff_sym: hsym, size: 0, max_size: max_size,
                     limit: max_size, err: "" };
 }
 
@@ -275,8 +235,46 @@ fn hpack_insert(ref dyn: HpackDyn, name: string, value: string) {
   dyn.size = dyn.size + entry;
 }
 
-fn hpack_read_string(data: bytes, ref pos: int, ref codes: List[int],
-                     ref lens: List[int], ref out: string) -> bool {
+fn hpack_dyn_huff_decode(ref dyn: HpackDyn, data: bytes,
+                           ref out: bytes, ref olen: int) -> bool {
+  let node = 0;
+  let bits = 0;
+  let code = 0;
+  let last_end = 0;
+  let bitpos = 0;
+  let total = len(data) * 8;
+  while bitpos < total {
+    let bit = (data[bitpos / 8] >> (7 - bitpos % 8)) & 1;
+    code = (code << 1) | bit;
+    bits = bits + 1;
+    bitpos = bitpos + 1;
+    let next = 0;
+    if bit == 0 { next = get(ref dyn.huff_left, node); }
+    else { next = get(ref dyn.huff_right, node); }
+    if next < 0 || bits > 30 { return false; }
+    node = next;
+    let found = get(ref dyn.huff_sym, node);
+    if found >= 0 {
+      if found == 256 { return false; }
+      if olen + 1 > len(out) { return false; }
+      out[olen] = u8(found);
+      olen = olen + 1;
+      node = 0;
+      bits = 0;
+      code = 0;
+      last_end = bitpos;
+    }
+  }
+  if bits > 0 {
+    if bits > 7 { return false; }
+    if code != (1 << bits) - 1 { return false; }
+    if last_end == 0 && olen > 0 { return false; }
+  }
+  return true;
+}
+
+fn hpack_read_string(data: bytes, ref pos: int, ref dyn: HpackDyn,
+                     ref out: string) -> bool {
   if pos >= len(data) { return false; }
   let first = data[pos];
   let huff = (first & 128) != 0;
@@ -288,7 +286,7 @@ fn hpack_read_string(data: bytes, ref pos: int, ref codes: List[int],
   if huff {
     let dec = buffer(n * 2 + 16);
     let dlen = 0;
-    if !hpack_huff_decode(seg, ref codes, ref lens, ref dec, ref dlen) {
+    if !hpack_dyn_huff_decode(ref dyn, seg, ref dec, ref dlen) {
       return false;
     }
     let b = dec[0..dlen];
@@ -301,10 +299,6 @@ fn hpack_read_string(data: bytes, ref pos: int, ref codes: List[int],
 
 pub fn hpack_decode(ref dyn: HpackDyn, data: bytes,
                     ref names: List[string], ref values: List[string]) -> bool {
-  let codes = List[int]();
-  let lens = List[int]();
-  hpack_huff_codes(ref codes);
-  hpack_huff_lens(ref lens);
   let pos = 0;
   while pos < len(data) {
     let b = data[pos];
@@ -325,7 +319,7 @@ pub fn hpack_decode(ref dyn: HpackDyn, data: bytes,
     } else if (b & 192) == 64 {
       let name = "";
       let value = "";
-      if !hpack_literal(data, ref pos, 6, ref dyn, ref codes, ref lens,
+      if !hpack_literal(data, ref pos, 6, ref dyn,
                         ref name, ref value) { return false; }
       push(ref names, name);
       push(ref values, value);
@@ -341,7 +335,7 @@ pub fn hpack_decode(ref dyn: HpackDyn, data: bytes,
     } else {
       let name = "";
       let value = "";
-      if !hpack_literal(data, ref pos, 4, ref dyn, ref codes, ref lens,
+      if !hpack_literal(data, ref pos, 4, ref dyn,
                         ref name, ref value) { return false; }
       push(ref names, name);
       push(ref values, value);
@@ -351,7 +345,6 @@ pub fn hpack_decode(ref dyn: HpackDyn, data: bytes,
 }
 
 fn hpack_literal(data: bytes, ref pos: int, prefix: int, ref dyn: HpackDyn,
-                 ref codes: List[int], ref lens: List[int],
                  ref name: string, ref value: string) -> bool {
   let idx = hpack_int_read(data, ref pos, prefix);
   if idx < 0 {
@@ -359,7 +352,7 @@ fn hpack_literal(data: bytes, ref pos: int, prefix: int, ref dyn: HpackDyn,
     return false;
   }
   if idx == 0 {
-    if !hpack_read_string(data, ref pos, ref codes, ref lens, ref name) {
+    if !hpack_read_string(data, ref pos, ref dyn, ref name) {
       dyn.err = "hpack: bad name string";
       return false;
     }
@@ -370,7 +363,7 @@ fn hpack_literal(data: bytes, ref pos: int, prefix: int, ref dyn: HpackDyn,
       return false;
     }
   }
-  if !hpack_read_string(data, ref pos, ref codes, ref lens, ref value) {
+  if !hpack_read_string(data, ref pos, ref dyn, ref value) {
     dyn.err = "hpack: bad value string";
     return false;
   }
@@ -378,28 +371,15 @@ fn hpack_literal(data: bytes, ref pos: int, prefix: int, ref dyn: HpackDyn,
 }
 
 // ------------------------------------------------------------------ encode
-fn hpack_write_string(out: bytes, ref olen: int, s: string) -> bytes {
-  let b = bytes(s);
-  out = hpack_buf_grow(out, olen, len(b) + 6);
-  hpack_int_write(ref out, ref olen, 7, 0, len(b));
-  let i = 0;
-  while i < len(b) {
-    out[olen] = b[i];
-    olen = olen + 1;
-    i = i + 1;
-  }  return out;
-
-}
-
 pub fn hpack_encode_literal_noindex(name_idx: int, name: string,
                                     value: string) -> bytes {
-  let out = buffer(len(name) + len(value) + 16);
+  let out = buffer(len(name) + len(value) + 32);
   let olen = 0;
   hpack_int_write(ref out, ref olen, 4, 0, name_idx);
   if name_idx == 0 {
-    out = hpack_write_string(out, ref olen, name);
+    hpack_write_string(ref out, ref olen, name);
   }
-  out = hpack_write_string(out, ref olen, value);
+  hpack_write_string(ref out, ref olen, value);
   let r = out[0..olen];
   return r;
 }
@@ -438,7 +418,10 @@ fn hpack_skip_header(lname: string) -> bool {
 // without indexing in raw (unhuffmaned) form, hop-by-hop dropped,
 // names lowercased.
 pub fn hpack_encode_headers(status: int, head: string) -> bytes {
-  let out = buffer(4096);
+  // Raw literal output is at most a few bytes of framing per header line
+  // plus the line itself; one allocation sized from the input avoids a
+  // grow loop and keeps every buffer out of by-value bytes copies.
+  let out = buffer(6 * len(head) + 1024);
   let olen = 0;
   let sidx = hpack_status_index(status);
   if sidx >= 0 {
@@ -446,7 +429,7 @@ pub fn hpack_encode_headers(status: int, head: string) -> bytes {
     olen = olen + 1;
   } else {
     hpack_int_write(ref out, ref olen, 4, 0, 8);
-    out = hpack_write_string(out, ref olen, str(status));
+    hpack_write_string(ref out, ref olen, str(status));
   }
   let pos = 0;
   while pos < len(head) {
@@ -479,10 +462,9 @@ pub fn hpack_encode_headers(status: int, head: string) -> bytes {
         }
         value = value[vi .. len(value)];
         if !hpack_skip_header(name) {
-          out = hpack_buf_grow(out, olen, len(name) + len(value) + 16);
           hpack_int_write(ref out, ref olen, 4, 0, 0);
-          out = hpack_write_string(out, ref olen, name);
-          out = hpack_write_string(out, ref olen, value);
+          hpack_write_string(ref out, ref olen, name);
+          hpack_write_string(ref out, ref olen, value);
         }
       }
     }
@@ -499,22 +481,19 @@ pub fn hpack_encode_headers(status: int, head: string) -> bytes {
 // content-length dropped (authority and the DATA length carry both).
 fn hpack_encode_request(method: string, scheme: string, path: string,
                         authority: string, head: string) -> bytes {
-  let out = buffer(4096);
+  let out = buffer(6 * len(head) + len(method) + len(scheme) + len(path) +
+                   len(authority) + 1024);
   let olen = 0;
-  out = hpack_buf_grow(out, olen, len(method) + 16);
   hpack_int_write(ref out, ref olen, 4, 0, 2);
-  out = hpack_write_string(out, ref olen, method);
-  out = hpack_buf_grow(out, olen, len(scheme) + 16);
+  hpack_write_string(ref out, ref olen, method);
   // Static index 6 is the first :scheme entry (2/3 are :method).
   hpack_int_write(ref out, ref olen, 4, 0, 6);
-  out = hpack_write_string(out, ref olen, scheme);
-  out = hpack_buf_grow(out, olen, len(path) + 16);
+  hpack_write_string(ref out, ref olen, scheme);
   hpack_int_write(ref out, ref olen, 4, 0, 4);
-  out = hpack_write_string(out, ref olen, path);
+  hpack_write_string(ref out, ref olen, path);
   if len(authority) > 0 {
-    out = hpack_buf_grow(out, olen, len(authority) + 16);
     hpack_int_write(ref out, ref olen, 4, 0, 1);
-    out = hpack_write_string(out, ref olen, authority);
+    hpack_write_string(ref out, ref olen, authority);
   }
   let pos = 0;
   while pos < len(head) {
@@ -548,10 +527,9 @@ fn hpack_encode_request(method: string, scheme: string, path: string,
         value = value[vi .. len(value)];
         if !hpack_skip_header(name) && name != "content-length" &&
            name != "host" {
-          out = hpack_buf_grow(out, olen, len(name) + len(value) + 16);
           hpack_int_write(ref out, ref olen, 4, 0, 0);
-          out = hpack_write_string(out, ref olen, name);
-          out = hpack_write_string(out, ref olen, value);
+          hpack_write_string(ref out, ref olen, name);
+          hpack_write_string(ref out, ref olen, value);
         }
       }
     }
@@ -765,8 +743,46 @@ pub fn h2_read_frame(mode: int, ref sess: bytes, fd: int, ref buf: bytes,
   return 1;
 }
 
+// Write one frame already laid out at buf[off..off+9+payload_len): the
+// caller reserves the nine header bytes before the payload and fills them in
+// place. The DATA path reads the body straight into that slot, so a frame no
+// longer allocates and copies 16 KiB through a second buffer.
+fn h2_write_frame_at(mode: int, ref sess: bytes, fd: int, ftype: int,
+                     flags: int, sid: int, ref buf: bytes, off: int,
+                     payload_len: int) -> bool {
+  let total = 9 + payload_len;
+  if off < 0 || off + total > len(buf) { return false; }
+  buf[off] = (payload_len >> 16) & 255;
+  buf[off + 1] = (payload_len >> 8) & 255;
+  buf[off + 2] = payload_len & 255;
+  buf[off + 3] = ftype;
+  buf[off + 4] = flags;
+  buf[off + 5] = (sid >> 24) & 127;
+  buf[off + 6] = (sid >> 16) & 255;
+  buf[off + 7] = (sid >> 8) & 255;
+  buf[off + 8] = sid & 255;
+  if mode == 0 {
+    let w = tls_write_ref(ref sess, ref buf[off..off + total], 15000);
+    return w == total;
+  }
+  if mode == 2 { return true; }
+  let woff = off;
+  let end = off + total;
+  while woff < end {
+    let w = io_write_from(fd, ref buf, woff, end - woff);
+    if w > 0 {
+      woff = woff + w;
+    } else if w == 0 || io_would_block(w) {
+      sleep_ms(1);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 pub fn h2_write_frame(mode: int, ref sess: bytes, fd: int, ftype: int,
-                      flags: int, sid: int, payload: bytes,
+                      flags: int, sid: int, ref payload: bytes,
                       payload_len: int) -> bool {
   let total = 9 + payload_len;
   let buf = buffer(total);
@@ -779,13 +795,11 @@ pub fn h2_write_frame(mode: int, ref sess: bytes, fd: int, ftype: int,
   buf[6] = (sid >> 16) & 255;
   buf[7] = (sid >> 8) & 255;
   buf[8] = sid & 255;
-  let i = 0;
-  while i < payload_len {
-    buf[9 + i] = payload[i];
-    i = i + 1;
+  if io_bytes_copy(ref buf, 9, ref payload, 0, payload_len) < 0 {
+    return false;
   }
   if mode == 0 {
-    let w = tls_write(ref sess, buf, 15000);
+    let w = tls_write_ref(ref sess, ref buf, 15000);
     return w == total;
   }
   if mode == 2 { return true; }
@@ -860,52 +874,46 @@ fn h2_slot_find(ref st: H2State, sid: int) -> int {
 }
 
 fn h2_slot_remove(ref st: H2State, idx: int) {
-  let sids = List[int]();
-  let methods = List[string]();
-  let paths = List[string]();
-  let auths = List[string]();
-  let hdrs = List[string]();
-  let ends = List[int]();
-  let dead = List[int]();
-  let send_wins = List[int]();
-  let offs = List[int]();
-  let lens = List[int]();
-  let i = 0;
-  while i < len(st.sids) {
-    if i != idx {
-      push(ref sids, get(ref st.sids, i));
-      push(ref methods, get(ref st.methods, i));
-      push(ref paths, get(ref st.paths, i));
-      push(ref auths, get(ref st.auths, i));
-      push(ref hdrs, get(ref st.hdrs, i));
-      push(ref ends, get(ref st.ends, i));
-      push(ref dead, get(ref st.dead, i));
-      push(ref send_wins, get(ref st.send_wins, i));
-      push(ref offs, get(ref st.body_offs, i));
-      push(ref lens, get(ref st.body_lens, i));
-    }
-    i = i + 1;
+  // In place: rebuilding these long-lived lists with fresh allocations
+  // every request leaves a newer live list above the old one, which pins
+  // the arena and defeats the per-iteration scope scan (OOM after ~12
+  // requests on one connection).
+  let last = len(st.sids) - 1;
+  if idx < last {
+    set(ref st.sids, idx, get(ref st.sids, last));
+    set(ref st.methods, idx, get(ref st.methods, last));
+    set(ref st.paths, idx, get(ref st.paths, last));
+    set(ref st.auths, idx, get(ref st.auths, last));
+    set(ref st.hdrs, idx, get(ref st.hdrs, last));
+    set(ref st.ends, idx, get(ref st.ends, last));
+    set(ref st.dead, idx, get(ref st.dead, last));
+    set(ref st.send_wins, idx, get(ref st.send_wins, last));
+    set(ref st.body_offs, idx, get(ref st.body_offs, last));
+    set(ref st.body_lens, idx, get(ref st.body_lens, last));
   }
-  st.sids = sids;
-  st.methods = methods;
-  st.paths = paths;
-  st.auths = auths;
-  st.hdrs = hdrs;
-  st.ends = ends;
-  st.dead = dead;
-  st.send_wins = send_wins;
-  st.body_offs = offs;
-  st.body_lens = lens;
+  pop(ref st.sids);
+  let dropped_method = pop(ref st.methods);
+  let dropped_path = pop(ref st.paths);
+  let dropped_auth = pop(ref st.auths);
+  let dropped_hdrs = pop(ref st.hdrs);
+  pop(ref st.ends);
+  pop(ref st.dead);
+  pop(ref st.send_wins);
+  pop(ref st.body_offs);
+  pop(ref st.body_lens);
 }
 
 fn h2_ready_remove(ref st: H2State, sid: int) {
-  let nr = List[int]();
   let i = 0;
   while i < len(st.ready) {
-    if get(ref st.ready, i) != sid { push(ref nr, get(ref st.ready, i)); }
+    if get(ref st.ready, i) == sid {
+      let last = len(st.ready) - 1;
+      if i < last { set(ref st.ready, i, get(ref st.ready, last)); }
+      pop(ref st.ready);
+      return;
+    }
     i = i + 1;
   }
-  st.ready = nr;
 }
 
 fn h2_send_rst(ref st: H2State, mode: int, ref sess: bytes, fd: int,
@@ -915,7 +923,7 @@ fn h2_send_rst(ref st: H2State, mode: int, ref sess: bytes, fd: int,
   p[1] = (code >> 16) & 255;
   p[2] = (code >> 8) & 255;
   p[3] = code & 255;
-  h2_write_frame(mode, ref sess, fd, H2_FRAME_RST, 0, sid, p, 4);
+  h2_write_frame(mode, ref sess, fd, H2_FRAME_RST, 0, sid, ref p, 4);
 }
 
 fn h2_goaway(ref st: H2State, mode: int, ref sess: bytes, fd: int,
@@ -930,7 +938,7 @@ fn h2_goaway(ref st: H2State, mode: int, ref sess: bytes, fd: int,
   p[5] = (code >> 16) & 255;
   p[6] = (code >> 8) & 255;
   p[7] = code & 255;
-  h2_write_frame(mode, ref sess, fd, H2_FRAME_GOAWAY, 0, 0, p, 8);
+  h2_write_frame(mode, ref sess, fd, H2_FRAME_GOAWAY, 0, 0, ref p, 8);
   st.goaway = true;
 }
 
@@ -949,7 +957,7 @@ fn h2_has_upper(s: string) -> bool {
 fn h2_dispatch(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, fd: int,
                ref pool: bytes, ref pool_len: int,
                ftype: int, flags: int, sid: int, raw_len: int,
-               payload: bytes, payload_len: int, max_body: int) -> int {
+               ref payload: bytes, payload_len: int, max_body: int) -> int {
   if ftype == H2_FRAME_SETTINGS {
     if sid != 0 {
       h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
@@ -999,8 +1007,9 @@ fn h2_dispatch(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, f
       }
       i = i + 6;
     }
+    let empty = buffer(0);
     h2_write_frame(mode, ref sess, fd, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0,
-                   buffer(0), 0);
+                   ref empty, 0);
     return 0;
   }
   if ftype == H2_FRAME_PING {
@@ -1014,7 +1023,7 @@ fn h2_dispatch(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, f
     }
     if (flags & H2_FLAG_ACK) == 0 {
       h2_write_frame(mode, ref sess, fd, H2_FRAME_PING, H2_FLAG_ACK, 0,
-                     payload, payload_len);
+                     ref payload, payload_len);
     }
     return 0;
   }
@@ -1089,18 +1098,18 @@ fn h2_dispatch(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, f
     return 1;
   }
   if ftype == H2_FRAME_HEADERS {
-    return h2_on_headers(ref st, ref dyn, mode, ref sess, fd, pool_len, flags, sid, payload,
+    return h2_on_headers(ref st, ref dyn, mode, ref sess, fd, pool_len, flags, sid, ref payload,
                          payload_len);
   }
   if ftype == H2_FRAME_DATA {
     return h2_on_data(ref st, mode, ref sess, fd, ref pool, ref pool_len,
-                      flags, sid, raw_len, payload, payload_len, max_body);
+                      flags, sid, raw_len, ref payload, payload_len, max_body);
   }
   return 0;
 }
 
 fn h2_on_headers(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, fd: int,
-                 pool_len: int, flags: int, sid: int, payload: bytes,
+                 pool_len: int, flags: int, sid: int, ref payload: bytes,
                  payload_len: int) -> int {
   if sid == 0 || (sid & 1) == 0 {
     h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
@@ -1109,7 +1118,7 @@ fn h2_on_headers(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes,
   let idx = h2_slot_find(ref st, sid);
   let names = List[string]();
   let values = List[string]();
-  let block = payload[0..payload_len];
+  let block = clone(payload[0 .. payload_len]);
   if !hpack_decode(ref dyn, block, ref names, ref values) {
     h2_goaway(ref st, mode, ref sess, fd, H2_ERR_COMPRESSION);
     return 1;
@@ -1196,7 +1205,7 @@ fn h2_on_headers(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes,
   return 0;
 }
 
-fn h2_pool_put(ref pool: bytes, ref pool_len: int, data: bytes,
+fn h2_pool_put(ref pool: bytes, ref pool_len: int, ref data: bytes,
                data_len: int) {
   let j = 0;
   while j < data_len {
@@ -1208,7 +1217,7 @@ fn h2_pool_put(ref pool: bytes, ref pool_len: int, data: bytes,
 
 fn h2_on_data(ref st: H2State, mode: int, ref sess: bytes, fd: int,
               ref pool: bytes, ref pool_len: int,
-              flags: int, sid: int, raw_len: int, payload: bytes,
+              flags: int, sid: int, raw_len: int, ref payload: bytes,
               payload_len: int, max_body: int) -> int {
   if sid == 0 {
     h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
@@ -1226,7 +1235,7 @@ fn h2_on_data(ref st: H2State, mode: int, ref sess: bytes, fd: int,
   upd[3] = raw_len & 255;
   let idx = h2_slot_find(ref st, sid);
   if idx < 0 {
-    h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, 0, upd, 4);
+    h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, 0, ref upd, 4);
     st.conn_recv_win = st.conn_recv_win + raw_len;
     return 0;
   }
@@ -1237,7 +1246,7 @@ fn h2_on_data(ref st: H2State, mode: int, ref sess: bytes, fd: int,
       dead = true;
       h2_send_rst(ref st, mode, ref sess, fd, sid, H2_ERR_REFUSED);
     } else {
-      h2_pool_put(ref pool, ref pool_len, payload, payload_len);
+      h2_pool_put(ref pool, ref pool_len, ref payload, payload_len);
       set(ref st.body_lens, idx, get(ref st.body_lens, idx) + payload_len);
       if get(ref st.body_lens, idx) > max_body {
         set(ref st.dead, idx, 1);
@@ -1247,9 +1256,9 @@ fn h2_on_data(ref st: H2State, mode: int, ref sess: bytes, fd: int,
     }
   }
   if !dead {
-    h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, 0, upd, 4);
+    h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, 0, ref upd, 4);
     st.conn_recv_win = st.conn_recv_win + raw_len;
-    h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, sid, upd, 4);
+    h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, sid, ref upd, 4);
   }
   if (flags & H2_FLAG_END_STREAM) != 0 && get(ref st.dead, idx) == 0 &&
      get(ref st.ends, idx) == 0 {
@@ -1276,8 +1285,8 @@ fn h2_process(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, fd
               ref pair: file, ref buf: bytes, ref pos: int,
               ref buf_len: int, ref mem: bytes, ref mem_pos: int,
               ref eof: bool, ref pool: bytes, ref pool_len: int,
-              ref scratch: bytes, sid: int,
-              max_body: int) -> int {
+              ref scratch: bytes, ref headbuf: bytes, ref sendbuf: bytes,
+              sid: int, max_body: int) -> int {
   let idx = h2_slot_find(ref st, sid);
   if idx < 0 { return 0; }
   if get(ref st.dead, idx) == 1 {
@@ -1311,69 +1320,94 @@ fn h2_process(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes, fd
       return 1;
     }
   }
-  let resp = http_read_response_keep(ref pair);
-  let status = 502;
+  let hlen = 0;
+  let rlen = 0;
+  let status = 0;
+  let body_len = 0;
+  let okhead = http_response_head_read(ref pair, ref headbuf, ref hlen,
+                                       ref rlen, ref status, ref body_len);
   let rhead = "";
-  let rbody = buffer(0);
-  if resp.error == "" {
-    status = resp.status;
-    rhead = resp.headers;
-    let rb = bytes(resp.body);
-    rbody = rb;
+  if okhead {
+    let hv = clone(headbuf[0 .. hlen]);
+    let parsed = http_response_head_parse(str(hv), body_len);
+    rhead = parsed.headers;
+  } else {
+    status = 502;
+    body_len = 0;
+    hlen = 0;
+    rlen = 0;
   }
-  if is_head {
-    rbody = buffer(0);
-  }
+  let prefix_len = rlen - hlen;
+  if prefix_len < 0 { prefix_len = 0; }
+  let remaining = body_len;
+  if remaining < 0 { remaining = 0; }
+  if prefix_len > remaining { prefix_len = remaining; }
   let block = hpack_encode_headers(status, rhead);
   let hflags = H2_FLAG_END_HEADERS;
-  if len(rbody) == 0 { hflags = hflags | H2_FLAG_END_STREAM; }
+  if is_head || remaining == 0 { hflags = hflags | H2_FLAG_END_STREAM; }
   if !h2_write_frame(mode, ref sess, fd, H2_FRAME_HEADERS, hflags, sid,
-                    block, len(block)) {
+                    ref block, len(block)) {
     return 1;
   }
-  let sent = 0;
-  let stalls = 0;
-  while sent < len(rbody) {
-    let cidx = h2_slot_find(ref st, sid);
-    let swin = 0;
-    let cwin = st.conn_send_win;
-    if cidx >= 0 { swin = get(ref st.send_wins, cidx); }
-    let chunk = len(rbody) - sent;
-    if chunk > st.peer_max_frame { chunk = st.peer_max_frame; }
-    if chunk > cwin { chunk = cwin; }
-    if chunk > swin { chunk = swin; }
-    if chunk <= 0 {
-      stalls = stalls + 1;
-      if stalls > 20 { return 1; }
-      let ftype = 0;
-      let fflags = 0;
-      let fsid = 0;
-      let fraw = 0;
-      let fplen = 0;
-      let rc = h2_read_frame(mode, ref sess, fd, ref buf, ref pos,
-                             ref buf_len, ref mem, ref mem_pos, ref eof,
-                             ref ftype, ref fflags, ref fsid, ref fraw,
-                             ref scratch, ref fplen);
-      if rc != 1 { return 1; }
-      if h2_dispatch(ref st, ref dyn, mode, ref sess, fd, ref pool, ref pool_len, ftype, fflags, fsid, fraw,
-                     scratch, fplen, max_body) != 0 { return 1; }
-      if h2_slot_find(ref st, sid) < 0 { return 0; }
-      continue;
+  let off = 0;
+  let send_body = !is_head;
+  let pfd = io_fd(ref pair);
+  while remaining > 0 {
+    let chunk = st.peer_max_frame;
+    if chunk > 16384 { chunk = 16384; }
+    if chunk > remaining { chunk = remaining; }
+    if send_body {
+      let cidx = h2_slot_find(ref st, sid);
+      if cidx < 0 { return 0; }
+      let swin = get(ref st.send_wins, cidx);
+      let cwin = st.conn_send_win;
+      if chunk > cwin { chunk = cwin; }
+      if chunk > swin { chunk = swin; }
+      if chunk <= 0 {
+        let ftype = 0;
+        let fflags = 0;
+        let fsid = 0;
+        let fraw = 0;
+        let fplen = 0;
+        let rc = h2_read_frame(mode, ref sess, fd, ref buf, ref pos,
+                               ref buf_len, ref mem, ref mem_pos, ref eof,
+                               ref ftype, ref fflags, ref fsid, ref fraw,
+                               ref scratch, ref fplen);
+        if rc != 1 { return 1; }
+        if h2_dispatch(ref st, ref dyn, mode, ref sess, fd, ref pool, ref pool_len, ftype, fflags, fsid, fraw,
+                       ref scratch, fplen, max_body) != 0 { return 1; }
+        if h2_slot_find(ref st, sid) < 0 { return 0; }
+        continue;
+      }
     }
-    stalls = 0;
-    let piece = rbody[sent .. sent + chunk];
-    let dflags = 0;
-    if sent + chunk >= len(rbody) { dflags = H2_FLAG_END_STREAM; }
-    if !h2_write_frame(mode, ref sess, fd, H2_FRAME_DATA, dflags, sid,
-                       piece, chunk) {
-      return 1;
+    let got = 0;
+    if off < prefix_len {
+      let avail = prefix_len - off;
+      if chunk > avail { chunk = avail; }
+      if io_bytes_copy(ref sendbuf, 9, ref headbuf, hlen + off, chunk) < 0 {
+        return 1;
+      }
+      off = off + chunk;
+      got = chunk;
+    } else {
+      let n = io_read_into(pfd, ref sendbuf, 9, chunk);
+      if n <= 0 { return 1; }
+      got = n;
     }
-    st.conn_send_win = st.conn_send_win - chunk;
-    let cidx2 = h2_slot_find(ref st, sid);
-    if cidx2 >= 0 {
-      set(ref st.send_wins, cidx2, get(ref st.send_wins, cidx2) - chunk);
+    remaining = remaining - got;
+    if send_body {
+      let dflags = 0;
+      if remaining == 0 { dflags = H2_FLAG_END_STREAM; }
+      if !h2_write_frame_at(mode, ref sess, fd, H2_FRAME_DATA, dflags, sid,
+                            ref sendbuf, 0, got) {
+        return 1;
+      }
+      st.conn_send_win = st.conn_send_win - got;
+      let cidx2 = h2_slot_find(ref st, sid);
+      if cidx2 >= 0 {
+        set(ref st.send_wins, cidx2, get(ref st.send_wins, cidx2) - got);
+      }
     }
-    sent = sent + chunk;
   }
   let fidx = h2_slot_find(ref st, sid);
   if fidx >= 0 { h2_slot_remove(ref st, fidx); }
@@ -1422,7 +1456,7 @@ fn h2_serve_conn(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes,
     sp[si * 6 + 5] = v & 255;
     si = si + 1;
   }
-  if !h2_write_frame(mode, ref sess, fd, H2_FRAME_SETTINGS, 0, 0, sp, 36) {
+  if !h2_write_frame(mode, ref sess, fd, H2_FRAME_SETTINGS, 0, 0, ref sp, 36) {
     return 1;
   }
   let wu = buffer(4);
@@ -1431,7 +1465,7 @@ fn h2_serve_conn(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes,
   wu[1] = (big >> 16) & 255;
   wu[2] = (big >> 8) & 255;
   wu[3] = big & 255;
-  if !h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, 0, wu, 4) {
+  if !h2_write_frame(mode, ref sess, fd, H2_FRAME_WINDOW, 0, 0, ref wu, 4) {
     return 1;
   }
   st.conn_recv_win = st.conn_recv_win + big;
@@ -1440,22 +1474,18 @@ fn h2_serve_conn(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes,
   let done = false;
   let first_frame = true;
   let fpayload = buffer(81920);
+  let headbuf = buffer(65536);
+  let sendbuf = buffer(65536);
   while !done {
     if len(st.sids) == 0 && len(st.ready) == 0 {
       pool_len = 0;
     }
     if len(st.ready) > 0 {
-      let sid = get(ref st.ready, 0);
-      let nr = List[int]();
-      let ri = 1;
-      while ri < len(st.ready) {
-        push(ref nr, get(ref st.ready, ri));
-        ri = ri + 1;
-      }
-      st.ready = nr;
+      let sid = pop(ref st.ready);
       if h2_process(ref st, ref dyn, mode, ref sess, fd, ref pair, ref buf, ref pos,
                     ref buf_len, ref mem, ref mem_pos, ref eof, ref pool,
-                    ref pool_len, ref fpayload, sid, max_body) != 0 {
+                    ref pool_len, ref fpayload, ref headbuf, ref sendbuf,
+                    sid, max_body) != 0 {
         done = true;
       }
     } else {
@@ -1473,10 +1503,12 @@ fn h2_serve_conn(ref st: H2State, ref dyn: HpackDyn, mode: int, ref sess: bytes,
       } else if first_frame && ftype != H2_FRAME_SETTINGS {
         h2_goaway(ref st, mode, ref sess, fd, H2_ERR_PROTOCOL);
         done = true;
-      } else if h2_dispatch(ref st, ref dyn, mode, ref sess, fd, ref pool,
+      } else {
+        if h2_dispatch(ref st, ref dyn, mode, ref sess, fd, ref pool,
                             ref pool_len, ftype, fflags, fsid,
-                            fraw, fpayload, fplen, max_body) != 0 {
-        done = true;
+                            fraw, ref fpayload, fplen, max_body) != 0 {
+          done = true;
+        }
       }
       first_frame = false;
     }
@@ -1523,7 +1555,7 @@ fn h2_reason(status: int) -> string {
 }
 
 fn h2_parse_status(s: string) -> int {
-  if len(s) == 0 { return 0 - 1; }
+  if len(s) != 3 { return 0 - 1; }
   let v = 0;
   let i = 0;
   while i < len(s) {
@@ -1532,6 +1564,7 @@ fn h2_parse_status(s: string) -> int {
     v = v * 10 + c - 48;
     i = i + 1;
   }
+  if v < 100 || v > 599 { return 0 - 1; }
   return v;
 }
 
@@ -1556,7 +1589,7 @@ fn h2_client_window_update(ref sess: bytes, fd: int, sid: int, inc: int) -> bool
   p[1] = (inc >> 16) & 255;
   p[2] = (inc >> 8) & 255;
   p[3] = inc & 255;
-  return h2_write_frame(1, ref sess, fd, H2_FRAME_WINDOW, 0, sid, p, 4);
+  return h2_write_frame(1, ref sess, fd, H2_FRAME_WINDOW, 0, sid, ref p, 4);
 }
 
 pub fn http2_client_exchange(fd: int, method: string, scheme: string,
@@ -1589,7 +1622,7 @@ pub fn http2_client_exchange(fd: int, method: string, scheme: string,
   sp[9] = (H2_OUR_MAX_FRAME >> 16) & 255;
   sp[10] = (H2_OUR_MAX_FRAME >> 8) & 255;
   sp[11] = H2_OUR_MAX_FRAME & 255;
-  if !h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, 0, 0, sp, 12) {
+  if !h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, 0, 0, ref sp, 12) {
     return h2_client_fail("h2: cannot write SETTINGS");
   }
   let body_b = bytes(body);
@@ -1606,7 +1639,7 @@ pub fn http2_client_exchange(fd: int, method: string, scheme: string,
     let frag = block[sent..sent + take];
     let ftype = H2_FRAME_HEADERS;
     if !first { ftype = H2_FRAME_CONTINUATION; }
-    if !h2_write_frame(1, ref sess, fd, ftype, flags, 1, frag, take) {
+    if !h2_write_frame(1, ref sess, fd, ftype, flags, 1, ref frag, take) {
       return h2_client_fail("h2: cannot write HEADERS");
     }
     sent = sent + take;
@@ -1637,7 +1670,7 @@ pub fn http2_client_exchange(fd: int, method: string, scheme: string,
         if last_data { dflags = H2_FLAG_END_STREAM; }
         let chunk = body_b[body_sent..body_sent + room];
         if !h2_write_frame(1, ref sess, fd, H2_FRAME_DATA, dflags, 1,
-                           chunk, room) {
+                           ref chunk, room) {
           return h2_client_fail("h2: cannot write DATA");
         }
         body_sent = body_sent + room;
@@ -1689,8 +1722,9 @@ pub fn http2_client_exchange(fd: int, method: string, scheme: string,
           }
           i = i + 6;
         }
+        let empty_ack = buffer(0);
         if !h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, H2_FLAG_ACK,
-                           0, buffer(0), 0) {
+                           0, ref empty_ack, 0) {
           return h2_client_fail("h2: cannot ack SETTINGS");
         }
       }
@@ -1700,7 +1734,7 @@ pub fn http2_client_exchange(fd: int, method: string, scheme: string,
       }
       if (flags & H2_FLAG_ACK) == 0 &&
          !h2_write_frame(1, ref sess, fd, H2_FRAME_PING, H2_FLAG_ACK, 0,
-                         payload, payload_len) {
+                         ref payload, payload_len) {
         return h2_client_fail("h2: cannot ack PING");
       }
     } else if ftype == H2_FRAME_WINDOW {
@@ -1802,7 +1836,7 @@ pub fn http2_client_exchange(fd: int, method: string, scheme: string,
   gp[1] = 0;
   gp[2] = 0;
   gp[3] = 1;
-  h2_write_frame(1, ref sess, fd, H2_FRAME_GOAWAY, 0, 0, gp, 8);
+  h2_write_frame(1, ref sess, fd, H2_FRAME_GOAWAY, 0, 0, ref gp, 8);
   let bb = pool[0..pool_len];
   return HttpResponse { status: status, reason: h2_reason(status),
                         headers: resp_headers, body: str(bb), error: "" };

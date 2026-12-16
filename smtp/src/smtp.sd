@@ -139,7 +139,13 @@ fn smtp_reply(ref s: bytes, ref inbox: string) -> int {
     let line = inbox[0..nl];
     inbox = inbox[nl + 1..len(inbox)];
     if len(line) < 3 { return -1; }
-    code = int(line[0..3]);
+    let c0 = byte_at(line, 0);
+    let c1 = byte_at(line, 1);
+    let c2 = byte_at(line, 2);
+    if c0 < 48 || c0 > 57 || c1 < 48 || c1 > 57 || c2 < 48 || c2 > 57 {
+      return -1;
+    }
+    code = (c0 - 48) * 100 + (c1 - 48) * 10 + (c2 - 48);
     // "250-" continues a multiline reply, "250 " ends it.
     if len(line) < 4 || byte_at(line, 3) != 45 { return code; }
   }

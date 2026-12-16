@@ -29,25 +29,22 @@ struct DbResult {
   error: string;
 }
 
-fn db_hex_digit(value: int) -> string {
-  if value < 10 { return str(value); }
-  if value == 10 { return "a"; }
-  if value == 11 { return "b"; }
-  if value == 12 { return "c"; }
-  if value == 13 { return "d"; }
-  if value == 14 { return "e"; }
-  return "f";
+fn db_hex_char(digit: int) -> int {
+  if digit < 10 { return 48 + digit; }
+  return 87 + digit;
 }
 
 pub fn db_hex_encode(value: bytes) -> string {
-  let out = "";
+  let n = len(value);
+  let out = buffer(n * 2);
   let i = 0;
-  while i < len(value) {
+  while i < n {
     let b = value[i];
-    out = out + db_hex_digit(b / 16) + db_hex_digit(b % 16);
+    out[i * 2] = u8(db_hex_char(b / 16));
+    out[i * 2 + 1] = u8(db_hex_char(b % 16));
     i = i + 1;
   }
-  return out;
+  return string_from_bytes(out, n * 2);
 }
 
 fn db_hex_value(c: int) -> int {
@@ -58,16 +55,66 @@ fn db_hex_value(c: int) -> int {
 }
 
 pub fn db_hex_decode(text: string) -> bytes {
-  let count = len(text) / 2;
+  let ok = db_hex_ok(text);
+  let count = 0;
+  if ok { count = len(text) / 2; }
   let out = buffer(count);
-  let i = 0;
-  while i < count {
-    let hi = db_hex_value(byte_at(text, i * 2));
-    let lo = db_hex_value(byte_at(text, i * 2 + 1));
-    out[i] = hi * 16 + lo;
-    i = i + 1;
+  if ok {
+    let i = 0;
+    while i < count {
+      let hi = db_hex_value(byte_at(text, i * 2));
+      let lo = db_hex_value(byte_at(text, i * 2 + 1));
+      out[i] = hi * 16 + lo;
+      i = i + 1;
+    }
   }
   return out;
+}
+
+pub fn db_hex_ok(text: string) -> bool {
+  if len(text) % 2 != 0 { return false; }
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) ||
+         (c >= 97 && c <= 102)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn db_numeric_ok(text: string) -> bool {
+  let n = len(text);
+  if n == 0 { return false; }
+  let i = 0;
+  let c0 = byte_at(text, 0);
+  if c0 == 43 || c0 == 45 { i = 1; }
+  let digits = 0;
+  while i < n && byte_at(text, i) >= 48 && byte_at(text, i) <= 57 {
+    digits = digits + 1;
+    i = i + 1;
+  }
+  if i < n && byte_at(text, i) == 46 {
+    i = i + 1;
+    while i < n && byte_at(text, i) >= 48 && byte_at(text, i) <= 57 {
+      digits = digits + 1;
+      i = i + 1;
+    }
+  }
+  if digits == 0 { return false; }
+  if i < n && (byte_at(text, i) == 69 || byte_at(text, i) == 101) {
+    i = i + 1;
+    if i < n && (byte_at(text, i) == 43 || byte_at(text, i) == 45) { i = i + 1; }
+    let exp_digits = 0;
+    while i < n && byte_at(text, i) >= 48 && byte_at(text, i) <= 57 {
+      exp_digits = exp_digits + 1;
+      i = i + 1;
+    }
+    if exp_digits == 0 { return false; }
+  }
+  return i == n;
 }
 
 pub fn db_null() -> DbValue {

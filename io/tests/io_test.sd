@@ -133,6 +133,7 @@ fn main() {
   check(srv >= 0, "accepted");
   let peer = io_peer_port(srv);
   check(peer > 0, "getpeername gives the client's port");
+  check(io_peer_ip(srv) == "127.0.0.1", "getpeername gives the client's IP");
 
   // Stage the request in slot 0's window and push it out of the arena.
   let off = io_window_off(0, 16);
@@ -183,6 +184,7 @@ fn main() {
   check(io_epoll_add(ep, lfd, true, false, 1) == 0, "second listener armed");
   cfd = io_connect_tcp(2130706433, port + 1);
   check(cfd >= 0, "second connect");
+  check(io_epoll_add(ep, cfd, true, false, 2) == 0, "second client armed");
   srv = -1;
   guard = 0;
   while srv < 0 && guard < 40 {

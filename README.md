@@ -109,9 +109,9 @@ seed-libs/
   run-tests-windows.sd Windows runner (Seed); drives the native seedc
 ```
 
-Each library is a single self-contained file so a program can import any
-subset without duplicate definitions. Functions carry a package prefix
-(`text_`, `cli_`, `fs_`).
+Each library has one primary module (some have additional source modules)
+and can be imported as a subset without duplicate definitions. Functions carry
+a package prefix (`text_`, `cli_`, `fs_`).
 
 The compiler resolves source imports textually; `seed.toml` declares local
 source trees for the installed project build. The original starter packages
@@ -326,8 +326,8 @@ automation are not implemented yet.
 | `web` | bounded breadth-first crawl over hostname and local links | experimental; max 64 pages, no TLS/JavaScript |
 | `sync` | shared atomic words, futex park/wake and a blocking lock between spawned tasks | experimental; Linux x86-64 and macOS arm64 (cooperative futex scheduler; `peek64`/`poke64` and `futex` are refused on Windows) |
 | `io` | the traps one event loop needs, named: epoll, eventfd, timerfd, sockets, clocks | experimental; Linux x86-64 runs the epoll/eventfd/timerfd module, macOS arm64 runs `io_macos.sd` (poll(2) readiness and EVFILT_SIGNAL for signalfd) with the same API. Deliberately thin — it exports functions and predicates, never a constant, so a caller writes no `unsafe` |
-| `channel` | bounded message queues between tasks: one shared page, whole messages in order, a drain-then-report close, and a descriptor for `poll` only on the queues a caller arms | experimental; Linux x86-64 and macOS arm64 for the same cooperative scheduler as `sync` — `tests/channel_bench.sd` has the cost against a socketpair |
-| `task` | a table of worker slots over those queues, one shared answer queue and one descriptor for the whole pool | experimental; Linux x86-64 and macOS arm64 (cooperative futex scheduler, so no Linux parallel speedup) and not an M:N scheduler — the caller owns the `spawn` loops; `tests/task_bench.sd` has the cost against a socketpair per slot at sixteen live workers |
+| `channel` | bounded message queues between tasks: one shared page, whole messages in order, a drain-then-report close, and a descriptor for `poll` only on the queues a caller arms | experimental; Linux x86-64 and macOS arm64 for the same cooperative scheduler as `sync` — `channel/tests/channel_bench.sd` has the cost against a socketpair |
+| `task` | a table of worker slots over those queues, one shared answer queue and one descriptor for the whole pool | experimental; Linux x86-64 and macOS arm64 (cooperative futex scheduler, so no Linux parallel speedup) and not an M:N scheduler — the caller owns the `spawn` loops; `task/tests/task_bench.sd` has the cost against a socketpair per slot at sixteen live workers |
 | `mem` | arena segment arithmetic for sizing a task's allocations, plus this desk's live and peak water marks | experimental; the budget constants describe the hosted Linux runtime, where a task's carved segments are capped at 8 MiB and go back to the parent only when the task exits |
 | `crypto` | SHA-256, SHA-384, HMAC, HKDF, MGF1, AES-256-GCM and X25519 written in Seed against the kernel alone | experimental; the portable table AES is not constant-time (hardware AES-NI is used when present, and the TLS session layer refuses to run without it), MGF1 exists for `rsa`'s PSS padding, and signatures are verified by `rsa`, not here |
 | `asn1` | strict DER reader: tags, definite lengths, OIDs, integers, printable strings and UTCTime/GeneralizedTime | experimental; refuses BER, indefinite length and non-shortest lengths, reports failure as `false` and never panics on untrusted bytes |
@@ -335,7 +335,7 @@ automation are not implemented yet.
 | `rsa` | RSAPublicKey DER reader with PKCS#1 v1.5 and PSS SHA-256 signature verification over it | experimental; verifies, never signs; no chain building, keys of 256–516 bytes, and no blinding, so the arithmetic follows the signature |
 | `ecdsa` | ECDSA over NIST P-256 with SHA-256 and P-384 with SHA-384: SPKI and certificate point reading, DER and raw `(r, s)` verification, on-curve checks | experimental; verifies, never signs; no constant-time path — a scalar multiplication's shape follows the scalar |
 | `x509` | X.509 certificate fields, validity window and RFC 6125 name matching over the caller's DER | experimental; parses and reports, verifies no signature and builds no chain — `rsa` and `ecdsa` do the verification |
-| `tls` | TLS 1.3 records, client sessions and a shape for a caller that owns its transport, all over `crypto`, `x509`, `rsa` and `ecdsa` | experimental; client only — TLS 1.2, a server and Windows are open; `tests/tls_interop.sh` runs it against an OpenSSL server |
+| `tls` | TLS 1.3 records, client sessions and a shape for a caller that owns its transport, all over `crypto`, `x509`, `rsa` and `ecdsa` | experimental; client only — TLS 1.2, a server and Windows are open; `tls/tests/run_tls_interop.sd` runs it against an OpenSSL server |
 | `db` | shared `DbValue`/`DbResult`, accessors and blob hex conversion | starter; a float cell exposes its exact text because the language has no f64 conversion |
 | `sqlite` | SQLite 3: open, scripts, prepared queries, typed rows, blobs and `?` parameters | starter; uses the system SQLite (`winsqlite3.dll` on Windows) |
 | `postgres` | native PostgreSQL v3 protocol (cleartext/SCRAM-SHA-256 auth, simple and extended queries, typed text results) plus the `postgres_ffi` libpq module and `pg_migrations`/`pg_migrations_libpq` migration ledgers in the same package | experimental; native has no TLS or MD5 yet, IPv4/IPv6 literals, one result set per query; the libpq module needs `libpq.so.5`/`libpq.dll`/Homebrew `libpq` |

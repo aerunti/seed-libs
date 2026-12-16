@@ -104,11 +104,18 @@ fn cli_to_int(s: string) -> Option[int] {
   }
   if i == len(s) { return Option.None; }
   let value = 0;
+  let last_digit = 7;
+  if negative { last_digit = 8; }
   let j = i;
   while j < len(s) {
     let c = byte_at(s, j);
     if c < 48 || c > 57 { return Option.None; }
-    value = value * 10 + (c - 48);
+    let digit = c - 48;
+    if value > 922337203685477580 ||
+       (value == 922337203685477580 && digit > last_digit) {
+      return Option.None;
+    }
+    value = value * 10 + digit;
     j = j + 1;
   }
   if negative { value = 0 - value; }

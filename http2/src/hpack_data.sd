@@ -549,3 +549,90 @@ pub fn hpack_huff_lens(ref out: List[int]) {
     push(ref out, 26);
     push(ref out, 30);
 }
+
+pub struct HpackHuffTrie {
+  left: List[int];
+  right: List[int];
+  sym: List[int];
+}
+
+pub fn hpack_huff_build(ref left: List[int], ref right: List[int],
+                        ref sym: List[int]) {
+  let codes = List[int]();
+  let lens = List[int]();
+  hpack_huff_codes(ref codes);
+  hpack_huff_lens(ref lens);
+  push(ref left, -1);
+  push(ref right, -1);
+  push(ref sym, -1);
+  let s = 0;
+  while s < len(codes) {
+    let code = get(ref codes, s);
+    let len = get(ref lens, s);
+    let node = 0;
+    let bit = len - 1;
+    while bit >= 0 {
+      let b = (code >> bit) & 1;
+      let next = 0;
+      if b == 0 { next = get(ref left, node); }
+      else { next = get(ref right, node); }
+      if next < 0 {
+        next = len(left);
+        push(ref left, -1);
+        push(ref right, -1);
+        push(ref sym, -1);
+        if b == 0 { left[node] = next; } else { right[node] = next; }
+      }
+      node = next;
+      bit = bit - 1;
+    }
+    sym[node] = s;
+    s = s + 1;
+  }
+}
+
+pub fn hpack_huff_trie() -> HpackHuffTrie {
+  let left = List[int]();
+  let right = List[int]();
+  let sym = List[int]();
+  hpack_huff_build(ref left, ref right, ref sym);
+  return HpackHuffTrie { left: left, right: right, sym: sym };
+}
+
+pub fn hpack_huff_decode(data: bytes, ref trie: HpackHuffTrie,
+                         ref out: bytes, ref olen: int) -> bool {
+  let node = 0;
+  let bits = 0;
+  let code = 0;
+  let last_end = 0;
+  let bitpos = 0;
+  let total = len(data) * 8;
+  while bitpos < total {
+    let bit = (data[bitpos / 8] >> (7 - bitpos % 8)) & 1;
+    code = (code << 1) | bit;
+    bits = bits + 1;
+    bitpos = bitpos + 1;
+    let next = 0;
+    if bit == 0 { next = get(ref trie.left, node); }
+    else { next = get(ref trie.right, node); }
+    if next < 0 || bits > 30 { return false; }
+    node = next;
+    let found = get(ref trie.sym, node);
+    if found >= 0 {
+      if found == 256 { return false; }
+      if olen + 1 > len(out) { return false; }
+      out[olen] = u8(found);
+      olen = olen + 1;
+      node = 0;
+      bits = 0;
+      code = 0;
+      last_end = bitpos;
+    }
+  }
+  if bits > 0 {
+    if bits > 7 { return false; }
+    if code != (1 << bits) - 1 { return false; }
+    if last_end == 0 && olen > 0 { return false; }
+  }
+  return true;
+}

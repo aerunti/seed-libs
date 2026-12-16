@@ -59,5 +59,26 @@ fn main() {
   let dflt = ratelimit_new(0);
   check(dflt.capacity == 1024, "capacity floor is 1024");
 
+  // Shared-page buckets: two independent callers (as two connection tasks
+  // would) draw on the same burst through one sync page.
+  let page = sync_page_open(8192);
+  check(page > 0, "shared page opens");
+  check(ratelimit_shared_take(page, "10.0.0.1", 10, 3, 5000), "shared: 1");
+  check(ratelimit_shared_take(page, "10.0.0.1", 10, 3, 5000), "shared: 2");
+  check(ratelimit_shared_take(page, "10.0.0.1", 10, 3, 5000), "shared: 3");
+  check(!ratelimit_shared_take(page, "10.0.0.1", 10, 3, 5000),
+        "shared: burst exhausted across callers");
+  check(ratelimit_shared_retry_after_ms(page, "10.0.0.1", 10, 3, 5000) == 100,
+        "shared: retry after 100ms at 10/s");
+  check(ratelimit_shared_take(page, "10.0.0.2", 10, 3, 5000),
+        "shared: other key unaffected");
+  check(ratelimit_shared_take(page, "10.0.0.1", 10, 3, 5100),
+        "shared: refill after 100ms");
+  check(!ratelimit_shared_take(0, "10.0.0.1", 10, 3, 5100),
+        "shared: no page fails closed");
+  check(!ratelimit_shared_take(page, "10.0.0.1", 0, 3, 5100),
+        "shared: zero rate fails closed");
+  sync_page_close(page, 8192);
+
   print("ok");
 }

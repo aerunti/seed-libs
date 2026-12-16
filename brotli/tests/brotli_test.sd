@@ -45,7 +45,6 @@ fn check_case(name: string, comp: bytes, expected: bytes) {
     while di < len(out) && di < len(expected) && out[di] == expected[di] { di = di + 1; }
     check(false, name + " diff at " + str(di));
   }
-  print("ok " + name + "\n");
 }
 
 fn roundtrip(data: bytes, name: string) {
@@ -55,7 +54,6 @@ fn roundtrip(data: bytes, name: string) {
   let out = brotli_decompress(comp, ref olen, ref err);
   check(olen >= 0, name + ": encoder output rejected: " + err);
   check(eq_bytes(out, data), name + ": encoder roundtrip mismatch");
-  print("ok rt " + name + " " + str(len(data)) + " -> " + str(len(comp)) + "\n");
 }
 
 fn main() {
@@ -351,7 +349,6 @@ fn main() {
   let terr = "";
   brotli_decompress(trunc, ref tolen, ref terr);
   check(tolen < 0, "truncated stream must be rejected");
-  print("ok truncated rejected\n");
   roundtrip(buffer(0), "empty");
   roundtrip(bytes("hello world"), "hello");
   let a5k = buffer(5000);
@@ -371,5 +368,5 @@ fn main() {
   let xi = 0;
   while xi < 120 { text = text + "The quick brown fox jumps. "; xi = xi + 1; }
   roundtrip(bytes(text), "text");
-  print("all brotli tests passed\n");
+  print("ok");
 }

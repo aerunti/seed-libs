@@ -111,10 +111,11 @@ pub fn guard_parse_port(text: string) -> int {
     if !guard_is_digit(code) {
       return -1;
     }
-    value = value * 10 + (code - 48);
-    if value > GUARD_MAX_PORT {
+    let digit = code - 48;
+    if value > 6553 || (value == 6553 && digit > 5) {
       return -1;
     }
+    value = value * 10 + digit;
     i = i + 1;
   }
   return value;
@@ -181,10 +182,11 @@ fn guard_find(text: string, needle: string, from: int) -> int {
   }
   let i = from;
   while i + span <= size {
-    let hit = guard_slice(text, i, i + span);
-    if hit == needle {
-      return i;
+    let j = 0;
+    while j < span && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
     }
+    if j == span { return i; }
     i = i + 1;
   }
   return -1;
@@ -221,6 +223,7 @@ pub fn guard_v4_public(octets: bytes) -> bool {
     || (a == 100 && b >= 64 && b <= 127)
     || (a == 198 && (b == 18 || b == 19))
     || (a == 192 && b == 0 && c <= 2)
+    || (a == 192 && b == 88 && c == 99)
     || (a == 198 && b == 51 && c == 100)
     || (a == 203 && b == 0 && c == 113)
     || a >= 224;
@@ -242,14 +245,28 @@ pub fn guard_v6_public(octets: bytes) -> bool {
   let s5 = guard_segment(octets, 5);
   let s6 = guard_segment(octets, 6);
   let s7 = guard_segment(octets, 7);
-  if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && s6 == 0 {
-    if s7 == 0 || s7 == 1 {
-      return false;
-    }
+  if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 {
+    return false;                       // ::/96 (unspecified, loopback, v4-compatible)
   }
   if (s0 & 0xff00) == 0xff00 {
-    return false;
+    return false;                       // multicast
   }
+  if s0 == 0x0100 && s1 == 0 && s2 == 0 && s3 == 0 {
+    return false;                       // discard-only 100::/64
+  }
+  if s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 {
+    return false;                       // NAT64 64:ff9b::/96
+  }
+  if s0 == 0x2001 {
+    if s1 == 0 { return false; }                       // Teredo
+    if s1 == 0x0002 && s2 == 0 { return false; }       // benchmarking
+    if (s1 & 0xfff0) == 0x0010 { return false; }       // ORCHID
+    if (s1 & 0xfff0) == 0x0020 { return false; }       // ORCHIDv2
+  }
+  if s0 == 0x2002 {
+    return false;                       // 6to4
+  }
+  let site_local = (s0 & 0xffc0) == 0xfec0;
   if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0xffff {
     let four = buffer(GUARD_V4_OCTETS);
     four[0] = (s6 >> 8) & 255;
@@ -261,7 +278,7 @@ pub fn guard_v6_public(octets: bytes) -> bool {
   let unique_local = (s0 & 0xfe00) == 0xfc00;
   let link_local = (s0 & 0xffc0) == 0xfe80;
   let documentation = s0 == 0x2001 && s1 == 0x0db8;
-  return !(unique_local || link_local || documentation);
+  return !(unique_local || link_local || documentation || site_local);
 }
 
 /// Policy for an address given as octets: 4 for v4, 16 for v6. Any other

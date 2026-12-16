@@ -243,6 +243,74 @@ fn main() {
                         buffer(12), buffer(0), buffer(0))) ==
         "530f8afbc74536b9a963b4f1c4cb738b", "gcm spec test case 13");
 
+  // QUIC seals a packet in place. The caller-owned 16 KiB ctx adds the
+  // scratch tail used by gcm_seal_inplace; compare it with the ordinary
+  // separate-buffer seal over a full 1200-byte packet, header as AAD.
+  let keyctx = gcm_key(key);
+  let sctx = buffer(16384);
+  i = 0;
+  while i < len(keyctx) { sctx[i] = keyctx[i]; i = i + 1; }
+  let inonce = buffer(12);
+  i = 0;
+  while i < 12 { inonce[i] = i + 1; i = i + 1; }
+  let ihdr = 7;
+  let inlen = 1200;
+  let plain = buffer(inlen);
+  let inpkt = buffer(ihdr + inlen + 16);
+  let outpkt = buffer(ihdr + inlen + 16);
+  i = 0;
+  while i < ihdr { inpkt[i] = i; outpkt[i] = i; i = i + 1; }
+  i = 0;
+  while i < inlen {
+    plain[i] = (i * 7 + 3) & 255;
+    inpkt[ihdr + i] = plain[i];
+    outpkt[ihdr + i] = plain[i];
+    i = i + 1;
+  }
+  let ist1 = buffer(((inlen + 15) / 16) * 16);
+  let ist2 = buffer(((inlen + 15) / 16) * 16);
+  check(gcm_seal_inplace(ref sctx, ref inonce, ref inpkt, ihdr,
+                         ihdr + inlen, ref ist1),
+        "gcm in-place seal");
+  let iaad = clone(outpkt[0..ihdr]);
+  check(gcm_seal_at_rs(ref sctx, ref inonce, ref iaad, ref plain,
+                       0, inlen, ref outpkt, ihdr, ref ist2),
+        "gcm separate seal");
+  check(hex(inpkt[ihdr .. ihdr + inlen + 16]) ==
+        hex(outpkt[ihdr .. ihdr + inlen + 16]),
+        "gcm in-place seal matches the separate path");
+  check(hex(inpkt[0..ihdr]) == hex(outpkt[0..ihdr]),
+        "gcm in-place seal leaves the header untouched");
+  // Split seal (QUIC stream path): AAD header, frame prefix already in dst,
+  // and payload from a separate source must match the contiguous seal.
+  let spkt = buffer(11 + 7 + inlen + 16);
+  let rpkt = buffer(11 + 7 + inlen + 16);
+  i = 0;
+  while i < 11 + 7 {
+    spkt[i] = (i * 3 + 1) & 255;
+    rpkt[i] = spkt[i];
+    i = i + 1;
+  }
+  i = 0;
+  while i < inlen {
+    rpkt[11 + 7 + i] = plain[i];
+    i = i + 1;
+  }
+  let sst = buffer(((7 + inlen + 15) / 16) * 16);
+  check(gcm_seal_split(ref sctx, ref inonce, ref spkt, 11, 7,
+                       ref plain, 0, inlen, ref sst),
+        "gcm split seal");
+  let refout = buffer(11 + 7 + inlen + 16);
+  let saad = clone(rpkt[0..11]);
+  check(gcm_seal_at_r(ref sctx, ref inonce, ref saad, ref rpkt, 11,
+                      7 + inlen, ref refout, 11),
+        "gcm contiguous reference seal");
+  check(hex(spkt[11..11 + 7 + inlen + 16]) ==
+        hex(refout[11..11 + 7 + inlen + 16]),
+        "gcm split seal matches the contiguous path");
+  check(hex(spkt[0..11]) == hex(rpkt[0..11]),
+        "gcm split seal leaves the AAD header untouched");
+
   let sealed = gcm_encrypt(key, iv, buffer(0), pt64);
   check(hex(sealed) ==
         "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad" +

@@ -20,6 +20,7 @@ import "../../http/src/http.sd";
 import "../../json/src/json.sd";
 import "gzip.sd";
 import "../../httpcache/src/httpcache.sd";
+import "../../sync/src/sync.sd";
 import "../../crypto/src/crypto.sd";
 import "../../ecdsa/src/ecdsa.sd";
 import "../../rsa/src/rsa.sd";
@@ -43,6 +44,8 @@ struct ProxyRoute {
 struct ProxyTable {
   routes: List[ProxyRoute];
   lb: string;       // "" or "first": first upstream of the group; "ip_hash"
+  shared_page: int;  // sync page for health/metrics/rr/least-conn (0 = local)
+  rr_cursor: int;    // round-robin cursor when no shared page is attached
 }
 
 struct ProxyResult {
@@ -141,8 +144,159 @@ fn in_list(ref xs: List[string], value: string) -> bool {
 }
 
 // ---------------------------------------------------------------- routing
+
+// ------------------------------------------------------------- shared page state
+// One sync page (seed-libs/sync) can be attached to a table so health,
+// round-robin, least-conn inflight counts and metrics survive across
+// connection tasks. Layout (words via sync_word): 0..1 lock, 2 requests,
+// 3 2xx, 4 3xx, 5 4xx, 6 5xx, 7 upstream errors, 8..9 bytes_out lo/hi,
+// 10 rate-limited, 11 round-robin ticket. Health starts at word 1024 with
+// an 8-word record per route: fails, window lo/hi, eject lo/hi, probe lo/hi,
+// inflight. The caller opens the page once (16384 bytes) and owns it.
+const PROXY_SHARED_HEALTH_WORD = 1024;
+const PROXY_SHARED_ROUTES = 128;
+
+fn proxy_shared_word(page: int, index: int, field: int, route: int) -> int {
+  return sync_word(page, PROXY_SHARED_HEALTH_WORD + route * 8 + field);
+}
+
+fn proxy_shared_get64_raw(page: int, word_index: int) -> int {
+  let lo = sync_get(sync_word(page, word_index));
+  let hi = sync_get(sync_word(page, word_index + 1));
+  return hi * 4294967296 + lo;
+}
+
+fn proxy_shared_get64_locked(page: int, word_index: int) -> int {
+  let lock = sync_lock_word(page, 0);
+  sync_lock(lock);
+  let v = proxy_shared_get64_raw(page, word_index);
+  sync_unlock(lock);
+  return v;
+}
+
+fn proxy_shared_set64(page: int, word_index: int, v: int) {
+  sync_set(sync_word(page, word_index), v & 4294967295);
+  sync_set(sync_word(page, word_index + 1), (v >> 32) & 4294967295);
+}
+
+fn proxy_route_eject_until(ref table: ProxyTable, index: int) -> int {
+  if table.shared_page > 0 && index < PROXY_SHARED_ROUTES {
+    return proxy_shared_get64_locked(table.shared_page,
+                                     PROXY_SHARED_HEALTH_WORD + index * 8 + 3);
+  }
+  return get(ref table.routes, index).eject_until_ms;
+}
+
+fn proxy_route_last_probe(ref table: ProxyTable, index: int) -> int {
+  if table.shared_page > 0 && index < PROXY_SHARED_ROUTES {
+    return proxy_shared_get64_locked(table.shared_page,
+                                     PROXY_SHARED_HEALTH_WORD + index * 8 + 5);
+  }
+  return get(ref table.routes, index).last_probe_ms;
+}
+
+// Zeroes every shared-health record (call on each accepted publish: route
+// order may have changed, and stale ejections must not follow a route).
+pub fn proxy_shared_health_reset(page: int) {
+  if page <= 0 { return; }
+  let lock = sync_lock_word(page, 0);
+  sync_lock(lock);
+  // Clear health fields 0..6 but keep field 7 (in-flight) intact: requests
+  // already running will decrement it when they finish, and zeroing it here
+  // would drive least_conn counters negative.
+  let r = 0;
+  while r < PROXY_SHARED_ROUTES {
+    let base = PROXY_SHARED_HEALTH_WORD + r * 8;
+    let f = 0;
+    while f < 7 {
+      sync_set(sync_word(page, base + f), 0);
+      f = f + 1;
+    }
+    r = r + 1;
+  }
+  sync_unlock(lock);
+}
+
+// Adds `delta` to a route's shared in-flight count (least_conn).
+pub fn proxy_route_inflight_add(page: int, index: int, delta: int) {
+  if page <= 0 || index < 0 || index >= PROXY_SHARED_ROUTES { return; }
+  sync_add(proxy_shared_word(page, 0, 7, index), delta);
+}
+
+// Records one finished exchange in the shared metrics words.
+pub fn proxy_metrics_shared_record(page: int, status: int, bytes_out: int,
+                                   upstream_err: bool) {
+  if page <= 0 { return; }
+  sync_add(sync_word(page, 2), 1);
+  if status >= 200 && status < 300 { sync_add(sync_word(page, 3), 1); }
+  else if status >= 300 && status < 400 { sync_add(sync_word(page, 4), 1); }
+  else if status >= 400 && status < 500 { sync_add(sync_word(page, 5), 1); }
+  else if status >= 500 { sync_add(sync_word(page, 6), 1); }
+  if status == 429 { sync_add(sync_word(page, 10), 1); }
+  if upstream_err { sync_add(sync_word(page, 7), 1); }
+  // 64-bit byte total as two 32-bit atomics: fetch_add gives each adder a
+  // unique linear position on the low word, so adding the carry to the high
+  // word yields the exact total without taking the global lock per request.
+  if bytes_out > 0 {
+    let hi_add = bytes_out / 4294967296;
+    let lo_add = bytes_out % 4294967296;
+    if lo_add > 0 {
+      let old = sync_add(sync_word(page, 8), lo_add);
+      if old + lo_add >= 4294967296 { sync_add(sync_word(page, 9), 1); }
+    }
+    if hi_add > 0 { sync_add(sync_word(page, 9), hi_add); }
+  }
+}
+
+fn proxy_shared_bytes(page: int) -> int {
+  let tries = 0;
+  while tries < 8 {
+    let lo1 = sync_get(sync_word(page, 8));
+    let hi1 = sync_get(sync_word(page, 9));
+    let lo2 = sync_get(sync_word(page, 8));
+    let hi2 = sync_get(sync_word(page, 9));
+    if lo1 == lo2 && hi1 == hi2 {
+      return hi2 * 4294967296 + lo2;
+    }
+    tries = tries + 1;
+  }
+  return sync_get(sync_word(page, 9)) * 4294967296 +
+         sync_get(sync_word(page, 8));
+}
+
+// Prometheus text exposition of the shared counters on `page`.
+pub fn proxy_metrics_shared_text(page: int) -> string {
+  let req = 0;
+  let c2 = 0;
+  let c3 = 0;
+  let c4 = 0;
+  let c5 = 0;
+  let uerr = 0;
+  let rl = 0;
+  let bytes = 0;
+  if page > 0 {
+    req = sync_get(sync_word(page, 2));
+    c2 = sync_get(sync_word(page, 3));
+    c3 = sync_get(sync_word(page, 4));
+    c4 = sync_get(sync_word(page, 5));
+    c5 = sync_get(sync_word(page, 6));
+    uerr = sync_get(sync_word(page, 7));
+    rl = sync_get(sync_word(page, 10));
+    bytes = proxy_shared_bytes(page);
+  }
+  return "usher_requests_total " + str(req) + "\n" +
+         "usher_responses_total{class=\"2xx\"} " + str(c2) + "\n" +
+         "usher_responses_total{class=\"3xx\"} " + str(c3) + "\n" +
+         "usher_responses_total{class=\"4xx\"} " + str(c4) + "\n" +
+         "usher_responses_total{class=\"5xx\"} " + str(c5) + "\n" +
+         "usher_upstream_errors_total " + str(uerr) + "\n" +
+         "usher_ratelimited_total " + str(rl) + "\n" +
+         "usher_bytes_out_total " + str(bytes) + "\n";
+}
+
 pub fn proxy_table_new() -> ProxyTable {
-  return ProxyTable { routes: List[ProxyRoute](), lb: "" };
+  return ProxyTable { routes: List[ProxyRoute](), lb: "",
+                      shared_page: 0, rr_cursor: 0 };
 }
 
 pub fn proxy_route_add(ref table: ProxyTable, prefix: string, host: string,
@@ -237,7 +391,7 @@ pub fn proxy_route_pick(ref table: ProxyTable, path: string,
     let r = get(ref table.routes, i);
     if r.prefix == prefix {
       push(ref all, i);
-      if r.kind == "static" || r.eject_until_ms <= now_ms {
+      if r.kind == "static" || proxy_route_eject_until(ref table, i) <= now_ms {
         push(ref healthy, i);
       }
     }
@@ -247,11 +401,11 @@ pub fn proxy_route_pick(ref table: ProxyTable, path: string,
     // Every member is ejected: take the least-sick (earliest expiry) and
     // let the caller fail or succeed on it - never refuse from the table.
     let best = get(ref all, 0);
-    let best_until = get(ref table.routes, best).eject_until_ms;
+    let best_until = proxy_route_eject_until(ref table, best);
     let j = 1;
     while j < len(all) {
       let cand = get(ref all, j);
-      let u = get(ref table.routes, cand).eject_until_ms;
+      let u = proxy_route_eject_until(ref table, cand);
       if u < best_until {
         best_until = u;
         best = cand;
@@ -260,7 +414,32 @@ pub fn proxy_route_pick(ref table: ProxyTable, path: string,
     }
     return best;
   }
-  if table.lb != "ip_hash" || len(healthy) <= 1 { return get(ref healthy, 0); }
+  if len(healthy) <= 1 { return get(ref healthy, 0); }
+  if table.lb == "round_robin" {
+    let ticket = table.rr_cursor;
+    if table.shared_page > 0 {
+      ticket = sync_add(sync_word(table.shared_page, 11), 1);
+    } else {
+      table.rr_cursor = table.rr_cursor + 1;
+    }
+    return get(ref healthy, ticket % len(healthy));
+  }
+  if table.lb == "least_conn" && table.shared_page > 0 {
+    let best = get(ref healthy, 0);
+    let best_n = sync_get(proxy_shared_word(table.shared_page, 0, 7, best));
+    let j = 1;
+    while j < len(healthy) {
+      let cand = get(ref healthy, j);
+      let n = sync_get(proxy_shared_word(table.shared_page, 0, 7, cand));
+      if n < best_n {
+        best_n = n;
+        best = cand;
+      }
+      j = j + 1;
+    }
+    return best;
+  }
+  if table.lb != "ip_hash" { return get(ref healthy, 0); }
   let slot = proxy_hash_pick(client_ip + " " + path, len(healthy));
   return get(ref healthy, slot);
 }
@@ -273,6 +452,41 @@ pub fn proxy_route_record(ref table: ProxyTable, index: int, ok: bool,
                           now_ms: int, max_fails: int, window_ms: int,
                           timeout_ms: int) {
   if index < 0 || index >= len(table.routes) { return; }
+  if table.shared_page > 0 && index < PROXY_SHARED_ROUTES {
+    let page = table.shared_page;
+    let base = PROXY_SHARED_HEALTH_WORD + index * 8;
+    if ok {
+      // Fast path: already healthy needs no write and no global lock.
+      let fails0 = sync_get(sync_word(page, base));
+      let eject0 = proxy_shared_get64_locked(page, base + 3);
+      if fails0 == 0 && eject0 == 0 { return; }
+    }
+    let lock = sync_lock_word(page, 0);
+    sync_lock(lock);
+    let fails = sync_get(sync_word(page, base));
+    let wstart = proxy_shared_get64_raw(page, base + 1);
+    let eject = proxy_shared_get64_raw(page, base + 3);
+    if ok {
+      sync_set(sync_word(page, base), 0);
+      proxy_shared_set64(page, base + 1, now_ms);
+      proxy_shared_set64(page, base + 3, 0);
+    } else {
+      if fails == 0 || (eject <= now_ms && now_ms - wstart > window_ms) {
+        fails = 0;
+        wstart = now_ms;
+      }
+      fails = fails + 1;
+      if fails >= max_fails {
+        proxy_shared_set64(page, base + 3, now_ms + timeout_ms);
+        proxy_shared_set64(page, base + 1, now_ms + timeout_ms);
+        fails = 0;
+      }
+      sync_set(sync_word(page, base), fails);
+      proxy_shared_set64(page, base + 1, wstart);
+    }
+    sync_unlock(lock);
+    return;
+  }
   let r = get(ref table.routes, index);
   if ok {
     r.fails = 0;
@@ -304,12 +518,39 @@ pub fn proxy_probe_upstream(host: string, port: int, timeout_ms: int) -> bool {
   let packed = 0;
   match net_ipv4_parse(host) {
     Result.Ok(p) => { packed = p; }
-    Result.Err(e) => { return false; }
+    Result.Err(e) => {
+      match net_ipv6_parse(host) {
+        Result.Ok(groups) => {
+          let addr6 = net_ipv6_octets(ref groups);
+          match net_connect6(addr6, port) {
+            Result.Ok(f) => { close(f); return true; }
+            Result.Err(e2) => { return false; }
+          }
+        }
+        Result.Err(e2) => {
+          match net_dns_ipv4_system(host) {
+            Result.Ok(p2) => { packed = p2; }
+            Result.Err(e3) => {
+              match net_dns_ipv6_system(host) {
+                Result.Ok(groups2) => {
+                  let addr6b = net_ipv6_octets(ref groups2);
+                  match net_connect6(addr6b, port) {
+                    Result.Ok(f2) => { close(f2); return true; }
+                    Result.Err(e4) => { return false; }
+                  }
+                }
+                Result.Err(e4) => { return false; }
+              }
+            }
+          }
+        }
+      }
+    }
   }
   let address = buffer(4);
   address[0] = packed / 16777216 % 256;
   address[1] = packed / 65536 % 256;
-  address[2] = packed / 256 % 256;
+  address[2] = (packed / 256) % 256;
   address[3] = packed % 256;
   match net_connect(address, port) {
     Result.Ok(f) => {
@@ -332,12 +573,22 @@ pub fn proxy_health_maintain(ref table: ProxyTable, now_ms: int,
   let i = 0;
   while i < len(table.routes) {
     let r = get(ref table.routes, i);
-    if r.kind == "proxy" && r.eject_until_ms > 0 &&
-       r.eject_until_ms <= now_ms &&
-       now_ms - r.last_probe_ms >= probe_interval_ms {
+    let eject_u = proxy_route_eject_until(ref table, i);
+    let last_p = proxy_route_last_probe(ref table, i);
+    if r.kind == "proxy" && eject_u > 0 &&
+       eject_u <= now_ms &&
+       now_ms - last_p >= probe_interval_ms {
       let ok = proxy_probe_upstream(r.host, r.port, probe_timeout_ms);
-      r.last_probe_ms = now_ms;
-      set(ref table.routes, i, r);
+      if table.shared_page > 0 && i < PROXY_SHARED_ROUTES {
+        let page = table.shared_page;
+        let lock = sync_lock_word(page, 0);
+        sync_lock(lock);
+        proxy_shared_set64(page, PROXY_SHARED_HEALTH_WORD + i * 8 + 5, now_ms);
+        sync_unlock(lock);
+      } else {
+        r.last_probe_ms = now_ms;
+        set(ref table.routes, i, r);
+      }
       proxy_route_record(ref table, i, ok, now_ms, max_fails, window_ms,
                          timeout_ms);
     }
@@ -688,7 +939,7 @@ pub fn proxy_serve_parsed(ref client: file, ref upstream: file, req: HttpRequest
   return proxy_serve_parsed_h2(ref client, ref upstream, req, client_ip,
                                scheme, req_ops, resp_ops, cors, ref cache,
                                cache_on, false, ref no_defer, ref no_fd,
-                               ref no_pfx);
+                               ref no_pfx, false);
 }
 
 // One HTTP/2 exchange against the upstream socket: the header block
@@ -723,7 +974,8 @@ pub fn proxy_serve_parsed_h2(ref client: file, ref upstream: file,
                              h2_upstream: bool,
                              ref defer_remaining: int,
                              ref defer_fd: int,
-                             ref defer_prefix: int) -> ProxyResult {
+                             ref defer_prefix: int,
+                             quiet_upstream_error: bool) -> ProxyResult {
   let cacheable = cache_on && req.method == "GET" &&
                   http_header_value(req.headers, "authorization") == "";
   let req_cc = lower(http_header_value(req.headers, "cache-control"));
@@ -756,7 +1008,9 @@ pub fn proxy_serve_parsed_h2(ref client: file, ref upstream: file,
     match http_write_all(ref upstream, head) {
       Result.Ok(wrote) => { }
       Result.Err(error) => {
-        proxy_send_error(ref client, 502, "Bad Gateway", error);
+        if !quiet_upstream_error {
+          proxy_send_error(ref client, 502, "Bad Gateway", error);
+        }
         return ProxyResult { status: 502, error: error, keep_client: false,
                              keep_upstream: false, bytes_out: 0 };
       }
@@ -813,7 +1067,7 @@ pub fn proxy_serve_parsed_h2(ref client: file, ref upstream: file,
                 scopy = peek_blen;
               }
             } else {
-              let scratch = buffer(16384);
+              let scratch = buffer(262144);
               let copied = http_body_copy(ref upstream, ref client,
                                           peek_blen - pfx, ref scratch);
               if copied < 0 {
@@ -840,7 +1094,9 @@ pub fn proxy_serve_parsed_h2(ref client: file, ref upstream: file,
     }
   }
   if resp.error != "" {
-    proxy_send_error(ref client, 502, "Bad Gateway", resp.error);
+    if !quiet_upstream_error {
+      proxy_send_error(ref client, 502, "Bad Gateway", resp.error);
+    }
     return ProxyResult { status: 502, error: resp.error, keep_client: false,
                          keep_upstream: false, bytes_out: 0 };
   }
@@ -1262,6 +1518,7 @@ struct ProxyConfig {
   cors_credentials: bool;
   cors_max_age: int;
   cache_capacity: int;
+  listen_addr: string;
   tls_port: int;
   tls_cert: string;
   tls_key: string;
@@ -1292,6 +1549,7 @@ pub fn proxy_config_default() -> ProxyConfig {
                        cors_origins: List[string](), cors_methods: "",
                        cors_headers: "", cors_credentials: false,
                        cors_max_age: 0, cache_capacity: 0,
+                       listen_addr: "0.0.0.0",
                        tls_port: 0, tls_cert: "", tls_key: "",
                        udp_port: 0, udp_cert: "", udp_key: "",
                        acme_domain: "", acme_email: "", acme_cert: "",
@@ -1311,6 +1569,7 @@ fn proxy_bad(message: string) -> ProxyConfig {
                        cors_origins: List[string](), cors_methods: "",
                        cors_headers: "", cors_credentials: false,
                        cors_max_age: 0, cache_capacity: 0,
+                       listen_addr: "0.0.0.0",
                        tls_port: 0, tls_cert: "", tls_key: "",
                        udp_port: 0, udp_cert: "", udp_key: "",
                        acme_domain: "", acme_email: "", acme_cert: "",
@@ -1385,6 +1644,8 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
   let cors_max_age_seen = 0;
   let cache_capacity = 0;
   let cache_seen = 0;
+  let listen_addr = "0.0.0.0";
+  let listen_addr_seen = 0;
   let tls_port = 0;
   let tls_cert = "";
   let tls_key = "";
@@ -1637,11 +1898,36 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
       } else if ver == 2 && get(ref f, 0) == "lb" {
         if len(f) != 2 { return proxy_bad(where + "lb takes one method"); }
         if seen_lb != 0 { return proxy_bad(where + "lb appears twice"); }
-        if get(ref f, 1) != "ip_hash" && get(ref f, 1) != "first" {
+        if get(ref f, 1) != "ip_hash" && get(ref f, 1) != "first" &&
+           get(ref f, 1) != "round_robin" && get(ref f, 1) != "least_conn" {
           return proxy_bad(where + "unknown lb method '" + get(ref f, 1) + "'");
         }
         seen_lb = 1;
         table.lb = get(ref f, 1);
+      } else if ver == 2 && get(ref f, 0) == "listen_addr" {
+        if len(f) != 2 {
+          return proxy_bad(where + "listen_addr takes one IPv4 or IPv6 address");
+        }
+        if listen_addr_seen != 0 {
+          return proxy_bad(where + "listen_addr appears twice");
+        }
+        let la = get(ref f, 1);
+        let la_ok = false;
+        match net_ipv4_parse(la) {
+          Result.Ok(la_v) => { la_ok = true; }
+          Result.Err(e) => { }
+        }
+        if !la_ok {
+          match net_ipv6_parse(la) {
+            Result.Ok(la_g) => { la_ok = true; }
+            Result.Err(e) => { }
+          }
+        }
+        if !la_ok {
+          return proxy_bad(where + "listen_addr must be an IPv4 or IPv6 address");
+        }
+        listen_addr_seen = 1;
+        listen_addr = la;
       } else if ver == 2 && get(ref f, 0) == "listen_tls" {
         if len(f) != 4 {
           return proxy_bad(where + "listen_tls takes <port> <cert.pem> <key.pem>");
@@ -1741,6 +2027,7 @@ pub fn proxy_config_parse(text: string) -> ProxyConfig {
                        cors_credentials: cors_credentials,
                        cors_max_age: cors_max_age,
                        cache_capacity: cache_capacity,
+                       listen_addr: listen_addr,
                        tls_port: tls_port, tls_cert: tls_cert,
                        tls_key: tls_key, udp_port: udp_port,
                        udp_cert: udp_cert, udp_key: udp_key,

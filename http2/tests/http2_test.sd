@@ -119,7 +119,6 @@ fn hpack_checks() {
   let cv4 = List[string]();
   check(hpack_decode(ref cdyn, block404, ref cn4, ref cv4), "encode 404 decode");
   check(hdr_at(cn4, cv4, 0) == ":status: 404", "encode 404 status");
-  print("hpack ok\n");
 }
 
 // ------------------------------------------------------------ integration
@@ -197,8 +196,9 @@ fn client_next_headers(ref sess: bytes, fd: int, ref buf: bytes,
     check(rc == 1, "expected frame");
     if ftype == H2_FRAME_HEADERS { return; }
     if ftype == H2_FRAME_SETTINGS && (flags & 1) == 0 {
+      let empty = buffer(0);
       check(h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, 1, 0,
-                           buffer(0), 0), "settings ack");
+                           ref empty, 0), "settings ack");
     }
   }
 }
@@ -309,7 +309,6 @@ fn client_exchange_echo(ref keep: List[file], port: int) {
 
 fn integration_checks() {
   if file_exists("/usr/bin/sw_vers") {
-    print("integration skipped on macOS\n");
     return;
   }
   let port = 49000 + io_random_below(8000);
@@ -349,8 +348,9 @@ fn integration_checks() {
                     pi = pi + 1;
                   }
                   check(io_write_from(fd, ref pre, 0, 24) == 24, "preface");
+                  let empty = buffer(0);
                   check(h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, 0, 0,
-                                       buffer(0), 0), "client settings");
+                                       ref empty, 0), "client settings");
                   let sf_type = 0;
                   let sf_flags = 0;
                   let sf_sid = 0;
@@ -365,7 +365,7 @@ fn integration_checks() {
                   check(src == 1 && sf_type == H2_FRAME_SETTINGS && sf_sid == 0 &&
                         (sf_flags & 1) == 0, "server settings frame");
                   check(h2_write_frame(1, ref sess, fd, H2_FRAME_SETTINGS, 1, 0,
-                                       buffer(0), 0), "client settings ack");
+                                       ref empty, 0), "client settings ack");
                   let dyn = hpack_dyn_new(4096);
 
                   let items1 = List[string]();
@@ -379,7 +379,7 @@ fn integration_checks() {
                   push(ref items1, "yes");
                   let b1 = client_headers_block(items1);
                   check(h2_write_frame(1, ref sess, fd, H2_FRAME_HEADERS, 5, 1,
-                                       b1, len(b1)), "stream1 headers");
+                                       ref b1, len(b1)), "stream1 headers");
                   let body1 = "";
                   let st1 = client_read_response(ref sess, fd, ref buf, ref pos,
                                                  ref buf_len, ref mem,
@@ -396,10 +396,11 @@ fn integration_checks() {
                   push(ref items3, ":authority");
                   push(ref items3, "example.test");
                   let b3 = client_headers_block(items3);
+                  let payload3 = bytes("payload-body");
                   check(h2_write_frame(1, ref sess, fd, H2_FRAME_HEADERS, 4, 3,
-                                       b3, len(b3)), "stream3 headers");
+                                       ref b3, len(b3)), "stream3 headers");
                   check(h2_write_frame(1, ref sess, fd, H2_FRAME_DATA, 1, 3,
-                                       bytes("payload-body"), 12),
+                                       ref payload3, 12),
                         "stream3 data");
                   let body3 = "";
                   let st3 = client_read_response(ref sess, fd, ref buf, ref pos,
@@ -419,7 +420,7 @@ fn integration_checks() {
                   push(ref items5, "example.test");
                   let b5 = client_headers_block(items5);
                   check(h2_write_frame(1, ref sess, fd, H2_FRAME_HEADERS, 5, 5,
-                                       b5, len(b5)), "stream5 headers");
+                                       ref b5, len(b5)), "stream5 headers");
                   let f5_type = 0;
                   let f5_payload = payload_buf;
                   let f5_len = 0;
@@ -458,9 +459,9 @@ fn integration_checks() {
                         upd[2] = (inc >> 8) & 255;
                         upd[3] = inc & 255;
                         check(h2_write_frame(1, ref sess, fd, H2_FRAME_WINDOW, 0, 0,
-                                             upd, 4), "stream5 conn window update");
+                                             ref upd, 4), "stream5 conn window update");
                         check(h2_write_frame(1, ref sess, fd, H2_FRAME_WINDOW, 0, 5,
-                                             upd, 4), "stream5 window update");
+                                             ref upd, 4), "stream5 window update");
                       }
                       if (dflags & 1) != 0 { ended = true; }
                     }
@@ -579,5 +580,5 @@ fn integration_checks() {
 fn main() {
   hpack_checks();
   integration_checks();
-  print("all http2 tests passed\n");
+  print("ok");
 }

@@ -75,6 +75,17 @@ fn main() {
   let empty = sqlite_query(db, "");
   check(db_result_ok(ref empty), "empty statement is not an error");
 
+  let nul_text = "a" + str(rune(0)) + "b";
+  let nul_params = List[DbValue]();
+  push(ref nul_params, db_text(nul_text));
+  let nul_ins = sqlite_run(db, "insert into t (name) values (?1)", nul_params);
+  check(db_result_ok(ref nul_ins), "nul text insert");
+  let nul_sel = sqlite_query(db, "select name from t where id = " + str(nul_ins.last_id));
+  check(db_result_ok(ref nul_sel), "nul text select");
+  check(len(db_as_text(db_result_value(ref nul_sel, 0, 0))) == 3, "nul text preserved");
+  let nul_sql = sqlite_query(db, "select 1" + str(rune(0)) + "x");
+  check(!db_result_ok(ref nul_sql), "NUL SQL refused");
+
   check(sqlite_close(db) == 0, "close");
   print("ok");
 }

@@ -213,6 +213,13 @@ fn analytics_apply(ref a: Analytics, day: int, status: int,
   }
 }
 
+fn analytics_parse_int(s: string, ref out: int) -> bool {
+  match text_to_int(s) {
+    Option.Some(v) => { out = v; return true; }
+    Option.None => { return false; }
+  }
+}
+
 fn analytics_apply_raw_line(ref a: Analytics, line: string) {
   if len(line) == 0 { return; }
   let fields = List[string]();
@@ -227,8 +234,11 @@ fn analytics_apply_raw_line(ref a: Analytics, line: string) {
   }
   push(ref fields, line[start..len(line)]);
   if len(fields) != 4 { return; }
-  analytics_apply(ref a, int(get(ref fields, 0)), int(get(ref fields, 1)),
-                  get(ref fields, 2), get(ref fields, 3));
+  let day = 0;
+  let status = 0;
+  if !analytics_parse_int(get(ref fields, 0), ref day) { return; }
+  if !analytics_parse_int(get(ref fields, 1), ref status) { return; }
+  analytics_apply(ref a, day, status, get(ref fields, 2), get(ref fields, 3));
 }
 
 fn analytics_load_days(ref a: Analytics, text: string) {
@@ -248,13 +258,18 @@ fn analytics_load_days(ref a: Analytics, text: string) {
     }
     push(ref fields, line[start..len(line)]);
     if len(fields) == 4 {
-      let day = int(get(ref fields, 0));
-      let views = int(get(ref fields, 1));
-      let errors = int(get(ref fields, 2));
-      let visitors = int(get(ref fields, 3));
-      analytics_day_add(ref a, day, views, errors, visitors);
-      a.total = a.total + views;
-      a.errors = a.errors + errors;
+      let day = 0;
+      let views = 0;
+      let errors = 0;
+      let visitors = 0;
+      if analytics_parse_int(get(ref fields, 0), ref day) &&
+         analytics_parse_int(get(ref fields, 1), ref views) &&
+         analytics_parse_int(get(ref fields, 2), ref errors) &&
+         analytics_parse_int(get(ref fields, 3), ref visitors) {
+        analytics_day_add(ref a, day, views, errors, visitors);
+        a.total = a.total + views;
+        a.errors = a.errors + errors;
+      }
     }
     i = i + 1;
   }
@@ -273,8 +288,11 @@ fn analytics_load_paths(ref a: Analytics, text: string) {
     let tab = 0;
     while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
     if tab > 0 && tab < len(line) {
-      push(ref a.paths, line[tab + 1..len(line)]);
-      push(ref a.path_views, int(line[0..tab]));
+      let views = 0;
+      if analytics_parse_int(line[0..tab], ref views) {
+        push(ref a.paths, line[tab + 1..len(line)]);
+        push(ref a.path_views, views);
+      }
     }
     i = i + 1;
   }
@@ -314,8 +332,10 @@ pub fn analytics_open(ref a: Analytics, path: string) -> int {
     let tab = 0;
     while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
     if tab > 0 && tab < len(line) {
-      let day = int(line[0..tab]);
-      if day > last_summary { analytics_apply_raw_line(ref a, line); }
+      let day = 0;
+      if analytics_parse_int(line[0..tab], ref day) && day > last_summary {
+        analytics_apply_raw_line(ref a, line);
+      }
     }
     i = i + 1;
   }
@@ -356,7 +376,10 @@ pub fn analytics_compact(ref a: Analytics, keep_from_day: int) -> int {
     let line = get(ref lines, i);
     let tab = 0;
     while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
-    if tab > 0 && tab < len(line) && int(line[0..tab]) >= keep_from_day {
+    let line_day = 0;
+    if tab > 0 && tab < len(line) &&
+       analytics_parse_int(line[0..tab], ref line_day) &&
+       line_day >= keep_from_day {
       kept = kept + line + "\n";
     }
     i = i + 1;

@@ -466,6 +466,11 @@ fn main() {
         get(ref srv.pend_names, 0) == "x-a" &&
         get(ref srv.pend_values, 0) == "1" &&
         srv.pend_body == "", "srv request fields");
+  h3_request_clear(ref srv);
+  check(!srv.pend_ready && srv.pend_sid == 0 - 1 &&
+        srv.pend_method == "" && len(srv.pend_names) == 0 &&
+        len(srv.pend_values) == 0 && srv.pend_body == "",
+        "srv pending request cleared");
 
   // POST with body on stream 4.
   check(h3_send_request(ref cli, ref cli_qenc, ref cli_out, 4, "POST",
@@ -484,7 +489,9 @@ fn main() {
         "srv takes post: " + srv.err);
   check(h3_feed_eof(ref srv, 4), "srv post eof");
   check(srv.pend_sid == 4 && srv.pend_method == "POST" &&
-        srv.pend_body == "payload-body", "srv post fields");
+        srv.pend_body == "payload-body" && len(srv.pend_names) == 1 &&
+        get(ref srv.pend_names, 0) == "x-a", "srv post fields");
+  h3_request_clear(ref srv);
 
   // Response on stream 4.
   let snames = List[string]();
@@ -584,12 +591,9 @@ fn main() {
         "data after trailers refused");
   // Full stack over real UDP sockets (driver + h3 both ways).
   if file_exists("/usr/bin/sw_vers") {
-    print("udp http3 loopback skipped on macOS\n");
   } else if !crypto_aesni_available() {
-    print("udp http3 loopback skipped: no AES-NI\n");
   } else {
     udp_h3_loopback();
-    print("udp http3 loopback ok\n");
   }
-  print("all http3 tests passed\n");
+  print("ok");
 }

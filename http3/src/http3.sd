@@ -177,6 +177,7 @@ pub struct H3Endpoint {
   in_kind: List[int];       // 0 bidi, 1 control, 2 peer-qenc, 3 peer-qdec, 4 ignore
   in_typed: List[int];      // uni stream-type varint consumed yet
   in_state: List[int];      // bidi: 0 expect headers, 1 in data, 2 trailers done
+  in_blocked: List[int];    // 1 while HEADERS waits on QPACK encoder bytes
   in_start: List[int];
   in_len: List[int];
   in_used: int;
@@ -231,7 +232,7 @@ pub fn h3_endpoint_new(is_server: bool, max_table_capacity: int,
     ctrl_settings_seen: false, enc_cap_sent: false, goaway_recv: 0 - 1,
     goaway_sent: 0 - 1, max_push_id_recv: 0 - 1,
     in_sid: List[int](64), in_kind: List[int](64), in_typed: List[int](64),
-    in_state: List[int](64),
+    in_state: List[int](64), in_blocked: List[int](64),
     in_start: List[int](64), in_len: List[int](64), in_used: 0,
     out_sid: List[int](64), out_start: List[int](64), out_len: List[int](64),
     out_typed: List[int](64),
@@ -574,6 +575,7 @@ fn h3_in_slot(ref ep: H3Endpoint, sid: int) -> int {
   push(ref ep.in_kind, kind);
   push(ref ep.in_typed, 0);
   push(ref ep.in_state, 0);
+  push(ref ep.in_blocked, 0);
   push(ref ep.in_start, ep.in_used);
   push(ref ep.in_len, 0);
   return len(ep.in_sid) - 1;
@@ -602,6 +604,12 @@ fn h3_is_conn_header(name: string) -> bool {
 fn h3_store_headers(ref ep: H3Endpoint, sid: int,
                     ref names: List[string], ref values: List[string],
                     trailers: bool) -> bool {
+  // One pending request slot: refuse a second request that arrives before
+  // the first was translated instead of merging its headers/body into it.
+  if ep.is_server && !trailers && ep.pend_ready {
+    ep.err = "h3: request already pending";
+    return false;
+  }
   let seen_regular = false;
   let n_method = 0;
   let n_scheme = 0;
@@ -755,7 +763,11 @@ fn h3_process(ref ep: H3Endpoint, ref qdec: QpackState,
         let rc = qpack_decode_block(ref qdec, sid, ref pool, poff,
                                     poff + flen, ref names, ref values,
                                     ref req);
-        if rc == 0 { return true; }
+        if rc == 0 {
+          set(ref ep.in_blocked, idx, 1);
+          return true;
+        }
+        set(ref ep.in_blocked, idx, 0);
         if rc < 0 {
           ep.err = "h3: qpack decode failed";
           return false;
@@ -965,11 +977,23 @@ pub fn h3_feed(ref ep: H3Endpoint, ref qdec: QpackState,
 pub fn h3_poll(ref ep: H3Endpoint, ref qdec: QpackState,
                ref qenc: QpackState, ref in_pool: bytes,
                ref out_pool: bytes, sid: int) -> bool {
-  let idx = h3_in_slot(ref ep, sid);
-  if idx < 0 { return false; }
+  let idx = h3_in_find(ref ep, sid);
+  if idx < 0 { return true; }
   if get(ref ep.in_kind, idx) == 4 { return true; }
+  if get(ref ep.in_blocked, idx) == 0 &&
+     get(ref ep.in_len, idx) == 0 { return true; }
   return h3_process(ref ep, ref qdec, ref qenc, ref in_pool,
                     ref out_pool, idx);
+}
+
+// Finds an existing inbound stream slot without creating one.
+fn h3_in_find(ref ep: H3Endpoint, sid: int) -> int {
+  let i = 0;
+  while i < len(ep.in_sid) {
+    if get(ref ep.in_sid, i) == sid { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
 }
 
 // Signals end-of-stream (FIN) on an inbound stream: partial frames
@@ -987,6 +1011,9 @@ pub fn h3_feed_eof(ref ep: H3Endpoint, sid: int) -> bool {
     return false;
   }
   if kind == 4 { return true; }
+  // A HEADERS frame waiting on QPACK encoder bytes is complete on the wire;
+  // accept its FIN and let the later poll finish processing the stream.
+  if get(ref ep.in_blocked, idx) != 0 { return true; }
   if get(ref ep.in_len, idx) > 0 {
     ep.err = "h3: stream ended mid-frame";
     return false;
@@ -996,4 +1023,20 @@ pub fn h3_feed_eof(ref ep: H3Endpoint, sid: int) -> bool {
     return false;
   }
   return true;
+}
+
+// Consumes the pending server-side request: headers, trailers, body and the
+// ready flag. Call after translating it into the HTTP/1.1 pair so the next
+// sequential request on the same connection starts from an empty slot.
+pub fn h3_request_clear(ref ep: H3Endpoint) {
+  ep.pend_sid = 0 - 1;
+  ep.pend_method = "";
+  ep.pend_scheme = "";
+  ep.pend_authority = "";
+  ep.pend_path = "";
+  while len(ep.pend_names) > 0 { pop(ref ep.pend_names); }
+  while len(ep.pend_values) > 0 { pop(ref ep.pend_values); }
+  while len(ep.pend_trailers) > 0 { pop(ref ep.pend_trailers); }
+  ep.pend_ready = false;
+  ep.pend_body = "";
 }

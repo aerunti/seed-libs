@@ -402,6 +402,124 @@ fn http_tls_write_all(ref socket: file, ssl: int, data: bytes,
 // Make one bounded request over a TLS connection. The system trust store is
 // always enabled; ca_file, when non-empty, adds a PEM trust bundle for private
 // PKI. Certificate verification and hostname validation cannot be disabled.
+struct HttpTlsChunkRead {
+  data: string;
+  error: string;
+  eof: bool;
+}
+
+fn http_tls_read_chunk_ssl(ssl: int, ref socket: file, deadline: int,
+                           limit: int) -> HttpTlsChunkRead {
+  if deadline > 0 {
+    let now = http_tls_monotonic_ms();
+    if now < 0 || now >= deadline {
+      return HttpTlsChunkRead { data: "", error: "HTTPS response timed out", eof: false };
+    }
+    let remaining = deadline - now;
+    match net_set_timeout(socket, remaining) {
+      Result.Ok(value) => { }
+      Result.Err(error) => {
+        return HttpTlsChunkRead { data: "",
+          error: "HTTPS response timeout setup failed: " + error, eof: false };
+      }
+    }
+  }
+  let chunk = buffer(limit);
+  let count = 0;
+  unsafe { count = http_tls_signed32(SSL_read(ssl, bytes_ptr(chunk), limit)); }
+  if count > 0 {
+    return HttpTlsChunkRead { data: string_from_bytes(chunk, count),
+                              error: "", eof: false };
+  }
+  let error = 0;
+  unsafe { error = SSL_get_error(ssl, count); }
+  if deadline > 0 {
+    let after = http_tls_monotonic_ms();
+    if after < 0 || after >= deadline {
+      return HttpTlsChunkRead { data: "", error: "HTTPS response timed out", eof: false };
+    }
+  }
+  if error == 6 {
+    return HttpTlsChunkRead { data: "", error: "", eof: true };
+  }
+  return HttpTlsChunkRead { data: "",
+    error: "TLS response read failed (OpenSSL " + str(error) + ")", eof: false };
+}
+
+fn http_tls_read_response_ssl(ssl: int, ref socket: file,
+                              head_limit: int, body_limit: int,
+                              deadline: int) -> HttpResponse {
+  let crlf = http_tls_crlf();
+  let marker = crlf + crlf;
+  let raw = "";
+  let split = http_tls_find(raw, marker, 0);
+  while split < 0 {
+    if len(raw) > head_limit + 4 || len(raw) > head_limit + body_limit {
+      return http_tls_error("HTTPS response exceeds limit");
+    }
+    let part = http_tls_read_chunk_ssl(ssl, ref socket, deadline, 16384);
+    if part.error != "" { return http_tls_error(part.error); }
+    if part.eof {
+      return http_parse_response_eof_with_limits(raw, head_limit, body_limit);
+    }
+    raw = raw + part.data;
+    split = http_tls_find(raw, marker, 0);
+  }
+  if split > head_limit { return http_tls_error("HTTP headers exceed limit"); }
+  let parsed = http_parse_response_with_limits(raw, head_limit, body_limit);
+  if http_response_ok(parsed) { return parsed; }
+  if parsed.error != "incomplete HTTP body" &&
+     parsed.error != "body requires Content-Length" {
+    return parsed;
+  }
+  let body_start = split + len(marker);
+  if body_start > len(raw) { body_start = len(raw); }
+  let head = raw[0..body_start];
+  let initial = raw[body_start..len(raw)];
+  let chunked = http_header_value(raw[0..split], "transfer-encoding") == "chunked";
+  let content_length = http_tls_fixed_body_length(raw);
+  let body = Buf();
+  if len(initial) > 0 { append_bytes(ref body, initial); }
+  let body_len = len(initial);
+  let sc = HttpChunkScan { state: 0, need: 0, line: "", bad: 0 };
+  if chunked {
+    http_chunk_scan(initial, ref sc, body_limit);
+    if sc.state == 4 || sc.bad == 1 {
+      let body_raw = bytes(body);
+      let all = head + string_from_bytes(body_raw, body_len);
+      return http_parse_response_with_limits(all, head_limit, body_limit);
+    }
+  }
+  while true {
+    if !chunked && content_length >= 0 && body_len >= content_length {
+      let body_raw = bytes(body);
+      let all = head + string_from_bytes(body_raw, body_len);
+      return http_parse_response_with_limits(all, head_limit, body_limit);
+    }
+    let part = http_tls_read_chunk_ssl(ssl, ref socket, deadline, 16384);
+    if part.error != "" { return http_tls_error(part.error); }
+    if part.eof {
+      let body_raw = bytes(body);
+      let all = head + string_from_bytes(body_raw, body_len);
+      return http_parse_response_eof_with_limits(all, head_limit, body_limit);
+    }
+    if body_len + len(part.data) > head_limit + body_limit {
+      return http_tls_error("HTTPS response exceeds limit");
+    }
+    append_bytes(ref body, part.data);
+    body_len = body_len + len(part.data);
+    if chunked {
+      http_chunk_scan(part.data, ref sc, body_limit);
+      if sc.state == 4 || sc.bad == 1 {
+        let body_raw = bytes(body);
+        let all = head + string_from_bytes(body_raw, body_len);
+        return http_parse_response_with_limits(all, head_limit, body_limit);
+      }
+    }
+  }
+  return http_tls_error("HTTPS response exceeds limit");
+}
+
 fn http_tls_request_connected(socket: file, port: int, host: string,
                               method: string, path: string,
                               headers: List[string], body: string,
@@ -548,32 +666,8 @@ fn http_tls_request_connected(socket: file, port: int, host: string,
       close(socket);
       return http_tls_error(request_write_error);
     }
-    let raw = "";
-    result = http_tls_error("incomplete HTTPS response");
-    let reading = true;
-    while reading && len(raw) <= HTTP_TLS_MAX_HEAD + HTTP_TLS_MAX_BODY {
-      result = http_parse_response(raw);
-      if http_response_ok(result) { reading = false; }
-      else if result.error != "incomplete HTTP headers" &&
-              result.error != "incomplete HTTP body" &&
-              result.error != "body requires Content-Length" { reading = false; }
-      else {
-        let chunk = buffer(16384);
-        let count = SSL_read(ssl, bytes_ptr(chunk), len(chunk));
-        count = http_tls_signed32(count);
-        if count > 0 {
-          raw = raw + string_from_bytes(chunk, count);
-        } else {
-          let error = SSL_get_error(ssl, count);
-          if error == 6 { result = http_parse_response_eof(raw); }
-          else { result = http_tls_error("TLS response read failed (OpenSSL " + str(error) + ")"); }
-          reading = false;
-        }
-      }
-    }
-    if len(raw) > HTTP_TLS_MAX_HEAD + HTTP_TLS_MAX_BODY {
-      result = http_tls_error("HTTPS response exceeds limit");
-    }
+    result = http_tls_read_response_ssl(ssl, ref socket,
+        HTTP_TLS_MAX_HEAD, HTTP_TLS_MAX_BODY, 0);
     SSL_shutdown(ssl);
     SSL_free(ssl);
     SSL_CTX_free(context);
@@ -943,46 +1037,8 @@ pub fn https_read_response_limits(ref conn: HttpsConn, ref socket: file,
   let started = http_tls_monotonic_ms();
   if started < 0 { return http_tls_error("HTTPS monotonic clock failed"); }
   let deadline = started + timeout_ms;
-  let raw = "";
-  let result = http_tls_error("incomplete HTTPS response");
-  while len(raw) <= head_limit + body_limit {
-    result = http_parse_response(raw);
-    if http_response_ok(result) { return result; }
-    if result.error != "incomplete HTTP headers" &&
-       result.error != "incomplete HTTP body" &&
-       result.error != "body requires Content-Length" {
-      return result;
-    }
-    let now = http_tls_monotonic_ms();
-    let remaining = deadline - now;
-    if now < 0 || remaining <= 0 {
-      return http_tls_error("HTTPS response timed out");
-    }
-    match net_set_timeout(socket, remaining) {
-      Result.Err(error) => {
-        return http_tls_error("HTTPS response timeout setup failed: " + error);
-      }
-      Result.Ok(value) => { }
-    }
-    let chunk = buffer(16384);
-    let count = 0;
-    unsafe { count = http_tls_signed32(SSL_read(ssl, bytes_ptr(chunk), len(chunk))); }
-    if count > 0 {
-      raw = raw + string_from_bytes(chunk, count);
-    } else {
-      let error = 0;
-      unsafe { error = SSL_get_error(ssl, count); }
-      let after = http_tls_monotonic_ms();
-      if after < 0 || after >= deadline {
-        return http_tls_error("HTTPS response timed out");
-      }
-      if error == 6 {
-        return http_parse_response_eof(raw);
-      }
-      return http_tls_error("TLS response read failed (OpenSSL " + str(error) + ")");
-    }
-  }
-  return http_tls_error("HTTPS response exceeds limit");
+  return http_tls_read_response_ssl(ssl, ref socket, head_limit, body_limit,
+                                    deadline);
 }
 
 pub fn http_tls_get_ipv4_with_ca(address: bytes, port: int, host: string,

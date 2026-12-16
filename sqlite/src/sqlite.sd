@@ -84,6 +84,15 @@ fn sqlite_cbytes(value: string) -> bytes {
   return out;
 }
 
+fn sqlite_has_nul(value: string) -> bool {
+  let i = 0;
+  while i < len(value) {
+    if byte_at(value, i) == 0 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
 fn sqlite_cstr(text: ptr u8) -> string {
   unsafe {
     if text == 0 { return ""; }
@@ -175,6 +184,10 @@ pub fn sqlite_exec(db: int, sql: string) -> DbResult {
     db_result_set_error(ref result, "sqlite: connection is closed");
     return result;
   }
+  if sqlite_has_nul(sql) {
+    db_result_set_error(ref result, "sqlite: SQL text contains NUL");
+    return result;
+  }
   let statement = sqlite_cbytes(sql);
   unsafe {
     let rc = sqlite3_exec(db, bytes_ptr(statement), 0, 0, 0);
@@ -194,7 +207,7 @@ fn sqlite_prepare(db: int, sql: string) -> int {
   unsafe {
     let dummy: int = 0;
     let raw: ptr u8 = &dummy;
-    if sqlite3_prepare_v2(db, bytes_ptr(statement), -1, &raw, 0) != SQLITE_OK {
+    if sqlite3_prepare_v2(db, bytes_ptr(statement), len(sql), &raw, 0) != SQLITE_OK {
       return 0;
     }
     let handle = 0;
@@ -273,6 +286,10 @@ pub fn sqlite_query(db: int, sql: string) -> DbResult {
     db_result_set_error(ref result, "sqlite: connection is closed");
     return result;
   }
+  if sqlite_has_nul(sql) {
+    db_result_set_error(ref result, "sqlite: SQL text contains NUL");
+    return result;
+  }
   let stmt = sqlite_prepare(db, sql);
   if stmt == 0 {
     // An empty statement is not an error; a real prepare failure is.
@@ -285,17 +302,18 @@ pub fn sqlite_query(db: int, sql: string) -> DbResult {
   return sqlite_collect(db, stmt);
 }
 
-fn sqlite_bind_param(stmt: int, index: int, value: DbValue) {
+fn sqlite_bind_param(stmt: int, index: int, value: DbValue) -> bool {
   unsafe {
     if value.kind == 0 {
       sqlite3_bind_null(stmt, index);
-      return;
+      return true;
     }
     if value.kind == 1 {
       sqlite3_bind_int64(stmt, index, value.integer);
-      return;
+      return true;
     }
     if value.kind == 4 {
+      if !db_hex_ok(value.text) { return false; }
       let data = db_hex_decode(value.text);
       let count = len(data);
       if count == 0 {
@@ -304,12 +322,14 @@ fn sqlite_bind_param(stmt: int, index: int, value: DbValue) {
         sqlite3_bind_blob(stmt, index, bytes_ptr(data), count,
                           SQLITE_TRANSIENT);
       }
-      return;
+      return true;
     }
     // TEXT and FLOAT are both bound as text; SQLite's column affinity
     // converts them where the schema declares a numeric type.
     let text = sqlite_cbytes(value.text);
-    sqlite3_bind_text(stmt, index, bytes_ptr(text), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, index, bytes_ptr(text), len(value.text),
+                      SQLITE_TRANSIENT);
+    return true;
   }
 }
 
@@ -318,6 +338,10 @@ pub fn sqlite_run(db: int, sql: string, params: List[DbValue]) -> DbResult {
   let result = db_result_empty();
   if db == 0 {
     db_result_set_error(ref result, "sqlite: connection is closed");
+    return result;
+  }
+  if sqlite_has_nul(sql) {
+    db_result_set_error(ref result, "sqlite: SQL text contains NUL");
     return result;
   }
   let stmt = sqlite_prepare(db, sql);
@@ -330,7 +354,11 @@ pub fn sqlite_run(db: int, sql: string, params: List[DbValue]) -> DbResult {
   }
   let i = 0;
   while i < len(params) {
-    sqlite_bind_param(stmt, i + 1, get(ref params, i));
+    if !sqlite_bind_param(stmt, i + 1, get(ref params, i)) {
+      unsafe { sqlite3_finalize(stmt); }
+      db_result_set_error(ref result, "sqlite: invalid blob parameter");
+      return result;
+    }
     i = i + 1;
   }
   return sqlite_collect(db, stmt);

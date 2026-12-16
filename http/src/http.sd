@@ -792,8 +792,7 @@ fn http_read_fixed_body(ref socket: file, raw: string, body_start: int,
   if have > total { have = total; }
   let i = 0;
   while i < have { buf[i] = byte_at(raw, i); i = i + 1; }
-  let fd = 0;
-  unsafe { fd = file_fd(socket); }
+  let fd = io_fd(ref socket);
   let received = have;
   while received < total {
     let now = clock_monotonic_ms();
@@ -1790,7 +1789,9 @@ fn http_range_num(s: string) -> int {
   while i < len(s) {
     let c = byte_at(s, i);
     if c < 48 || c > 57 { return 0 - 1; }
-    n = n * 10 + (c - 48);
+    let digit = c - 48;
+    if n > (9223372036854775807 - digit) / 10 { return 0 - 1; }
+    n = n * 10 + digit;
     i = i + 1;
   }
   return n;
@@ -2182,6 +2183,125 @@ fn http_read_response_limits_inner(ref socket: file, head_limit: int,
                                      body_limit, timeout_ms);
 }
 
+struct HttpChunkRead {
+  data: string;
+  error: string;
+  eof: bool;
+}
+
+pub struct HttpChunkScan {
+  state: int;   // 0 size line, 1 data, 2 data CRLF, 3 trailers, 4 done
+  need: int;
+  line: string;
+  bad: int;
+}
+
+fn http_wait_chunk(ref socket: file, deadline: int, limit: int) -> HttpChunkRead {
+  let now = clock_monotonic_ms();
+  if now < 0 {
+    return HttpChunkRead { data: "", error: "monotonic clock failed", eof: false };
+  }
+  let remaining = deadline - now;
+  if remaining <= 0 {
+    return HttpChunkRead { data: "", error: "HTTP response timed out", eof: false };
+  }
+  match net_set_timeout(socket, remaining) {
+    Result.Ok(value) => { }
+    Result.Err(error) => {
+      return HttpChunkRead { data: "", error: "socket timeout failed: " + error, eof: false };
+    }
+  }
+  match net_wait_readable(socket, socket, remaining) {
+    Result.Ok(bits) => {
+      if bits == 0 {
+        return HttpChunkRead { data: "", error: "HTTP response timed out", eof: false };
+      }
+    }
+    Result.Err(error) => {
+      return HttpChunkRead { data: "", error: "socket wait failed: " + error, eof: false };
+    }
+  }
+  match net_try_read(socket, limit) {
+    Result.Ok(chunk) => {
+      if len(chunk) == 0 {
+        return HttpChunkRead { data: "", error: "", eof: true };
+      }
+      let after = clock_monotonic_ms();
+      if after < 0 || after >= deadline {
+        return HttpChunkRead { data: "", error: "HTTP response timed out", eof: false };
+      }
+      return HttpChunkRead { data: chunk, error: "", eof: false };
+    }
+    Result.Err(error) => {
+      let after = clock_monotonic_ms();
+      if after < 0 || after >= deadline {
+        return HttpChunkRead { data: "", error: "HTTP response timed out", eof: false };
+      }
+      return HttpChunkRead { data: "", error: "socket read failed: " + error, eof: false };
+    }
+  }
+}
+
+fn http_chunk_scan_line(ref sc: HttpChunkScan, c: int, max_size: int) {
+  if c == 10 {
+    let ln = sc.line;
+    if len(ln) > 0 && byte_at(ln, len(ln) - 1) == 13 {
+      ln = ln[0..len(ln) - 1];
+    }
+    sc.line = "";
+    if sc.state == 2 {
+      if len(ln) != 0 { sc.bad = 1; }
+      else { sc.state = 0; }
+      return;
+    }
+    if sc.state == 3 {
+      if len(ln) == 0 { sc.state = 4; }
+      return;
+    }
+    if len(ln) == 0 { sc.bad = 1; return; }
+    let v = 0;
+    let digits = 0;
+    let j = 0;
+    while j < len(ln) {
+      let ch = byte_at(ln, j);
+      if ch == 59 { j = len(ln); }
+      else {
+        let d = 0 - 1;
+        if ch >= 48 && ch <= 57 { d = ch - 48; }
+        else if ch >= 65 && ch <= 70 { d = ch - 55; }
+        else if ch >= 97 && ch <= 102 { d = ch - 87; }
+        if d < 0 { sc.bad = 1; return; }
+        if v > max_size { sc.bad = 1; return; }
+        v = v * 16 + d;
+        digits = digits + 1;
+        j = j + 1;
+      }
+    }
+    if digits == 0 || v > max_size { sc.bad = 1; return; }
+    if v == 0 { sc.state = 3; sc.line = ""; }
+    else { sc.state = 1; sc.need = v; }
+    return;
+  }
+  if len(sc.line) >= 1024 { sc.bad = 1; return; }
+  sc.line = sc.line + str(rune(c));
+}
+
+pub fn http_chunk_scan(text: string, ref sc: HttpChunkScan, max_size: int) {
+  let i = 0;
+  while i < len(text) && sc.state != 4 && sc.bad == 0 {
+    if sc.state == 0 || sc.state == 2 || sc.state == 3 {
+      http_chunk_scan_line(ref sc, byte_at(text, i), max_size);
+      i = i + 1;
+    } else {
+      let take = len(text) - i;
+      if take > sc.need { take = sc.need; }
+      sc.need = sc.need - take;
+      i = i + take;
+      if sc.need == 0 { sc.state = 2; sc.line = ""; }
+    }
+  }
+}
+
 // Same reader, continuing from bytes the caller already consumed
 // (a head it peeked to decide between streaming and buffering).
 pub fn http_read_response_prefixed(ref socket: file, prefix: string,
@@ -2197,91 +2317,72 @@ pub fn http_read_response_prefixed(ref socket: file, prefix: string,
   let started = clock_monotonic_ms();
   if started < 0 { return http_response_error("monotonic clock failed"); }
   let deadline = started + timeout_ms;
-  let raw = prefix;
   let crlf = http_crlf();
-  let body_chunked = false;
-  let chunked_known = false;
-  let skip_parse = false;
-  while len(raw) <= head_limit + body_limit {
-    if skip_parse && body_chunked {
-      if len(raw) >= 5 &&
-         raw[len(raw) - 5..len(raw)] == crlf + "0" + crlf + crlf {
-        skip_parse = false;
-      }
+  let marker = crlf + crlf;
+  let raw = prefix;
+  let split = http_find(raw, marker, 0);
+  while split < 0 {
+    if len(raw) > head_limit + 4 || len(raw) > head_limit + body_limit {
+      return http_response_error("HTTP headers exceed limit");
     }
-    let response = http_response_error("incomplete HTTP body");
-    if !skip_parse {
-      response = http_parse_response_with_limits(raw, head_limit, body_limit);
-      if http_response_ok(response) { return response; }
-      if response.error != "incomplete HTTP headers" &&
-         response.error != "incomplete HTTP body" &&
-         response.error != "body requires Content-Length" {
-        return response;
-      }
+    let part = http_wait_chunk(ref socket, deadline, 8192);
+    if part.error != "" { return http_response_error(part.error); }
+    if part.eof {
+      return http_parse_response_eof_with_limits(raw, head_limit, body_limit);
     }
-    if response.error == "incomplete HTTP body" {
-      if !chunked_known {
-        let split = http_find(raw, crlf + crlf, 0);
-        if split >= 0 {
-          body_chunked = http_header_value(raw[0..split],
-              "transfer-encoding") == "chunked";
-          chunked_known = true;
-        }
-      }
-      if body_chunked {
-        let has_tail = len(raw) >= 5 &&
-            raw[len(raw) - 5..len(raw)] == crlf + "0" + crlf + crlf;
-        skip_parse = !has_tail;
-      } else {
-        let body_length = http_fixed_body_length(raw);
-        if body_length >= 0 {
-          let body_start = http_find(raw, crlf + crlf, 0) + len(crlf) * 2;
-          let body_read = http_read_fixed_body(ref socket, raw, body_start,
-              body_length, deadline);
-          if body_read.error != "" {
-            return http_response_error(body_read.error);
-          }
-          return http_parse_response_with_limits(body_read.raw, head_limit,
-                                                 body_limit);
-        }
-      }
+    raw = raw + part.data;
+    split = http_find(raw, marker, 0);
+  }
+  if split > head_limit { return http_response_error("HTTP headers exceed limit"); }
+  let parsed = http_parse_response_with_limits(raw, head_limit, body_limit);
+  if http_response_ok(parsed) { return parsed; }
+  if parsed.error != "incomplete HTTP body" &&
+     parsed.error != "body requires Content-Length" {
+    return parsed;
+  }
+  let body_start = split + len(marker);
+  if body_start > len(raw) { body_start = len(raw); }
+  let head = raw[0..body_start];
+  let initial = raw[body_start..len(raw)];
+  let chunked = http_header_value(raw[0..split], "transfer-encoding") == "chunked";
+  let content_length = http_fixed_body_length(raw);
+  if !chunked && content_length >= 0 {
+    let body_read = http_read_fixed_body(ref socket, raw, body_start,
+        content_length, deadline);
+    if body_read.error != "" { return http_response_error(body_read.error); }
+    return http_parse_response_with_limits(body_read.raw, head_limit, body_limit);
+  }
+  let body = Buf();
+  if len(initial) > 0 { append_bytes(ref body, initial); }
+  let body_len = len(initial);
+  let sc = HttpChunkScan { state: 0, need: 0, line: "", bad: 0 };
+  if chunked {
+    http_chunk_scan(initial, ref sc, body_limit);
+    if sc.state == 4 || sc.bad == 1 {
+      let body_raw = bytes(body);
+      let all = head + string_from_bytes(body_raw, body_len);
+      return http_parse_response_with_limits(all, head_limit, body_limit);
     }
-    let now = clock_monotonic_ms();
-    let remaining = deadline - now;
-    if now < 0 { return http_response_error("monotonic clock failed"); }
-    if remaining <= 0 { return http_response_error("HTTP response timed out"); }
-    match net_set_timeout(socket, remaining) {
-      Result.Ok(value) => { }
-      Result.Err(error) => {
-        return http_response_error("socket timeout failed: " + error);
-      }
+  }
+  while true {
+    let part = http_wait_chunk(ref socket, deadline, 8192);
+    if part.error != "" { return http_response_error(part.error); }
+    if part.eof {
+      let body_raw = bytes(body);
+      let all = head + string_from_bytes(body_raw, body_len);
+      return http_parse_response_eof_with_limits(all, head_limit, body_limit);
     }
-    match net_wait_readable(socket, socket, remaining) {
-      Result.Ok(bits) => {
-        if bits == 0 { return http_response_error("HTTP response timed out"); }
-      }
-      Result.Err(error) => {
-        return http_response_error("socket wait failed: " + error);
-      }
+    if body_len + len(part.data) > head_limit + body_limit {
+      return http_response_error("HTTP response exceeds limit");
     }
-    match net_try_read(socket, 65536) {
-      Result.Ok(chunk) => {
-        if len(chunk) == 0 {
-          return http_parse_response_eof_with_limits(raw, head_limit,
-                                                     body_limit);
-        }
-        let after = clock_monotonic_ms();
-        if after < 0 || after >= deadline {
-          return http_response_error("HTTP response timed out");
-        }
-        raw = raw + chunk;
-      }
-      Result.Err(error) => {
-        let after = clock_monotonic_ms();
-        if after < 0 || after >= deadline {
-          return http_response_error("HTTP response timed out");
-        }
-        return http_response_error("socket read failed: " + error);
+    append_bytes(ref body, part.data);
+    body_len = body_len + len(part.data);
+    if chunked {
+      http_chunk_scan(part.data, ref sc, body_limit);
+      if sc.state == 4 || sc.bad == 1 {
+        let body_raw = bytes(body);
+        let all = head + string_from_bytes(body_raw, body_len);
+        return http_parse_response_with_limits(all, head_limit, body_limit);
       }
     }
   }

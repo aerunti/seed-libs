@@ -96,6 +96,7 @@ fn main() {
   check(guard_parse_port("0") == 0, "port 0 parses");
   check(guard_parse_port("x") == -1, "non-digit port is -1");
   check(guard_parse_port("65536") == -1, "port overflow is -1");
+  check(guard_parse_port("18446744073709551617") == -1, "wrapped port overflow is -1");
   check(guard_parse_port("") == -1, "empty port is -1");
   check(guard_parse_port("+") == -1, "a lone sign is -1");
 
@@ -121,6 +122,8 @@ fn main() {
   check(!guard_v4_public(v4(192, 0, 0, 3)), "192.0.0/24 blocked");
   check(!guard_v4_public(v4(192, 0, 2, 9)), "TEST-NET-1 blocked");
   check(guard_v4_public(v4(192, 0, 3, 0)), "192.0.3.0 is past TEST-NET-1");
+  check(guard_v4_public(v4(192, 0, 4, 0)), "192.0.4.0 is outside 192.0.0/24");
+  check(!guard_v4_public(v4(192, 88, 99, 1)), "192.88.99/24 blocked");
   check(!guard_v4_public(v4(198, 51, 100, 9)), "TEST-NET-2 blocked");
   check(!guard_v4_public(v4(203, 0, 113, 9)), "TEST-NET-3 blocked");
   check(guard_v4_public(v4(8, 8, 8, 8)), "public v4 allowed");
@@ -133,6 +136,15 @@ fn main() {
   check(!guard_v6_public(v6(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)), "v6 documentation blocked");
   check(!guard_v6_public(v6(0, 0, 0, 0, 0, 0, 0, 1)), "v6 loopback blocked");
   check(!guard_v6_public(v6(0, 0, 0, 0, 0, 0, 0, 0)), "v6 unspecified blocked");
+  check(!guard_v6_public(v6(0x2001, 0, 0, 0, 0, 0, 0, 1)), "v6 Teredo blocked");
+  check(!guard_v6_public(v6(0x2001, 0x0002, 0, 0, 0, 0, 0, 1)), "v6 benchmarking blocked");
+  check(!guard_v6_public(v6(0x2001, 0x0010, 0, 0, 0, 0, 0, 1)), "v6 ORCHID blocked");
+  check(!guard_v6_public(v6(0x2001, 0x0020, 0, 0, 0, 0, 0, 1)), "v6 ORCHIDv2 blocked");
+  check(!guard_v6_public(v6(0x2002, 0x0102, 0x0304, 0, 0, 0, 0, 1)), "v6 6to4 blocked");
+  check(!guard_v6_public(v6(0x0064, 0xff9b, 0, 0, 0, 0, 0x7f00, 1)), "v6 NAT64 blocked");
+  check(!guard_v6_public(v6(0x0100, 0, 0, 0, 0, 0, 0, 1)), "v6 discard-only blocked");
+  check(!guard_v6_public(v6(0xfec0, 0, 0, 0, 0, 0, 0, 1)), "v6 site-local blocked");
+  check(!guard_v6_public(v6(0, 0, 0, 0, 0, 0, 0x0808, 0x0808)), "v6 v4-compatible blocked");
   check(guard_v6_public(v6(0x2600, 0, 0, 0, 0, 0, 0, 1)), "global v6 allowed");
   check(!guard_v6_public(mapped(127, 0, 0, 1)), "v4-mapped loopback blocked through the v4 rules");
   check(!guard_v6_public(mapped(192, 168, 1, 1)), "v4-mapped private blocked through the v4 rules");

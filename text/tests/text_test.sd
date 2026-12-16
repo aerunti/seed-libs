@@ -43,6 +43,22 @@ fn main() {
     Option.Some(v) => { check(false, "int bad accepted"); }
     Option.None => { }
   }
+  match text_to_int("9223372036854775807") {
+    Option.Some(v) => { check(v == 9223372036854775807, "int max"); }
+    Option.None => { check(false, "int max rejected"); }
+  }
+  match text_to_int("9223372036854775808") {
+    Option.Some(v) => { check(false, "int overflow accepted"); }
+    Option.None => { }
+  }
+  match text_to_int("-9223372036854775808") {
+    Option.Some(v) => { check(v == 0 - 9223372036854775807 - 1, "int min"); }
+    Option.None => { check(false, "int min rejected"); }
+  }
+  match text_to_int("-9223372036854775809") {
+    Option.Some(v) => { check(false, "negative int overflow accepted"); }
+    Option.None => { }
+  }
   // N4 baseline for this consumer (docs/COST_N4.md in seed/lang): the counted
   // bytes each helper adds must not drift. mem_live is logical bytes only.
   let base = mem_live();

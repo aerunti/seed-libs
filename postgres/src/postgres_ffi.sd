@@ -14,6 +14,7 @@
 // $2, ... in the statement text; placeholders inside a quoted SQL string are
 // replaced too, which is a documented limitation of this small client.
 import "../../db/src/db.sd";
+import "../../text/src/text.sd";
 
 // ---------------------------------------------------------------- C runtime
 extern fn strlen(s: ptr u8) -> int from "libc.so.6";
@@ -116,46 +117,21 @@ fn pgf_escape_literal(conn: int, value: string) -> string {
   }
 }
 
-fn pgf_hex_ok(text: string) -> bool {
-  if len(text) % 2 != 0 { return false; }
-  let i = 0;
-  while i < len(text) {
-    let c = byte_at(text, i);
-    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) ||
-         (c >= 97 && c <= 102)) {
-      return false;
-    }
-    i = i + 1;
-  }
-  return true;
-}
-
-fn pgf_numeric_ok(text: string) -> bool {
-  if len(text) == 0 { return false; }
-  let i = 0;
-  while i < len(text) {
-    let c = byte_at(text, i);
-    if !(c >= 48 && c <= 57) && c != 43 && c != 45 && c != 46 &&
-       c != 69 && c != 101 {
-      return false;
-    }
-    i = i + 1;
-  }
-  return true;
-}
-
-fn pgf_literal(conn: int, value: DbValue) -> string {
+fn pgf_literal(conn: int, value: DbValue, ref error: string) -> string {
   if value.kind == 0 { return "NULL"; }
   if value.kind == 1 { return str(value.integer); }
   if value.kind == 4 {
-    if !pgf_hex_ok(value.text) { return "NULL"; }
+    if !db_hex_ok(value.text) {
+      error = "postgres: invalid blob parameter";
+      return "NULL";
+    }
     return "decode('" + value.text + "', 'hex')";
   }
   if value.kind == 2 {
     // The server representation keeps its exponent. Anything that is not a
     // plain numeric token is escaped as text, so a hand-built DbValue cannot
     // inject SQL through this path.
-    if pgf_numeric_ok(value.text) { return value.text; }
+    if db_numeric_ok(value.text) { return value.text; }
     return pgf_escape_literal(conn, value.text);
   }
   return pgf_escape_literal(conn, value.text);
@@ -164,7 +140,8 @@ fn pgf_literal(conn: int, value: DbValue) -> string {
 // pgf_build_sql substitutes $1..$n outside the quote-aware replacement path.
 // Scanning is byte-oriented, but the chunks copied out start and end on ASCII
 // '$' and digit positions, so UTF-8 text is preserved.
-fn pgf_build_sql(conn: int, sql: string, params: List[DbValue]) -> string {
+fn pgf_build_sql(conn: int, sql: string, params: List[DbValue],
+                 ref error: string) -> string {
   let out = "";
   let start = 0;
   let i = 0;
@@ -185,7 +162,8 @@ fn pgf_build_sql(conn: int, sql: string, params: List[DbValue]) -> string {
       }
       if digits > 0 && number >= 1 && number <= len(params) {
         out = out + sql[start..i] +
-              pgf_literal(conn, get(ref params, number - 1));
+              pgf_literal(conn, get(ref params, number - 1), ref error);
+        if error != "" { return ""; }
         i = j;
         start = j;
         continue;
@@ -204,7 +182,14 @@ fn pgf_cell(result: int, row: int, column: int) -> DbValue {
     let count = PQgetlength(result, row, column);
     let value = pgf_pstr(text, count);
     if oid == pgf_INT8 || oid == pgf_INT2 || oid == pgf_INT4 || oid == pgf_OID {
-      if len(value) > 0 { return db_int(int(value)); }
+      if len(value) > 0 {
+        let parsed = 0;
+        match text_to_int(value) {
+          Option.Some(v) => { parsed = v; }
+          Option.None => { return db_text(value); }
+        }
+        return db_int(parsed);
+      }
       return db_text(value);
     }
     if oid == pgf_FLOAT4 || oid == pgf_FLOAT8 || oid == pgf_NUMERIC {
@@ -342,6 +327,12 @@ pub fn pgf_run(conn: int, sql: string, params: List[DbValue]) -> DbResult {
     db_result_set_error(ref result, "postgres: connection is closed");
     return result;
   }
-  let statement = pgf_build_sql(conn, sql, params);
+  let error = "";
+  let statement = pgf_build_sql(conn, sql, params, ref error);
+  if error != "" {
+    let result = db_result_empty();
+    db_result_set_error(ref result, error);
+    return result;
+  }
   return pgf_exec(conn, statement);
 }

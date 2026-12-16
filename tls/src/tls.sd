@@ -559,7 +559,9 @@ pub fn tls_seal_at(ref ctx: bytes, ref iv: bytes, seq: int, ict: int,
   let i_off = d_off + TLS_HDR;
   // The content type belongs at the end of the plaintext, inside the record it is
   // sealed with. A payload that is already in the destination skips the copy.
-  if i_off != p_off { mem_copy_at(ref dst, i_off, ref plain, p_off, p_len); }
+  if i_off != p_off {
+    if io_bytes_copy(ref dst, i_off, ref plain, p_off, p_len) < 0 { return false; }
+  }
   dst[i_off + p_len] = ict;
   let nonce = tls_nonce(ref iv, seq);
   return gcm_seal_here(ref ctx, nonce, ref dst[d_off .. d_off + TLS_HDR],
@@ -690,7 +692,9 @@ pub fn tls12_seal_at(ref ctx: bytes, ref salt: bytes, seq: int, ctype: int,
   // a record sealed into the buffer that already holds it costs the nonce and the
   // tag and nothing else.
   if i_off + TLS_EXPL != p_off {
-    mem_copy_at(ref dst, i_off + TLS_EXPL, ref plain, p_off, p_len);
+    if io_bytes_copy(ref dst, i_off + TLS_EXPL, ref plain, p_off, p_len) < 0 {
+      return false;
+    }
   }
   let aad = tls12_aad(buffer(13), seq, ctype, p_len);
   return gcm_seal_here(ref ctx, nonce, ref aad, ref dst, i_off + TLS_EXPL, p_len);
@@ -744,8 +748,10 @@ pub fn tls12_open_at(ref ctx: bytes, ref salt: bytes, seq: int, ref rec: bytes,
   if ct_len > 0 {
     // The eight octets the nonce took are given back, forward and in place: the
     // destination is below the source, so no byte is read after something wrote it.
-    let k = 0;
-    while k < ct_len { rec[r_off + TLS_HDR + k] = rec[ct_off + k]; k = k + 1; }
+    if io_bytes_copy_inplace(ref rec, r_off + TLS_HDR, ct_off, ct_len) < 0 {
+      ctype = 0 - 1;
+      return 0 - 1;
+    }
   }
   ctype = rt;
   return ct_len;
@@ -1050,7 +1056,7 @@ fn tls_ccs12(ref s: bytes, deadline: int) -> int {
   return tls_stage_plain(ref s, A_OUT, 1, RT_CCS, deadline);
 }
 
-fn tls_send_bytes(ref s: bytes, data: bytes, ict: int, deadline: int) -> int {
+fn tls_send_bytes(ref s: bytes, ref data: bytes, ict: int, deadline: int) -> int {
   if gi(ref s, S_KEYS) == KS_NONE { return TLS_FAIL; }
   let off = 0;
   let left = len(data);
@@ -2932,7 +2938,15 @@ pub fn tls_read(ref s: bytes, timeout_ms: int) -> bytes {
 pub fn tls_write(ref s: bytes, data: bytes, timeout_ms: int) -> int {
   let dl = deadline_for(ref s, timeout_ms);
   if gi(ref s, S_KEYS) != KS_APP { return fail(ref s, "tls: the handshake has not finished"); }
-  let c = tls_send_bytes(ref s, data, RT_APP, dl);
+  let c = tls_send_bytes(ref s, ref data, RT_APP, dl);
+  if c != TLS_OK { return c; }
+  return len(data);
+}
+
+pub fn tls_write_ref(ref s: bytes, ref data: bytes, timeout_ms: int) -> int {
+  let dl = deadline_for(ref s, timeout_ms);
+  if gi(ref s, S_KEYS) != KS_APP { return fail(ref s, "tls: the handshake has not finished"); }
+  let c = tls_send_bytes(ref s, ref data, RT_APP, dl);
   if c != TLS_OK { return c; }
   return len(data);
 }
@@ -2989,10 +3003,8 @@ pub fn tls_read_now(ref s: bytes, ref buf: bytes, at: int, want: int) -> int {
     let left = gi(ref s, S_PLAINLEN) - gi(ref s, S_PLAIN);
     if left > ask - got { left = ask - got; }
     let from = A_REC + TLS_HDR + gi(ref s, S_PLAIN);
-    let i = 0;
-    while i < left {
-      buf[at + got + i] = s[from + i];
-      i = i + 1;
+    if io_bytes_copy(ref buf, at + got, ref s, from, left) < 0 {
+      return got;
     }
     si(ref s, S_PLAIN, gi(ref s, S_PLAIN) + left);
     if gi(ref s, S_PLAIN) >= gi(ref s, S_PLAINLEN) {
