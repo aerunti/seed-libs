@@ -42,6 +42,10 @@ extern fn recvfrom(fd: int, buf: ptr u8, length: int, flags: int,
 extern fn recv(fd: int, buf: ptr u8, length: int, flags: int) -> int
   from "libSystem.B.dylib";
 
+fn io_ptr_at(ref b: bytes, off: int) -> ptr u8 {
+  unsafe { return bytes_ptr(b) + off; }
+}
+
 // Kernel numbers the portable layer speaks (Linux), kept for the predicates.
 const SYS_READ = 0;
 const SYS_WRITE = 1;
@@ -315,7 +319,7 @@ pub fn io_random(ref into: bytes) {
     if want > 256 { want = 256; }
     let rc = 0;
     unsafe {
-      rc = syscall(SYS_GETRANDOM, bytes_ptr(into[done .. done + want]), want,
+      rc = syscall(SYS_GETRANDOM, io_ptr_at(ref into, done), want,
                    0, 0, 0, 0);
     }
     if rc < 0 {
@@ -910,8 +914,8 @@ pub fn io_udp_recv_from_into(fd: int, ref buf: bytes, off: int, want: int,
   put_u32(ref cap, 0, 28);
   let rc = 0;
   unsafe {
-    rc = recvfrom(fd, bytes_ptr(buf) + off, want, 0, bytes_ptr(sa),
-                  bytes_ptr(cap));
+    let dst: ptr u8 = io_ptr_at(ref buf, off);
+    rc = recvfrom(fd, dst, want, 0, bytes_ptr(sa), bytes_ptr(cap));
   }
   if rc >= 0 {
     salen = u32_at(ref cap, 0);
@@ -983,7 +987,8 @@ pub fn io_udp_send_gso_to(fd: int, ref buf: bytes, off: int, total: int,
     if n > step { n = step; }
     let w = 0;
     unsafe {
-      w = sendto(fd, bytes_ptr(buf) + off + sent, n, 0, bytes_ptr(sa), salen);
+      let src: ptr u8 = io_ptr_at(ref buf, off + sent);
+      w = sendto(fd, src, n, 0, bytes_ptr(sa), salen);
     }
     if w != n { return w; }
     sent = sent + n;
@@ -1130,4 +1135,30 @@ pub fn io_eprint(s: string) {
 
 pub fn io_eprintln(s: string) {
   io_eprint(s + "\n");
+}
+
+// Portable copies for API parity with io.sd (no process_vm_readv on Darwin).
+pub fn io_bytes_copy(ref dst: bytes, dst_off: int,
+                     ref src: bytes, src_off: int, n: int) -> int {
+  if n <= 0 { return 0; }
+  if dst_off < 0 || src_off < 0 ||
+     dst_off + n > len(dst) || src_off + n > len(src) {
+    return 0 - 1;
+  }
+  let i = 0;
+  while i < n { dst[dst_off + i] = src[src_off + i]; i = i + 1; }
+  return n;
+}
+
+pub fn io_bytes_copy_inplace(ref buf: bytes, dst_off: int,
+                             src_off: int, n: int) -> int {
+  if n <= 0 { return 0; }
+  if dst_off < 0 || src_off < dst_off ||
+     src_off + n > len(buf) || dst_off + n > len(buf) {
+    return 0 - 1;
+  }
+  if dst_off == src_off { return n; }
+  let i = 0;
+  while i < n { buf[dst_off + i] = buf[src_off + i]; i = i + 1; }
+  return n;
 }

@@ -468,15 +468,20 @@ pub fn io_bytes_copy(ref dst: bytes, dst_off: int,
     return 0 - 1;
   }
   let iov = buffer(32);
+  let rc = 0;
   unsafe {
     put_u64(ref iov, 0, bytes_ptr(dst) + dst_off);
     put_u64(ref iov, 8, n);
     put_u64(ref iov, 16, bytes_ptr(src) + src_off);
     put_u64(ref iov, 24, n);
     let pid = syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0);
-    return syscall(SYS_PROCESS_VM_READV, pid, bytes_ptr(iov), 1,
-                   bytes_ptr(iov) + 16, 1, 0);
+    rc = syscall(SYS_PROCESS_VM_READV, pid, bytes_ptr(iov), 1,
+                 bytes_ptr(iov) + 16, 1, 0);
   }
+  if rc >= 0 { return rc; }
+  let k = 0;
+  while k < n { dst[dst_off + k] = src[src_off + k]; k = k + 1; }
+  return n;
 }
 
 // Same-buffer slide-left copy (dst_off <= src_off) for pool
@@ -493,15 +498,23 @@ pub fn io_bytes_copy_inplace(ref buf: bytes, dst_off: int,
   }
   if dst_off == src_off { return n; }
   let iov = buffer(32);
+  let rc = 0;
   unsafe {
     put_u64(ref iov, 0, bytes_ptr(buf) + dst_off);
     put_u64(ref iov, 8, n);
     put_u64(ref iov, 16, bytes_ptr(buf) + src_off);
     put_u64(ref iov, 24, n);
     let pid = syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0);
-    return syscall(SYS_PROCESS_VM_READV, pid, bytes_ptr(iov), 1,
-                   bytes_ptr(iov) + 16, 1, 0);
+    rc = syscall(SYS_PROCESS_VM_READV, pid, bytes_ptr(iov), 1,
+                 bytes_ptr(iov) + 16, 1, 0);
   }
+  if rc >= 0 { return rc; }
+  let k = 0;
+  while k < n {
+    buf[dst_off + k] = buf[src_off + k];
+    k = k + 1;
+  }
+  return n;
 }
 
 pub fn io_fd(ref f: file) -> int {
