@@ -1,0 +1,300 @@
+// ---------- structured background spawn, wait and signals ----------
+//
+// proc_spawn starts argv directly (PATH-resolved like proc_run) and returns
+// the child pid. Options carry per-child cwd, environment overrides
+// ("KEY=VALUE"), unset names and stdio file paths. Empty stdio paths inherit
+// the parent descriptors; an empty stderr path reuses stdout when stdout is
+// set (shell `>log 2>&1`). stdout/stderr files are truncated on open.
+// POSIX hosts implement this over libc/libSystem FFI; unsupported targets
+// fail closed with Result.Err.
+
+fn proc_has_nul(s: string) -> bool {
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 0 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn proc_find_eq(s: string) -> int {
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 61 { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn proc_cstr(s: string) -> bytes {
+  let b = buffer(len(s) + 1);
+  let i = 0;
+  while i < len(s) {
+    b[i] = byte_at(s, i);
+    i = i + 1;
+  }
+  b[len(s)] = 0;
+  return b;
+}
+
+fn proc_bptr(ref b: bytes) -> ptr u8 {
+  unsafe { return bytes_ptr(b); }
+}
+
+fn proc_ptr_at(ref b: bytes, off: int) -> ptr u8 {
+  unsafe { return bytes_ptr(b) + off; }
+}
+
+fn proc_spawn_close_fds(in_fd: int, out_fd: int, err_fd: int, cwd_fd: int) {
+  psys_close(in_fd);
+  psys_close(cwd_fd);
+  psys_close(out_fd);
+  if err_fd != out_fd { psys_close(err_fd); }
+}
+
+pub fn proc_spawn(args: List[string], ref o: ProcSpawnOptions)
+    -> Result[int, string] {
+  if !psys_spawn_supported() {
+    return Result.Err("proc_spawn: not supported on this target");
+  }
+  if len(args) == 0 {
+    return Result.Err("proc_spawn: empty argv");
+  }
+  let exe = proc_which(get(ref args, 0));
+  if len(exe) == 0 {
+    return Result.Err("proc_spawn: program not found: " + get(ref args, 0));
+  }
+  let arg_total = 0;
+  let i = 0;
+  while i < len(args) {
+    let s = get(ref args, i);
+    if proc_has_nul(s) {
+      return Result.Err("proc_spawn: argv contains NUL");
+    }
+    arg_total = arg_total + len(s) + 1;
+    i = i + 1;
+  }
+  let arg_data = buffer(arg_total);
+  let arg_off = List[int]();
+  let pos = 0;
+  i = 0;
+  while i < len(args) {
+    let s = get(ref args, i);
+    push(ref arg_off, pos);
+    let j = 0;
+    while j < len(s) {
+      arg_data[pos] = byte_at(s, j);
+      pos = pos + 1;
+      j = j + 1;
+    }
+    arg_data[pos] = 0;
+    pos = pos + 1;
+    i = i + 1;
+  }
+  let arg_table = buffer((len(args) + 1) * 8);
+  i = 0;
+  while i < len(args) {
+    let off = get(ref arg_off, i);
+    unsafe {
+      poke64(bytes_ptr(arg_table) + i * 8, bytes_ptr(arg_data) + off);
+    }
+    i = i + 1;
+  }
+  unsafe { poke64(bytes_ptr(arg_table) + len(args) * 8, 0); }
+
+  let env_total = 0;
+  i = 0;
+  while i < len(o.env) {
+    let item = get(ref o.env, i);
+    let eq = proc_find_eq(item);
+    if eq <= 0 {
+      return Result.Err("proc_spawn: env entry must be KEY=VALUE: " + item);
+    }
+    let key = item[0 .. eq];
+    let value = item[eq + 1 .. len(item)];
+    if proc_has_nul(key) || proc_has_nul(value) {
+      return Result.Err("proc_spawn: env entry contains NUL");
+    }
+    env_total = env_total + len(key) + 1 + len(value) + 1;
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(o.unset) {
+    let name = get(ref o.unset, i);
+    if len(name) == 0 || proc_has_nul(name) {
+      return Result.Err("proc_spawn: invalid unset name");
+    }
+    env_total = env_total + len(name) + 1;
+    i = i + 1;
+  }
+  let env_data = buffer(env_total + 1);
+  let env_off = List[int]();
+  let unset_off = List[int]();
+  pos = 0;
+  i = 0;
+  while i < len(o.env) {
+    let item = get(ref o.env, i);
+    let eq = proc_find_eq(item);
+    let key = item[0 .. eq];
+    let value = item[eq + 1 .. len(item)];
+    push(ref env_off, pos);
+    let j = 0;
+    while j < len(key) {
+      env_data[pos] = byte_at(key, j);
+      pos = pos + 1;
+      j = j + 1;
+    }
+    env_data[pos] = 0;
+    pos = pos + 1;
+    push(ref env_off, pos);
+    j = 0;
+    while j < len(value) {
+      env_data[pos] = byte_at(value, j);
+      pos = pos + 1;
+      j = j + 1;
+    }
+    env_data[pos] = 0;
+    pos = pos + 1;
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(o.unset) {
+    let name = get(ref o.unset, i);
+    push(ref unset_off, pos);
+    let j = 0;
+    while j < len(name) {
+      env_data[pos] = byte_at(name, j);
+      pos = pos + 1;
+      j = j + 1;
+    }
+    env_data[pos] = 0;
+    pos = pos + 1;
+    i = i + 1;
+  }
+  let exe_data = proc_cstr(exe);
+
+  let in_fd = 0 - 1;
+  if len(o.stdin) > 0 {
+    let p = proc_cstr(o.stdin);
+    in_fd = psys_open_input(proc_ptr_at(ref p, 0));
+    if in_fd < 0 {
+      return Result.Err("proc_spawn: cannot open stdin " + o.stdin);
+    }
+  }
+  let out_fd = 0 - 1;
+  if len(o.stdout) > 0 {
+    let p = proc_cstr(o.stdout);
+    out_fd = psys_open_output(proc_ptr_at(ref p, 0));
+    if out_fd < 0 {
+      proc_spawn_close_fds(in_fd, out_fd, out_fd, 0 - 1);
+      return Result.Err("proc_spawn: cannot open stdout " + o.stdout);
+    }
+  }
+  let err_fd = 0 - 1;
+  if len(o.stderr) > 0 {
+    if len(o.stdout) > 0 && o.stderr == o.stdout {
+      err_fd = out_fd;
+    } else {
+      let p = proc_cstr(o.stderr);
+      err_fd = psys_open_output(proc_ptr_at(ref p, 0));
+      if err_fd < 0 {
+        proc_spawn_close_fds(in_fd, out_fd, out_fd, 0 - 1);
+        return Result.Err("proc_spawn: cannot open stderr " + o.stderr);
+      }
+    }
+  } else if out_fd >= 0 {
+    err_fd = out_fd;
+  }
+  let cwd_fd = 0 - 1;
+  if len(o.cwd) > 0 {
+    let p = proc_cstr(o.cwd);
+    cwd_fd = psys_open_input(proc_ptr_at(ref p, 0));
+    if cwd_fd < 0 {
+      proc_spawn_close_fds(in_fd, out_fd, err_fd, cwd_fd);
+      return Result.Err("proc_spawn: cannot open cwd " + o.cwd);
+    }
+  }
+
+  let pid = psys_fork();
+  if pid < 0 {
+    proc_spawn_close_fds(in_fd, out_fd, err_fd, cwd_fd);
+    return Result.Err("proc_spawn: fork failed");
+  }
+  if pid == 0 {
+    if in_fd >= 0 { psys_dup2(in_fd, 0); }
+    if out_fd >= 0 { psys_dup2(out_fd, 1); }
+    if err_fd >= 0 { psys_dup2(err_fd, 2); }
+    if cwd_fd >= 0 { psys_fchdir(cwd_fd); }
+    let k = 0;
+    while k + 1 < len(env_off) {
+      psys_setenv(proc_ptr_at(ref env_data, get(ref env_off, k)),
+                  proc_ptr_at(ref env_data, get(ref env_off, k + 1)), 1);
+      k = k + 2;
+    }
+    k = 0;
+    while k < len(unset_off) {
+      psys_unsetenv(proc_ptr_at(ref env_data, get(ref unset_off, k)));
+      k = k + 1;
+    }
+    psys_execv(proc_ptr_at(ref exe_data, 0), proc_bptr(ref arg_table));
+    psys_exit(127);
+    return Result.Err("proc_spawn: exec failed");
+  }
+  proc_spawn_close_fds(in_fd, out_fd, err_fd, cwd_fd);
+  return Result.Ok(pid);
+}
+
+fn proc_status_from_wait(ref st: bytes) -> int {
+  let raw = st[0] + st[1] * 256;
+  let signal = raw % 128;
+  if signal != 0 { return 128 + signal; }
+  return (raw / 256) % 256;
+}
+
+pub fn proc_wait(pid: int) -> int {
+  if !psys_spawn_supported() { return 127; }
+  let st = buffer(4);
+  let rc = psys_waitpid(pid, proc_bptr(ref st), 0);
+  if rc < 0 { return 127; }
+  return proc_status_from_wait(ref st);
+}
+
+pub fn proc_try_wait(pid: int) -> int {
+  if !psys_spawn_supported() { return 127; }
+  let st = buffer(4);
+  let rc = psys_waitpid(pid, proc_bptr(ref st), 1);
+  if rc == pid { return proc_status_from_wait(ref st); }
+  if rc == 0 { return 0 - 2; }
+  return 0 - 1;
+}
+
+pub fn proc_wait_timeout(pid: int, timeout_ms: int) -> int {
+  if !psys_spawn_supported() { return 127; }
+  let loops = timeout_ms / 10;
+  if loops < 1 { loops = 1; }
+  let st = buffer(4);
+  let n = 0;
+  while n < loops {
+    let rc = psys_waitpid(pid, proc_bptr(ref st), 1);
+    if rc == pid { return proc_status_from_wait(ref st); }
+    if rc < 0 { return 127; }
+    sleep_ms(10);
+    n = n + 1;
+  }
+  psys_kill(pid, 9);
+  psys_waitpid(pid, proc_bptr(ref st), 0);
+  return 124;
+}
+
+pub fn proc_kill(pid: int, signal: int) -> int {
+  if !psys_spawn_supported() { return 0 - 1; }
+  return psys_kill(pid, signal);
+}
+
+pub fn proc_terminate(pid: int) -> int {
+  return proc_kill(pid, 15);
+}
+
+pub fn proc_alive(pid: int) -> bool {
+  return proc_kill(pid, 0) == 0;
+}
