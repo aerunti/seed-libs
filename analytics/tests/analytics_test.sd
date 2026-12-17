@@ -94,5 +94,14 @@ fn main() {
   // Flushing an empty buffer is a no-op, not a second write.
   check(analytics_flush(ref b) == ANALYTICS_OK, "empty flush");
 
+  // Stateless concurrent-worker append: a direct line is aggregated on reopen.
+  check(analytics_append_event(LOG_PATH, 20402, 200, "v9", "/direct") == ANALYTICS_OK,
+        "append event");
+  let c = analytics_new();
+  check(analytics_open(ref c, LOG_PATH) == ANALYTICS_OK, "reopen after append");
+  check(analytics_total(ref c) == 7, "direct append counted");
+  check(analytics_day_views(ref c, 20402) == 1, "direct append day counted");
+  check(analytics_visitors(ref c, 20402) == 1, "direct append visitor counted");
+
   print("ok");
 }

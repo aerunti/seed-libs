@@ -407,6 +407,18 @@ pub fn analytics_record(ref a: Analytics, day: int, status: int,
   return true;
 }
 
+/// Appends one raw event line directly to `path` without shared in-memory
+/// state. Safe for concurrent worker tasks that handle one request each: the
+/// line is a single small append opened with mode "a". Readers use
+/// `analytics_open` to aggregate the same raw log.
+pub fn analytics_append_event(path: string, day: int, status: int,
+                              visitor: string, target: string) -> int {
+  if len(path) == 0 || day < 0 || status < 0 { return ANALYTICS_ERR_WRITE; }
+  let line = str(day) + "\t" + str(status) + "\t" + analytics_clean(visitor)
+      + "\t" + analytics_clean(target) + "\n";
+  return analytics_append(path, line);
+}
+
 /// Appends the buffered lines. A partial write is reported and the buffer is
 /// dropped rather than replayed, because a duplicate line skews the counts.
 pub fn analytics_flush(ref a: Analytics) -> int {
