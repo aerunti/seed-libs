@@ -106,5 +106,164 @@ fn main() {
   check(proc_shell_capture(p) == "a-b", "shell capture");
   check(proc_shell_run(sh3("exit 5")) == 5, "shell run status");
 
+  // env helpers: empty and unset fall back, required reports the miss
+  check(proc_env_or("SEED_TEST_UNSET_XYZ", "fallback") == "fallback", "env_or fallback");
+  check(len(proc_env_or("PATH", "fallback")) > 0, "env_or present");
+  check(proc_env_int("SEED_TEST_UNSET_XYZ", 42) == 42, "env_int fallback");
+  match proc_env_required("SEED_TEST_UNSET_XYZ") {
+    Result.Ok(v) => { check(false, "env_required accepted missing: " + v); }
+    Result.Err(e) => { check(len(e) > 0, "env_required reports missing"); }
+  }
+  match proc_env_required("PATH") {
+    Result.Ok(v) => { check(len(v) > 0, "env_required present"); }
+    Result.Err(e) => { check(false, "env_required failed for PATH: " + e); }
+  }
+
+  // Child stdio: descriptors held by this process are named in the child.
+  if file_exists("/proc/self/fd/0") {
+    write_file("seed_proc_io_in.txt", "alpha\nbeta\n");
+    let input = open("seed_proc_io_in.txt", "r");
+    let output = open("seed_proc_io_out.txt", "w");
+    let errors = open("seed_proc_io_err.txt", "w");
+    let cat = List[string]();
+    push(ref cat, "cat");
+    match proc_spawn_io(cat, ref input, ref output, ref errors) {
+      Result.Ok(rc) => { check(rc == 0, "spawn io status"); }
+      Result.Err(e) => { check(false, "spawn io failed: " + e); }
+    }
+    close(input);
+    close(output);
+    close(errors);
+    check(read_file("seed_proc_io_out.txt") == "alpha\nbeta\n", "spawn io stdout");
+    check(read_file("seed_proc_io_err.txt") == "", "spawn io stderr");
+
+    let commands = List[List[string]]();
+    let stage = List[string]();
+    push(ref stage, "cat");
+    push(ref stage, "seed_proc_io_in.txt");
+    push(ref commands, stage);
+    stage = List[string]();
+    push(ref stage, "/bin/sh");
+    push(ref stage, "-c");
+    push(ref stage, "wc -l > seed_proc_io_pipe.txt");
+    push(ref commands, stage);
+    match proc_pipeline(ref commands) {
+      Result.Ok(rc) => { check(rc == 0, "pipeline status"); }
+      Result.Err(e) => { check(false, "pipeline failed: " + e); }
+    }
+    check(read_file("seed_proc_io_pipe.txt") == "2\n", "pipeline output");
+    remove("seed_proc_io_in.txt");
+    remove("seed_proc_io_out.txt");
+    remove("seed_proc_io_err.txt");
+    remove("seed_proc_io_pipe.txt");
+  }
+
+  // Structured background spawn: argv, env overrides/unset, cwd, stdio files,
+  // wait status, timeout and signal termination (POSIX FFI backends only).
+  if psys_spawn_supported() {
+    let out_path = "seed_proc_spawn_out.txt";
+    let in_path = "seed_proc_spawn_in.txt";
+    let err_path = "seed_proc_spawn_err.txt";
+    let env_path = "seed_proc_spawn_env.txt";
+    let pwd_path = "seed_proc_spawn_pwd.txt";
+
+    let echo_args = List[string]();
+    push(ref echo_args, "echo");
+    push(ref echo_args, "spawn-ok");
+    let sp = proc_spawn_options_new();
+    sp.stdout = out_path;
+    match proc_spawn(echo_args, ref sp) {
+      Result.Ok(pid) => { check(proc_wait(pid) == 0, "spawn echo status"); }
+      Result.Err(e) => { check(false, "spawn echo failed: " + e); }
+    }
+    check(read_file(out_path) == "spawn-ok\n", "spawn stdout file");
+
+    write_file(in_path, "alpha\nbeta\n");
+    let cat_args = List[string]();
+    push(ref cat_args, "cat");
+    let sp_cat = proc_spawn_options_new();
+    sp_cat.stdin = in_path;
+    sp_cat.stdout = out_path;
+    match proc_spawn(cat_args, ref sp_cat) {
+      Result.Ok(pid) => { check(proc_wait(pid) == 0, "spawn cat status"); }
+      Result.Err(e) => { check(false, "spawn cat failed: " + e); }
+    }
+    check(read_file(out_path) == "alpha\nbeta\n", "spawn stdin/stdout files");
+
+    let env_args = List[string]();
+    push(ref env_args, "/usr/bin/env");
+    let sp_env = proc_spawn_options_new();
+    sp_env.stdout = env_path;
+    push(ref sp_env.env, "SEED_SPAWN_TEST=value-1");
+    push(ref sp_env.unset, "PATH");
+    match proc_spawn(env_args, ref sp_env) {
+      Result.Ok(pid) => { check(proc_wait(pid) == 0, "spawn env status"); }
+      Result.Err(e) => { check(false, "spawn env failed: " + e); }
+    }
+    let env_text = read_file(env_path);
+    check(contains(env_text, "SEED_SPAWN_TEST=value-1"), "spawn env override");
+    check(!contains(env_text, "\nPATH=") &&
+          !(len(env_text) >= 5 && env_text[0 .. 5] == "PATH="),
+          "spawn env unset");
+
+    let pwd_args = List[string]();
+    push(ref pwd_args, "pwd");
+    let sp_pwd = proc_spawn_options_new();
+    sp_pwd.stdout = pwd_path;
+    sp_pwd.cwd = "/tmp";
+    match proc_spawn(pwd_args, ref sp_pwd) {
+      Result.Ok(pid) => { check(proc_wait(pid) == 0, "spawn pwd status"); }
+      Result.Err(e) => { check(false, "spawn pwd failed: " + e); }
+    }
+    check(contains(read_file(pwd_path), "tmp"), "spawn cwd");
+
+    let sh_args = List[string]();
+    push(ref sh_args, "/bin/sh");
+    push(ref sh_args, "-c");
+    push(ref sh_args, "printf out; printf err >&2; exit 3");
+    let sp_split = proc_spawn_options_new();
+    sp_split.stdout = out_path;
+    sp_split.stderr = err_path;
+    match proc_spawn(sh_args, ref sp_split) {
+      Result.Ok(pid) => { check(proc_wait(pid) == 3, "spawn exit status"); }
+      Result.Err(e) => { check(false, "spawn split stdio failed: " + e); }
+    }
+    check(read_file(out_path) == "out", "spawn stdout separated");
+    check(read_file(err_path) == "err", "spawn stderr separated");
+
+    let sleep_args = List[string]();
+    push(ref sleep_args, "sleep");
+    push(ref sleep_args, "5");
+    let sp_sleep = proc_spawn_options_new();
+    match proc_spawn(sleep_args, ref sp_sleep) {
+      Result.Ok(pid) => {
+        check(proc_wait_timeout(pid, 100) == 124, "spawn timeout 124");
+      }
+      Result.Err(e) => { check(false, "spawn sleep timeout failed: " + e); }
+    }
+    match proc_spawn(sleep_args, ref sp_sleep) {
+      Result.Ok(pid) => {
+        sleep_ms(30);
+        check(proc_alive(pid), "spawn alive");
+        check(proc_terminate(pid) == 0, "spawn terminate");
+        check(proc_wait(pid) == 143, "spawn terminated status 143");
+      }
+      Result.Err(e) => { check(false, "spawn sleep kill failed: " + e); }
+    }
+
+    let missing = List[string]();
+    push(ref missing, "definitely-not-a-program-xyz");
+    match proc_spawn(missing, ref sp_sleep) {
+      Result.Ok(pid) => { check(false, "spawn missing accepted: " + str(pid)); }
+      Result.Err(e) => { check(len(e) > 0, "spawn missing reported"); }
+    }
+
+    remove(out_path);
+    remove(in_path);
+    remove(err_path);
+    remove(env_path);
+    remove(pwd_path);
+  }
+
   print("ok");
 }

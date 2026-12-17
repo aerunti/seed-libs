@@ -8,8 +8,21 @@ The normal path is argv-structured (no shell):
   `truncated` when output exceeded `opts.cap` bytes per stream
 - `proc_capture_stdout(args) -> string` — stdout-only convenience
 - `proc_run_timeout(args, ms) -> int` — kills on timeout, status 124
+- `proc_spawn(args, ref opts) -> Result[int, string]` — start argv in the
+  background and return the child pid. `ProcSpawnOptions` carries `cwd`,
+  `env` (`"KEY=VALUE"` overrides), `unset` names and file paths for
+  `stdin`/`stdout`/`stderr` (empty inherits; empty `stderr` reuses `stdout`
+  when set). Linux/macOS use libc/libSystem FFI via target-resolved
+  `process_spawn/<target>.sd` and the shared `process_spawn_posix.sd`;
+  targets without a spawn backend compile the safe fail-closed declarations
+  in `process_spawn.sd` and return `Result.Err` (no raw pointer code).
+- `proc_wait(pid) -> int`, `proc_try_wait(pid) -> int` (`-2` while running),
+  `proc_wait_timeout(pid, ms) -> int` (`124` on timeout, kills with SIGKILL),
+  `proc_kill(pid, signal) -> int`, `proc_terminate(pid) -> int` (SIGTERM),
+  `proc_alive(pid) -> bool`
 - `proc_which(name) -> string` — PATH lookup (bare names in `proc_run` /
-  `proc_capture` are resolved through it automatically)
+  `proc_capture` / `proc_spawn` are resolved through it automatically; the
+  executable bit is not checked because `stat` exposes kinds only)
 
 `ProcOptions` carries `cwd` (child working directory, `""` = inherit) and
 `cap` (per-stream byte cap, default 262144). There is deliberately no

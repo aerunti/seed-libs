@@ -1,0 +1,85 @@
+// process_spawn.sd — portable process-spawn backend declarations.
+// The compiler resolves process_spawn/<target>.sd before this file on POSIX
+// hosts; targets without a spawn backend fail closed with Result.Err and do
+// not compile the raw pointer code used by the POSIX implementation.
+
+pub fn proc_spawn(args: List[string], ref o: ProcSpawnOptions)
+    -> Result[int, string] {
+  return Result.Err("proc_spawn: not supported on this target");
+}
+
+pub fn proc_wait(pid: int) -> int {
+  return 127;
+}
+
+pub fn proc_try_wait(pid: int) -> int {
+  return 127;
+}
+
+pub fn proc_wait_timeout(pid: int, timeout_ms: int) -> int {
+  return 127;
+}
+
+pub fn proc_kill(pid: int, signal: int) -> int {
+  return 0 - 1;
+}
+
+pub fn proc_terminate(pid: int) -> int {
+  return 0 - 1;
+}
+
+pub fn proc_alive(pid: int) -> bool {
+  return false;
+}
+
+pub fn psys_spawn_supported() -> bool {
+  return false;
+}
+
+pub fn psys_fork() -> int {
+  return 0 - 1;
+}
+
+pub fn psys_execv(path: ptr u8, argv: ptr u8) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_waitpid(pid: int, status: ptr u8, options: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_dup2(old_fd: int, new_fd: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_fchdir(fd: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_open_input(path: ptr u8) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_open_output(path: ptr u8) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_close(fd: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_setenv(name: ptr u8, value: ptr u8, overwrite: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_unsetenv(name: ptr u8) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_kill(pid: int, signal: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_exit(code: int) {
+  die("proc_spawn is not supported on this target");
+}

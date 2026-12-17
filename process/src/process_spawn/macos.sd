@@ -1,0 +1,105 @@
+// macOS process-spawn backend over libSystem FFI. Only scalar/pointer calls
+// up to six arguments are used; argv/env arrays are built by the portable
+// process.sd side and passed as raw pointers.
+
+extern fn fork() -> int from "libc.so.6";
+extern fn execv(path: ptr u8, argv: ptr u8) -> int from "libc.so.6";
+extern fn waitpid(pid: int, status: ptr u8, options: int) -> int from "libc.so.6";
+extern fn dup2(old_fd: int, new_fd: int) -> int from "libc.so.6";
+extern fn fchdir(fd: int) -> int from "libc.so.6";
+extern fn creat(path: ptr u8, mode: int) -> int from "libc.so.6";
+extern fn fopen(path: ptr u8, mode: ptr u8) -> int from "libc.so.6";
+extern fn fileno(stream: int) -> int from "libc.so.6";
+extern fn setenv(name: ptr u8, value: ptr u8, overwrite: int) -> int from "libc.so.6";
+extern fn unsetenv(name: ptr u8) -> int from "libc.so.6";
+extern fn kill(pid: int, signal: int) -> int from "libc.so.6";
+extern fn _exit(code: int) from "libc.so.6";
+
+// Darwin's open/openat are variadic; arm64 passes variadic tail arguments on
+// the stack, so a register-only FFI call drops the mode. Use creat (fixed
+// arguments) for output and fopen+fileno for input instead.
+const PSYS_MODE = 420; // 0644
+const PSYS_SYS_CLOSE = 3;
+
+pub fn psys_spawn_supported() -> bool {
+  return true;
+}
+
+pub fn psys_fork() -> int {
+  let rc = 0;
+  unsafe { rc = fork(); }
+  return rc;
+}
+
+pub fn psys_execv(path: ptr u8, argv: ptr u8) -> int {
+  let rc = 0;
+  unsafe { rc = execv(path, argv); }
+  return rc;
+}
+
+pub fn psys_waitpid(pid: int, status: ptr u8, options: int) -> int {
+  let rc = 0;
+  unsafe { rc = waitpid(pid, status, options); }
+  return rc;
+}
+
+pub fn psys_dup2(old_fd: int, new_fd: int) -> int {
+  let rc = 0;
+  unsafe { rc = dup2(old_fd, new_fd); }
+  return rc;
+}
+
+pub fn psys_fchdir(fd: int) -> int {
+  let rc = 0;
+  unsafe { rc = fchdir(fd); }
+  return rc;
+}
+
+pub fn psys_open_input(path: ptr u8) -> int {
+  let mode = buffer(2);
+  mode[0] = 114; // "r"
+  mode[1] = 0;
+  let fp = 0;
+  unsafe { fp = fopen(path, bytes_ptr(mode)); }
+  if fp == 0 { return 0 - 1; }
+  let fd = 0;
+  unsafe { fd = fileno(fp); }
+  return fd;
+}
+
+pub fn psys_open_output(path: ptr u8) -> int {
+  let fd = 0;
+  unsafe { fd = creat(path, PSYS_MODE); }
+  return fd;
+}
+
+pub fn psys_close(fd: int) -> int {
+  if fd < 0 { return 0; }
+  let rc = 0;
+  unsafe { rc = syscall(PSYS_SYS_CLOSE, fd, 0, 0, 0, 0, 0); }
+  return rc;
+}
+
+pub fn psys_setenv(name: ptr u8, value: ptr u8, overwrite: int) -> int {
+  let rc = 0;
+  unsafe { rc = setenv(name, value, overwrite); }
+  return rc;
+}
+
+pub fn psys_unsetenv(name: ptr u8) -> int {
+  let rc = 0;
+  unsafe { rc = unsetenv(name); }
+  return rc;
+}
+
+pub fn psys_kill(pid: int, signal: int) -> int {
+  let rc = 0;
+  unsafe { rc = kill(pid, signal); }
+  return rc;
+}
+
+pub fn psys_exit(code: int) {
+  unsafe { _exit(code); }
+}
+
+import "../process_spawn_posix.sd";

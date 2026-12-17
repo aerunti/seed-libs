@@ -1,0 +1,106 @@
+// Linux x86-64 process-spawn backend over libc FFI. Only scalar/pointer calls
+// up to six arguments are used; argv/env arrays are built by the portable
+// process.sd side and passed as raw pointers.
+
+extern fn fork() -> int from "libc.so.6";
+extern fn execv(path: ptr u8, argv: ptr u8) -> int from "libc.so.6";
+extern fn waitpid(pid: int, status: ptr u8, options: int) -> int from "libc.so.6";
+extern fn dup2(old_fd: int, new_fd: int) -> int from "libc.so.6";
+extern fn fchdir(fd: int) -> int from "libc.so.6";
+extern fn openat(dir_fd: int, path: ptr u8, flags: int, mode: int) -> int from "libc.so.6";
+extern fn setenv(name: ptr u8, value: ptr u8, overwrite: int) -> int from "libc.so.6";
+extern fn unsetenv(name: ptr u8) -> int from "libc.so.6";
+extern fn kill(pid: int, signal: int) -> int from "libc.so.6";
+extern fn _exit(code: int) from "libc.so.6";
+
+const PSYS_AT_FDCWD = 0 - 100;
+const PSYS_O_RDONLY = 0;
+const PSYS_O_WRONLY = 1;
+const PSYS_O_CREAT = 64;
+const PSYS_O_TRUNC = 512;
+const PSYS_O_CLOEXEC = 524288;
+const PSYS_MODE = 420; // 0644
+const PSYS_SYS_CLOSE = 3;
+
+pub fn psys_spawn_supported() -> bool {
+  return true;
+}
+
+pub fn psys_fork() -> int {
+  let rc = 0;
+  unsafe { rc = fork(); }
+  return rc;
+}
+
+pub fn psys_execv(path: ptr u8, argv: ptr u8) -> int {
+  let rc = 0;
+  unsafe { rc = execv(path, argv); }
+  return rc;
+}
+
+pub fn psys_waitpid(pid: int, status: ptr u8, options: int) -> int {
+  let rc = 0;
+  unsafe { rc = waitpid(pid, status, options); }
+  return rc;
+}
+
+pub fn psys_dup2(old_fd: int, new_fd: int) -> int {
+  let rc = 0;
+  unsafe { rc = dup2(old_fd, new_fd); }
+  return rc;
+}
+
+pub fn psys_fchdir(fd: int) -> int {
+  let rc = 0;
+  unsafe { rc = fchdir(fd); }
+  return rc;
+}
+
+pub fn psys_open_input(path: ptr u8) -> int {
+  let fd = 0;
+  unsafe {
+    fd = openat(PSYS_AT_FDCWD, path, PSYS_O_RDONLY | PSYS_O_CLOEXEC, 0);
+  }
+  return fd;
+}
+
+pub fn psys_open_output(path: ptr u8) -> int {
+  let fd = 0;
+  unsafe {
+    fd = openat(PSYS_AT_FDCWD, path,
+                PSYS_O_WRONLY | PSYS_O_CREAT | PSYS_O_TRUNC | PSYS_O_CLOEXEC,
+                PSYS_MODE);
+  }
+  return fd;
+}
+
+pub fn psys_close(fd: int) -> int {
+  if fd < 0 { return 0; }
+  let rc = 0;
+  unsafe { rc = syscall(PSYS_SYS_CLOSE, fd, 0, 0, 0, 0, 0); }
+  return rc;
+}
+
+pub fn psys_setenv(name: ptr u8, value: ptr u8, overwrite: int) -> int {
+  let rc = 0;
+  unsafe { rc = setenv(name, value, overwrite); }
+  return rc;
+}
+
+pub fn psys_unsetenv(name: ptr u8) -> int {
+  let rc = 0;
+  unsafe { rc = unsetenv(name); }
+  return rc;
+}
+
+pub fn psys_kill(pid: int, signal: int) -> int {
+  let rc = 0;
+  unsafe { rc = kill(pid, signal); }
+  return rc;
+}
+
+pub fn psys_exit(code: int) {
+  unsafe { _exit(code); }
+}
+
+import "../process_spawn_posix.sd";

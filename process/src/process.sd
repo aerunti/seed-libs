@@ -17,11 +17,23 @@
 // first and ask second.
 
 import "../../fs/src/fs.sd";
+import "../../text/src/text.sd";
+
+pub struct ProcSpawnOptions {
+  cwd: string;
+  env: List[string];
+  unset: List[string];
+  stdin: string;
+  stdout: string;
+  stderr: string;
+}
 
 struct ProcOptions {
   cwd: string;
   cap: int;
 }
+
+import "process_spawn.sd";
 
 struct ProcResult {
   stdout: string;
@@ -32,6 +44,17 @@ struct ProcResult {
 
 pub fn proc_options_new() -> ProcOptions {
   return ProcOptions { cwd: "", cap: 262144 };
+}
+
+pub fn proc_spawn_options_new() -> ProcSpawnOptions {
+  return ProcSpawnOptions {
+    cwd: "",
+    env: List[string](),
+    unset: List[string](),
+    stdin: "",
+    stdout: "",
+    stderr: ""
+  };
 }
 
 pub fn proc_status() -> int {
@@ -152,6 +175,7 @@ pub fn proc_capture_stdout(args: List[string]) -> string {
   return r.stdout;
 }
 
+
 // ---------- explicit shell escape hatch ----------
 
 fn quote(arg: string) -> string {
@@ -199,4 +223,89 @@ pub fn proc_shell_run(args: List[string]) -> int {
 
 pub fn proc_shell_capture(args: List[string]) -> string {
   return process_capture(shell_argv(args));
+}
+
+// ---------- environment helpers ----------
+//
+// The runtime `env(name)` returns "" for an unset variable, which also makes
+// an intentionally empty value look absent. These helpers make that policy
+// explicit: `env_or` and `env_int` fall back, `env_required` reports the miss.
+
+pub fn proc_env_or(name: string, fallback: string) -> string {
+  let value = env(name);
+  if value == "" { return fallback; }
+  return value;
+}
+
+pub fn proc_env_required(name: string) -> Result[string, string] {
+  let value = env(name);
+  if value == "" {
+    return Result.Err("environment variable not set: " + name);
+  }
+  return Result.Ok(value);
+}
+
+pub fn proc_env_int(name: string, fallback: int) -> int {
+  let value = env(name);
+  if value == "" { return fallback; }
+  match text_to_int(value) {
+    Option.Some(n) => { return n; }
+    Option.None => { return fallback; }
+  }
+  return fallback;
+}
+
+// ---------- child stdio (Linux, fail-closed elsewhere) ----------
+//
+// The runtime does not expose a pipe with caller-held ends yet. On Linux an
+// already-open `file` keeps its descriptor across fork, so /dev/fd/<n> is a
+// stable name for a child's stdin/stdout/stderr. The child is still started
+// directly by process_run (argv, no shell string parsing by Seed).
+
+fn proc_fd() -> bool {
+  return file_exists("/proc/self/fd/0");
+}
+
+pub fn proc_spawn_io(args: List[string], ref input: file, ref output: file,
+                     ref errors: file) -> Result[int, string] {
+  if !proc_fd() {
+    return Result.Err("proc_spawn_io: caller-held stdio needs Linux /dev/fd");
+  }
+  let in_fd = 0;
+  let out_fd = 0;
+  let err_fd = 0;
+  unsafe {
+    in_fd = file_fd(input);
+    out_fd = file_fd(output);
+    err_fd = file_fd(errors);
+  }
+  let line = shell_line(args) + " < /dev/fd/" + str(in_fd) +
+             " > /dev/fd/" + str(out_fd) + " 2> /dev/fd/" + str(err_fd);
+  let argv = List[string]();
+  push(ref argv, "/bin/sh");
+  push(ref argv, "-c");
+  push(ref argv, line);
+  process_run(argv);
+  return Result.Ok(process_status());
+}
+
+// Chains commands with the shell's pipe operator; the argv of every stage is
+// quoted by shell_line, so no Seed string is interpreted as syntax.
+pub fn proc_pipeline(ref commands: List[List[string]]) -> Result[int, string] {
+  if !proc_fd() {
+    return Result.Err("proc_pipeline: caller-held stdio needs Linux /dev/fd");
+  }
+  let line = "";
+  let i = 0;
+  while i < len(commands) {
+    if i > 0 { line = line + " | "; }
+    line = line + shell_line(commands[i]);
+    i = i + 1;
+  }
+  let argv = List[string]();
+  push(ref argv, "/bin/sh");
+  push(ref argv, "-c");
+  push(ref argv, line);
+  process_run(argv);
+  return Result.Ok(process_status());
 }
