@@ -441,3 +441,127 @@ pub fn text_hex_decode(s: string, ref out: bytes, ref n: int) -> bool {
   return true;
 }
 
+
+// ---------- glob matching ----------
+//
+// Shell-style pattern matching for a single path component: `*` matches any
+// run of bytes, `?` one byte, `[abc]`/`[a-z]`/`[!a-z]` a class and `\` escapes
+// the next byte. A malformed or unclosed class never matches. The matcher is
+// iterative with a single backtrack point per `*`, so it stays O(n*m).
+
+pub fn text_glob_match(pattern: string, name: string) -> bool {
+  let pn = len(pattern);
+  let nn = len(name);
+  let pi = 0;
+  let ni = 0;
+  let star_p = 0 - 2;
+  let star_n = 0;
+  while ni < nn {
+    if pi < pn {
+      let c = byte_at(pattern, pi);
+      if c == 42 {
+        star_p = pi;
+        star_n = ni;
+        pi = pi + 1;
+        continue;
+      }
+      if c == 63 {
+        pi = pi + 1;
+        ni = ni + 1;
+        continue;
+      }
+      if c == 91 {
+        let next = text_glob_class(pattern, pi, byte_at(name, ni));
+        if next > 0 {
+          pi = next;
+          ni = ni + 1;
+          continue;
+        }
+      } else if c == 92 && pi + 1 < pn {
+        if byte_at(pattern, pi + 1) == byte_at(name, ni) {
+          pi = pi + 2;
+          ni = ni + 1;
+          continue;
+        }
+      } else if c == byte_at(name, ni) {
+        pi = pi + 1;
+        ni = ni + 1;
+        continue;
+      }
+    }
+    if star_p < 0 { return false; }
+    star_n = star_n + 1;
+    ni = star_n;
+    pi = star_p + 1;
+  }
+  while pi < pn && byte_at(pattern, pi) == 42 { pi = pi + 1; }
+  return pi == pn;
+}
+
+// pi is the index of '['. Returns the index just past the closing ']' when
+// byte c matches the class, or -1 on mismatch or a malformed class.
+fn text_glob_class(pattern: string, pi: int, c: int) -> int {
+  let n = len(pattern);
+  let i = pi + 1;
+  let negate = false;
+  if i < n && (byte_at(pattern, i) == 33 || byte_at(pattern, i) == 94) {
+    negate = true;
+    i = i + 1;
+  }
+  let matched = false;
+  let first = true;
+  while i < n {
+    let ch = byte_at(pattern, i);
+    if ch == 93 && !first {
+      if matched != negate { return i + 1; }
+      return 0 - 1;
+    }
+    first = false;
+    if i + 2 < n && byte_at(pattern, i + 1) == 45 && byte_at(pattern, i + 2) != 93 {
+      let hi = byte_at(pattern, i + 2);
+      if c >= ch && c <= hi { matched = true; }
+      i = i + 3;
+    } else {
+      if c == ch { matched = true; }
+      i = i + 1;
+    }
+  }
+  return 0 - 1;
+}
+
+// Glob over a relative path: segments are separated by '/', and a segment that
+// is exactly `**` matches zero or more segments. `*` and `?` never cross '/'.
+pub fn text_glob_match_path(pattern: string, path: string) -> bool {
+  return text_glob_path_at(pattern, 0, path, 0, 0);
+}
+
+fn text_glob_seg_end(s: string, from: int) -> int {
+  let i = from;
+  while i < len(s) && byte_at(s, i) != 47 { i = i + 1; }
+  return i;
+}
+
+fn text_glob_is_globstar(pattern: string, a: int, b: int) -> bool {
+  return b - a == 2 && byte_at(pattern, a) == 42 && byte_at(pattern, a + 1) == 42;
+}
+
+// shortcut: the recursion guard (512 calls) bounds pathological `**` patterns;
+// raise it only if a real path needs deeper backtracking.
+fn text_glob_path_at(pat: string, pp: int, path: string, np: int, guard: int) -> bool {
+  if guard > 512 { return false; }
+  if pp >= len(pat) { return np >= len(path); }
+  let pe = text_glob_seg_end(pat, pp);
+  if text_glob_is_globstar(pat, pp, pe) {
+    if pe >= len(pat) { return true; }
+    if text_glob_path_at(pat, pe + 1, path, np, guard + 1) { return true; }
+    if np >= len(path) { return false; }
+    let ne = text_glob_seg_end(path, np);
+    return text_glob_path_at(pat, pp, path, ne + 1, guard + 1);
+  }
+  if np >= len(path) { return false; }
+  let ne = text_glob_seg_end(path, np);
+  if !text_glob_match(pat[pp..pe], path[np..ne]) { return false; }
+  if pe >= len(pat) { return ne >= len(path); }
+  if ne >= len(path) { return false; }
+  return text_glob_path_at(pat, pe + 1, path, ne + 1, guard + 1);
+}

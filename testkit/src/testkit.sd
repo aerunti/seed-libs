@@ -49,18 +49,13 @@ pub fn tk_file_contains(path: string, needle: string, name: string) {
 }
 
 pub fn tk_temp_dir(prefix: string) -> string {
-  let base = env("TMPDIR");
-  if len(base) == 0 { base = "/tmp"; }
-  let seed = str(pid()) + "-" + str(clock_epoch_ms()) + "-" +
-      str(clock_monotonic_us());
-  let n = 0;
-  while n < 100 {
-    let path = base + "/" + prefix + seed + "-" + str(n);
-    if mkdir(path) == 0 { return path; }
-    n = n + 1;
+  match fs_temp_dir(prefix) {
+    Result.Ok(path) => { return path; }
+    Result.Err(error) => {
+      die("testkit: temp dir: " + error);
+      return "";
+    }
   }
-  die("testkit: could not create temp dir under " + base);
-  return "";
 }
 
 pub fn tk_write(path: string, content: string) {

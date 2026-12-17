@@ -218,6 +218,92 @@ fn main() {
     check(fs_remove(rp) == 0, "cleanup renamed");
   }
 
+  {
+    let root = "seed_lib_glob_tree";
+    if fs_exists(root) {
+      remove(root + "/sub/deep/d.sd");
+      remove(root + "/sub/c.sd");
+      remove(root + "/a.sd");
+      remove(root + "/b.txt");
+      remove(root + "/.hidden.sd");
+      remove(root + "/sub/deep");
+      remove(root + "/sub");
+      remove(root);
+    }
+    check(fs_mkdir(root) == 0, "glob fixture root");
+    check(fs_mkdir(root + "/sub") == 0, "glob fixture sub");
+    check(fs_mkdir(root + "/sub/deep") == 0, "glob fixture deep");
+    write_file(root + "/a.sd", "a");
+    write_file(root + "/b.txt", "b");
+    write_file(root + "/.hidden.sd", "h");
+    write_file(root + "/sub/c.sd", "c");
+    write_file(root + "/sub/deep/d.sd", "d");
+
+    match fs_glob(root, "*.sd") {
+      Result.Ok(found) => {
+        check(len(found) == 1, "glob count");
+        check(found[0] == root + "/a.sd", "glob path and dotfile skip");
+      }
+      Result.Err(e) => { check(false, "glob failed: " + e); }
+    }
+    match fs_glob(root, ".*") {
+      Result.Ok(found) => {
+        check(len(found) == 1, "glob explicit dot count");
+        check(found[0] == root + "/.hidden.sd", "glob explicit dot");
+      }
+      Result.Err(e) => { check(false, "glob dot failed: " + e); }
+    }
+    match fs_glob_rec(root, "**/*.sd") {
+      Result.Ok(found) => {
+        check(len(found) == 3, "glob rec count");
+        check(found[0] == root + "/a.sd", "glob rec sorted 0");
+        check(found[1] == root + "/sub/c.sd", "glob rec sorted 1");
+        check(found[2] == root + "/sub/deep/d.sd", "glob rec sorted 2");
+      }
+      Result.Err(e) => { check(false, "glob rec failed: " + e); }
+    }
+    match fs_glob_rec(root, "sub/*.sd") {
+      Result.Ok(found) => {
+        check(len(found) == 1, "glob rec one level count");
+        check(found[0] == root + "/sub/c.sd", "glob rec one level");
+      }
+      Result.Err(e) => { check(false, "glob rec one level failed: " + e); }
+    }
+    match fs_glob("no-such-dir-xyz", "*") {
+      Result.Ok(found) => { check(false, "glob missing dir accepted"); }
+      Result.Err(e) => { check(len(e) > 0, "glob missing dir error"); }
+    }
+
+    remove(root + "/sub/deep/d.sd");
+    remove(root + "/sub/c.sd");
+    remove(root + "/a.sd");
+    remove(root + "/b.txt");
+    remove(root + "/.hidden.sd");
+    remove(root + "/sub/deep");
+    remove(root + "/sub");
+    remove(root);
+  }
+
+  {
+    match fs_temp_dir("seedt-") {
+      Result.Ok(d) => {
+        check(fs_is_dir(d), "temp dir exists");
+        check(len(d) > 0, "temp dir path");
+        check(remove(d) == 0, "temp dir cleanup");
+      }
+      Result.Err(e) => { check(false, "temp dir failed: " + e); }
+    }
+    match fs_temp_file("seedt-") {
+      Result.Ok(p) => {
+        check(fs_is_file(p), "temp file exists");
+        let parent = fs_parent(p);
+        check(fs_remove(p) == 0, "temp file cleanup");
+        check(fs_remove(parent) == 0, "temp private dir cleanup");
+      }
+      Result.Err(e) => { check(false, "temp file failed: " + e); }
+    }
+  }
+
   check(mem_live() == 0, "resource leak");
   print("ok");
 }

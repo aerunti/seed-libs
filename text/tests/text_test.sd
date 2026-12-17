@@ -101,7 +101,37 @@ fn main() {
 
   b64_case();
   hex_case();
+  glob_case();
   print("ok");
+}
+
+fn glob_case() {
+  check(text_glob_match("*.sd", "main.sd"), "glob star");
+  check(!text_glob_match("*.sd", "main.sdx"), "glob star end");
+  check(!text_glob_match("*.sd", "main.txt"), "glob star ext");
+  check(text_glob_match("*", "anything"), "glob star all");
+  check(text_glob_match("*", ""), "glob star empty");
+  check(text_glob_match("a?c", "abc"), "glob qmark");
+  check(!text_glob_match("a?c", "ac"), "glob qmark short");
+  check(text_glob_match("[abc]x", "bx"), "glob class");
+  check(!text_glob_match("[abc]x", "dx"), "glob class no");
+  check(!text_glob_match("[!abc]x", "bx"), "glob neg class");
+  check(text_glob_match("[!abc]x", "dx"), "glob neg class hit");
+  check(text_glob_match("[a-z]1", "q1"), "glob range");
+  check(text_glob_match("[]a]", "]"), "glob literal bracket first");
+  check(!text_glob_match("[abc", "a"), "glob unclosed class");
+  check(text_glob_match("a\\*b", "a*b"), "glob escape");
+  check(!text_glob_match("a\\*b", "axb"), "glob escape no");
+  check(text_glob_match("*a*b*c*", "xxaxxbxxc"), "glob multi star");
+  check(!text_glob_match("*a*b*c*", "xxaxxbxx"), "glob multi star no");
+  check(text_glob_match_path("**/*.sd", "a/b/c.sd"), "glob globstar deep");
+  check(text_glob_match_path("**/*.sd", "c.sd"), "glob globstar zero");
+  check(!text_glob_match_path("**/*.sd", "a/b/c.txt"), "glob globstar no");
+  check(text_glob_match_path("src/**/*.sd", "src/a.sd"), "glob globstar mid zero");
+  check(text_glob_match_path("src/**/*.sd", "src/x/y/a.sd"), "glob globstar mid deep");
+  check(!text_glob_match_path("src/*.sd", "src/x/a.sd"), "glob star no cross slash");
+  check(text_glob_match_path("a/b", "a/b"), "glob exact path");
+  check(!text_glob_match_path("a/b", "a/b/c"), "glob prefix no");
 }
 
 // Base64 is how PEM writes the DER a certificate is made of, so the decoding

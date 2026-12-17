@@ -4,6 +4,7 @@
 // handle is closed on every path. Reading uses `read_file`, which is still
 // fatal; recoverable reading waits for a `read(f, n)`/`try_read_file` builtin.
 import "std.os";
+import "../../text/src/text.sd";
 
 // A scope-owned output file: the generated drop closes it.
 resource FsOut {
@@ -252,4 +253,181 @@ pub fn fs_ext(path: string) -> string {
   }
   if dot <= 0 { return ""; }
   return base[dot + 1..len(base)];
+}
+
+// ---------- globbing ----------
+//
+// `fs_glob(dir, pattern)` matches entry names directly under `dir`. Paths in
+// the result are joined with `dir`, sorted in byte order, and dotfiles are
+// skipped unless the pattern starts with '.'. `fs_glob_rec(dir, pattern)`
+// matches relative paths below `dir`; `**` matches zero or more directories,
+// which is the recursive form.
+
+fn fs_glob_dot_ok(pattern: string, name: string) -> bool {
+  if len(name) == 0 || byte_at(name, 0) != 46 { return true; }
+  return len(pattern) > 0 && byte_at(pattern, 0) == 46;
+}
+
+fn fs_glob_rec_dot_ok(pattern: string, name: string) -> bool {
+  if len(name) == 0 || byte_at(name, 0) != 46 { return true; }
+  if len(pattern) > 0 && byte_at(pattern, 0) == 46 { return true; }
+  return text_contains(pattern, "/.");
+}
+
+// Stable bottom-up merge sort in byte order, kept local so fs has no
+// dependency on the sort package (the compiler vendors fs, not its graph).
+fn fs_sort_names(ref values: List[string]) {
+  let n = len(values);
+  if n < 2 { return; }
+  let src = List[string]();
+  let i = 0;
+  while i < n {
+    push(ref src, values[i]);
+    i = i + 1;
+  }
+  let width = 1;
+  while width < n {
+    let left = 0;
+    while left < n {
+      let mid = left + width;
+      if mid > n { mid = n; }
+      let right = mid + width;
+      if right > n { right = n; }
+      let a = left;
+      let b = mid;
+      let k = left;
+      while a < mid && b < right {
+        if !(src[a] > src[b]) {
+          values[k] = src[a];
+          a = a + 1;
+        } else {
+          values[k] = src[b];
+          b = b + 1;
+        }
+        k = k + 1;
+      }
+      while a < mid {
+        values[k] = src[a];
+        a = a + 1;
+        k = k + 1;
+      }
+      while b < right {
+        values[k] = src[b];
+        b = b + 1;
+        k = k + 1;
+      }
+      left = right;
+    }
+    i = 0;
+    while i < n {
+      src[i] = values[i];
+      i = i + 1;
+    }
+    width = width + width;
+  }
+}
+
+pub fn fs_glob(dir: string, pattern: string) -> Result[List[string], string] {
+  let names = fs_list(dir)?;
+  let out = List[string]();
+  let i = 0;
+  while i < len(names) {
+    let name = names[i];
+    if fs_glob_dot_ok(pattern, name) && text_glob_match(pattern, name) {
+      push(ref out, fs_join(dir, name));
+    }
+    i = i + 1;
+  }
+  fs_sort_names(ref out);
+  return Result.Ok(out);
+}
+
+const FS_GLOB_MAX_DEPTH = 32;
+
+// shortcut: recursion stops at depth 32, which bounds symlink cycles and
+// runaway trees; raise it if a real directory needs more levels.
+fn fs_glob_walk(base: string, rel: string, pattern: string, depth: int,
+                ref out: List[string]) -> Result[int, string] {
+  if depth > FS_GLOB_MAX_DEPTH { return Result.Ok(0); }
+  let dir = base;
+  if len(rel) > 0 { dir = fs_join(base, rel); }
+  let names = fs_list(dir)?;
+  let i = 0;
+  while i < len(names) {
+    let name = names[i];
+    if fs_glob_rec_dot_ok(pattern, name) {
+      let child = name;
+      if len(rel) > 0 { child = rel + "/" + name; }
+      if text_glob_match_path(pattern, child) {
+        push(ref out, fs_join(base, child));
+      }
+      let full = fs_join(dir, name);
+      if fs_is_dir(full) {
+        let done = fs_glob_walk(base, child, pattern, depth + 1, ref out)?;
+      }
+    }
+    i = i + 1;
+  }
+  return Result.Ok(0);
+}
+
+pub fn fs_glob_rec(dir: string, pattern: string) -> Result[List[string], string] {
+  let out = List[string]();
+  let done = fs_glob_walk(dir, "", pattern, 0, ref out)?;
+  fs_sort_names(ref out);
+  return Result.Ok(out);
+}
+
+// ---------- temporary paths ----------
+
+fn fs_temp_base() -> string {
+  let t = env("TMPDIR");
+  if t == "" { t = env("TEMP"); }
+  if t == "" { t = env("TMP"); }
+  if t == "" { return "/tmp"; }
+  let end = len(t);
+  while end > 1 && (byte_at(t, end - 1) == 47 || byte_at(t, end - 1) == 92) {
+    end = end - 1;
+  }
+  return t[0..end];
+}
+
+// An unpredictable stem: two OS random words, the pid and two clocks. No
+// caller-visible name is checked before creation, so a guess cannot win a race.
+fn fs_temp_stem() -> Result[string, string] {
+  let a = net_random_u16()?;
+  let b = net_random_u16()?;
+  return Result.Ok(str(pid()) + "-" + str(clock_epoch_ms()) + "-" +
+                   str(clock_monotonic_us()) + "-" + str(a) + "-" + str(b));
+}
+
+// Creates a new empty directory under TMPDIR (TEMP/TMP on Windows, /tmp as
+// fallback) and returns its path. mkdir is the atomic claim: it fails when
+// the name exists, so there is no check-then-create window. A failure for a
+// name that did not exist is reported instead of retried.
+pub fn fs_temp_dir(prefix: string) -> Result[string, string] {
+  let base = fs_temp_base();
+  let stem = fs_temp_stem()?;
+  let n = 0;
+  while n < 100 {
+    let path = fs_join(base, prefix + stem + "-" + str(n));
+    let existed = file_exists(path);
+    if mkdir(path) == 0 { return Result.Ok(path); }
+    if !existed { return Result.Err("temp dir: mkdir failed: " + path); }
+    n = n + 1;
+  }
+  return Result.Err("temp dir: no unique name");
+}
+
+// Creates a new empty file in a fresh private directory and returns its path.
+// The directory is the atomic claim, so the file name inside it cannot collide.
+// Remove the file and its parent directory (fs_parent(path)) when done.
+// shortcut: the file lives in a private directory instead of using O_EXCL;
+// open(path, "x") would allow a flat path when the target gains that mode.
+pub fn fs_temp_file(prefix: string) -> Result[string, string] {
+  let dir = fs_temp_dir(prefix)?;
+  let path = fs_join(dir, "data");
+  let f = try_open(path, "w")?;
+  let closed = try_close(f)?;
+  return Result.Ok(path);
 }
