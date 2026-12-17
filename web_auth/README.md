@@ -56,6 +56,6 @@ live in the `web_auth_postgres` and `web_auth_postgres_libpq` packages:
 User, session and RBAC values are parameterized; migration SQL is trusted
 source code and runs transactionally. Session cookies must be HttpOnly and
 SameSite=Lax, with Secure over HTTPS. See `examples/auth_flow.sd` for a
-framework-independent libpq consumer and `tests/run-postgres-integration.sh`
+framework-independent libpq consumer and `tests/run-postgres-integration.sd`
 for the disposable-cluster integration harness (requires initdb, pg_ctl,
 runuser, curl and a postgres system account).

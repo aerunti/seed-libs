@@ -1,0 +1,609 @@
+// run-postgres-integration.sd — disposable PostgreSQL + auth-server drill.
+//
+// Build from the workspace root:
+//   ./seed-lang/.build/seedc seed-libs/web_auth/tests/run-postgres-integration.sd /tmp/run-pg
+//   chmod +x /tmp/run-pg
+//   sudo -E /tmp/run-pg
+//
+// Runs the web_auth PostgreSQL integration binaries, boots the SeedWeb example
+// auth server against the disposable database, and verifies login/CSRF/logout,
+// rate limiting and readiness behavior. Requires root for chown/runuser and
+// PostgreSQL initdb/pg_ctl (PG_BIN, default /usr/lib/postgresql/18/bin).
+
+import "std.os";
+import "../../fs/src/fs.sd";
+import "../../io/src/io.sd";
+import "../../process/src/process.sd";
+import "../../text/src/text.sd";
+
+let G_TMP = "";
+let G_AUTH_PID = 0;
+let G_DB_STARTED = 0;
+let G_PG_BIN = "";
+
+fn slash(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 92 { append_u8(ref out, 47); } else { append_u8(ref out, b); }
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn path_join(a: string, b: string) -> string {
+  if len(a) == 0 { return b; }
+  if byte_at(a, len(a) - 1) == 47 { return a + b; }
+  return a + "/" + b;
+}
+
+fn parent(path: string) -> string {
+  let v = path;
+  if len(v) > 1 && byte_at(v, len(v) - 1) == 47 {
+    v = v[0 .. len(v) - 1];
+  }
+  let i = len(v) - 1;
+  while i >= 0 && byte_at(v, i) != 47 { i = i - 1; }
+  if i < 0 { return ""; }
+  if i == 0 { return "/"; }
+  return v[0 .. i];
+}
+
+fn rm_rf(path: string) -> int {
+  if !file_exists(path) { return 0; }
+  if fs_is_dir(path) {
+    match fs_list(path) {
+      Result.Ok(names) => {
+        let i = 0;
+        while i < len(names) {
+          let name = get(ref names, i);
+          if len(name) > 0 && name != "." && name != ".." {
+            let ignored = rm_rf(path_join(path, name));
+          }
+          i = i + 1;
+        }
+      }
+      Result.Err(_) => { }
+    }
+  }
+  return remove(path);
+}
+
+fn cleanup() {
+  if G_AUTH_PID > 0 {
+    let ignored = proc_kill(G_AUTH_PID, 9);
+    let ignored_wait = proc_wait_timeout(G_AUTH_PID, 500);
+    G_AUTH_PID = 0;
+  }
+  if G_DB_STARTED != 0 && len(G_TMP) > 0 {
+    let a = List[string]();
+    push(ref a, "runuser");
+    push(ref a, "-u");
+    push(ref a, "postgres");
+    push(ref a, "--");
+    push(ref a, G_PG_BIN + "/pg_ctl");
+    push(ref a, "-D");
+    push(ref a, G_TMP + "/data");
+    push(ref a, "-m");
+    push(ref a, "immediate");
+    push(ref a, "-w");
+    push(ref a, "stop");
+    let o = proc_options_new();
+    let r = proc_capture(a, ref o);
+    G_DB_STARTED = 0;
+  }
+  if len(G_TMP) > 0 {
+    let ignored = rm_rf(G_TMP);
+    G_TMP = "";
+  }
+}
+
+fn fail(msg: string) {
+  print("FAIL: " + msg);
+  cleanup();
+  exit(1);
+}
+
+fn split_ws(line: string, ref out: List[string]) {
+  let i = 0;
+  while i < len(line) {
+    while i < len(line) && (byte_at(line, i) == 32 || byte_at(line, i) == 9 ||
+                            byte_at(line, i) == 10 || byte_at(line, i) == 13) {
+      i = i + 1;
+    }
+    let start = i;
+    while i < len(line) && byte_at(line, i) != 32 && byte_at(line, i) != 9 &&
+          byte_at(line, i) != 10 && byte_at(line, i) != 13 {
+      i = i + 1;
+    }
+    if i > start { push(ref out, line[start .. i]); }
+  }
+}
+
+fn run_args(args: List[string], ref out_stdout: string,
+    ref out_stderr: string, ref out_status: int) {
+  let o = proc_options_new();
+  let r = proc_capture(args, ref o);
+  out_stdout = r.stdout;
+  out_stderr = r.stderr;
+  out_status = r.status;
+}
+
+fn run_line(line: string, ref out_stdout: string, ref out_stderr: string,
+    ref out_status: int) {
+  let a = List[string]();
+  split_ws(line, ref a);
+  run_args(a, ref out_stdout, ref out_stderr, ref out_status);
+}
+
+fn run_child(args: List[string], label: string) {
+  let o = proc_spawn_options_new();
+  match proc_spawn(args, ref o) {
+    Result.Ok(pid) => {
+      let rc = proc_wait(pid);
+      if rc != 0 { fail(label + " failed (status " + str(rc) + ")"); }
+    }
+    Result.Err(error) => { fail(label + ": " + error); }
+  }
+}
+
+fn compile_bin(seedc: string, source: string, output: string, label: string) {
+  let a = List[string]();
+  push(ref a, seedc);
+  push(ref a, source);
+  push(ref a, output);
+  let out = "";
+  let err = "";
+  let status = 0;
+  run_args(a, ref out, ref err, ref status);
+  if status != 0 {
+    fail("compile " + label + " failed: " + out + err);
+  }
+  let chmod_args = List[string]();
+  push(ref chmod_args, "chmod");
+  push(ref chmod_args, "+x");
+  push(ref chmod_args, output);
+  run_args(chmod_args, ref out, ref err, ref status);
+  if status != 0 { fail("chmod " + output + " failed: " + err); }
+}
+
+fn curl_code_line(line: string) -> string {
+  let out = "";
+  let err = "";
+  let status = 0;
+  run_line(line, ref out, ref err, ref status);
+  if status != 0 { fail("curl failed (" + str(status) + "): " + err); }
+  return text_trim(out);
+}
+
+fn curl_code_args(args: List[string]) -> string {
+  let out = "";
+  let err = "";
+  let status = 0;
+  run_args(args, ref out, ref err, ref status);
+  if status != 0 { fail("curl failed (" + str(status) + "): " + err); }
+  return text_trim(out);
+}
+
+fn body_has(path: string, needle: string) -> bool {
+  match try_read_file(path) {
+    Result.Ok(text) => { return text_contains(text, needle); }
+    Result.Err(_) => { return false; }
+  }
+  return false;
+}
+
+fn choose_port() -> int {
+  let fd = io_listen_tcp(0, 8, false);
+  let port = io_listen_port(fd);
+  let ignored = io_close(fd);
+  if port <= 0 { fail("cannot choose port"); }
+  return port;
+}
+
+fn find_from(s: string, needle: string, start: int) -> int {
+  if len(needle) == 0 { return start; }
+  let i = start;
+  while i + len(needle) <= len(s) {
+    let j = 0;
+    while j < len(needle) &&
+          byte_at(s, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == len(needle) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn is_lower_hex(b: u8) -> bool {
+  return (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
+}
+
+fn extract_csrf(text: string) -> string {
+  let marker = "name=csrf value=";
+  let search = 0;
+  while search < len(text) {
+    let at = find_from(text, marker, search);
+    if at < 0 { return ""; }
+    let pos = at + len(marker);
+    if pos < len(text) && byte_at(text, pos) == 39 { pos = pos + 1; }
+    if pos + 64 <= len(text) {
+      let ok = true;
+      let i = 0;
+      while i < 64 {
+        if !is_lower_hex(byte_at(text, pos + i)) { ok = false; }
+        i = i + 1;
+      }
+      if ok { return text[pos .. pos + 64]; }
+    }
+    search = at + 1;
+  }
+  return "";
+}
+
+fn detect_workspace() -> string {
+  let p = slash(cwd());
+  let attempts = 0;
+  while attempts < 10 {
+    if fs_is_dir(p + "/seed-libs") && fs_is_dir(p + "/seed-apps") {
+      return p;
+    }
+    let up = parent(p);
+    if len(up) == 0 || up == p { return ""; }
+    p = up;
+    attempts = attempts + 1;
+  }
+  return "";
+}
+
+fn detect_lib_root(ws: string) -> string {
+  let given = slash(env("WEB_AUTH_ROOT"));
+  if len(given) > 0 { return given; }
+  let c = slash(cwd());
+  if file_exists(c + "/tests/pg_integration.sd") && fs_is_dir(c + "/src") {
+    return c;
+  }
+  let candidates = List[string]();
+  push(ref candidates, ws + "/seed-libs/web_auth");
+  push(ref candidates, ws + "/seed-apps/seed-web/src/web_auth");
+  push(ref candidates, ws + "/seed-apps/seedpress/src/web_auth");
+  push(ref candidates, ws + "/seed-apps/codekeep/src/web_auth");
+  let i = 0;
+  while i < len(candidates) {
+    let candidate = get(ref candidates, i);
+    if file_exists(candidate + "/tests/pg_integration.sd") { return candidate; }
+    i = i + 1;
+  }
+  fail("run-postgres-integration: cannot find web_auth root (set WEB_AUTH_ROOT)");
+  return "";
+}
+
+fn main() {
+  let ws = detect_workspace();
+  if len(ws) == 0 {
+    print("run-postgres-integration: run from inside the Seed workspace");
+    exit(2);
+  }
+  let lib_root = detect_lib_root(ws);
+  let seedc = slash(env("SEEDC"));
+  if len(seedc) == 0 { seedc = ws + "/seed-lang/.build/seedc"; }
+  if !file_exists(seedc) {
+    fail("seedc not found at " + seedc + " (set SEEDC)");
+  }
+  let seed_web = slash(env("SEED_WEB"));
+  if len(seed_web) == 0 { seed_web = ws + "/seed-apps/seed-web"; }
+  if !file_exists(seed_web + "/examples/auth_server/main.sd") {
+    fail("SeedWeb examples/auth_server not found under " + seed_web);
+  }
+  G_PG_BIN = slash(env("PG_BIN"));
+  if len(G_PG_BIN) == 0 { G_PG_BIN = "/usr/lib/postgresql/18/bin"; }
+  if !file_exists(G_PG_BIN + "/initdb") && file_exists("/usr/bin/initdb") {
+    G_PG_BIN = "/usr/bin";
+  }
+  if !file_exists(G_PG_BIN + "/initdb") || !file_exists(G_PG_BIN + "/pg_ctl") {
+    fail("PostgreSQL initdb/pg_ctl not found under " + G_PG_BIN + " (set PG_BIN)");
+  }
+  let tmp = "";
+  match fs_temp_dir("seedweb-pg-") {
+    Result.Ok(path) => { tmp = slash(path); G_TMP = tmp; }
+    Result.Err(error) => { fail("cannot create temp dir: " + error); }
+  }
+  let chown_args = List[string]();
+  push(ref chown_args, "chown");
+  push(ref chown_args, "postgres:postgres");
+  push(ref chown_args, tmp);
+  let out = "";
+  let err = "";
+  let status = 0;
+  run_args(chown_args, ref out, ref err, ref status);
+  if status != 0 {
+    fail("chown " + tmp + " failed (run as root): " + err);
+  }
+  let db_port = choose_port();
+  let http_port = choose_port();
+  while http_port == db_port { http_port = choose_port(); }
+  let init_args = List[string]();
+  push(ref init_args, "runuser");
+  push(ref init_args, "-u");
+  push(ref init_args, "postgres");
+  push(ref init_args, "--");
+  push(ref init_args, G_PG_BIN + "/initdb");
+  push(ref init_args, "-D");
+  push(ref init_args, tmp + "/data");
+  push(ref init_args, "-A");
+  push(ref init_args, "trust");
+  push(ref init_args, "--no-locale");
+  push(ref init_args, "-E");
+  push(ref init_args, "UTF8");
+  run_args(init_args, ref out, ref err, ref status);
+  if status != 0 { fail("initdb failed: " + out + err); }
+  let start_args = List[string]();
+  push(ref start_args, "runuser");
+  push(ref start_args, "-u");
+  push(ref start_args, "postgres");
+  push(ref start_args, "--");
+  push(ref start_args, G_PG_BIN + "/pg_ctl");
+  push(ref start_args, "-D");
+  push(ref start_args, tmp + "/data");
+  push(ref start_args, "-o");
+  push(ref start_args, "-h 127.0.0.1 -p " + str(db_port) + " -k " + tmp);
+  push(ref start_args, "-w");
+  push(ref start_args, "start");
+  run_args(start_args, ref out, ref err, ref status);
+  if status != 0 { fail("pg_ctl start failed: " + out + err); }
+  G_DB_STARTED = 1;
+  let full_variant = file_exists(lib_root + "/tests/pg_jwks_native_test.sd");
+  let pg_integration = tmp + "/pg-integration";
+  compile_bin(seedc, lib_root + "/tests/pg_integration.sd", pg_integration,
+    "pg_integration");
+  let pg_args = List[string]();
+  push(ref pg_args, pg_integration);
+  push(ref pg_args, "127.0.0.1");
+  push(ref pg_args, str(db_port));
+  push(ref pg_args, "postgres");
+  push(ref pg_args, "");
+  push(ref pg_args, "postgres");
+  run_child(pg_args, "pg_integration");
+  if full_variant {
+    let jwks_test = tmp + "/pg-jwks-native";
+    compile_bin(seedc, lib_root + "/tests/pg_jwks_native_test.sd", jwks_test,
+      "pg_jwks_native_test");
+    let jwks_args = List[string]();
+    push(ref jwks_args, jwks_test);
+    push(ref jwks_args, "127.0.0.1");
+    push(ref jwks_args, str(db_port));
+    push(ref jwks_args, "postgres");
+    push(ref jwks_args, "");
+    push(ref jwks_args, "postgres");
+    run_child(jwks_args, "pg_jwks_native_test");
+  }
+  let auth_bootstrap = tmp + "/auth-bootstrap";
+  let auth_server = tmp + "/auth-server";
+  compile_bin(seedc, seed_web + "/examples/auth_server/bootstrap.sd",
+    auth_bootstrap, "auth-bootstrap");
+  compile_bin(seedc, seed_web + "/examples/auth_server/main.sd",
+    auth_server, "auth-server");
+  let conninfo = "host=127.0.0.1 port=" + str(db_port) +
+    " dbname=postgres user=postgres sslmode=disable connect_timeout=3";
+  let password_file = tmp + "/password.txt";
+  write_file(password_file, "Seedweb-Test-Password-123!\n");
+  let bootstrap_args = List[string]();
+  push(ref bootstrap_args, auth_bootstrap);
+  push(ref bootstrap_args, conninfo);
+  push(ref bootstrap_args, "admin@example.test");
+  push(ref bootstrap_args, "Admin");
+  let bo = proc_spawn_options_new();
+  bo.stdin = password_file;
+  bo.stdout = tmp + "/bootstrap.log";
+  match proc_spawn(bootstrap_args, ref bo) {
+    Result.Ok(pid) => {
+      let rc = proc_wait(pid);
+      if rc != 0 {
+        fail("auth-bootstrap failed (status " + str(rc) + "): " +
+          read_or(tmp + "/bootstrap.log", ""));
+      }
+    }
+    Result.Err(error) => { fail("auth-bootstrap spawn: " + error); }
+  }
+  let server_args = List[string]();
+  push(ref server_args, auth_server);
+  push(ref server_args, str(http_port));
+  push(ref server_args, conninfo);
+  push(ref server_args, "false");
+  push(ref server_args, "127.0.0.1");
+  push(ref server_args, "");
+  push(ref server_args, "16384");
+  push(ref server_args, "65536");
+  push(ref server_args, "5000");
+  push(ref server_args, "30000");
+  let so = proc_spawn_options_new();
+  so.stdout = tmp + "/auth-server.log";
+  match proc_spawn(server_args, ref so) {
+    Result.Ok(pid) => { G_AUTH_PID = pid; }
+    Result.Err(error) => { fail("auth-server spawn: " + error); }
+  }
+  let base = "http://127.0.0.1:" + str(http_port);
+  let cookie_jar = tmp + "/cookies.txt";
+  let server_ready = false;
+  let attempt = 0;
+  while attempt < 300 && !server_ready {
+    let out = "";
+    let err = "";
+    let status = 0;
+    run_line("curl --max-time 2 -sS -o /dev/null " + base + "/", ref out, ref err, ref status);
+    if status == 0 { server_ready = true; }
+    sleep_ms(100);
+    attempt = attempt + 1;
+  }
+  if !proc_alive(G_AUTH_PID) {
+    fail("auth server exited: " + read_or(tmp + "/auth-server.log", ""));
+  }
+  let live_body = tmp + "/live.json";
+  let live_code = curl_code_line("curl --max-time 5 -sS -o " + live_body +
+    " -w %{http_code} " + base + "/health/live");
+  if live_code != "200" || !body_has(live_body, "\"status\":\"live\"") {
+    fail("health/live -> " + live_code + ": " + read_or(live_body, ""));
+  }
+  let live_type = curl_code_line("curl --max-time 5 -sS -o /dev/null -w %{content_type} " +
+    base + "/health/live");
+  if live_type != "application/json; charset=utf-8" {
+    fail("health/live content_type -> '" + live_type + "'");
+  }
+  let ready_body = tmp + "/ready.json";
+  let ready_code = curl_code_line("curl --max-time 5 -sS -o " + ready_body +
+    " -w %{http_code} " + base + "/health/ready");
+  if ready_code != "200" || !body_has(ready_body, "\"status\":\"ready\"") {
+    fail("health/ready -> " + ready_code + ": " + read_or(ready_body, ""));
+  }
+  let login_html = tmp + "/login.html";
+  let login_code = curl_code_line("curl --max-time 5 -sS -c " + cookie_jar +
+    " -o " + login_html + " -w %{http_code} " + base + "/login");
+  if login_code != "200" { fail("GET /login -> " + login_code); }
+  let login_csrf = extract_csrf(read_or(login_html, ""));
+  if len(login_csrf) != 64 { fail("login CSRF token missing or invalid"); }
+  let no_proxy_code = curl_code_line("curl --max-time 5 -sS -b " + cookie_jar +
+    " -o /dev/null -w %{http_code} --data-urlencode csrf=" + login_csrf +
+    " --data-urlencode email=admin@example.test --data-urlencode password=Seedweb-Test-Password-123! " +
+    base + "/login");
+  if no_proxy_code != "503" { fail("login without trusted proxy -> " + no_proxy_code); }
+  let signed_in = tmp + "/signed-in.html";
+  login_code = forward_login_code(base, cookie_jar, signed_in, login_csrf,
+    "Seedweb-Test-Password-123!");
+  if login_code != "200" || !body_has(signed_in, "SeedWeb") {
+    fail("login through trusted proxy -> " + login_code + ": " + read_or(signed_in, ""));
+  }
+  let demands_html = tmp + "/demands.html";
+  let demands_code = curl_code_line("curl --max-time 5 -sS -b " + cookie_jar +
+    " -o " + demands_html + " -w %{http_code} " + base + "/demandas");
+  if demands_code != "200" || !body_has(demands_html, "name=title") {
+    fail("GET /demandas -> " + demands_code + ": " + read_or(demands_html, ""));
+  }
+  let csrf_check_args = List[string]();
+  push(ref csrf_check_args, "curl");
+  push(ref csrf_check_args, "--max-time");
+  push(ref csrf_check_args, "5");
+  push(ref csrf_check_args, "-sS");
+  push(ref csrf_check_args, "-b");
+  push(ref csrf_check_args, cookie_jar);
+  push(ref csrf_check_args, "-o");
+  push(ref csrf_check_args, "/dev/null");
+  push(ref csrf_check_args, "-w");
+  push(ref csrf_check_args, "%{http_code}");
+  push(ref csrf_check_args, "-d");
+  push(ref csrf_check_args, "");
+  push(ref csrf_check_args, base + "/logout");
+  let csrf_code = curl_code_args(csrf_check_args);
+  if csrf_code != "403" { fail("logout without CSRF -> " + csrf_code); }
+  let logout_csrf = extract_csrf(read_or(signed_in, ""));
+  if len(logout_csrf) != 64 { fail("logout CSRF token missing"); }
+  let logout_html = tmp + "/logout.html";
+  let logout_code = curl_code_line("curl --max-time 5 -sS -b " + cookie_jar +
+    " -c " + cookie_jar + " -o " + logout_html + " -w %{http_code} --data-urlencode csrf=" +
+    logout_csrf + " " + base + "/logout");
+  if logout_code != "200" { fail("logout -> " + logout_code); }
+  let after_logout = curl_code_line("curl --max-time 5 -sS -b " + cookie_jar +
+    " -o /dev/null -w %{http_code} " + base + "/demandas");
+  if after_logout != "401" { fail("GET /demandas after logout -> " + after_logout); }
+  let login_again = tmp + "/login-again.html";
+  login_code = curl_code_line("curl --max-time 5 -sS -b " + cookie_jar +
+    " -c " + cookie_jar + " -o " + login_again + " -w %{http_code} " +
+    base + "/login");
+  if login_code != "200" { fail("GET /login again -> " + login_code); }
+  login_csrf = extract_csrf(read_or(login_again, ""));
+  if len(login_csrf) != 64 { fail("second login CSRF token missing"); }
+  let failed_attempt = 0;
+  while failed_attempt < 5 {
+    let failed_code = forward_login_code(base, cookie_jar,
+      tmp + "/failed-login.html", login_csrf, "wrong-password");
+    if failed_code != "401" {
+      fail("failed login -> " + failed_code + "; log: " +
+        read_or(tmp + "/auth-server.log", "") + "; page: " +
+        read_or(tmp + "/failed-login.html", ""));
+    }
+    failed_attempt = failed_attempt + 1;
+  }
+  let limit_code = forward_login_code(base, cookie_jar,
+    tmp + "/limited-login.html", login_csrf, "Seedweb-Test-Password-123!");
+  if limit_code != "429" { fail("rate-limited login -> " + limit_code); }
+  if full_variant {
+    let stop_args = List[string]();
+    push(ref stop_args, "runuser");
+    push(ref stop_args, "-u");
+    push(ref stop_args, "postgres");
+    push(ref stop_args, "--");
+    push(ref stop_args, G_PG_BIN + "/pg_ctl");
+    push(ref stop_args, "-D");
+    push(ref stop_args, tmp + "/data");
+    push(ref stop_args, "-m");
+    push(ref stop_args, "fast");
+    push(ref stop_args, "-w");
+    push(ref stop_args, "stop");
+    run_args(stop_args, ref out, ref err, ref status);
+    if status != 0 { fail("pg_ctl fast stop failed: " + out + err); }
+    G_DB_STARTED = 0;
+  } else {
+    let kill_sql = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'postgres' AND usename = 'postgres' AND pid <> pg_backend_pid()";
+    let psql_args = List[string]();
+    push(ref psql_args, G_PG_BIN + "/psql");
+    push(ref psql_args, "host=127.0.0.1 port=" + str(db_port) +
+      " dbname=postgres user=postgres sslmode=disable");
+    push(ref psql_args, "-X");
+    push(ref psql_args, "-qAt");
+    push(ref psql_args, "-c");
+    push(ref psql_args, kill_sql);
+    run_args(psql_args, ref out, ref err, ref status);
+    if status != 0 { fail("psql terminate backends failed: " + out + err); }
+  }
+  let ready_down = tmp + "/ready-down.json";
+  let ready_down_code = curl_code_line("curl --max-time 5 -sS -o " + ready_down +
+    " -w %{http_code} " + base + "/health/ready");
+  if ready_down_code != "503" || !body_has(ready_down, "\"status\":\"unavailable\"") {
+    fail("health/ready while database down -> " + ready_down_code + ": " +
+      read_or(ready_down, ""));
+  }
+  let live_down = tmp + "/live-down.json";
+  let live_down_code = curl_code_line("curl --max-time 5 -sS -o " + live_down +
+    " -w %{http_code} " + base + "/health/live");
+  if live_down_code != "200" || !body_has(live_down, "\"status\":\"live\"") {
+    fail("health/live while database down -> " + live_down_code + ": " +
+      read_or(live_down, ""));
+  }
+  cleanup();
+  print("HTTP/PostgreSQL integration passed");
+}
+
+fn read_or(path: string, fallback: string) -> string {
+  match try_read_file(path) {
+    Result.Ok(text) => { return text; }
+    Result.Err(_) => { return fallback; }
+  }
+  return fallback;
+}
+
+fn forward_login_code(base: string, jar: string, body_path: string,
+    csrf: string, password: string) -> string {
+  let a = List[string]();
+  push(ref a, "curl");
+  push(ref a, "--max-time");
+  push(ref a, "5");
+  push(ref a, "-sS");
+  push(ref a, "-L");
+  push(ref a, "-b");
+  push(ref a, jar);
+  push(ref a, "-c");
+  push(ref a, jar);
+  push(ref a, "-o");
+  push(ref a, body_path);
+  push(ref a, "-w");
+  push(ref a, "%{http_code}");
+  push(ref a, "-H");
+  push(ref a, "X-Forwarded-For: 198.51.100.8");
+  push(ref a, "--data-urlencode");
+  push(ref a, "csrf=" + csrf);
+  push(ref a, "--data-urlencode");
+  push(ref a, "email=admin@example.test");
+  push(ref a, "--data-urlencode");
+  push(ref a, "password=" + password);
+  push(ref a, base + "/login");
+  return curl_code_args(a);
+}
