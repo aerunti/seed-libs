@@ -1,0 +1,134 @@
+// testkit.sd — small helpers for Seed-native test and tool scripts.
+//
+// Replaces shell/python scaffolding: assertions, temp dirs, recursive cleanup
+// and structured process capture. Uses argv lists, never shell strings.
+
+import "../../fs/src/fs.sd";
+import "../../text/src/text.sd";
+import "../../process/src/process.sd";
+
+pub fn tk_fail(prefix: string, message: string) {
+  die(prefix + ": FAIL - " + message);
+}
+
+pub fn tk_true(cond: bool, name: string) {
+  if !cond { die("assert failed: " + name); }
+}
+
+pub fn tk_false(cond: bool, name: string) {
+  if cond { die("assert failed: " + name + " (expected false)"); }
+}
+
+pub fn tk_eq_int(got: int, want: int, name: string) {
+  if got != want {
+    die("assert failed: " + name + ": got " + str(got) + ", want " + str(want));
+  }
+}
+
+pub fn tk_eq_string(got: string, want: string, name: string) {
+  if got != want {
+    die("assert failed: " + name + ": got [" + got + "], want [" + want + "]");
+  }
+}
+
+pub fn tk_contains(haystack: string, needle: string, name: string) {
+  if !text_contains(haystack, needle) {
+    die("assert failed: " + name + ": missing [" + needle + "] in [" + haystack + "]");
+  }
+}
+
+pub fn tk_not_contains(haystack: string, needle: string, name: string) {
+  if text_contains(haystack, needle) {
+    die("assert failed: " + name + ": unexpected [" + needle + "]");
+  }
+}
+
+pub fn tk_file_contains(path: string, needle: string, name: string) {
+  let body = tk_read(path);
+  tk_contains(body, needle, name + " (" + path + ")");
+}
+
+pub fn tk_temp_dir(prefix: string) -> string {
+  let base = env("TMPDIR");
+  if len(base) == 0 { base = "/tmp"; }
+  let seed = str(pid()) + "-" + str(clock_epoch_ms()) + "-" +
+      str(clock_monotonic_us());
+  let n = 0;
+  while n < 100 {
+    let path = base + "/" + prefix + seed + "-" + str(n);
+    if mkdir(path) == 0 { return path; }
+    n = n + 1;
+  }
+  die("testkit: could not create temp dir under " + base);
+  return "";
+}
+
+pub fn tk_write(path: string, content: string) {
+  match fs_write_text(path, content) {
+    Result.Ok(n) => { }
+    Result.Err(error) => { die("testkit: write " + path + ": " + error); }
+  }
+}
+
+pub fn tk_read(path: string) -> string {
+  match fs_try_read_text(path) {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => {
+      die("testkit: read " + path + ": " + error);
+      return "";
+    }
+  }
+}
+
+pub fn tk_rm_rf(path: string) {
+  if !fs_exists(path) { return; }
+  if fs_is_dir(path) {
+    match fs_list(path) {
+      Result.Ok(names) => {
+        let i = 0;
+        while i < len(names) {
+          tk_rm_rf(fs_join(path, names[i]));
+          i = i + 1;
+        }
+      }
+      Result.Err(error) => { }
+    }
+  }
+  let _rm = fs_remove(path);
+}
+
+pub fn tk_capture(args: List[string], ref out: string, ref err: string,
+    ref status: int) {
+  let opts = proc_options_new();
+  opts.cap = 4194304;
+  let result = proc_capture(args, ref opts);
+  out = result.stdout;
+  err = result.stderr;
+  status = result.status;
+}
+
+pub fn tk_expect_ok(args: List[string], name: string) -> string {
+  let out = ""; let err = ""; let status = 0;
+  tk_capture(args, ref out, ref err, ref status);
+  if status != 0 {
+    die("command failed (" + name + "): status " + str(status) +
+        " stderr: " + err);
+  }
+  return out;
+}
+
+pub fn tk_expect_status(args: List[string], want: int, name: string) -> string {
+  let out = ""; let err = ""; let status = 0;
+  tk_capture(args, ref out, ref err, ref status);
+  if status != want {
+    die("command status mismatch (" + name + "): got " + str(status) +
+        ", want " + str(want) + " stderr: " + err);
+  }
+  return out;
+}
+
+pub fn tk_env(name: string, fallback: string) -> string {
+  let value = env(name);
+  if value == "" { return fallback; }
+  return value;
+}
