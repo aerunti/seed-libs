@@ -24,5 +24,111 @@ fn main() {
       "reject ambiguous context");
   check(!web_template_render("{{{title}}}", keys, values, ref output),
       "reject raw interpolation syntax");
+  // Conditionals: truthy, falsy (else), and nested directives.
+  let flag_keys = List[string](); let flag_values = List[string]();
+  push(ref flag_keys, "show"); push(ref flag_values, "yes");
+  push(ref flag_keys, "name"); push(ref flag_values, "<Admin>");
+  check(web_template_render(
+      "{{#if show}}Hello {{name}}{{/if}}", flag_keys, flag_values, ref output),
+      "render truthy if branch");
+  check(output == "Hello &lt;Admin&gt;", "if branch escapes values");
+  flag_values[1] = "<Admin>";
+  // Flip the flag value in place through a fresh value list.
+  let off_values = List[string]();
+  push(ref off_values, "0"); push(ref off_values, "<Admin>");
+  check(web_template_render(
+      "{{#if show}}Hello {{name}}{{else}}Hidden {{name}}{{/if}}",
+      flag_keys, off_values, ref output), "render falsy else branch");
+  check(output == "Hidden &lt;Admin&gt;", "else branch escapes values");
+  check(web_template_render(
+      "A{{#if show}}B{{#if name}}C{{/if}}D{{/if}}E",
+      flag_keys, flag_values, ref output), "render nested if");
+  check(output == "ABCDE", "nested if keeps surrounding text");
+  let before_if = output;
+  check(!web_template_render("{{#if missing}}x{{/if}}",
+      flag_keys, flag_values, ref output), "reject if on unknown key");
+  check(output == before_if, "failed if does not expose partial output");
+  check(!web_template_render("{{#if show}}x", flag_keys, flag_values,
+      ref output), "reject unterminated if");
+  check(!web_template_render("x{{/if}}", flag_keys, flag_values, ref output),
+      "reject stray endif");
+  check(!web_template_render("{{else}}", flag_keys, flag_values, ref output),
+      "reject stray else");
+  // Loops over indexed context entries, with fields and per-item conditions.
+  let item_keys = List[string](); let item_values = List[string]();
+  push(ref item_keys, "item_0"); push(ref item_values, "one");
+  push(ref item_keys, "item_0.done"); push(ref item_values, "1");
+  push(ref item_keys, "item_1"); push(ref item_values, "<two>");
+  push(ref item_keys, "item_1.done"); push(ref item_values, "0");
+  check(web_template_render(
+      "{{#each item}}[{{item}}:{{#if item.done}}done{{else}}open{{/if}}]{{/each}}",
+      item_keys, item_values, ref output), "render loop with fields");
+  check(output == "[one:done][&lt;two&gt;:open]",
+      "loop resolves per-element values");
+  check(web_template_render("{{#each absent}}x{{/each}}",
+      item_keys, item_values, ref output), "render empty loop");
+  check(output == "", "empty loop renders nothing");
+  check(!web_template_render("{{#each item}}x", item_keys, item_values,
+      ref output), "reject unterminated each");
+  // Includes through partials, including partials inside loops.
+  let partial_keys = List[string](); let partial_values = List[string]();
+  push(ref partial_keys, "row");
+  push(ref partial_values, "<{{item}}>");
+  push(ref partial_keys, "foot");
+  push(ref partial_values, "F{{name}}");
+  check(web_template_render_with_partials("{{> foot}}", flag_keys,
+      flag_values, partial_keys, partial_values, ref output),
+      "render partial");
+  check(output == "F&lt;Admin&gt;", "partial escapes values");
+  check(web_template_render_with_partials(
+      "{{#each item}}{{> row}}{{/each}}", item_keys, item_values,
+      partial_keys, partial_values, ref output), "render partial in loop");
+  check(output == "<one><&lt;two&gt;>", "partial in loop uses element");
+  check(!web_template_render_with_partials("{{> missing}}", flag_keys,
+      flag_values, partial_keys, partial_values, ref output),
+      "reject unknown partial");
+  check(!web_template_render("{{> foot}}", flag_keys, flag_values, ref output),
+      "reject include without partials");
+  // Context keys are sorted internally: unsorted input still resolves.
+  let unsorted_keys = List[string](); let unsorted_values = List[string]();
+  push(ref unsorted_keys, "zeta"); push(ref unsorted_values, "Z");
+  push(ref unsorted_keys, "alpha"); push(ref unsorted_values, "A");
+  check(web_template_render("{{alpha}}-{{zeta}}", unsorted_keys,
+      unsorted_values, ref output), "render unsorted context keys");
+  check(output == "A-Z", "sorted lookup pairs values correctly");
+  let dup_keys = List[string](); let dup_values = List[string]();
+  push(ref dup_keys, "x"); push(ref dup_values, "1");
+  push(ref dup_keys, "y"); push(ref dup_values, "2");
+  push(ref dup_keys, "x"); push(ref dup_values, "3");
+  check(!web_template_render("{{x}}", dup_keys, dup_values, ref output),
+      "reject non-adjacent duplicate keys");
+  // Loops are no longer capped at 1024 elements.
+  let many_keys = List[string](); let many_values = List[string]();
+  let i = 0;
+  while i < 1200 {
+    push(ref many_keys, "item_" + str(i));
+    push(ref many_values, "x");
+    i = i + 1;
+  }
+  check(web_template_render("{{#each item}}{{item}}{{/each}}", many_keys,
+      many_values, ref output), "render loop beyond 1024 items");
+  check(len(output) == 1200, "loop renders every element past old cap");
+  // Context key limit is 4096; duplicate checking scales through sorting.
+  let max_keys = List[string](); let max_values = List[string]();
+  i = 4095;
+  while i >= 0 {
+    push(ref max_keys, "k_" + str(i));
+    push(ref max_values, str(i));
+    i = i - 1;
+  }
+  check(web_template_render("{{k_0}}-{{k_4095}}", max_keys, max_values,
+      ref output), "render 4096 context keys");
+  check(output == "0-4095", "4096-key context resolves values");
+  push(ref max_keys, "k_4096");
+  push(ref max_values, "4096");
+  output = "keep";
+  check(!web_template_render("{{k_0}}", max_keys, max_values, ref output),
+      "reject context above 4096 keys");
+  check(output == "keep", "rejected large context keeps output unchanged");
   print("ok");
 }
