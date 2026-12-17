@@ -102,6 +102,25 @@ fn main() {
   check(analytics_total(ref c) == 7, "direct append counted");
   check(analytics_day_views(ref c, 20402) == 1, "direct append day counted");
   check(analytics_visitors(ref c, 20402) == 1, "direct append visitor counted");
+  check(analytics_day_errors(ref c, 20400) == 1, "day errors readable");
+  check(analytics_day_errors_at(ref c, 0) == 1, "day errors by index");
+
+  // Rollup writes deduplicated summaries for closed days and compacts raw.
+  check(analytics_rollup(ref c, 20402) == ANALYTICS_OK, "rollup");
+  let raw2 = read_file(LOG_PATH);
+  check(!has(raw2, "20401"), "rollup compacted old raw day");
+  check(has(raw2, "20402"), "rollup kept live raw day");
+  let d = analytics_new();
+  check(analytics_open(ref d, LOG_PATH) == ANALYTICS_OK, "reopen after rollup");
+  check(analytics_total(ref d) == 7, "rollup total preserved");
+  check(analytics_day_views(ref d, 20400) == 4, "closed day kept");
+  check(analytics_day_views(ref d, 20401) == 2, "summarized day kept");
+  check(analytics_day_errors(ref d, 20400) == 1, "summarized errors kept");
+  check(analytics_day_views(ref d, 20402) == 1, "live raw day counted once");
+  check(analytics_rollup(ref d, 20402) == ANALYTICS_OK, "second rollup idempotent");
+  let e = analytics_new();
+  check(analytics_open(ref e, LOG_PATH) == ANALYTICS_OK, "reopen idempotent");
+  check(analytics_total(ref e) == 7, "second rollup did not duplicate totals");
 
   print("ok");
 }

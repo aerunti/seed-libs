@@ -389,6 +389,37 @@ pub fn analytics_compact(ref a: Analytics, keep_from_day: int) -> int {
   return rc;
 }
 
+/// Retention rollup: writes a deduplicated `.days` summary for every known day
+/// except the live raw day, saves the path table, and compacts raw lines older
+/// than `keep_from_day`. Summaries are kept forever; only raw rows are dropped.
+pub fn analytics_rollup(ref a: Analytics, keep_from_day: int) -> int {
+  if analytics_flush(ref a) != ANALYTICS_OK { return ANALYTICS_ERR_WRITE; }
+  if len(a.days_path) > 0 {
+    let text = "";
+    let live_day = -1;
+    if len(a.days) > 0 { live_day = get(ref a.days, len(a.days) - 1); }
+    let i = 0;
+    while i < len(a.days) {
+      let day = get(ref a.days, i);
+      // Keep the newest (live) day raw; summarize all older days.
+      if day != live_day {
+        let visitors = get(ref a.day_visitors, i);
+        if visitors < 0 { visitors = 0; }
+        text = text + str(day) + "\t" + str(get(ref a.day_views, i)) + "\t"
+             + str(get(ref a.day_errors, i)) + "\t" + str(visitors) + "\n";
+      }
+      i = i + 1;
+    }
+    if analytics_rewrite(a.days_path, text) != ANALYTICS_OK {
+      return ANALYTICS_ERR_WRITE;
+    }
+    if analytics_save_paths(ref a) != ANALYTICS_OK {
+      return ANALYTICS_ERR_WRITE;
+    }
+  }
+  return analytics_compact(ref a, keep_from_day);
+}
+
 /// Counts one request and buffers its log line. Closes the previous day (its
 /// summary and, when needed, compaction) before the first record of a new one.
 pub fn analytics_record(ref a: Analytics, day: int, status: int,
@@ -448,9 +479,16 @@ pub fn analytics_visitors(ref a: Analytics, day: int) -> int {
   return n;
 }
 
+pub fn analytics_day_errors(ref a: Analytics, day: int) -> int {
+  let at = analytics_day_index(ref a, day);
+  if at < 0 { return 0; }
+  return get(ref a.day_errors, at);
+}
+
 pub fn analytics_day_count(ref a: Analytics) -> int { return len(a.days); }
 pub fn analytics_day_at(ref a: Analytics, i: int) -> int { return get(ref a.days, i); }
 pub fn analytics_day_views_at(ref a: Analytics, i: int) -> int { return get(ref a.day_views, i); }
+pub fn analytics_day_errors_at(ref a: Analytics, i: int) -> int { return get(ref a.day_errors, i); }
 pub fn analytics_day_visitors_at(ref a: Analytics, i: int) -> int {
   let n = get(ref a.day_visitors, i);
   if n < 0 { return 0; }
