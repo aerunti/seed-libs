@@ -21,6 +21,11 @@ Thin wrappers over the runtime builtins `isatty`, `term_width`, `eprint`,
 Caveat inherited from the runtime: `read_line` EOF and a blank line both
 return `""`, so blank answers always mean "default" here.
 
-`tests/pty_probe.py` drives a real PTY to prove the secret is not echoed:
+`tests/pty_probe.sd` drives a real PTY to prove the secret is not echoed:
 build any program calling `term_prompt_password` that prints `pwlen=<n>`
-afterwards, then run `pty_probe.py <binary>`.
+afterwards, then compile and run the probe with the binary path:
+
+```sh
+../../seed-lang/.build/seedc tests/pty_probe.sd build/pty_probe && chmod +x build/pty_probe
+./build/pty_probe <binary>
+```

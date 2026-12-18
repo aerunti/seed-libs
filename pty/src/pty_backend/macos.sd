@@ -1,0 +1,197 @@
+// macOS terminal backend (arm64 and x86-64), reached through the
+// target-import override. libSystem owns termios and readiness; the Seed
+// side only keeps an opaque 72-byte snapshot as hex.
+
+extern fn tcgetattr(fd: int, state: ptr u8) -> int from "libSystem.B.dylib";
+extern fn tcsetattr(fd: int, action: int, state: ptr u8) -> int from "libSystem.B.dylib";
+extern fn cfmakeraw(state: ptr u8) -> int from "libSystem.B.dylib";
+extern fn poll(fds: ptr u8, nfds: int, timeout_ms: int) -> int from "libSystem.B.dylib";
+extern fn kqueue() -> int from "libSystem.B.dylib";
+extern fn kevent(kq: int, changes: ptr u8, nchanges: int, events: ptr u8,
+                 nevents: int, timeout: ptr u8) -> int from "libSystem.B.dylib";
+extern fn close(fd: int) -> int from "libSystem.B.dylib";
+
+const PTY_TCSANOW = 0;
+const PTY_TERMIOS_BYTES = 72;
+const PTY_LFLAG_OFFSET = 24;
+const PTY_ECHO = 8;
+const PTY_EINTR = 4;
+const PTY_SYS_READ = 0;
+const PTY_SYS_WRITE = 1;
+const PTY_SYS_RT_SIGPROCMASK = 14;
+const PTY_SIG_BLOCK = 0;
+const PTY_CAUGHT_SIGNALS = 16419;   // SIGHUP + SIGINT + SIGABRT + SIGTERM
+const PTY_EVFILT_SIGNAL = 65530;    // EVFILT_SIGNAL as Darwin u16
+const PTY_EV_ADD = 1;
+const PTY_EV_ENABLE = 4;
+const PTY_SIGNAL_READY = 2;
+
+fn pty_get_u32(b: bytes, off: int) -> int {
+  return b[off] + b[off + 1] * 256 + b[off + 2] * 65536 +
+         b[off + 3] * 16777216;
+}
+
+fn pty_put_u32(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+  b[off + 2] = u8((v >> 16) & 255);
+  b[off + 3] = u8((v >> 24) & 255);
+}
+
+pub fn pty_put_u64(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  while i < 8 {
+    b[off + i] = u8(v >> (i * 8));
+    i = i + 1;
+  }
+}
+
+fn pty_open_signals() -> int {
+  // Darwin sigset_t is 128 bytes; 8 would overrun the descriptor.
+  let mask = buffer(128);
+  let previous = buffer(128);
+  pty_put_u32(ref mask, 0, PTY_CAUGHT_SIGNALS);
+  let rc = 0;
+  unsafe {
+    rc = syscall(PTY_SYS_RT_SIGPROCMASK, PTY_SIG_BLOCK, bytes_ptr(mask),
+                 bytes_ptr(previous), 8, 0, 0);
+  }
+  if rc != 0 { return 0 - 1; }
+  let kq = 0;
+  unsafe { kq = kqueue(); }
+  if kq < 0 { return 0 - 1; }
+  let signals = [1, 2, 6, 15];
+  let i = 0;
+  while i < len(signals) {
+    let change = buffer(32);
+    pty_put_u64(ref change, 0, signals[i]);
+    change[8] = u8(PTY_EVFILT_SIGNAL & 255);
+    change[9] = u8((PTY_EVFILT_SIGNAL >> 8) & 255);
+    change[10] = u8(PTY_EV_ADD | PTY_EV_ENABLE);
+    let events = buffer(32);
+    let now = buffer(16);
+    let ignored = 0;
+    unsafe {
+      ignored = kevent(kq, bytes_ptr(change), 1, bytes_ptr(events), 0,
+                       bytes_ptr(now));
+    }
+    i = i + 1;
+  }
+  return kq;
+}
+
+fn pty_signal_pending(kq: int) -> bool {
+  if kq < 0 { return false; }
+  let events = buffer(32);
+  let none = buffer(0);
+  let now = buffer(16);
+  let n = 0;
+  unsafe {
+    n = kevent(kq, bytes_ptr(none), 0, bytes_ptr(events), 1, bytes_ptr(now));
+  }
+  return n > 0;
+}
+
+pub fn pty_backend_open(ref s: TuiTerm) -> int {
+  let state = buffer(PTY_TERMIOS_BYTES);
+  let rc = 0;
+  unsafe { rc = tcgetattr(0, bytes_ptr(state)); }
+  if rc != 0 { return 0 - 1; }
+  s.state = pty_to_hex(state);
+  s.fd_in = 0;
+  s.fd_out = 1;
+  s.signal_fd = pty_open_signals();
+  s.rows = 24;
+  s.cols = 80;
+  return 0;
+}
+
+pub fn pty_backend_raw(ref s: TuiTerm) -> int {
+  let work = pty_from_hex(s.state);
+  let rc = 0;
+  unsafe {
+    let ignored = cfmakeraw(bytes_ptr(work));
+    rc = tcsetattr(s.fd_in, PTY_TCSANOW, bytes_ptr(work));
+  }
+  if rc != 0 { return 0 - 1; }
+  return 0;
+}
+
+pub fn pty_backend_noecho(ref s: TuiTerm) -> int {
+  let work = pty_from_hex(s.state);
+  let lflag = pty_get_u32(work, PTY_LFLAG_OFFSET);
+  pty_put_u32(ref work, PTY_LFLAG_OFFSET, lflag & (0 - (PTY_ECHO + 1)));
+  let rc = 0;
+  unsafe { rc = tcsetattr(s.fd_in, PTY_TCSANOW, bytes_ptr(work)); }
+  if rc != 0 { return 0 - 1; }
+  return 0;
+}
+
+pub fn pty_backend_restore(ref s: TuiTerm) -> int {
+  if s.signal_fd >= 0 {
+    let ignored_close = 0;
+    unsafe { ignored_close = close(s.signal_fd); }
+    s.signal_fd = 0 - 1;
+  }
+  let state = pty_from_hex(s.state);
+  let rc = 0;
+  unsafe { rc = tcsetattr(s.fd_in, PTY_TCSANOW, bytes_ptr(state)); }
+  if rc != 0 { return 0 - 1; }
+  return 0;
+}
+
+fn pty_env_int(name: string, fallback: int) -> int {
+  let text = env(name);
+  let value = 0;
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c < 48 || c > 57 { return fallback; }
+    value = value * 10 + int(c) - 48;
+    i = i + 1;
+  }
+  if value <= 0 { return fallback; }
+  return value;
+}
+
+// term_width is a compiler builtin: its ioctl goes through the runtime GOT
+// with the correct Darwin ABI. A library-level variadic extern ioctl is not
+// reliable here, so rows come from $LINES with an honest default.
+pub fn pty_backend_size(ref s: TuiTerm) -> int {
+  s.cols = term_width(s.fd_in);
+  if s.cols <= 0 { s.cols = 80; }
+  s.rows = pty_env_int("LINES", 24);
+  return 0;
+}
+
+pub fn pty_backend_wait(ref s: TuiTerm, timeout_ms: int) -> int {
+  if pty_signal_pending(s.signal_fd) { return PTY_SIGNAL_READY; }
+  let pollfd_data = buffer(8);
+  pollfd_data[4] = 1;   // POLLIN
+  let rc = 0;
+  unsafe { rc = poll(bytes_ptr(pollfd_data), 1, timeout_ms); }
+  if rc == 0 - PTY_EINTR { return 0; }
+  if rc == 0 && pty_signal_pending(s.signal_fd) { return PTY_SIGNAL_READY; }
+  return rc;
+}
+
+// Raw read(2) keeps whole escape sequences together: stdio getchar() buffers
+// beyond the first byte and poll() then never sees the rest of the sequence.
+pub fn pty_backend_read(ref s: TuiTerm, ref into: bytes) -> int {
+  let n = 0;
+  unsafe {
+    n = syscall(PTY_SYS_READ, s.fd_in, bytes_ptr(into), len(into), 0, 0, 0);
+  }
+  if n == 0 - PTY_EINTR { return 0; }
+  if n < 0 { return 0 - 1; }
+  return n;
+}
+
+pub fn pty_backend_write(ref s: TuiTerm, data: bytes) -> int {
+  let n = 0;
+  unsafe {
+    n = syscall(PTY_SYS_WRITE, s.fd_out, bytes_ptr(data), len(data), 0, 0, 0);
+  }
+  if n < 0 { return 0 - 1; }
+  return n;
+}

@@ -1,0 +1,202 @@
+// tui_layout.sd — allocation-free rectangles, constraints, viewport and
+// focus chain. Values are plain structs; lists are filled through ref out
+// parameters because returning a computed List is outside the current subset.
+
+pub const LAYOUT_FIXED = 0;
+pub const LAYOUT_PERCENT = 1;
+pub const LAYOUT_FILL = 2;
+
+pub struct Rect {
+  x: int;
+  y: int;
+  w: int;
+  h: int;
+}
+
+pub struct Constraint {
+  kind: int;
+  value: int;
+}
+
+pub struct RectSplit {
+  first: Rect;
+  second: Rect;
+}
+
+pub struct Viewport {
+  area: Rect;
+  content_height: int;
+  offset: int;
+}
+
+pub struct Range {
+  start: int;
+  count: int;
+}
+
+pub fn rect_new(x: int, y: int, w: int, h: int) -> Rect {
+  return Rect { x: x, y: y, w: w, h: h };
+}
+
+pub fn constraint_fixed(value: int) -> Constraint {
+  return Constraint { kind: LAYOUT_FIXED, value: value };
+}
+
+pub fn constraint_percent(value: int) -> Constraint {
+  return Constraint { kind: LAYOUT_PERCENT, value: value };
+}
+
+pub fn constraint_fill(value: int) -> Constraint {
+  return Constraint { kind: LAYOUT_FILL, value: value };
+}
+
+pub fn layout_split_horizontal(area: Rect, first: int) -> RectSplit {
+  let a = first;
+  if a < 0 { a = 0; }
+  if a > area.w { a = area.w; }
+  return RectSplit {
+    first: Rect { x: area.x, y: area.y, w: a, h: area.h },
+    second: Rect { x: area.x + a, y: area.y, w: area.w - a, h: area.h }
+  };
+}
+
+pub fn layout_split_vertical(area: Rect, first: int) -> RectSplit {
+  let a = first;
+  if a < 0 { a = 0; }
+  if a > area.h { a = area.h; }
+  return RectSplit {
+    first: Rect { x: area.x, y: area.y, w: area.w, h: a },
+    second: Rect { x: area.x, y: area.y + a, w: area.w, h: area.h - a }
+  };
+}
+
+pub fn layout_padding(area: Rect, top: int, right: int,
+                      bottom: int, left: int) -> Rect {
+  if top + bottom > area.h || left + right > area.w {
+    return Rect { x: area.x, y: area.y, w: 0, h: 0 };
+  }
+  return Rect {
+    x: area.x + left,
+    y: area.y + top,
+    w: area.w - left - right,
+    h: area.h - top - bottom
+  };
+}
+
+// Both constraint functions return false when fixed/percent parts exceed the
+// available extent. Fills share what is left, weighted by `value`.
+pub fn layout_constraints_horizontal(area: Rect,
+                                     ref constraints: List[Constraint],
+                                     ref out: List[Rect]) -> bool {
+  let used = 0;
+  let weight = 0;
+  let i = 0;
+  while i < len(constraints) {
+    let c = get(ref constraints, i);
+    if c.kind == LAYOUT_FIXED { used = used + c.value; }
+    if c.kind == LAYOUT_PERCENT { used = used + area.w * c.value / 100; }
+    if c.kind == LAYOUT_FILL { weight = weight + c.value; }
+    i = i + 1;
+  }
+  if used > area.w || weight < 1 { return false; }
+  let rest = area.w - used;
+  let x = area.x;
+  let last_fill = 0 - 1;
+  let total_extent = 0;
+  i = 0;
+  while i < len(constraints) {
+    let c = get(ref constraints, i);
+    let extent = 0;
+    if c.kind == LAYOUT_FIXED { extent = c.value; }
+    if c.kind == LAYOUT_PERCENT { extent = area.w * c.value / 100; }
+    if c.kind == LAYOUT_FILL {
+      extent = rest * c.value / weight;
+      last_fill = i;
+    }
+    push(ref out, Rect { x: x, y: area.y, w: extent, h: area.h });
+    total_extent = total_extent + extent;
+    x = x + extent;
+    i = i + 1;
+  }
+  if last_fill >= 0 {
+    let r = get(ref out, last_fill);
+    r.w = r.w + (area.w - total_extent);
+    set(ref out, last_fill, r);
+  }
+  return true;
+}
+
+pub fn layout_constraints_vertical(area: Rect,
+                                   ref constraints: List[Constraint],
+                                   ref out: List[Rect]) -> bool {
+  let used = 0;
+  let weight = 0;
+  let i = 0;
+  while i < len(constraints) {
+    let c = get(ref constraints, i);
+    if c.kind == LAYOUT_FIXED { used = used + c.value; }
+    if c.kind == LAYOUT_PERCENT { used = used + area.h * c.value / 100; }
+    if c.kind == LAYOUT_FILL { weight = weight + c.value; }
+    i = i + 1;
+  }
+  if used > area.h || weight < 1 { return false; }
+  let rest = area.h - used;
+  let y = area.y;
+  let last_fill = 0 - 1;
+  let total_extent = 0;
+  i = 0;
+  while i < len(constraints) {
+    let c = get(ref constraints, i);
+    let extent = 0;
+    if c.kind == LAYOUT_FIXED { extent = c.value; }
+    if c.kind == LAYOUT_PERCENT { extent = area.h * c.value / 100; }
+    if c.kind == LAYOUT_FILL {
+      extent = rest * c.value / weight;
+      last_fill = i;
+    }
+    push(ref out, Rect { x: area.x, y: y, w: area.w, h: extent });
+    total_extent = total_extent + extent;
+    y = y + extent;
+    i = i + 1;
+  }
+  if last_fill >= 0 {
+    let r = get(ref out, last_fill);
+    r.h = r.h + (area.h - total_extent);
+    set(ref out, last_fill, r);
+  }
+  return true;
+}
+
+pub fn focus_next(current: int, count: int) -> int {
+  if count < 1 { return 0; }
+  return (current + 1) % count;
+}
+
+pub fn focus_previous(current: int, count: int) -> int {
+  if count < 1 { return 0; }
+  if current <= 0 { return count - 1; }
+  return (current - 1) % count;
+}
+
+pub fn viewport_new(area: Rect, content_height: int, offset: int) -> Viewport {
+  return Viewport { area: area, content_height: content_height, offset: offset };
+}
+
+pub fn viewport_update(ref v: Viewport, selected: int) {
+  let visible = v.area.h;
+  if visible < 1 { visible = 1; }
+  if v.offset < 0 { v.offset = 0; }
+  if v.content_height <= visible { v.offset = 0; return; }
+  if selected < v.offset { v.offset = selected; }
+  if selected >= v.offset + visible { v.offset = selected - visible + 1; }
+  let max_offset = v.content_height - visible;
+  if v.offset > max_offset { v.offset = max_offset; }
+  if v.offset < 0 { v.offset = 0; }
+}
+
+pub fn viewport_visible(ref v: Viewport) -> Range {
+  let count = v.content_height - v.offset;
+  if count > v.area.h { count = v.area.h; }
+  if count < 0 { count = 0; }
+  return Range { start: v.offset, count: count };
+}

@@ -1,0 +1,61 @@
+import "../src/tui_surface.sd";
+import "../../text/src/text.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("tui_surface test failed: " + msg); }
+}
+
+fn main() {
+  let s = surface_new(2, 4);
+  check(surface_dirty_cells(ref s) == 8, "first frame is fully dirty");
+  let first = surface_ansi(ref s);
+  check(len(first) > 0, "first frame emits ANSI");
+  check(surface_dirty_cells(ref s) == 0, "rendering acknowledges dirty cells");
+  check(surface_write(ref s, 0, 0, "A", TS_BOLD) == 1, "write one cell");
+  check(surface_dirty_cells(ref s) == 1, "new text is dirty");
+  let frame = surface_ansi(ref s);
+  check(len(frame) > 0, "dirty frame is not empty");
+  check(surface_dirty_cells(ref s) == 0, "dirty cells were acknowledged");
+  let again = surface_ansi(ref s);
+  check(len(again) == 0, "identical frame emits nothing");
+  let snap = surface_snapshot(ref s);
+  check(byte_at(snap, 0) == 65, "snapshot starts with A");
+
+  let inv = surface_new(1, 1);
+  surface_write(ref inv, 0, 0, "X", TS_BOLD | TS_INVERSE);
+  let inv_frame = str(surface_ansi(ref inv));
+  check(text_contains(inv_frame, "[1;7m"), "SGR has no trailing semicolon");
+
+  check(surface_display_width("a界") == 3, "CJK is two columns");
+  check(surface_display_width("👩‍💻") == 2, "ZWJ emoji is one cluster");
+  check(surface_display_width("é界é") == 4, "Latin plus CJK width");
+  check(surface_prefix_bytes("a界b", 2) == 1, "CJK does not fit in 2 columns");
+  check(surface_prefix_bytes("a界b", 3) == 4, "prefix includes full CJK");
+
+  let wide = surface_new(1, 4);
+  check(surface_write(ref wide, 0, 0, "界b", 0) == 3, "wide write advances 2");
+
+  let colored = surface_new(1, 4);
+  surface_set_color_policy(ref colored, TERM_COLOR_ALWAYS, true, false,
+                           TS_COLOR_256);
+  surface_write(ref colored, 0, 0, "X", TS_BOLD | ts_fg(5));
+  let color_frame = str(surface_ansi(ref colored));
+  check(text_contains(color_frame, "38;5;5"), "256-color foreground");
+  check(text_contains(color_frame, "1;38;5;5"), "style and color combined");
+
+  let plain = surface_new(1, 4);
+  surface_set_color_policy(ref plain, TERM_COLOR_AUTO, true, true, TS_COLOR_8);
+  surface_write(ref plain, 0, 0, "X", TS_BOLD | ts_fg(5));
+  let plain_frame = str(surface_ansi(ref plain));
+  check(!text_contains(plain_frame, "31"), "NO_COLOR suppresses color");
+  check(text_contains(plain_frame, "[1m"), "style survives NO_COLOR");
+
+  let rgb = surface_new(1, 4);
+  surface_set_color_policy(ref rgb, TERM_COLOR_ALWAYS, true, false,
+                           TS_COLOR_TRUE);
+  let rgb_value = 12 * 65536 + 34 * 256 + 56;
+  surface_set_rgb(ref rgb, 0, 0, "X", 0, rgb_value, 0);
+  let rgb_frame = str(surface_ansi(ref rgb));
+  check(text_contains(rgb_frame, "38;2;12;34;56"), "truecolor foreground");
+  print("ok");
+}

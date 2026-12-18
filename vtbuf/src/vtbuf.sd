@@ -1,0 +1,131 @@
+// vtbuf.sd — tiny ANSI consumer used as the oracle for TUI frames.
+// Supports cursor movement (CSI H/f), erase display (CSI J), SGR (ignored)
+// and UTF-8 cell writes. It is deterministic and needs no terminal.
+
+pub struct VirtualTerminal {
+  rows: int;
+  cols: int;
+  cells: List[string];
+  row: int;
+  col: int;
+}
+
+pub fn vtbuf_new(rows: int, cols: int) -> VirtualTerminal {
+  if rows < 1 { rows = 1; }
+  if cols < 1 { cols = 1; }
+  let cells = List[string]();
+  let i = 0;
+  while i < rows * cols {
+    push(ref cells, " ");
+    i = i + 1;
+  }
+  return VirtualTerminal {
+    rows: rows, cols: cols, cells: cells, row: 0, col: 0
+  };
+}
+
+fn vb_set(ref t: VirtualTerminal, row: int, col: int, text: string) {
+  if row < 0 || row >= t.rows || col < 0 || col >= t.cols { return; }
+  set(ref t.cells, row * t.cols + col, text);
+}
+
+fn vb_number(text: string, fallback: int) -> int {
+  if len(text) == 0 { return fallback; }
+  let value = 0;
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c < 48 || c > 57 { return value; }
+    value = value * 10 + int(c) - 48;
+    i = i + 1;
+  }
+  return value;
+}
+
+fn vb_csi(ref t: VirtualTerminal, params: string, final: u8) {
+  if final == 74 {   // J — erase display
+    let i = 0;
+    while i < len(t.cells) {
+      set(ref t.cells, i, " ");
+      i = i + 1;
+    }
+    return;
+  }
+  if final == 72 || final == 102 {   // H / f
+    let first = params;
+    let second = "";
+    let i = 0;
+    while i < len(params) {
+      if byte_at(params, i) == 59 {
+        first = params[0 .. i];
+        second = params[i + 1 .. len(params)];
+        break;
+      }
+      i = i + 1;
+    }
+    t.row = vb_number(first, 1) - 1;
+    t.col = vb_number(second, 1) - 1;
+    if t.row < 0 { t.row = 0; }
+    if t.row >= t.rows { t.row = t.rows - 1; }
+    if t.col < 0 { t.col = 0; }
+    if t.col >= t.cols { t.col = t.cols - 1; }
+  }
+  // m and every other CSI are styling/details vtbuf does not model.
+}
+
+fn vb_utf8_width(b: u8) -> int {
+  let first = int(b);
+  if first >= 240 { return 4; }
+  if first >= 224 { return 3; }
+  if first >= 192 { return 2; }
+  return 1;
+}
+
+// Feed one frame. Returns the number of bytes consumed.
+pub fn vtbuf_feed(ref t: VirtualTerminal, frame: bytes) -> int {
+  let i = 0;
+  while i < len(frame) {
+    if frame[i] != 27 {
+      let width = vb_utf8_width(frame[i]);
+      if i + width > len(frame) { width = 1; }
+      let cell = str(frame[i .. i + width]);
+      vb_set(ref t, t.row, t.col, cell);
+      t.col = t.col + 1;
+      if t.col >= t.cols { t.col = 0; }
+      i = i + width;
+      continue;
+    }
+    if i + 1 >= len(frame) { break; }
+    if frame[i + 1] != 91 { i = i + 2; continue; }
+    let j = i + 2;
+    let private = false;
+    if j < len(frame) && frame[j] == 63 {
+      private = true;
+      j = j + 1;
+    }
+    let start = j;
+    while j < len(frame) && (int(frame[j]) < 64 || int(frame[j]) > 126) {
+      j = j + 1;
+    }
+    if j >= len(frame) { break; }
+    let params = str(frame[start .. j]);
+    if !private { vb_csi(ref t, params, frame[j]); }
+    i = j + 1;
+  }
+  return i;
+}
+
+pub fn vtbuf_snapshot(ref t: VirtualTerminal) -> string {
+  let out = "";
+  let r = 0;
+  while r < t.rows {
+    let c = 0;
+    while c < t.cols {
+      out = out + get(ref t.cells, r * t.cols + c);
+      c = c + 1;
+    }
+    if r + 1 < t.rows { out = out + "\n"; }
+    r = r + 1;
+  }
+  return out;
+}

@@ -1,0 +1,36 @@
+import "../src/tui_widgets.sd";
+import "../../text/src/text.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("tui_widgets test failed: " + msg); }
+}
+
+fn main() {
+  let s = surface_new(8, 30);
+  let bar = rect_new(0, 7, 30, 1);
+  widget_status_bar(ref s, bar, "demo.txt *", "Ctrl-X quit", TS_INVERSE);
+  let snap = surface_snapshot(ref s);
+  check(text_contains(snap, "demo.txt"), "status left");
+  check(text_contains(snap, "Ctrl-X quit"), "status right");
+
+  let items = List[string]();
+  push(ref items, "alpha");
+  push(ref items, "beta");
+  push(ref items, "gamma");
+  let body = rect_new(0, 0, 10, 3);
+  widget_list(ref s, body, ref items, 1, 0, 0);
+  snap = surface_snapshot(ref s);
+  check(text_contains(snap, "alpha") && text_contains(snap, "gamma"), "list rows");
+
+  let help_lines = List[string]();
+  push(ref help_lines, "Ctrl-S save");
+  let box = rect_new(2, 2, 20, 5);
+  widget_help_overlay(ref s, box, "HELP", ref help_lines, false);
+  snap = surface_snapshot(ref s);
+  check(!text_contains(snap, "HELP"), "hidden overlay");
+  widget_help_overlay(ref s, box, "HELP", ref help_lines, true);
+  snap = surface_snapshot(ref s);
+  check(text_contains(snap, "HELP") && text_contains(snap, "Ctrl-S save"),
+        "visible overlay");
+  print("ok");
+}

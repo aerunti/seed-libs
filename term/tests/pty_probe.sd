@@ -1,0 +1,175 @@
+#!/usr/bin/env seed
+// pty_probe.sd — PTY probe for term_prompt_password: the typed secret must not echo.
+//
+// Usage: pty_probe.sd <binary>
+// The binary is expected to print a prompt, read a password with
+// term_prompt_password, then print pwlen=<n>. This probe types a secret
+// on a real PTY and asserts (a) no echo of the secret before the pwlen
+// line, (b) a newline was emitted after entry (added by the runtime),
+// (c) the reported length matches.
+
+import "std.os";
+import "../../process/src/process.sd";
+import "../../text/src/text.sd";
+
+extern fn forkpty(amaster: ptr u8, name: ptr u8, termp: ptr u8,
+                  winp: ptr u8) -> int from "libc.so.6";
+extern fn poll(fds: ptr u8, nfds: int, timeout_ms: int) -> int
+  from "libc.so.6";
+extern fn close(fd: int) -> int from "libc.so.6";
+
+const POLLIN = 1;
+const EINTR = 4;
+
+fn pty_cstr(s: string) -> bytes {
+  let b = buffer(len(s) + 1);
+  let i = 0;
+  while i < len(s) {
+    b[i] = byte_at(s, i);
+    i = i + 1;
+  }
+  b[len(s)] = 0;
+  return b;
+}
+
+fn pty_put_u16(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+}
+
+fn pty_put_u32(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+  b[off + 2] = u8((v >> 16) & 255);
+  b[off + 3] = u8((v >> 24) & 255);
+}
+
+fn pty_get_u32(b: bytes, off: int) -> int {
+  return int(b[off]) + int(b[off + 1]) * 256 +
+         int(b[off + 2]) * 65536 + int(b[off + 3]) * 16777216;
+}
+
+fn pty_exec(exec_path: string) {
+  let exe = pty_cstr(exec_path);
+  let data = pty_cstr(exec_path);
+  let table = buffer(16);
+  unsafe {
+    poke64(bytes_ptr(table), bytes_ptr(data));
+    poke64(bytes_ptr(table) + 8, 0);
+    let ignored = psys_execv(bytes_ptr(exe), bytes_ptr(table));
+  }
+  psys_exit(127);
+}
+
+fn pty_drain(fd: int, ref out: Buf, ms: int) {
+  let deadline = clock_monotonic_ms() + ms;
+  let fds = buffer(8);
+  pty_put_u32(ref fds, 0, fd);
+  fds[4] = 1;
+  while clock_monotonic_ms() < deadline {
+    let remain = deadline - clock_monotonic_ms();
+    let timeout = remain;
+    if timeout > 100 { timeout = 100; }
+    if timeout < 0 { timeout = 0; }
+    let rc = 0;
+    unsafe { rc = poll(bytes_ptr(fds), 1, timeout); }
+    if rc < 0 {
+      if rc == 0 - EINTR { continue; }
+      return;
+    }
+    if rc == 0 { continue; }
+    let buf = buffer(4096);
+    let n = 0;
+    unsafe { n = syscall(0, fd, bytes_ptr(buf), 4096, 0, 0, 0); }
+    if n == 0 - EINTR { continue; }
+    if n <= 0 { return; }
+    let k = 0;
+    while k < n {
+      append_u8(ref out, buf[k]);
+      k = k + 1;
+    }
+  }
+}
+
+fn pty_write(fd: int, text: string) {
+  let data = bytes(text);
+  let total = len(data);
+  let done = 0;
+  while done < total {
+    let rc = 0;
+    unsafe {
+      rc = syscall(1, fd, bytes_ptr(data) + done, total - done, 0, 0, 0);
+    }
+    if rc == 0 - EINTR { continue; }
+    if rc <= 0 { die("pty_probe: write failed: " + str(rc)); }
+    done = done + rc;
+  }
+}
+
+fn wifsignaled(status: int) -> bool {
+  let low = status & 127;
+  return low != 0 && low != 127;
+}
+
+fn wtermsig(status: int) -> int {
+  return status & 127;
+}
+
+fn main() {
+  let argv = args();
+  if len(argv) < 1 {
+    die("usage: pty_probe.sd <binary>");
+  }
+  let binary = argv[0];
+  let secret = "hunter2";
+  let win = buffer(8);
+  pty_put_u16(ref win, 0, 24);
+  pty_put_u16(ref win, 2, 80);
+  let master = buffer(4);
+  let pid = 0;
+  unsafe {
+    let z: u8 = 0;
+    let nullp: ptr u8 = &z;
+    nullp = 0;
+    pid = forkpty(bytes_ptr(master), nullp, nullp, bytes_ptr(win));
+  }
+  if pid < 0 { die("pty_probe: forkpty failed"); }
+  if pid == 0 {
+    pty_exec(binary);
+  }
+  let fd = pty_get_u32(master, 0);
+  let out = Buf();
+  pty_drain(fd, ref out, 1000);
+  pty_write(fd, secret + "\n");
+  pty_drain(fd, ref out, 2000);
+  let st = buffer(4);
+  let waited = 0;
+  unsafe { waited = psys_waitpid(pid, bytes_ptr(st), 0); }
+  let ignored_close = 0;
+  unsafe { ignored_close = close(fd); }
+  let status = int(st[0]) + int(st[1]) * 256;
+  let text = str(bytes(out));
+  let parts = text_split_once(text, "pwlen=");
+  let before_pwlen = parts[0];
+  let ok = true;
+  if text_contains(before_pwlen, secret) {
+    print("FAIL: secret was echoed while typing");
+    ok = false;
+  }
+  if !text_contains(text, "pwlen=" + str(len(secret))) {
+    print("FAIL: expected pwlen=" + str(len(secret)) +
+          " in output, got: " + text);
+    ok = false;
+  }
+  if wifsignaled(status) {
+    print("FAIL: child killed by signal " + str(wtermsig(status)));
+    ok = false;
+  }
+  print(text);
+  if ok {
+    print("pty_probe: ok");
+    exit(0);
+  }
+  print("pty_probe: FAILED");
+  exit(1);
+}

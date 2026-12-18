@@ -1,0 +1,291 @@
+// Windows x86-64 console backend, reached through the target-import override.
+// Console mode owns raw VT input and restores the original modes. When std
+// handles are pipes (ConPTY harness / redirected sessions), a byte-io fallback
+// keeps the editor usable; that path is explicitly documented as pipe mode.
+
+import "std.os";
+
+extern fn GetStdHandle(which: int) -> int from "kernel32.dll";
+extern fn GetConsoleMode(handle: int, mode: ptr u8) -> int from "kernel32.dll";
+extern fn SetConsoleMode(handle: int, mode: int) -> int from "kernel32.dll";
+extern fn ReadConsoleInputW(handle: int, records: ptr u8, count: int,
+                            read: ptr u8) -> int from "kernel32.dll";
+extern fn GetConsoleScreenBufferInfo(handle: int, info: ptr u8) -> int from "kernel32.dll";
+extern fn WriteFile(handle: int, data: ptr u8, count: int,
+                    written: ptr u8, overlapped: int) -> int from "kernel32.dll";
+extern fn ReadFile(handle: int, data: ptr u8, count: int,
+                   read: ptr u8, overlapped: int) -> int from "kernel32.dll";
+extern fn PeekNamedPipe(handle: int, buffer: ptr u8, size: int,
+                        read: ptr u8, available: ptr u8,
+                        left: ptr u8) -> int from "kernel32.dll";
+extern fn WaitForSingleObject(handle: int, timeout_ms: int) -> int from "kernel32.dll";
+
+const STD_INPUT_HANDLE = -10;
+const STD_OUTPUT_HANDLE = -11;
+const ENABLE_PROCESSED_INPUT = 1;
+const ENABLE_LINE_INPUT = 2;
+const ENABLE_ECHO_INPUT = 4;
+const ENABLE_WINDOW_INPUT = 8;
+const ENABLE_VIRTUAL_TERMINAL_INPUT = 512;
+const ENABLE_VIRTUAL_TERMINAL_PROCESSING = 4;
+const WAIT_OBJECT_0 = 0;
+const WAIT_TIMEOUT = 258;
+const KEY_EVENT = 1;
+const VK_BACK = 8;
+const VK_TAB = 9;
+const VK_RETURN = 13;
+const VK_ESCAPE = 27;
+const VK_LEFT = 37;
+const VK_UP = 38;
+const VK_RIGHT = 39;
+const VK_DOWN = 40;
+const VK_HOME = 36;
+const VK_END = 35;
+const VK_DELETE = 46;
+const CTRL_PRESSED = 12;
+const STATE_BYTES = 9;
+const STATE_PIPE_MODE = 1;
+const IN_MODE_OFFSET = 1;
+const OUT_MODE_OFFSET = 5;
+
+fn pty_get_u32(b: bytes, off: int) -> int {
+  return b[off] + b[off + 1] * 256 + b[off + 2] * 65536 +
+         b[off + 3] * 16777216;
+}
+
+fn pty_put_u32(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+  b[off + 2] = u8((v >> 16) & 255);
+  b[off + 3] = u8((v >> 24) & 255);
+}
+
+fn pty_put_u16(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+}
+
+fn pty_escape() -> string { return str(rune(27)); }
+
+fn pty_append(ref into: bytes, at: int, text: string) -> int {
+  let raw = bytes(text);
+  let i = 0;
+  while i < len(raw) && at + i < len(into) {
+    into[at + i] = raw[i];
+    i = i + 1;
+  }
+  return i;
+}
+
+fn pty_key_bytes(rec: bytes, ref into: bytes, at: int) -> int {
+  let down = pty_get_u32(rec, 4);
+  if down == 0 { return 0; }
+  let key = rec[10] + rec[11] * 256;
+  let unicode = rec[14] + rec[15] * 256;
+  let control = pty_get_u32(rec, 16);
+  if (control & CTRL_PRESSED) != 0 {
+    let code = unicode;
+    if code >= 32 { code = code % 32; }
+    into[at] = u8(code);
+    return 1;
+  }
+  if key == VK_UP { return pty_append(ref into, at, pty_escape() + "[A"); }
+  if key == VK_DOWN { return pty_append(ref into, at, pty_escape() + "[B"); }
+  if key == VK_RIGHT { return pty_append(ref into, at, pty_escape() + "[C"); }
+  if key == VK_LEFT { return pty_append(ref into, at, pty_escape() + "[D"); }
+  if key == VK_HOME { return pty_append(ref into, at, pty_escape() + "[H"); }
+  if key == VK_END { return pty_append(ref into, at, pty_escape() + "[F"); }
+  if key == VK_DELETE { return pty_append(ref into, at, pty_escape() + "[3~"); }
+  if key == VK_BACK { into[at] = 127; return 1; }
+  if key == VK_RETURN { into[at] = 13; return 1; }
+  if key == VK_TAB { into[at] = 9; return 1; }
+  if key == VK_ESCAPE { into[at] = 27; return 1; }
+  if unicode > 0 && unicode <= 127 { into[at] = u8(unicode); return 1; }
+  return 0;
+}
+
+fn pty_env_int(name: string, fallback: int) -> int {
+  let text = env(name);
+  let value = 0;
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c < 48 || c > 57 { return fallback; }
+    value = value * 10 + int(c) - 48;
+    i = i + 1;
+  }
+  if value <= 0 { return fallback; }
+  return value;
+}
+
+fn pty_is_pipe(ref s: TuiTerm) -> bool {
+  let state = pty_from_hex(s.state);
+  if len(state) < 1 { return true; }
+  return state[0] == STATE_PIPE_MODE;
+}
+
+pub fn pty_backend_open(ref s: TuiTerm) -> int {
+  let input = 0;
+  let output = 0;
+  unsafe {
+    input = GetStdHandle(STD_INPUT_HANDLE);
+    output = GetStdHandle(STD_OUTPUT_HANDLE);
+  }
+  if input == 0 || input == 0 - 1 || output == 0 || output == 0 - 1 {
+    return 0 - 1;
+  }
+  let state = buffer(STATE_BYTES);
+  let in_state = buffer(4);
+  let out_state = buffer(4);
+  let a = 0;
+  let b = 0;
+  unsafe {
+    a = GetConsoleMode(input, bytes_ptr(in_state));
+    b = GetConsoleMode(output, bytes_ptr(out_state));
+  }
+  s.fd_in = input;
+  s.fd_out = output;
+  s.rows = 24;
+  s.cols = 80;
+  if a == 0 || b == 0 {
+    state[0] = STATE_PIPE_MODE;
+    s.state = pty_to_hex(state);
+    return 0;
+  }
+  let i = 0;
+  while i < 4 {
+    state[IN_MODE_OFFSET + i] = in_state[i];
+    state[OUT_MODE_OFFSET + i] = out_state[i];
+    i = i + 1;
+  }
+  s.state = pty_to_hex(state);
+  let in_mode = pty_get_u32(state, IN_MODE_OFFSET);
+  let out_mode = pty_get_u32(state, OUT_MODE_OFFSET);
+  let raw_in = (in_mode & (0 - (ENABLE_PROCESSED_INPUT + ENABLE_LINE_INPUT +
+                                 ENABLE_ECHO_INPUT + 1))) |
+               ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT;
+  let raw_out = out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+  let set_in = 0;
+  let set_out = 0;
+  unsafe {
+    set_in = SetConsoleMode(input, raw_in);
+    set_out = SetConsoleMode(output, raw_out);
+  }
+  if set_in == 0 || set_out == 0 {
+    // Legacy console without VT support: refuse before entering raw mode so
+    // the caller reports a terminal error instead of writing ANSI garbage.
+    unsafe {
+      if set_in != 0 { let ignored = SetConsoleMode(input, in_mode); }
+      if set_out != 0 { let ignored2 = SetConsoleMode(output, out_mode); }
+    }
+    return 0 - 1;
+  }
+  return 0;
+}
+
+pub fn pty_backend_raw(ref s: TuiTerm) -> int { return 0; }
+
+pub fn pty_backend_noecho(ref s: TuiTerm) -> int {
+  if pty_is_pipe(ref s) { return 0; }
+  let state = pty_from_hex(s.state);
+  let mode = pty_get_u32(state, IN_MODE_OFFSET) &
+             (0 - (ENABLE_ECHO_INPUT + 1));
+  let rc = 0;
+  unsafe { rc = SetConsoleMode(s.fd_in, mode); }
+  if rc == 0 { return 0 - 1; }
+  return 0;
+}
+
+pub fn pty_backend_restore(ref s: TuiTerm) -> int {
+  if pty_is_pipe(ref s) { return 0; }
+  let state = pty_from_hex(s.state);
+  let rc = 0;
+  unsafe {
+    let a = SetConsoleMode(s.fd_in, pty_get_u32(state, IN_MODE_OFFSET));
+    let b = SetConsoleMode(s.fd_out, pty_get_u32(state, OUT_MODE_OFFSET));
+    if a == 0 || b == 0 { rc = 0 - 1; }
+  }
+  return rc;
+}
+
+pub fn pty_backend_size(ref s: TuiTerm) -> int {
+  if pty_is_pipe(ref s) {
+    s.cols = pty_env_int("COLUMNS", 80);
+    s.rows = pty_env_int("LINES", 24);
+    return 0;
+  }
+  let info = buffer(22);
+  let rc = 0;
+  unsafe { rc = GetConsoleScreenBufferInfo(s.fd_out, bytes_ptr(info)); }
+  if rc == 0 { return 0 - 1; }
+  let left = info[10] + info[11] * 256;
+  let top = info[12] + info[13] * 256;
+  let right = info[14] + info[15] * 256;
+  let bottom = info[16] + info[17] * 256;
+  s.cols = right - left + 1;
+  s.rows = bottom - top + 1;
+  if s.rows <= 0 { s.rows = 24; }
+  if s.cols <= 0 { s.cols = 80; }
+  return 0;
+}
+
+pub fn pty_backend_wait(ref s: TuiTerm, timeout_ms: int) -> int {
+  if pty_is_pipe(ref s) {
+    let waited = 0;
+    while waited <= timeout_ms {
+      let available = buffer(4);
+      let none = buffer(0);
+      let ok = 0;
+      unsafe {
+        ok = PeekNamedPipe(s.fd_in, bytes_ptr(none), 0, bytes_ptr(none),
+                           bytes_ptr(available), bytes_ptr(none));
+      }
+      if ok != 0 && pty_get_u32(available, 0) > 0 { return 1; }
+      sleep_ms(5);
+      waited = waited + 5;
+    }
+    return 0;
+  }
+  let rc = 0;
+  unsafe { rc = WaitForSingleObject(s.fd_in, timeout_ms); }
+  if rc == WAIT_OBJECT_0 { return 1; }
+  if rc == WAIT_TIMEOUT { return 0; }
+  return 0 - 1;
+}
+
+pub fn pty_backend_read(ref s: TuiTerm, ref into: bytes) -> int {
+  if pty_is_pipe(ref s) {
+    let read = buffer(4);
+    let ok = 0;
+    unsafe { ok = ReadFile(s.fd_in, bytes_ptr(into), len(into),
+                           bytes_ptr(read), 0); }
+    if ok == 0 { return 0 - 1; }
+    return pty_get_u32(read, 0);
+  }
+  let total = 0;
+  while total + 16 < len(into) {
+    let rec = buffer(20);
+    let count = buffer(4);
+    let ok = 0;
+    unsafe {
+      ok = ReadConsoleInputW(s.fd_in, bytes_ptr(rec), 1, bytes_ptr(count));
+    }
+    if ok == 0 { return 0 - 1; }
+    if pty_get_u32(count, 0) == 0 { break; }
+    let kind = rec[0] + rec[1] * 256;
+    if kind == KEY_EVENT {
+      total = total + pty_key_bytes(rec, ref into, total);
+    }
+  }
+  return total;
+}
+
+pub fn pty_backend_write(ref s: TuiTerm, data: bytes) -> int {
+  let written = buffer(4);
+  let rc = 0;
+  unsafe {
+    rc = WriteFile(s.fd_out, bytes_ptr(data), len(data), bytes_ptr(written), 0);
+  }
+  if rc == 0 { return 0 - 1; }
+  return pty_get_u32(written, 0);
+}

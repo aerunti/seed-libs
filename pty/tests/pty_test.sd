@@ -1,0 +1,23 @@
+import "../src/pty.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("pty test failed: " + msg); }
+}
+
+fn main() {
+  let s = term_new();
+  check(s.fd_in == -1 && !s.active, "new session is closed");
+  match term_restore(ref s) {
+    Result.Ok(v) => { check(v == 0, "restore is idempotent"); }
+    Result.Err(e) => { die("closed restore returned " + e); }
+  }
+  match term_wait(ref s, 10) {
+    Result.Ok(v) => { die("wait on closed session returned " + str(v)); }
+    Result.Err(e) => { check(len(e) > 0, "closed wait is an error"); }
+  }
+  match term_raw(ref s) {
+    Result.Ok(v) => { die("raw on closed session returned " + str(v)); }
+    Result.Err(e) => { check(len(e) > 0, "closed raw is an error"); }
+  }
+  print("ok");
+}

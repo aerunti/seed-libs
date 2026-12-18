@@ -1,0 +1,82 @@
+import "../src/tui_input.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("tui_input test failed: " + msg); }
+}
+
+fn main() {
+  let p = parser_new();
+  let out = List[TuiEvent]();
+  let chunk = buffer(5);
+  chunk[0] = 27; chunk[1] = 91; chunk[2] = 65; chunk[3] = 113; chunk[4] = 3;
+  check(input_feed(ref p, chunk, ref out) == 3, "arrow, text and ctrl-c");
+  check(out[0].kind == TUI_KEY && out[0].code == TUI_UP, "up arrow");
+  check(out[1].text == "q", "text event");
+  check(out[2].kind == TUI_CTRL && out[2].code == 3, "ctrl-c");
+
+  let partial = buffer(2);
+  partial[0] = 27; partial[1] = 91;
+  check(input_feed(ref p, partial, ref out) == 0, "partial CSI is retained");
+  let finish = buffer(1);
+  finish[0] = 66;
+  check(input_feed(ref p, finish, ref out) == 1, "partial CSI completes");
+  check(out[3].code == TUI_DOWN, "down arrow");
+
+  let esc = buffer(1);
+  esc[0] = 27;
+  check(input_feed(ref p, esc, ref out) == 0, "standalone esc waits");
+  check(input_flush_esc(ref p, ref out) == 1, "timeout flushes esc");
+  check(out[4].code == TUI_ESC, "esc event");
+
+  let mp = parser_new();
+  let mout = List[TuiEvent]();
+  let ctrl_right = buffer(6);
+  ctrl_right[0] = 27; ctrl_right[1] = 91; ctrl_right[2] = 49;
+  ctrl_right[3] = 59; ctrl_right[4] = 53; ctrl_right[5] = 67;
+  check(input_feed(ref mp, ctrl_right, ref mout) == 1, "ctrl-right emits");
+  check(mout[0].code == TUI_RIGHT && mout[0].mods == TUI_MOD_CTRL,
+        "ctrl-right mods");
+  let shift_left = buffer(6);
+  shift_left[0] = 27; shift_left[1] = 91; shift_left[2] = 49;
+  shift_left[3] = 59; shift_left[4] = 50; shift_left[5] = 68;
+  check(input_feed(ref mp, shift_left, ref mout) == 1, "shift-left emits");
+  check(mout[1].code == TUI_LEFT && mout[1].mods == TUI_MOD_SHIFT,
+        "shift-left mods");
+
+  let ep = parser_new();
+  let eout = List[TuiEvent]();
+  let keys = buffer(6);
+  keys[0] = 13; keys[1] = 10; keys[2] = 9; keys[3] = 8; keys[4] = 127;
+  keys[5] = 22;
+  check(input_feed(ref ep, keys, ref eout) == 6, "control keys emit");
+  check(eout[0].kind == TUI_KEY && eout[0].code == TUI_ENTER, "CR is enter");
+  check(eout[1].kind == TUI_KEY && eout[1].code == TUI_ENTER, "LF is enter");
+  check(eout[2].kind == TUI_KEY && eout[2].code == TUI_TAB, "tab is key");
+  check(eout[3].kind == TUI_KEY && eout[3].code == TUI_BACKSPACE,
+        "control-H is backspace");
+  check(eout[4].kind == TUI_KEY && eout[4].code == TUI_BACKSPACE,
+        "DEL is backspace");
+  check(eout[5].kind == TUI_CTRL && eout[5].code == 22, "ctrl-v is ctrl");
+  let q = parser_new();
+  let pasted = List[TuiEvent]();
+  let paste_bytes = buffer(14);
+  paste_bytes[0] = 27; paste_bytes[1] = 91; paste_bytes[2] = 50;
+  paste_bytes[3] = 48; paste_bytes[4] = 48; paste_bytes[5] = 126;
+  paste_bytes[6] = 195; paste_bytes[7] = 169;
+  paste_bytes[8] = 27; paste_bytes[9] = 91; paste_bytes[10] = 50;
+  paste_bytes[11] = 48; paste_bytes[12] = 49; paste_bytes[13] = 126;
+  check(input_feed(ref q, paste_bytes, ref pasted) == 3, "paste events");
+  check(pasted[0].kind == TUI_PASTE_START, "paste start");
+  check(pasted[1].kind == TUI_PASTE_TEXT && pasted[1].text == "é",
+        "paste text");
+  check(pasted[2].kind == TUI_PASTE_END, "paste end");
+
+  let mouse_bytes = buffer(9);
+  mouse_bytes[0] = 27; mouse_bytes[1] = 91; mouse_bytes[2] = 60;
+  mouse_bytes[3] = 48; mouse_bytes[4] = 59; mouse_bytes[5] = 52;
+  mouse_bytes[6] = 59; mouse_bytes[7] = 51; mouse_bytes[8] = 77;
+  check(input_feed(ref q, mouse_bytes, ref pasted) == 1, "mouse event");
+  check(pasted[3].kind == TUI_MOUSE && pasted[3].text == "4,3",
+        "mouse coordinates");
+  print("ok");
+}

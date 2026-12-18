@@ -1,0 +1,142 @@
+// pty.sd — safe terminal session for full-screen Seed apps.
+//
+// The platform backend is selected by the compiler's target-import override:
+// pty_backend.sd is the portable declaration, pty_backend/linux.sd,
+// pty_backend/macos.sd and pty_backend/windows.sd are the real implementations.
+// All state is explicit in TuiTerm; the termios/console blob is kept as hex so
+// a struct never has to own raw bytes. Results carry int payloads: this slice
+// cannot put a plain struct inside Result, so callers pass the session by ref.
+
+pub struct TuiTerm {
+  fd_in: int;
+  fd_out: int;
+  signal_fd: int;
+  rows: int;
+  cols: int;
+  state: string;
+  raw: bool;
+  active: bool;
+}
+
+fn pty_hex_digit(v: int) -> string {
+  if v < 10 { return str(v); }
+  if v == 10 { return "a"; }
+  if v == 11 { return "b"; }
+  if v == 12 { return "c"; }
+  if v == 13 { return "d"; }
+  if v == 14 { return "e"; }
+  return "f";
+}
+
+fn pty_hex_value(c: u8) -> int {
+  if c >= 48 && c <= 57 { return int(c) - 48; }
+  if c >= 97 && c <= 102 { return int(c) - 87; }
+  if c >= 65 && c <= 70 { return int(c) - 55; }
+  return 0;
+}
+
+pub fn pty_to_hex(data: bytes) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    let v = int(data[i]);
+    out = out + pty_hex_digit(v / 16) + pty_hex_digit(v % 16);
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn pty_from_hex(text: string) -> bytes {
+  let out = buffer(len(text) / 2);
+  let i = 0;
+  while i < len(out) {
+    out[i] = u8(pty_hex_value(byte_at(text, i * 2)) * 16 +
+                pty_hex_value(byte_at(text, i * 2 + 1)));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn pty_err(what: string, rc: int) -> string {
+  return "pty: " + what + " failed (" + str(rc) + ")";
+}
+
+import "pty_backend.sd";
+
+pub fn term_new() -> TuiTerm {
+  return TuiTerm {
+    fd_in: -1,
+    fd_out: -1,
+    signal_fd: -1,
+    rows: 24,
+    cols: 80,
+    state: "",
+    raw: false,
+    active: false
+  };
+}
+
+pub fn term_open(ref s: TuiTerm) -> Result[int, string] {
+  let rc = pty_backend_open(ref s);
+  if rc < 0 { return Result.Err(pty_err("open", rc)); }
+  s.active = true;
+  return Result.Ok(0);
+}
+
+// Updates s.rows / s.cols; Result carries only the status.
+pub fn term_size(ref s: TuiTerm) -> Result[int, string] {
+  let rc = pty_backend_size(ref s);
+  if rc < 0 { return Result.Err(pty_err("size", rc)); }
+  return Result.Ok(0);
+}
+
+pub fn term_raw(ref s: TuiTerm) -> Result[int, string] {
+  if !s.active { return Result.Err("pty: session is closed"); }
+  if s.raw { return Result.Ok(0); }
+  let rc = pty_backend_raw(ref s);
+  if rc < 0 { return Result.Err(pty_err("raw", rc)); }
+  s.raw = true;
+  return Result.Ok(0);
+}
+
+pub fn term_noecho(ref s: TuiTerm) -> Result[int, string] {
+  if !s.active { return Result.Err("pty: session is closed"); }
+  let rc = pty_backend_noecho(ref s);
+  if rc < 0 { return Result.Err(pty_err("noecho", rc)); }
+  return Result.Ok(0);
+}
+
+// Idempotent: a second restore is a no-op. The saved state is owned by the
+// session, so restore cannot depend on globals or on a second open.
+pub fn term_restore(ref s: TuiTerm) -> Result[int, string] {
+  if !s.active { return Result.Ok(0); }
+  let rc = pty_backend_restore(ref s);
+  if rc < 0 { return Result.Err(pty_err("restore", rc)); }
+  s.raw = false;
+  s.active = false;
+  return Result.Ok(0);
+}
+
+// 1 = input ready, 2 = a caught signal is pending, 0 = timeout/interrupted,
+// negative = error.
+pub fn term_wait(ref s: TuiTerm, timeout_ms: int) -> Result[int, string] {
+  if !s.active { return Result.Err("pty: session is closed"); }
+  let rc = pty_backend_wait(ref s, timeout_ms);
+  if rc < 0 { return Result.Err(pty_err("wait", rc)); }
+  if rc > 2 { return Result.Ok(1); }
+  return Result.Ok(rc);
+}
+
+pub fn term_read(ref s: TuiTerm, ref into: bytes) -> Result[int, string] {
+  if !s.active { return Result.Err("pty: session is closed"); }
+  let rc = pty_backend_read(ref s, ref into);
+  if rc < 0 { return Result.Err(pty_err("read", rc)); }
+  return Result.Ok(rc);
+}
+
+pub fn term_write(ref s: TuiTerm, data: bytes) -> Result[int, string] {
+  if !s.active { return Result.Err("pty: session is closed"); }
+  let rc = pty_backend_write(ref s, data);
+  if rc < 0 { return Result.Err(pty_err("write", rc)); }
+  return Result.Ok(rc);
+}

@@ -1,0 +1,183 @@
+// Linux x86-64 terminal backend. Reached through the target-import override
+// for `import "pty_backend.sd"`; all syscall numbers and termios offsets stay
+// in this file.
+
+const PTY_SYS_READ = 0;
+const PTY_SYS_WRITE = 1;
+const PTY_SYS_CLOSE = 3;
+const PTY_SYS_POLL = 7;
+const PTY_SYS_RT_SIGPROCMASK = 14;
+const PTY_SYS_IOCTL = 16;
+const PTY_SYS_SIGNALFD4 = 289;
+const PTY_TCGETS = 21505;          // 0x5401
+const PTY_TCSETS = 21506;          // 0x5402
+const PTY_TIOCGWINSZ = 21523;      // 0x5413
+const PTY_TERMIOS_BYTES = 36;
+const PTY_EINTR = 4;
+const PTY_SIG_BLOCK = 0;
+const PTY_SFD_NONBLOCK_CLOEXEC = 526336;
+// SIGHUP(1) + SIGINT(2) + SIGTERM(15) as a Linux sigset_t bitmask.
+const PTY_CAUGHT_SIGNALS = 17507;
+const PTY_SIGNAL_READY = 2;
+
+fn pty_get_u32(b: bytes, off: int) -> int {
+  return b[off] + b[off + 1] * 256 + b[off + 2] * 65536 +
+         b[off + 3] * 16777216;
+}
+
+fn pty_put_u32(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+  b[off + 2] = u8((v >> 16) & 255);
+  b[off + 3] = u8((v >> 24) & 255);
+}
+
+fn pty_get_u16(b: bytes, off: int) -> int {
+  return b[off] + b[off + 1] * 256;
+}
+
+fn pty_open_signals() -> int {
+  let mask = buffer(8);
+  let previous = buffer(8);
+  pty_put_u32(ref mask, 0, PTY_CAUGHT_SIGNALS);
+  let rc = 0;
+  unsafe {
+    rc = syscall(PTY_SYS_RT_SIGPROCMASK, PTY_SIG_BLOCK, bytes_ptr(mask),
+                 bytes_ptr(previous), 8, 0, 0);
+  }
+  if rc < 0 { return 0 - 1; }
+  let fd = 0;
+  unsafe {
+    fd = syscall(PTY_SYS_SIGNALFD4, 0 - 1, bytes_ptr(mask), 8,
+                 PTY_SFD_NONBLOCK_CLOEXEC, 0, 0);
+  }
+  return fd;
+}
+
+fn pty_ioctl(fd: int, request: int, ref data: bytes, size: int) -> int {
+  let rc = 0;
+  unsafe {
+    rc = syscall(PTY_SYS_IOCTL, fd, request, bytes_ptr(data), size, 0, 0);
+  }
+  return rc;
+}
+
+fn pty_read_fd(fd: int, ref into: bytes) -> int {
+  let rc = 0;
+  unsafe {
+    rc = syscall(PTY_SYS_READ, fd, bytes_ptr(into), len(into), 0, 0, 0);
+  }
+  if rc == 0 - PTY_EINTR { return 0; }
+  return rc;
+}
+
+fn pty_write_fd(fd: int, data: bytes) -> int {
+  let done = 0;
+  while done < len(data) {
+    let rc = 0;
+    unsafe {
+      rc = syscall(PTY_SYS_WRITE, fd, bytes_ptr(data) + done,
+                   len(data) - done, 0, 0, 0);
+    }
+    if rc == 0 - PTY_EINTR { continue; }
+    if rc < 0 { return rc; }
+    if rc == 0 { return done; }
+    done = done + rc;
+  }
+  return done;
+}
+
+pub fn pty_backend_open(ref s: TuiTerm) -> int {
+  let state = buffer(PTY_TERMIOS_BYTES);
+  let rc = pty_ioctl(0, PTY_TCGETS, ref state, PTY_TERMIOS_BYTES);
+  if rc < 0 { return rc; }
+  s.state = pty_to_hex(state);
+  s.fd_in = 0;
+  s.fd_out = 1;
+  s.signal_fd = pty_open_signals();
+  s.rows = 24;
+  s.cols = 80;
+  return 0;
+}
+
+pub fn pty_backend_raw(ref s: TuiTerm) -> int {
+  let work = pty_from_hex(s.state);
+  let iflag = pty_get_u32(work, 0);
+  let oflag = pty_get_u32(work, 4);
+  let cflag = pty_get_u32(work, 8);
+  let lflag = pty_get_u32(work, 12);
+  pty_put_u32(ref work, 0, iflag & (0 - 1532));
+  pty_put_u32(ref work, 4, oflag & (0 - 2));
+  pty_put_u32(ref work, 8, (cflag & (0 - 305)) | 48);
+  pty_put_u32(ref work, 12, lflag & (0 - 32844));
+  work[22] = 0;   // VTIME
+  work[23] = 1;   // VMIN
+  return pty_ioctl(s.fd_in, PTY_TCSETS, ref work, PTY_TERMIOS_BYTES);
+}
+
+pub fn pty_backend_noecho(ref s: TuiTerm) -> int {
+  let work = pty_from_hex(s.state);
+  let lflag = pty_get_u32(work, 12);
+  pty_put_u32(ref work, 12, lflag & (0 - 9));
+  return pty_ioctl(s.fd_in, PTY_TCSETS, ref work, PTY_TERMIOS_BYTES);
+}
+
+pub fn pty_backend_restore(ref s: TuiTerm) -> int {
+  if s.signal_fd >= 0 {
+    let ignored = 0;
+    unsafe {
+      ignored = syscall(PTY_SYS_CLOSE, s.signal_fd, 0, 0, 0, 0, 0);
+    }
+    s.signal_fd = 0 - 1;
+  }
+  let state = pty_from_hex(s.state);
+  return pty_ioctl(s.fd_in, PTY_TCSETS, ref state, PTY_TERMIOS_BYTES);
+}
+
+pub fn pty_backend_size(ref s: TuiTerm) -> int {
+  let raw = buffer(8);
+  let rc = pty_ioctl(s.fd_in, PTY_TIOCGWINSZ, ref raw, 8);
+  if rc < 0 { return rc; }
+  s.rows = raw[0] + raw[1] * 256;
+  s.cols = raw[2] + raw[3] * 256;
+  if s.rows <= 0 { s.rows = 24; }
+  if s.cols <= 0 { s.cols = 80; }
+  return 0;
+}
+
+pub fn pty_backend_wait(ref s: TuiTerm, timeout_ms: int) -> int {
+  let pollfds = buffer(16);
+  let nfds = 1;
+  pty_put_u32(ref pollfds, 0, 0);   // stdin
+  pollfds[4] = 1;                  // POLLIN
+  if s.signal_fd >= 0 {
+    pty_put_u32(ref pollfds, 8, s.signal_fd);
+    pollfds[12] = 1;               // POLLIN
+    nfds = 2;
+  }
+  let rc = 0;
+  unsafe {
+    rc = syscall(PTY_SYS_POLL, bytes_ptr(pollfds), nfds, timeout_ms, 0, 0, 0);
+  }
+  if rc == 0 - PTY_EINTR { return 0; }
+  if rc > 0 && s.signal_fd >= 0 {
+    if (pty_get_u16(pollfds, 14) & 1) != 0 {
+      let info = buffer(128);
+      let ignored = 0;
+      unsafe {
+        ignored = syscall(PTY_SYS_READ, s.signal_fd, bytes_ptr(info), 128,
+                          0, 0, 0);
+      }
+      return PTY_SIGNAL_READY;
+    }
+  }
+  return rc;
+}
+
+pub fn pty_backend_read(ref s: TuiTerm, ref into: bytes) -> int {
+  return pty_read_fd(s.fd_in, ref into);
+}
+
+pub fn pty_backend_write(ref s: TuiTerm, data: bytes) -> int {
+  return pty_write_fd(s.fd_out, data);
+}

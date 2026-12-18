@@ -1,0 +1,291 @@
+// tui_input.sd — incremental terminal input parser.
+//
+// Bytes go in, typed TuiEvent values come out. Partial escape and UTF-8
+// sequences stay in the parser as hex, so no struct owns raw bytes.
+
+pub const TUI_KEY = 1;
+pub const TUI_CTRL = 2;
+pub const TUI_RESIZE = 3;
+pub const TUI_TICK = 4;
+pub const TUI_SIGNAL = 5;
+pub const TUI_PASTE_START = 6;
+pub const TUI_PASTE_TEXT = 7;
+pub const TUI_PASTE_END = 8;
+pub const TUI_MOUSE = 9;
+
+pub const TUI_UP = 1;
+pub const TUI_DOWN = 2;
+pub const TUI_LEFT = 3;
+pub const TUI_RIGHT = 4;
+pub const TUI_HOME = 5;
+pub const TUI_END = 6;
+pub const TUI_DELETE = 7;
+pub const TUI_BACKSPACE = 8;
+pub const TUI_ENTER = 9;
+pub const TUI_TAB = 10;
+pub const TUI_ESC = 11;
+
+pub const TUI_MOD_SHIFT = 1;
+pub const TUI_MOD_ALT = 2;
+pub const TUI_MOD_CTRL = 4;
+
+pub struct TuiEvent {
+  kind: int;
+  code: int;
+  text: string;
+  mods: int;
+}
+
+pub struct TuiParser {
+  pending: string;
+  paste: bool;
+}
+
+fn ti_hex_digit(v: int) -> string {
+  if v < 10 { return str(v); }
+  if v == 10 { return "a"; }
+  if v == 11 { return "b"; }
+  if v == 12 { return "c"; }
+  if v == 13 { return "d"; }
+  if v == 14 { return "e"; }
+  return "f";
+}
+
+fn ti_hex_value(c: u8) -> int {
+  if c >= 48 && c <= 57 { return int(c) - 48; }
+  if c >= 97 && c <= 102 { return int(c) - 87; }
+  if c >= 65 && c <= 70 { return int(c) - 55; }
+  return 0;
+}
+
+fn ti_to_hex(data: bytes) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    let v = int(data[i]);
+    out = out + ti_hex_digit(v / 16) + ti_hex_digit(v % 16);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ti_from_hex(text: string) -> bytes {
+  let out = buffer(len(text) / 2);
+  let i = 0;
+  while i < len(out) {
+    out[i] = u8(ti_hex_value(byte_at(text, i * 2)) * 16 +
+                ti_hex_value(byte_at(text, i * 2 + 1)));
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn parser_new() -> TuiParser {
+  return TuiParser { pending: "", paste: false };
+}
+
+fn ti_emit(ref out: List[TuiEvent], kind: int, code: int, text: string) {
+  push(ref out, TuiEvent { kind: kind, code: code, text: text, mods: 0 });
+}
+
+fn ti_emit_mod(ref out: List[TuiEvent], kind: int, code: int, text: string,
+                mods: int) {
+  push(ref out, TuiEvent { kind: kind, code: code, text: text, mods: mods });
+}
+
+fn ti_dispatch_csi(seq: string, ref out: List[TuiEvent]) -> bool {
+  if seq == "A" { ti_emit(ref out, TUI_KEY, TUI_UP, ""); return true; }
+  if seq == "B" { ti_emit(ref out, TUI_KEY, TUI_DOWN, ""); return true; }
+  if seq == "C" { ti_emit(ref out, TUI_KEY, TUI_RIGHT, ""); return true; }
+  if seq == "D" { ti_emit(ref out, TUI_KEY, TUI_LEFT, ""); return true; }
+  if seq == "H" { ti_emit(ref out, TUI_KEY, TUI_HOME, ""); return true; }
+  if seq == "F" { ti_emit(ref out, TUI_KEY, TUI_END, ""); return true; }
+  if seq == "1~" { ti_emit(ref out, TUI_KEY, TUI_HOME, ""); return true; }
+  if seq == "4~" { ti_emit(ref out, TUI_KEY, TUI_END, ""); return true; }
+  if seq == "3~" { ti_emit(ref out, TUI_KEY, TUI_DELETE, ""); return true; }
+  if seq == "5~" { ti_emit(ref out, TUI_KEY, 12, ""); return true; }
+  if seq == "6~" { ti_emit(ref out, TUI_KEY, 13, ""); return true; }
+  if seq == "Z" { ti_emit(ref out, TUI_KEY, TUI_TAB, ""); return true; }
+  // Modified keys: CSI 1;<mods+1><final> (xterm/xterm-compatible terminals).
+  if len(seq) == 4 && byte_at(seq, 0) == 49 && byte_at(seq, 1) == 59 {
+    let m = int(byte_at(seq, 2)) - 49;
+    if m >= 1 && m <= 7 {
+      let last = int(byte_at(seq, 3));
+      if last == 65 { ti_emit_mod(ref out, TUI_KEY, TUI_UP, "", m); return true; }
+      if last == 66 { ti_emit_mod(ref out, TUI_KEY, TUI_DOWN, "", m); return true; }
+      if last == 67 { ti_emit_mod(ref out, TUI_KEY, TUI_RIGHT, "", m); return true; }
+      if last == 68 { ti_emit_mod(ref out, TUI_KEY, TUI_LEFT, "", m); return true; }
+      if last == 72 { ti_emit_mod(ref out, TUI_KEY, TUI_HOME, "", m); return true; }
+      if last == 70 { ti_emit_mod(ref out, TUI_KEY, TUI_END, "", m); return true; }
+    }
+  }
+  return false;
+}
+
+fn ti_emit_text(ref out: List[TuiEvent], pasting: bool,
+                code: int, text: string) {
+  if pasting {
+    ti_emit(ref out, TUI_PASTE_TEXT, code, text);
+  } else {
+    ti_emit(ref out, TUI_KEY, code, text);
+  }
+}
+
+fn ti_number(text: string, fallback: int) -> int {
+  if len(text) == 0 { return fallback; }
+  let value = 0;
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c < 48 || c > 57 { return value; }
+    value = value * 10 + int(c) - 48;
+    i = i + 1;
+  }
+  return value;
+}
+
+fn ti_mouse(ref out: List[TuiEvent], seq: string) {
+  let body = seq[1 .. len(seq) - 1];
+  let a = "";
+  let b = "";
+  let c = "";
+  let part = 0;
+  let i = 0;
+  while i < len(body) {
+    if byte_at(body, i) == 59 {
+      if part == 0 { a = body[0 .. i]; }
+      if part == 1 { b = body[0 .. i]; }
+      part = part + 1;
+      body = body[i + 1 .. len(body)];
+      i = 0 - 1;
+    }
+    i = i + 1;
+  }
+  if part == 1 { b = body; }
+  if part == 2 { c = body; }
+  let button = ti_number(a, 0);
+  let col = ti_number(b, 0);
+  let row = ti_number(c, 0);
+  ti_emit(ref out, TUI_MOUSE, button, str(col) + "," + str(row));
+}
+
+fn ti_utf8_len(first: int) -> int {
+  if first >= 240 { return 4; }
+  if first >= 224 { return 3; }
+  if first >= 192 { return 2; }
+  return 1;
+}
+
+// Append a chunk and drain every complete event. The return value is the
+// number of events appended to `out` by this call.
+pub fn input_feed(ref p: TuiParser, chunk: bytes,
+                  ref out: List[TuiEvent]) -> int {
+  let old = ti_from_hex(p.pending);
+  let data = buffer(len(old) + len(chunk));
+  let copy_i = 0;
+  while copy_i < len(old) {
+    data[copy_i] = old[copy_i];
+    copy_i = copy_i + 1;
+  }
+  let copy_j = 0;
+  while copy_j < len(chunk) {
+    data[copy_i + copy_j] = chunk[copy_j];
+    copy_j = copy_j + 1;
+  }
+  let before = len(out);
+  let pasting = p.paste;
+  let i = 0;
+  while i < len(data) {
+    let b = int(data[i]);
+    if b == 27 {
+      if i + 1 >= len(data) { break; }
+      let next = int(data[i + 1]);
+      if next == 91 || next == 79 {
+        let j = i + 2;
+        while j < len(data) && (int(data[j]) < 64 || int(data[j]) > 126) {
+          j = j + 1;
+        }
+        if j >= len(data) { break; }
+        let seq = str(data[i + 2 .. j + 1]);
+        if seq == "200~" {
+          ti_emit(ref out, TUI_PASTE_START, 0, "");
+          pasting = true;
+          i = j + 1;
+          continue;
+        }
+        if seq == "201~" {
+          ti_emit(ref out, TUI_PASTE_END, 0, "");
+          pasting = false;
+          i = j + 1;
+          continue;
+        }
+        if len(seq) > 2 && byte_at(seq, 0) == 60 &&
+           (int(data[j]) == 77 || int(data[j]) == 109) {
+          ti_mouse(ref out, seq);
+          i = j + 1;
+          continue;
+        }
+        if !ti_dispatch_csi(seq, ref out) {
+          ti_emit(ref out, TUI_KEY, TUI_ESC, "");
+        }
+        i = j + 1;
+        continue;
+      }
+      if next < 128 {
+        ti_emit(ref out, TUI_CTRL, next, str(rune(next)));
+        i = i + 2;
+        continue;
+      }
+      ti_emit(ref out, TUI_KEY, TUI_ESC, "");
+      i = i + 1;
+      continue;
+    }
+    if b == 13 || b == 10 {
+      ti_emit_text(ref out, pasting, TUI_ENTER, "\n");
+      i = i + 1;
+      continue;
+    }
+    if b == 9 {
+      ti_emit_text(ref out, pasting, TUI_TAB, "\t");
+      i = i + 1;
+      continue;
+    }
+    if b == 127 || b == 8 {
+      ti_emit(ref out, TUI_KEY, TUI_BACKSPACE, "");
+      i = i + 1;
+      continue;
+    }
+    if b < 32 {
+      ti_emit(ref out, TUI_CTRL, b, "");
+      i = i + 1;
+      continue;
+    }
+    if b >= 32 && b < 127 {
+      ti_emit_text(ref out, pasting, b, str(rune(b)));
+      i = i + 1;
+      continue;
+    }
+    if b >= 128 {
+      let width = ti_utf8_len(b);
+      if i + width > len(data) { break; }
+      ti_emit_text(ref out, pasting, b, str(data[i .. i + width]));
+      i = i + width;
+      continue;
+    }
+    i = i + 1;
+  }
+  p.pending = ti_to_hex(data[i .. len(data)]);
+  p.paste = pasting;
+  return len(out) - before;
+}
+
+// A standalone ESC cannot be distinguished from an ESC-prefixed sequence by
+// reading bytes alone. The event loop calls this after a quiet timeout.
+pub fn input_flush_esc(ref p: TuiParser, ref out: List[TuiEvent]) -> int {
+  let before = len(out);
+  if len(p.pending) == 2 && p.pending == "1b" {
+    p.pending = "";
+    ti_emit(ref out, TUI_KEY, TUI_ESC, "");
+  }
+  return len(out) - before;
+}

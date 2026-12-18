@@ -1,0 +1,224 @@
+// tui_core.sd — full-screen session, bounded event source and render step.
+//
+// `init/update/render` stay explicit in the app: current function values
+// cannot carry structs, so this module owns the terminal and the frame sink.
+// Session fields are flat because `ref` to a struct field is not in the subset.
+
+import "../../pty/src/pty.sd";
+import "../../tui_input/src/tui_input.sd";
+import "../../tui_surface/src/tui_surface.sd";
+
+pub struct TuiSession {
+  fd_in: int;
+  fd_out: int;
+  signal_fd: int;
+  rows: int;
+  cols: int;
+  state: string;
+  term_raw: bool;
+  term_active: bool;
+  pending: string;
+  paste: bool;
+  active: bool;
+}
+
+pub fn tui_session_new() -> TuiSession {
+  return TuiSession {
+    fd_in: -1, fd_out: -1, signal_fd: -1, rows: 24, cols: 80, state: "",
+    term_raw: false, term_active: false, pending: "", paste: false,
+    active: false
+  };
+}
+
+fn tc_esc() -> string { return str(rune(27)); }
+
+fn tc_term_from(ref s: TuiSession) -> TuiTerm {
+  return TuiTerm {
+    fd_in: s.fd_in, fd_out: s.fd_out, signal_fd: s.signal_fd,
+    rows: s.rows, cols: s.cols, state: s.state,
+    raw: s.term_raw, active: s.term_active
+  };
+}
+
+fn tc_term_to(ref s: TuiSession, t: TuiTerm) {
+  s.fd_in = t.fd_in;
+  s.fd_out = t.fd_out;
+  s.signal_fd = t.signal_fd;
+  s.rows = t.rows;
+  s.cols = t.cols;
+  s.state = t.state;
+  s.term_raw = t.raw;
+  s.term_active = t.active;
+}
+
+fn tc_open(ref s: TuiSession) -> Result[int, string] {
+  let t = term_new();
+  match term_open(ref t) {
+    Result.Ok(v) => { tc_term_to(ref s, t); return Result.Ok(v); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+fn tc_size(ref s: TuiSession) -> Result[int, string] {
+  let t = tc_term_from(ref s);
+  match term_size(ref t) {
+    Result.Ok(v) => { tc_term_to(ref s, t); return Result.Ok(v); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+fn tc_raw(ref s: TuiSession) -> Result[int, string] {
+  let t = tc_term_from(ref s);
+  match term_raw(ref t) {
+    Result.Ok(v) => { tc_term_to(ref s, t); return Result.Ok(v); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+fn tc_restore(ref s: TuiSession) -> Result[int, string] {
+  let t = tc_term_from(ref s);
+  match term_restore(ref t) {
+    Result.Ok(v) => { tc_term_to(ref s, t); return Result.Ok(v); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+fn tc_write(ref s: TuiSession, data: bytes) -> Result[int, string] {
+  let t = tc_term_from(ref s);
+  match term_write(ref t, data) {
+    Result.Ok(v) => { tc_term_to(ref s, t); return Result.Ok(v); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+fn tc_wait(ref s: TuiSession, timeout_ms: int) -> Result[int, string] {
+  let t = tc_term_from(ref s);
+  match term_wait(ref t, timeout_ms) {
+    Result.Ok(v) => { tc_term_to(ref s, t); return Result.Ok(v); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+fn tc_read(ref s: TuiSession, ref data: bytes) -> Result[int, string] {
+  let t = tc_term_from(ref s);
+  match term_read(ref t, ref data) {
+    Result.Ok(v) => { tc_term_to(ref s, t); return Result.Ok(v); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+pub fn tui_session_start(ref s: TuiSession) -> Result[int, string] {
+  s.fd_in = -1;
+  s.fd_out = -1;
+  s.signal_fd = -1;
+  s.rows = 24;
+  s.cols = 80;
+  s.state = "";
+  s.term_raw = false;
+  s.term_active = false;
+  s.pending = "";
+  s.paste = false;
+  s.active = false;
+  match tc_open(ref s) {
+    Result.Ok(v) => {}
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  match tc_size(ref s) {
+    Result.Ok(v) => {}
+    Result.Err(e) => { let ignored = tc_restore(ref s); return Result.Err(e); }
+  }
+  match tc_raw(ref s) {
+    Result.Ok(v) => {}
+    Result.Err(e) => { let ignored = tc_restore(ref s); return Result.Err(e); }
+  }
+  let enter = tc_esc() + "[?1049h" + tc_esc() + "[?25l" +
+              tc_esc() + "[2J" + tc_esc() + "[H";
+  let enter_bytes = bytes(enter);
+  match tc_write(ref s, enter_bytes) {
+    Result.Ok(v) => {}
+    Result.Err(e) => { let ignored = tc_restore(ref s); return Result.Err(e); }
+  }
+  s.active = true;
+  return Result.Ok(0);
+}
+
+// Idempotent and safe on every exit path.
+pub fn tui_session_stop(ref s: TuiSession) -> Result[int, string] {
+  if !s.active { return Result.Ok(0); }
+  let leave = tc_esc() + "[?25h" + tc_esc() + "[?1049l";
+  let leave_bytes = bytes(leave);
+  let ignored = tc_write(ref s, leave_bytes);
+  s.active = false;
+  return tc_restore(ref s);
+}
+
+pub fn tui_rows(ref s: TuiSession) -> int { return s.rows; }
+pub fn tui_cols(ref s: TuiSession) -> int { return s.cols; }
+
+pub fn tui_refresh_size(ref s: TuiSession) -> Result[int, string] {
+  if !s.active { return Result.Err("tui_core: session is not active"); }
+  return tc_size(ref s);
+}
+
+// Appends zero or more events. A timeout yields one TUI_TICK after flushing a
+// standalone Esc, so the event loop never spins and Esc never blocks.
+pub fn tui_next_events(ref s: TuiSession, timeout_ms: int,
+                       ref out: List[TuiEvent]) -> Result[int, string] {
+  if !s.active { return Result.Err("tui_core: session is not active"); }
+  let before = len(out);
+  let ready = 0;
+  match tc_wait(ref s, timeout_ms) {
+    Result.Ok(v) => { ready = v; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  let parser = TuiParser { pending: s.pending, paste: s.paste };
+  if ready == 2 {
+    push(ref out, TuiEvent { kind: TUI_SIGNAL, code: 15, text: "", mods: 0 });
+    return Result.Ok(len(out) - before);
+  }
+  if ready == 0 {
+    let flushed = input_flush_esc(ref parser, ref out);
+    s.pending = parser.pending;
+    s.paste = parser.paste;
+    if flushed == 0 {
+      push(ref out, TuiEvent { kind: TUI_TICK, code: 0, text: "", mods: 0 });
+    }
+    return Result.Ok(len(out) - before);
+  }
+  let data = buffer(256);
+  let count = 0;
+  match tc_read(ref s, ref data) {
+    Result.Ok(v) => { count = v; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  if count <= 0 {
+    push(ref out, TuiEvent { kind: TUI_TICK, code: 0, text: "", mods: 0 });
+    return Result.Ok(len(out) - before);
+  }
+  let fed = input_feed(ref parser, data[0 .. count], ref out);
+  s.pending = parser.pending;
+  s.paste = parser.paste;
+  if fed == 0 {
+    push(ref out, TuiEvent { kind: TUI_TICK, code: 0, text: "", mods: 0 });
+  }
+  return Result.Ok(len(out) - before);
+}
+
+pub fn tui_render(ref s: TuiSession, ref surface: Surface,
+                  cursor_row: int, cursor_col: int) -> Result[int, string] {
+  if !s.active { return Result.Err("tui_core: session is not active"); }
+  let frame = surface_ansi(ref surface);
+  if len(frame) > 0 {
+    match tc_write(ref s, frame) {
+      Result.Ok(v) => {}
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  let cursor = surface_cursor(cursor_row, cursor_col);
+  let cursor_text = str(cursor);
+  match tc_write(ref s, bytes(cursor_text)) {
+    Result.Ok(v) => {}
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Ok(0);
+}

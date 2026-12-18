@@ -1,0 +1,33 @@
+// tui_test.sd — synthetic events and an ANSI oracle for TUI tests.
+
+import "../../tui_input/src/tui_input.sd";
+import "../../vtbuf/src/vtbuf.sd";
+
+pub fn test_event(kind: int, code: int, text: string) -> TuiEvent {
+  return TuiEvent { kind: kind, code: code, text: text, mods: 0 };
+}
+
+pub fn test_event_mod(kind: int, code: int, text: string,
+                       mods: int) -> TuiEvent {
+  return TuiEvent { kind: kind, code: code, text: text, mods: mods };
+}
+
+pub fn test_key(text: string) -> TuiEvent {
+  return test_event(TUI_KEY, 0, text);
+}
+
+pub fn test_ctrl(code: int) -> TuiEvent {
+  return test_event(TUI_CTRL, code, "");
+}
+
+pub fn test_terminal(rows: int, cols: int) -> VirtualTerminal {
+  return vtbuf_new(rows, cols);
+}
+
+pub fn test_apply(ref terminal: VirtualTerminal, frame: bytes) -> int {
+  return vtbuf_feed(ref terminal, frame);
+}
+
+pub fn test_snapshot(ref terminal: VirtualTerminal) -> string {
+  return vtbuf_snapshot(ref terminal);
+}

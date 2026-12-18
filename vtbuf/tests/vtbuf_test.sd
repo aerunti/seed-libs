@@ -1,0 +1,14 @@
+import "../src/vtbuf.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("vtbuf test failed: " + msg); }
+}
+
+fn main() {
+  let v = vtbuf_new(2, 4);
+  let frame = bytes(str(rune(27)) + "[H" + "AB");
+  check(vtbuf_feed(ref v, frame) == len(frame), "frame consumed");
+  let snap = vtbuf_snapshot(ref v);
+  check(byte_at(snap, 0) == 65 && byte_at(snap, 1) == 66, "cursor home and text");
+  print("ok");
+}

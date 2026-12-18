@@ -1,0 +1,39 @@
+import "../src/tui_layout.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("tui_layout test failed: " + msg); }
+}
+
+fn main() {
+  let area = rect_new(0, 0, 100, 24);
+  let split = layout_split_horizontal(area, 30);
+  check(split.first.w == 30 && split.second.x == 30, "horizontal split");
+  let padded = layout_padding(area, 1, 2, 3, 4);
+  check(padded.x == 4 && padded.y == 1, "padding origin");
+  check(padded.w == 94 && padded.h == 20, "padding extent");
+
+  let cs = List[Constraint]();
+  push(ref cs, constraint_fixed(10));
+  push(ref cs, constraint_percent(25));
+  push(ref cs, constraint_fill(1));
+  push(ref cs, constraint_fill(3));
+  let rects = List[Rect]();
+  check(layout_constraints_horizontal(area, ref cs, ref rects), "constraints fit");
+  check(len(rects) == 4, "four rects");
+  check(get(ref rects, 0).w == 10, "fixed width");
+  check(get(ref rects, 1).w == 25, "percent width");
+  check(get(ref rects, 2).w == 16, "fill weight 1");
+  check(get(ref rects, 3).w == 49 && get(ref rects, 3).x == 51, "fill weight 3");
+
+  check(focus_next(0, 2) == 1 && focus_next(1, 2) == 0, "focus wraps forward");
+  check(focus_previous(0, 2) == 1, "focus wraps back");
+
+  let view = viewport_new(rect_new(0, 0, 40, 5), 20, 7);
+  viewport_update(ref view, 9);
+  check(view.offset == 7, "selected already visible");
+  viewport_update(ref view, 19);
+  check(view.offset == 15, "viewport clamped to content");
+  let visible = viewport_visible(ref view);
+  check(visible.start == 15 && visible.count == 5, "visible range");
+  print("ok");
+}

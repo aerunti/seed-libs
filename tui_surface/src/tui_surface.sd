@@ -1,0 +1,382 @@
+// tui_surface.sd — cells, styles, clipping and dirty ANSI diffing.
+//
+// Apps render into a Surface; this module decides how cells become ANSI.
+// Wide CJK/emoji and zero-width combining/ZWJ clusters are measured by
+// display columns; ASCII stays one column per cell.
+
+import "../../text/src/text.sd";
+
+// Same policy codes as seed-libs/term, kept local so importing the terminal
+// policy does not force compiler runtime FFI imports into this library.
+const TERM_COLOR_AUTO = 0;
+const TERM_COLOR_NEVER = 1;
+const TERM_COLOR_ALWAYS = 2;
+
+pub const TS_BOLD = 1;
+pub const TS_DIM = 2;
+pub const TS_UNDERLINE = 4;
+pub const TS_INVERSE = 8;
+
+// Foreground/bottom color codes live in the high bits of `style`.
+pub const TS_FG_SHIFT = 16;
+pub const TS_BG_SHIFT = 24;
+pub const TS_COLOR_8 = 1;
+pub const TS_COLOR_256 = 2;
+pub const TS_COLOR_TRUE = 3;
+
+pub fn ts_fg(code: int) -> int { return code << TS_FG_SHIFT; }
+pub fn ts_bg(code: int) -> int { return code << TS_BG_SHIFT; }
+
+pub struct Cell {
+  text: string;
+  style: int;
+  dirty: bool;
+  fg: int;
+  bg: int;
+}
+
+pub struct Surface {
+  rows: int;
+  cols: int;
+  cells: List[Cell];
+  cursor_row: int;
+  cursor_col: int;
+  color_mode: int;
+  colors_enabled: bool;
+}
+
+fn ts_esc() -> string {
+  return str(rune(27));
+}
+
+fn ts_sgr(style: int, color_mode: int, colors_enabled: bool,
+          fg: int, bg: int) -> string {
+  let out = "";
+  if (style & TS_BOLD) != 0 { out = "1"; }
+  if (style & TS_DIM) != 0 {
+    if len(out) > 0 { out = out + ";"; }
+    out = out + "2";
+  }
+  if (style & TS_UNDERLINE) != 0 {
+    if len(out) > 0 { out = out + ";"; }
+    out = out + "4";
+  }
+  if (style & TS_INVERSE) != 0 {
+    if len(out) > 0 { out = out + ";"; }
+    out = out + "7";
+  }
+  if colors_enabled {
+    let f = fg;
+    let b = bg;
+    if f == 0 { f = style >> TS_FG_SHIFT; }
+    if b == 0 { b = style >> TS_BG_SHIFT; }
+    if f > 0 {
+      if len(out) > 0 { out = out + ";"; }
+      if color_mode >= TS_COLOR_TRUE {
+        out = out + "38;2;" + str((f >> 16) & 255) + ";" +
+              str((f >> 8) & 255) + ";" + str(f & 255);
+      } else if color_mode >= TS_COLOR_256 {
+        out = out + "38;5;" + str(f & 255);
+      } else {
+        out = out + str(30 + f % 8);
+      }
+    }
+    if b > 0 {
+      if len(out) > 0 { out = out + ";"; }
+      if color_mode >= TS_COLOR_TRUE {
+        out = out + "48;2;" + str((b >> 16) & 255) + ";" +
+              str((b >> 8) & 255) + ";" + str(b & 255);
+      } else if color_mode >= TS_COLOR_256 {
+        out = out + "48;5;" + str(b & 255);
+      } else {
+        out = out + str(40 + b % 8);
+      }
+    }
+  }
+  if len(out) == 0 { return ""; }
+  return ts_esc() + "[" + out + "m";
+}
+
+pub fn surface_new(rows: int, cols: int) -> Surface {
+  if rows < 1 { rows = 1; }
+  if cols < 1 { cols = 1; }
+  let cells = List[Cell]();
+  let i = 0;
+  while i < rows * cols {
+    push(ref cells, Cell { text: " ", style: 0, dirty: true,
+                           fg: 0, bg: 0 });
+    i = i + 1;
+  }
+  return Surface {
+    rows: rows, cols: cols, cells: cells, cursor_row: 0, cursor_col: 0,
+    color_mode: TS_COLOR_8, colors_enabled: true
+  };
+}
+
+pub fn surface_rows(ref s: Surface) -> int { return s.rows; }
+pub fn surface_cols(ref s: Surface) -> int { return s.cols; }
+
+pub fn surface_clear(ref s: Surface) {
+  let i = 0;
+  while i < len(s.cells) {
+    let c = get(ref s.cells, i);
+    if c.text != " " || c.style != 0 {
+      c.text = " ";
+      c.style = 0;
+      c.fg = 0;
+      c.bg = 0;
+      c.dirty = true;
+      set(ref s.cells, i, c);
+    }
+    i = i + 1;
+  }
+}
+
+pub fn surface_set(ref s: Surface, row: int, col: int,
+                   text: string, style: int) -> bool {
+  if row < 0 || row >= s.rows || col < 0 || col >= s.cols { return false; }
+  let i = row * s.cols + col;
+  let c = get(ref s.cells, i);
+  if c.text == text && c.style == style { return true; }
+  c.text = text;
+  c.style = style;
+  c.fg = 0;
+  c.bg = 0;
+  c.dirty = true;
+  set(ref s.cells, i, c);
+  return true;
+}
+
+struct Decoded {
+  cp: int;
+  size: int;
+}
+
+pub fn surface_set_rgb(ref s: Surface, row: int, col: int, text: string,
+                       style: int, fg: int, bg: int) -> bool {
+  if !surface_set(ref s, row, col, text, style) { return false; }
+  let i = row * s.cols + col;
+  let c = get(ref s.cells, i);
+  c.fg = fg;
+  c.bg = bg;
+  c.dirty = true;
+  set(ref s.cells, i, c);
+  return true;
+}
+
+fn ts_decode(text: string, i: int) -> Decoded {
+  let b0 = int(byte_at(text, i));
+  if b0 < 128 { return Decoded { cp: b0, size: 1 }; }
+  if b0 < 224 {
+    if i + 2 > len(text) { return Decoded { cp: b0, size: 1 }; }
+    return Decoded {
+      cp: ((b0 & 31) << 6) | (int(byte_at(text, i + 1)) & 63), size: 2
+    };
+  }
+  if b0 < 240 {
+    if i + 3 > len(text) { return Decoded { cp: b0, size: 1 }; }
+    return Decoded {
+      cp: ((b0 & 15) << 12) | ((int(byte_at(text, i + 1)) & 63) << 6) |
+          (int(byte_at(text, i + 2)) & 63),
+      size: 3
+    };
+  }
+  if i + 4 > len(text) { return Decoded { cp: b0, size: 1 }; }
+  return Decoded {
+    cp: ((b0 & 7) << 18) | ((int(byte_at(text, i + 1)) & 63) << 12) |
+        ((int(byte_at(text, i + 2)) & 63) << 6) |
+        (int(byte_at(text, i + 3)) & 63),
+    size: 4
+  };
+}
+
+fn ts_combining(cp: int) -> bool {
+  if cp >= 768 && cp <= 879 { return true; }        // combining diacritics
+  if cp >= 65024 && cp <= 65039 { return true; }     // variation selectors
+  if cp >= 8400 && cp <= 8447 { return true; }       // combining marks
+  return false;
+}
+
+fn ts_wide(cp: int) -> bool {
+  if cp >= 4352 && cp <= 4447 { return true; }       // Hangul Jamo
+  if cp >= 11904 && cp <= 42239 { return true; }     // CJK + Hangul
+  if cp >= 63744 && cp <= 64255 { return true; }     // CJK compatibility
+  if cp >= 65040 && cp <= 65071 { return true; }     // CJK compat forms
+  if cp >= 65280 && cp <= 65519 { return true; }     // fullwidth forms
+  if cp >= 127462 && cp <= 127487 { return false; }  // flag pairs: 1 each
+  if cp >= 126976 && cp <= 129535 { return true; }   // emoji blocks
+  if cp >= 131072 && cp <= 262141 { return true; }   // CJK ext B..F
+  return false;
+}
+
+struct Cluster {
+  width: int;
+  size: int;
+}
+
+fn ts_cluster(text: string, i: int) -> Cluster {
+  let d = ts_decode(text, i);
+  let width = 0;
+  if !ts_combining(d.cp) {
+    if ts_wide(d.cp) { width = 2; } else { width = 1; }
+  }
+  let size = d.size;
+  let j = i + d.size;
+  let zwj = false;
+  while j < len(text) {
+    let e = ts_decode(text, j);
+    if e.cp == 8205 {
+      zwj = true;
+      size = size + e.size;
+      j = j + e.size;
+      continue;
+    }
+    if ts_combining(e.cp) || zwj {
+      size = size + e.size;
+      zwj = false;
+      j = j + e.size;
+      continue;
+    }
+    break;
+  }
+  return Cluster { width: width, size: size };
+}
+
+pub fn surface_display_width(text: string) -> int {
+  let i = 0;
+  let total = 0;
+  while i < len(text) {
+    let c = ts_cluster(text, i);
+    total = total + c.width;
+    i = i + c.size;
+  }
+  return total;
+}
+
+// Byte offset where `max_columns` columns are reached.
+pub fn surface_prefix_bytes(text: string, max_columns: int) -> int {
+  let i = 0;
+  let used = 0;
+  while i < len(text) {
+    let c = ts_cluster(text, i);
+    if used + c.width > max_columns { break; }
+    used = used + c.width;
+    i = i + c.size;
+  }
+  return i;
+}
+
+pub fn surface_color_capability() -> int {
+  let colorterm = env("COLORTERM");
+  if text_contains(colorterm, "truecolor") || text_contains(colorterm, "24bit") {
+    return TS_COLOR_TRUE;
+  }
+  if text_contains(env("TERM"), "256color") { return TS_COLOR_256; }
+  return TS_COLOR_8;
+}
+
+// Policy follows the CLI `term` constants: never/auto/always, NO_COLOR and
+// TTY state all gate the same way before any color SGR is emitted.
+pub fn surface_set_color_policy(ref s: Surface, policy: int,
+                                tty: bool, no_color: bool, capability: int) {
+  if policy == TERM_COLOR_NEVER { s.colors_enabled = false; return; }
+  if policy == TERM_COLOR_ALWAYS { s.colors_enabled = true; }
+  else { s.colors_enabled = tty && !no_color; }
+  s.color_mode = capability;
+  if s.color_mode < TS_COLOR_8 { s.color_mode = TS_COLOR_8; }
+  if s.color_mode > TS_COLOR_TRUE { s.color_mode = TS_COLOR_TRUE; }
+}
+
+pub fn surface_write(ref s: Surface, row: int, col: int,
+                     text: string, style: int) -> int {
+  let i = 0;
+  let written = 0;
+  while i < len(text) {
+    let cluster = ts_cluster(text, i);
+    if cluster.size < 1 { break; }
+    if col + written + cluster.width > s.cols { break; }
+    surface_set(ref s, row, col + written, text[i .. i + cluster.size], style);
+    if cluster.width == 2 && col + written + 1 < s.cols {
+      surface_set(ref s, row, col + written + 1, " ", 0);
+    }
+    written = written + cluster.width;
+    i = i + cluster.size;
+  }
+  return written;
+}
+
+pub fn surface_dirty_cells(ref s: Surface) -> int {
+  let n = 0;
+  let i = 0;
+  while i < len(s.cells) {
+    if get(ref s.cells, i).dirty { n = n + 1; }
+    i = i + 1;
+  }
+  return n;
+}
+
+// Dirty-cell ANSI frame. The caller writes it to the terminal and may call
+// surface_acknowledge afterwards; the frame itself marks cells clean.
+pub fn surface_ansi(ref s: Surface) -> bytes {
+  let frame = Buf();
+  let i = 0;
+  while i < len(s.cells) {
+    let c = get(ref s.cells, i);
+    if c.dirty {
+      let row = i / s.cols;
+      let col = i % s.cols;
+      let fg = c.fg;
+      let bg = c.bg;
+      append_bytes(ref frame, ts_esc() + "[" + str(row + 1) + ";" +
+                   str(col + 1) + "H" +
+                   ts_sgr(c.style, s.color_mode, s.colors_enabled, fg, bg) +
+                   c.text +
+                   ts_esc() + "[0m");
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(s.cells) {
+    let c = get(ref s.cells, i);
+    if c.dirty {
+      c.dirty = false;
+      set(ref s.cells, i, c);
+    }
+    i = i + 1;
+  }
+  let result = bytes(frame);
+  return result;
+}
+
+pub fn surface_acknowledge(ref s: Surface) -> int {
+  let n = 0;
+  let i = 0;
+  while i < len(s.cells) {
+    let c = get(ref s.cells, i);
+    if c.dirty { n = n + 1; }
+    i = i + 1;
+  }
+  return n;
+}
+
+pub fn surface_cursor(row: int, col: int) -> bytes {
+  let result = bytes(ts_esc() + "[" + str(row + 1) + ";" + str(col + 1) + "H" +
+                     ts_esc() + "[?25h");
+  return result;
+}
+
+// Plain-text grid used by deterministic tests.
+pub fn surface_snapshot(ref s: Surface) -> string {
+  let out = "";
+  let r = 0;
+  while r < s.rows {
+    let c = 0;
+    while c < s.cols {
+      out = out + get(ref s.cells, r * s.cols + c).text;
+      c = c + 1;
+    }
+    if r + 1 < s.rows { out = out + "\n"; }
+    r = r + 1;
+  }
+  return out;
+}

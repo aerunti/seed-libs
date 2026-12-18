@@ -1,0 +1,20 @@
+import "../src/tui_core.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("tui_core test failed: " + msg); }
+}
+
+fn main() {
+  let s = tui_session_new();
+  check(!s.active && tui_rows(ref s) == 24, "inactive session defaults");
+  match tui_session_stop(ref s) {
+    Result.Ok(v) => { check(v == 0, "stop is idempotent"); }
+    Result.Err(e) => { die("stop returned " + e); }
+  }
+  let events = List[TuiEvent]();
+  match tui_next_events(ref s, 10, ref events) {
+    Result.Ok(v) => { die("events on inactive session returned " + str(v)); }
+    Result.Err(e) => { check(len(e) > 0, "inactive session is an error"); }
+  }
+  print("ok");
+}

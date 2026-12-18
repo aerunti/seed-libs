@@ -1,0 +1,17 @@
+import "../src/tui_test.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("tui_test test failed: " + msg); }
+}
+
+fn main() {
+  let key = test_key("A");
+  check(key.kind == TUI_KEY && key.text == "A", "synthetic key");
+  let ctrl = test_ctrl(24);
+  check(ctrl.kind == TUI_CTRL && ctrl.code == 24, "synthetic ctrl");
+  let terminal = test_terminal(2, 4);
+  let frame = bytes(str(rune(27)) + "[1;1HAB");
+  check(test_apply(ref terminal, frame) > 0, "frame consumed");
+  check(byte_at(test_snapshot(ref terminal), 0) == 65, "oracle cell");
+  print("ok");
+}

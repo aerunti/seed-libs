@@ -1,0 +1,77 @@
+// tui_widgets.sd — small stateful-looking widgets that render into Surface.
+// Widgets never read input and never emit ANSI strings themselves.
+
+import "../../tui_layout/src/tui_layout.sd";
+import "../../tui_surface/src/tui_surface.sd";
+
+fn widget_fill_row(ref s: Surface, row: int, x: int, width: int, text: string) {
+  let i = 0;
+  while i < width {
+    let cell = " ";
+    if i < len(text) { cell = str(rune(int(byte_at(text, i)))); }
+    surface_set(ref s, row, x + i, cell, 0);
+    i = i + 1;
+  }
+}
+
+pub fn widget_status_bar(ref s: Surface, area: Rect, left: string,
+                         right: string, style: int) {
+  if area.w < 1 || area.h < 1 { return; }
+  let text = left;
+  let space = area.w - len(left) - len(right);
+  let i = 0;
+  while i < space && len(text) < area.w {
+    text = text + " ";
+    i = i + 1;
+  }
+  text = text + right;
+  if len(text) > area.w { text = text[0 .. area.w]; }
+  surface_write(ref s, area.y, area.x, text, style);
+}
+
+pub fn widget_list(ref s: Surface, area: Rect, ref items: List[string],
+                   selected: int, offset: int, style: int) {
+  let row = 0;
+  while row < area.h && row + offset < len(items) {
+    let item_style = style;
+    if row + offset == selected { item_style = style | TS_INVERSE; }
+    surface_write(ref s, area.y + row, area.x,
+                  get(ref items, row + offset), item_style);
+    row = row + 1;
+  }
+  while row < area.h {
+    let col = 0;
+    while col < area.w {
+      surface_set(ref s, area.y + row, area.x + col, " ", 0);
+      col = col + 1;
+    }
+    row = row + 1;
+  }
+}
+
+pub fn widget_help_overlay(ref s: Surface, area: Rect, title: string,
+                           ref lines: List[string], visible: bool) {
+  if !visible || area.w < 4 || area.h < 3 { return; }
+  let last_row = area.y + area.h - 1;
+  let last_col = area.x + area.w - 1;
+  let col = area.x + 1;
+  while col < last_col {
+    surface_set(ref s, area.y, col, "-", 0);
+    surface_set(ref s, last_row, col, "-", 0);
+    col = col + 1;
+  }
+  let row = area.y + 1;
+  while row < last_row {
+    surface_set(ref s, row, area.x, "|", 0);
+    surface_set(ref s, row, last_col, "|", 0);
+    row = row + 1;
+  }
+  surface_write(ref s, area.y, area.x + 2, title, TS_BOLD);
+  let i = 0;
+  while i < len(lines) && i + 2 < area.h {
+    let text = get(ref lines, i);
+    if len(text) > area.w - 4 { text = text[0 .. area.w - 4]; }
+    surface_write(ref s, area.y + 1 + i, area.x + 2, text, 0);
+    i = i + 1;
+  }
+}
