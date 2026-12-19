@@ -1,0 +1,1206 @@
+import "std.os";
+import "linux_wayland.sd";
+
+// --- POSIX PTY terminal sessions (UI6 terminal platform-view) -------------
+// Linux uses glibc forkpty/execvp through the existing Seed FFI; the terminal
+// emulator and policy stay in gui_native_bridge.
+extern fn forkpty(amaster: ptr u8, name: ptr u8, termp: ptr u8,
+                  winp: ptr u8) -> int from "libc.so.6";
+extern fn poll(fds: ptr u8, nfds: int, timeout_ms: int) -> int
+  from "libc.so.6";
+extern fn close(fd: int) -> int from "libc.so.6";
+extern fn ioctl(fd: int, request: int, argp: ptr u8) -> int
+  from "libc.so.6";
+extern fn kill(pid: int, signal: int) -> int from "libc.so.6";
+extern fn waitpid(pid: int, status: ptr u8, options: int) -> int
+  from "libc.so.6";
+extern fn execvp(file: ptr u8, argv: ptr u8) -> int from "libc.so.6";
+extern fn chdir(path: ptr u8) -> int from "libc.so.6";
+extern fn _exit(code: int) -> int from "libc.so.6";
+
+let SGP_TERM_CAPACITY = 32;
+let SGP_TERM_TIOCSWINSZ = 0x5414;
+let SGP_TERM_SIGWINCH = 28;
+let SGP_TERM_SIGKILL = 9;
+let G_TERM_FDS = List[int]();
+let G_TERM_PIDS = List[int]();
+let G_TERM_ACTIVE = List[int]();
+let G_TERM_GEN = List[int]();
+let G_TERM_EXIT = List[int]();
+let G_TERM_PEND_LEN = List[int]();
+let G_TERM_PEND0 = List[int]();
+let G_TERM_PEND1 = List[int]();
+let G_TERM_PEND2 = List[int]();
+
+fn sgp_term_int_at(ref xs: List[int], index: int) -> int {
+  if index >= 0 && index < len(xs) { return get(ref xs, index); }
+  return 0;
+}
+
+fn sgp_term_int_put(ref xs: List[int], index: int, value: int) {
+  while len(xs) <= index { push(ref xs, 0); }
+  set(ref xs, index, value);
+}
+
+fn sgp_term_has_nul(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 0 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn sgp_term_cstr(text: string) -> bytes {
+  let out = buffer(len(text) + 1);
+  let i = 0;
+  while i < len(text) {
+    out[i] = u8(byte_at(text, i));
+    i = i + 1;
+  }
+  out[len(text)] = 0;
+  return out;
+}
+
+fn sgp_term_put_u16(ref data: bytes, offset: int, value: int) {
+  data[offset] = u8(value & 255);
+  data[offset + 1] = u8((value >> 8) & 255);
+}
+
+fn sgp_term_put_u32(ref data: bytes, offset: int, value: int) {
+  data[offset] = u8(value & 255);
+  data[offset + 1] = u8((value >> 8) & 255);
+  data[offset + 2] = u8((value >> 16) & 255);
+  data[offset + 3] = u8((value >> 24) & 255);
+}
+
+fn sgp_term_get_u32(data: bytes, offset: int) -> int {
+  return int(data[offset]) + int(data[offset + 1]) * 256 +
+    int(data[offset + 2]) * 65536 + int(data[offset + 3]) * 16777216;
+}
+
+fn sgp_term_space(b: int) -> bool {
+  return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn sgp_term_split_args(arguments: string) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i < len(arguments) {
+    while i < len(arguments) && sgp_term_space(byte_at(arguments, i)) {
+      i = i + 1;
+    }
+    if i >= len(arguments) { break; }
+    let token = "";
+    let quote = 0;
+    while i < len(arguments) {
+      let b = byte_at(arguments, i);
+      if quote != 0 {
+        if b == quote {
+          quote = 0;
+          i = i + 1;
+        } else if b == 92 && quote == 34 && i + 1 < len(arguments) {
+          token = token + arguments[i + 1 .. i + 2];
+          i = i + 2;
+        } else {
+          token = token + arguments[i .. i + 1];
+          i = i + 1;
+        }
+      } else if sgp_term_space(b) {
+        break;
+      } else if b == 34 || b == 39 {
+        quote = b;
+        i = i + 1;
+      } else if b == 92 && i + 1 < len(arguments) {
+        token = token + arguments[i + 1 .. i + 2];
+        i = i + 2;
+      } else {
+        token = token + arguments[i .. i + 1];
+        i = i + 1;
+      }
+    }
+    push(ref out, token);
+  }
+  return out;
+}
+
+fn sgp_term_utf8_prefix(data: bytes, length: int) -> int {
+  let offset = 0;
+  while offset < length {
+    let first = int(data[offset]);
+    let width = 1;
+    if first < 0x80 {
+      width = 1;
+    } else if first >= 0xC2 && first <= 0xDF {
+      width = 2;
+    } else if first >= 0xE0 && first <= 0xEF {
+      width = 3;
+    } else if first >= 0xF0 && first <= 0xF4 {
+      width = 4;
+    } else {
+      return -1;
+    }
+    if offset + width > length { break; }
+    let idx = 1;
+    while idx < width {
+      if (int(data[offset + idx]) & 0xC0) != 0x80 { return -1; }
+      idx = idx + 1;
+    }
+    if width == 3 {
+      let second = int(data[offset + 1]);
+      if (first == 0xE0 && second < 0xA0) ||
+         (first == 0xED && second >= 0xA0) { return -1; }
+    } else if width == 4 {
+      let second = int(data[offset + 1]);
+      if (first == 0xF0 && second < 0x90) { return -1; }
+      if (first == 0xF4 && second >= 0x90) { return -1; }
+    }
+    offset = offset + width;
+  }
+  return offset;
+}
+
+fn sgp_term_slot(session: int) -> int {
+  if session <= 0 { return -1; }
+  let slot = (session & 255) - 1;
+  if slot < 0 || slot >= len(G_TERM_ACTIVE) { return -1; }
+  if sgp_term_int_at(ref G_TERM_ACTIVE, slot) != 1 { return -1; }
+  let generation = session >> 8;
+  if sgp_term_int_at(ref G_TERM_GEN, slot) != generation { return -1; }
+  return slot;
+}
+
+fn sgp_term_decode_status(status: int) -> int {
+  if (status & 127) == 0 { return (status >> 8) & 255; }
+  return 128 + (status & 127);
+}
+
+fn gui_platform_terminal_start_impl(program: string, arguments: string,
+    directory: string, columns: int, rows: int, confine: int,
+    control: string, confine_caps: int) -> Result[int, string] {
+  if len(program) == 0 || len(program) > 32768 || len(arguments) > 32768 ||
+     len(directory) > 32768 || sgp_term_has_nul(program) ||
+     sgp_term_has_nul(arguments) || sgp_term_has_nul(directory) {
+    return Result.Err("terminal start arguments are invalid");
+  }
+  if columns < 2 || columns > 500 || rows < 1 || rows > 200 {
+    return Result.Err("terminal dimensions are out of range");
+  }
+  let slot = -1;
+  let index = 0;
+  while index < len(G_TERM_ACTIVE) {
+    if sgp_term_int_at(ref G_TERM_ACTIVE, index) == 0 && slot < 0 {
+      slot = index;
+    }
+    index = index + 1;
+  }
+  if slot < 0 {
+    if len(G_TERM_ACTIVE) >= SGP_TERM_CAPACITY {
+      return Result.Err("terminal session limit reached");
+    }
+    slot = len(G_TERM_ACTIVE);
+  }
+  let tokens = sgp_term_split_args(arguments);
+  let data = Buf();
+  let offsets = List[int]();
+  push(ref offsets, 0);
+  append_bytes(ref data, program);
+  append_u8(ref data, 0);
+  let data_length = len(program) + 1;
+  let ti = 0;
+  while ti < len(tokens) {
+    let token = get(ref tokens, ti);
+    push(ref offsets, data_length);
+    append_bytes(ref data, token);
+    append_u8(ref data, 0);
+    data_length = data_length + len(token) + 1;
+    ti = ti + 1;
+  }
+  let raw = bytes(data);
+  let table = buffer((len(tokens) + 2) * 8);
+  unsafe {
+    let base: ptr u8 = bytes_ptr(raw);
+    let slot_i = 0;
+    while slot_i <= len(tokens) {
+      let offset = get(ref offsets, slot_i);
+      poke64(bytes_ptr(table) + slot_i * 8, base + offset);
+      slot_i = slot_i + 1;
+    }
+    poke64(bytes_ptr(table) + (len(tokens) + 1) * 8, 0);
+  }
+  let dir = sgp_term_cstr(directory);
+  let control_bytes = sgp_term_cstr(control);
+  let master = buffer(4);
+  let winsize = buffer(8);
+  sgp_term_put_u16(ref winsize, 0, rows);
+  sgp_term_put_u16(ref winsize, 2, columns);
+  let pid = 0;
+  unsafe {
+    let zero: u8 = 0;
+    let nullp: ptr u8 = &zero;
+    nullp = 0;
+    pid = forkpty(bytes_ptr(master), nullp, nullp, bytes_ptr(winsize));
+  }
+  if pid < 0 { return Result.Err("terminal PTY start failed"); }
+  if pid == 0 {
+    if confine != 0 {
+      let confined = 0;
+      unsafe {
+        confined = sgp_sandbox_confine(bytes_ptr(dir),
+          bytes_ptr(control_bytes), bytes_ptr(raw), confine_caps);
+      }
+      if confined != 0 {
+        unsafe { let ignored_exit = _exit(125); }
+      }
+    }
+    if len(directory) > 0 {
+      let changed = 0;
+      unsafe { changed = chdir(bytes_ptr(dir)); }
+      if changed != 0 {
+        unsafe { let ignored = _exit(126); }
+        return Result.Err("terminal child directory failed");
+      }
+    }
+    unsafe {
+      let ignored = execvp(bytes_ptr(raw), bytes_ptr(table));
+      let ignored_exit = _exit(127);
+    }
+    return Result.Err("terminal child exec failed");
+  }
+  let fd = sgp_term_get_u32(master, 0);
+  let generation = sgp_term_int_at(ref G_TERM_GEN, slot) + 1;
+  if generation < 1 { generation = 1; }
+  sgp_term_int_put(ref G_TERM_FDS, slot, fd);
+  sgp_term_int_put(ref G_TERM_PIDS, slot, pid);
+  sgp_term_int_put(ref G_TERM_ACTIVE, slot, 1);
+  sgp_term_int_put(ref G_TERM_GEN, slot, generation);
+  sgp_term_int_put(ref G_TERM_EXIT, slot, -1);
+  sgp_term_int_put(ref G_TERM_PEND_LEN, slot, 0);
+  sgp_term_int_put(ref G_TERM_PEND0, slot, 0);
+  sgp_term_int_put(ref G_TERM_PEND1, slot, 0);
+  sgp_term_int_put(ref G_TERM_PEND2, slot, 0);
+  return Result.Ok((generation << 8) | (slot + 1));
+}
+
+pub fn gui_platform_terminal_start(program: string, arguments: string,
+    directory: string, columns: int, rows: int) -> Result[int, string] {
+  return gui_platform_terminal_start_impl(program, arguments, directory,
+    columns, rows, 0, "", 0);
+}
+
+pub fn gui_platform_terminal_start_confined(program: string, arguments: string,
+    directory: string, columns: int, rows: int, control: string,
+    capabilities: int) -> Result[int, string] {
+  if capabilities < 0 || capabilities > 3 {
+    return Result.Err("sandbox capabilities exceed the known mask");
+  }
+  return gui_platform_terminal_start_impl(program, arguments, directory,
+    columns, rows, 1, control, capabilities);
+}
+
+pub fn gui_platform_terminal_resize(session: int, columns: int, rows: int)
+  -> Result[int, string] {
+  let slot = sgp_term_slot(session);
+  if slot < 0 { return Result.Err("terminal session handle is invalid"); }
+  if columns < 2 || columns > 500 || rows < 1 || rows > 200 {
+    return Result.Err("terminal dimensions are out of range");
+  }
+  let winsize = buffer(8);
+  sgp_term_put_u16(ref winsize, 0, rows);
+  sgp_term_put_u16(ref winsize, 2, columns);
+  let fd = sgp_term_int_at(ref G_TERM_FDS, slot);
+  let status = 0;
+  unsafe { status = ioctl(fd, SGP_TERM_TIOCSWINSZ, bytes_ptr(winsize)); }
+  if status != 0 { return Result.Err("terminal PTY resize failed"); }
+  let pid = sgp_term_int_at(ref G_TERM_PIDS, slot);
+  unsafe { let ignored = kill(pid, SGP_TERM_SIGWINCH); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_terminal_write(session: int, text: string)
+  -> Result[int, string] {
+  let slot = sgp_term_slot(session);
+  if slot < 0 { return Result.Err("terminal session handle is invalid"); }
+  if sgp_term_has_nul(text) { return Result.Err("terminal input contains NUL"); }
+  let fd = sgp_term_int_at(ref G_TERM_FDS, slot);
+  let payload = sgp_term_cstr(text);
+  let offset = 0;
+  while offset < len(text) {
+    let written = 0;
+    unsafe {
+      written = syscall(1, fd, bytes_ptr(payload) + offset,
+        len(text) - offset, 0, 0, 0);
+    }
+    if written <= 0 { return Result.Err("terminal input pipe is closed"); }
+    offset = offset + written;
+  }
+  return Result.Ok(offset);
+}
+
+pub fn gui_platform_terminal_read(session: int, capacity: int,
+    timeout_ms: int) -> Result[string, string] {
+  let slot = sgp_term_slot(session);
+  if slot < 0 { return Result.Err("terminal session handle is invalid"); }
+  if capacity < 8 || capacity > 65536 || timeout_ms < 0 ||
+     timeout_ms > 600000 {
+    return Result.Err("terminal read capacity or timeout is outside its limits");
+  }
+  let fd = sgp_term_int_at(ref G_TERM_FDS, slot);
+  let deadline = clock_monotonic_ms() + timeout_ms;
+  while true {
+    let now = clock_monotonic_ms();
+    let remain = deadline - now;
+    if remain < 0 { remain = 0; }
+    let fds = buffer(8);
+    sgp_term_put_u32(ref fds, 0, fd);
+    sgp_term_put_u16(ref fds, 4, 1);
+    let ready = 0;
+    unsafe { ready = poll(bytes_ptr(fds), 1, remain); }
+    if ready == 0 {
+      if timeout_ms == 0 || clock_monotonic_ms() >= deadline {
+        return Result.Ok("");
+      }
+      continue;
+    }
+    if ready < 0 {
+      if clock_monotonic_ms() >= deadline { return Result.Ok(""); }
+      continue;
+    }
+    let chunk = buffer(capacity);
+    let received = 0;
+    unsafe {
+      received = syscall(0, fd, bytes_ptr(chunk), capacity, 0, 0, 0);
+    }
+    if received == 0 { return Result.Ok(""); }
+    if received < 0 {
+      if clock_monotonic_ms() >= deadline { return Result.Ok(""); }
+      continue;
+    }
+    let pending = sgp_term_int_at(ref G_TERM_PEND_LEN, slot);
+    let total = pending + received;
+    let combined = buffer(total);
+    let ci = 0;
+    if pending > 0 {
+      combined[0] = u8(sgp_term_int_at(ref G_TERM_PEND0, slot));
+      ci = 1;
+    }
+    if pending > 1 {
+      combined[1] = u8(sgp_term_int_at(ref G_TERM_PEND1, slot));
+      ci = 2;
+    }
+    if pending > 2 {
+      combined[2] = u8(sgp_term_int_at(ref G_TERM_PEND2, slot));
+      ci = 3;
+    }
+    let ri = 0;
+    while ri < received {
+      combined[ci] = chunk[ri];
+      ci = ci + 1;
+      ri = ri + 1;
+    }
+    let complete = sgp_term_utf8_prefix(combined, total);
+    if complete < 0 {
+      sgp_term_int_put(ref G_TERM_PEND_LEN, slot, 0);
+      return Result.Err("terminal output is not valid UTF-8");
+    }
+    let rest = total - complete;
+    if rest > 3 {
+      sgp_term_int_put(ref G_TERM_PEND_LEN, slot, 0);
+      return Result.Err("terminal output is not valid UTF-8");
+    }
+    sgp_term_int_put(ref G_TERM_PEND_LEN, slot, rest);
+    sgp_term_int_put(ref G_TERM_PEND0, slot, 0);
+    sgp_term_int_put(ref G_TERM_PEND1, slot, 0);
+    sgp_term_int_put(ref G_TERM_PEND2, slot, 0);
+    if rest > 0 {
+      sgp_term_int_put(ref G_TERM_PEND0, slot, int(combined[complete]));
+    }
+    if rest > 1 {
+      sgp_term_int_put(ref G_TERM_PEND1, slot, int(combined[complete + 1]));
+    }
+    if rest > 2 {
+      sgp_term_int_put(ref G_TERM_PEND2, slot, int(combined[complete + 2]));
+    }
+    if complete > 0 {
+      let output = buffer(complete);
+      let oi = 0;
+      while oi < complete {
+        output[oi] = combined[oi];
+        oi = oi + 1;
+      }
+      return Result.Ok(string_from_bytes(output, complete));
+    }
+    if clock_monotonic_ms() >= deadline { return Result.Ok(""); }
+  }
+  return Result.Ok("");
+}
+
+pub fn gui_platform_terminal_status(session: int) -> Result[int, string] {
+  let slot = sgp_term_slot(session);
+  if slot < 0 { return Result.Err("terminal session handle is invalid"); }
+  let known = sgp_term_int_at(ref G_TERM_EXIT, slot);
+  if known >= 0 { return Result.Ok(known); }
+  let pid = sgp_term_int_at(ref G_TERM_PIDS, slot);
+  let raw = buffer(4);
+  let waited = 0;
+  unsafe { waited = waitpid(pid, bytes_ptr(raw), 1); }
+  if waited == 0 { return Result.Ok(-1); }
+  if waited < 0 { return Result.Ok(-1); }
+  let status = int(raw[0]) + int(raw[1]) * 256 +
+    int(raw[2]) * 65536 + int(raw[3]) * 16777216;
+  let code = sgp_term_decode_status(status);
+  sgp_term_int_put(ref G_TERM_EXIT, slot, code);
+  return Result.Ok(code);
+}
+
+pub fn gui_platform_terminal_close(session: int, terminate: bool)
+  -> Result[int, string] {
+  let slot = sgp_term_slot(session);
+  if slot < 0 { return Result.Err("terminal session handle is invalid"); }
+  let pid = sgp_term_int_at(ref G_TERM_PIDS, slot);
+  let known = sgp_term_int_at(ref G_TERM_EXIT, slot);
+  if known < 0 {
+    unsafe { let ignored = kill(0 - pid, SGP_TERM_SIGKILL); }
+    let raw = buffer(4);
+    let waited = 0;
+    unsafe { waited = waitpid(pid, bytes_ptr(raw), 0); }
+  }
+  let fd = sgp_term_int_at(ref G_TERM_FDS, slot);
+  if fd >= 0 {
+    unsafe { let ignored = close(fd); }
+  }
+  sgp_term_int_put(ref G_TERM_FDS, slot, -1);
+  sgp_term_int_put(ref G_TERM_PIDS, slot, 0);
+  sgp_term_int_put(ref G_TERM_ACTIVE, slot, 0);
+  sgp_term_int_put(ref G_TERM_PEND_LEN, slot, 0);
+  return Result.Ok(0);
+}
+// gui_platform/linux.sd — Linux target override: dispatches X11 and Wayland.
+//
+// Selected by the compiler's target-import override for gui_platform.sd. All
+// Xlib structs, events and fonts stay in native/linux.c; this file only
+// declares scalar FFI entry points and maps failures to Result.Err.
+
+extern fn sgp_path_lstat_kind(path: ptr u8) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_path_delete_allowed(path: ptr u8) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_open() -> int from "libseed_gui_linux.so.1";
+extern fn sgp_close(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_flush(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_dpi(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_create(platform: int, parent: int, x: int, y: int,
+                            width: int, height: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_destroy(platform: int, window: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_show(platform: int, window: int, visible: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_move(platform: int, window: int, x: int, y: int,
+                          width: int, height: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_fill(platform: int, window: int, rgb: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_text(platform: int, window: int, x: int, y: int,
+                          text: ptr u8, length: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_focus(platform: int, window: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_close_protocol(platform: int, window: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_title(platform: int, window: int, title: ptr u8,
+                           length: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_pixel(platform: int, window: int, x: int, y: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_fill_rect(platform: int, window: int, packed: ptr u8,
+    packed_len: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_text_rgb(platform: int, window: int, packed: ptr u8,
+    packed_len: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_sandbox_confine(root: ptr u8, control: ptr u8, program: ptr u8,
+    capabilities: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_clipboard_set(platform: int, text: ptr u8, length: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_clipboard_get(platform: int, out: ptr u8, capacity: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_pick_folder(platform: int, title: ptr u8, title_len: int,
+                         out: ptr u8, capacity: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_dialog_run(platform: int, kind: int, packed: ptr u8,
+                          packed_len: int, out: ptr u8, capacity: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_next_event(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_event_window(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_event_x(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_event_y(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_event_key(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_event_char(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_accessible(platform: int, window: int, packed: ptr u8,
+                                packed_len: int) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_window_accessible_state(platform: int, window: int, flags: int,
+                                      actions: int) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_window_accessible_text(platform: int, window: int,
+                                     text: ptr u8, text_len: int, caret: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_event_ime_text(platform: int, out: ptr u8, capacity: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_event_ime_cursor(platform: int) -> int
+  from "libseed_gui_linux.so.1";
+
+fn gui_platform_x11_window_accessible(platform: int, window: int,
+    role: string, label: string, description: string, language: string)
+  -> Result[int, string] {
+  let packed = role + str(rune(0)) + label + str(rune(0)) + description +
+    str(rune(0)) + language;
+  let raw = bytes(packed);
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible(platform, window, bytes_ptr(raw), len(raw));
+  }
+  if status != 0 { return Result.Err("X11 accessibility metadata update failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_accessible_state(platform: int, window: int,
+    flags: int, actions: int) -> Result[int, string] {
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible_state(platform, window, flags, actions);
+  }
+  if status != 0 { return Result.Err("X11 accessibility state update failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_accessible_text(platform: int, window: int,
+    text: string, caret: int) -> Result[int, string] {
+  let raw = bytes(text);
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible_text(platform, window, bytes_ptr(raw),
+      len(raw), caret);
+  }
+  if status != 0 { return Result.Err("X11 accessibility text update failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_pick_folder(platform: int, title: string)
+  -> Result[string, string] {
+  let raw = bytes(title);
+  let output = buffer(131072);
+  let length = 0;
+  unsafe {
+    length = sgp_pick_folder(platform, bytes_ptr(raw), len(raw),
+      bytes_ptr(output), 131072);
+  }
+  if length == -2 { return Result.Err("Folder picker result exceeded its read buffer"); }
+  if length < 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+fn gui_platform_x11_dialog_run(platform: int, kind: int, packed: string,
+                            capacity: int) -> Result[string, string] {
+  let raw = bytes(packed);
+  let output = buffer(capacity);
+  let length = 0;
+  unsafe {
+    length = sgp_dialog_run(platform, kind, bytes_ptr(raw), len(raw),
+      bytes_ptr(output), capacity);
+  }
+  if length == -2 { return Result.Err("dialog result exceeds its read buffer"); }
+  if length < 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+fn gui_platform_x11_dialog_input(platform: int, title: string, prompt: string,
+                                 action: string) -> Result[string, string] {
+  let packed = title + str(rune(0)) + prompt + str(rune(0)) + action;
+  return gui_platform_x11_dialog_run(platform, 0, packed, 131072);
+}
+
+fn gui_platform_x11_dialog_password(platform: int, title: string,
+                                    prompt: string) -> Result[string, string] {
+  let packed = title + str(rune(0)) + prompt + str(rune(0));
+  return gui_platform_x11_dialog_run(platform, 1, packed, 4096);
+}
+
+fn gui_platform_x11_dialog_select(platform: int, title: string, prompt: string,
+                                  items: string) -> Result[string, string] {
+  if len(items) == 0 || len(items) > 524288 {
+    return Result.Err("Selection list is empty or exceeds 512 KiB");
+  }
+  let packed = title + str(rune(0)) + prompt + str(rune(0)) + items;
+  return gui_platform_x11_dialog_run(platform, 2, packed, 4096);
+}
+
+fn gui_platform_x11_dialog_quick_open(platform: int, title: string,
+    prompt: string, items: string) -> Result[string, string] {
+  if len(items) == 0 || len(items) > 524288 {
+    return Result.Err("Quick Open file list is empty or exceeds 512 KiB");
+  }
+  let packed = title + str(rune(0)) + prompt + str(rune(0)) + items;
+  return gui_platform_x11_dialog_run(platform, 3, packed, 131072);
+}
+
+fn gui_platform_x11_clipboard_set(platform: int, text: string)
+  -> Result[int, string] {
+  if len(text) > 65536 { return Result.Err("clipboard text exceeds 65536 bytes"); }
+  let raw = bytes(text);
+  let status = 0;
+  unsafe { status = sgp_clipboard_set(platform, bytes_ptr(raw), len(raw)); }
+  if status != 0 { return Result.Err("clipboard write failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_clipboard_get(platform: int) -> Result[string, string] {
+  let output = buffer(65536);
+  let length = 0;
+  unsafe { length = sgp_clipboard_get(platform, bytes_ptr(output), 65536); }
+  if length == -2 { return Result.Err("clipboard text exceeds the 64 KiB buffer"); }
+  if length < 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+fn gui_platform_x11_open() -> Result[int, string] {
+  let handle = 0;
+  unsafe { handle = sgp_open(); }
+  if handle == 0 { return Result.Err("no X11 display available"); }
+  return Result.Ok(handle);
+}
+
+fn gui_platform_x11_close(platform: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_close(platform); }
+  if status != 0 { return Result.Err("X11 display close failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_flush(platform: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_flush(platform); }
+  if status != 0 { return Result.Err("X11 flush failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_dpi(platform: int) -> Result[int, string] {
+  let dpi = 0;
+  unsafe { dpi = sgp_dpi(platform); }
+  if dpi <= 0 { return Result.Err("X11 DPI could not be measured"); }
+  return Result.Ok(dpi);
+}
+
+fn gui_platform_x11_window_create(platform: int, parent: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  let window = 0;
+  unsafe {
+    window = sgp_window_create(platform, parent, x, y, width, height);
+  }
+  if window == 0 { return Result.Err("X11 window creation failed"); }
+  return Result.Ok(window);
+}
+
+fn gui_platform_x11_window_destroy(platform: int,
+                                   window: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_destroy(platform, window); }
+  if status != 0 { return Result.Err("X11 window destroy failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_show(platform: int, window: int,
+                                visible: bool) -> Result[int, string] {
+  let shown = 0;
+  if visible { shown = 1; }
+  let status = 0;
+  unsafe { status = sgp_window_show(platform, window, shown); }
+  if status != 0 { return Result.Err("X11 window visibility change failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_move(platform: int, window: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  let status = 0;
+  unsafe {
+    status = sgp_window_move(platform, window, x, y, width, height);
+  }
+  if status != 0 { return Result.Err("X11 window move failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_fill(platform: int, window: int,
+                                rgb: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_fill(platform, window, rgb); }
+  if status != 0 { return Result.Err("X11 window fill failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_text(platform: int, window: int, x: int, y: int,
+                                text: string) -> Result[int, string] {
+  let raw = bytes(text);
+  let status = 0;
+  unsafe {
+    status = sgp_window_text(platform, window, x, y, bytes_ptr(raw), len(raw));
+  }
+  if status != 0 { return Result.Err("X11 text drawing failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_focus(platform: int,
+                                 window: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_focus(platform, window); }
+  if status != 0 { return Result.Err("X11 window focus failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_close_protocol(platform: int,
+    window: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_close_protocol(platform, window); }
+  if status != 0 { return Result.Err("X11 close protocol setup failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_title(platform: int, window: int,
+                                 title: string) -> Result[int, string] {
+  let raw = bytes(title);
+  let status = 0;
+  unsafe { status = sgp_window_title(platform, window, bytes_ptr(raw), len(raw)); }
+  if status != 0 { return Result.Err("X11 window title failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_pixel(platform: int, window: int, x: int,
+    y: int) -> Result[int, string] {
+  let rgb = 0;
+  unsafe { rgb = sgp_window_pixel(platform, window, x, y); }
+  if rgb < 0 { return Result.Err("X11 pixel readback failed"); }
+  return Result.Ok(rgb);
+}
+
+fn gui_platform_x11_next_event(platform: int) -> Result[int, string] {
+  let kind = 0;
+  unsafe { kind = sgp_next_event(platform); }
+  if kind <= 0 { return Result.Err("X11 event read failed"); }
+  return Result.Ok(kind);
+}
+
+fn gui_platform_x11_event_window(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_window(platform); }
+  return Result.Ok(value);
+}
+
+fn gui_platform_x11_event_x(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_x(platform); }
+  return Result.Ok(value);
+}
+
+fn gui_platform_x11_event_y(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_y(platform); }
+  return Result.Ok(value);
+}
+
+fn gui_platform_x11_event_key(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_key(platform); }
+  return Result.Ok(value);
+}
+
+fn gui_platform_x11_event_char(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_char(platform); }
+  return Result.Ok(value);
+}
+
+
+// --- Linux runtime backend dispatch -------------------------------------
+
+
+let G_GUI_BACKEND = -1;
+
+fn gui_platform_use_wayland() -> bool {
+  if G_GUI_BACKEND < 0 {
+    let choice = env("SEED_GUI_PLATFORM");
+    if choice == "wayland" {
+      G_GUI_BACKEND = 1;
+    } else if choice == "x11" {
+      G_GUI_BACKEND = 0;
+    } else {
+      let wl = env("WAYLAND_DISPLAY");
+      let x11 = env("DISPLAY");
+      if len(wl) > 0 && len(x11) == 0 { G_GUI_BACKEND = 1; }
+      else { G_GUI_BACKEND = 0; }
+    }
+  }
+  return G_GUI_BACKEND == 1;
+}
+
+pub fn gui_platform_self_driven() -> bool {
+  return false;
+}
+
+pub fn gui_platform_open() -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_open(); }
+  return gui_platform_x11_open();
+}
+
+pub fn gui_platform_close(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_close(platform); }
+  return gui_platform_x11_close(platform);
+}
+
+pub fn gui_platform_flush(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_flush(platform); }
+  return gui_platform_x11_flush(platform);
+}
+
+pub fn gui_platform_dpi(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_dpi(platform); }
+  return gui_platform_x11_dpi(platform);
+}
+
+pub fn gui_platform_window_create(platform: int, parent: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_window_create(platform, parent, x, y, width, height);
+  }
+  return gui_platform_x11_window_create(platform, parent, x, y, width, height);
+}
+
+pub fn gui_platform_window_destroy(platform: int, window: int)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_window_destroy(platform, window); }
+  return gui_platform_x11_window_destroy(platform, window);
+}
+
+pub fn gui_platform_window_show(platform: int, window: int, visible: bool)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_window_show(platform, window, visible); }
+  return gui_platform_x11_window_show(platform, window, visible);
+}
+
+pub fn gui_platform_window_move(platform: int, window: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_window_move(platform, window, x, y, width, height);
+  }
+  return gui_platform_x11_window_move(platform, window, x, y, width, height);
+}
+
+pub fn gui_platform_window_fill(platform: int, window: int, rgb: int)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_window_fill(platform, window, rgb); }
+  return gui_platform_x11_window_fill(platform, window, rgb);
+}
+
+pub fn gui_platform_window_text(platform: int, window: int, x: int, y: int,
+                                text: string) -> Result[int, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_window_text(platform, window, x, y, text);
+  }
+  return gui_platform_x11_window_text(platform, window, x, y, text);
+}
+
+pub fn gui_platform_window_title(platform: int, window: int, title: string)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_window_title(platform, window, title); }
+  return gui_platform_x11_window_title(platform, window, title);
+}
+
+pub fn gui_platform_window_focus(platform: int, window: int)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_window_focus(platform, window); }
+  return gui_platform_x11_window_focus(platform, window);
+}
+
+pub fn gui_platform_window_close_protocol(platform: int, window: int)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_window_close_protocol(platform, window); }
+  return gui_platform_x11_window_close_protocol(platform, window);
+}
+
+pub fn gui_platform_window_pixel(platform: int, window: int, x: int, y: int)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_window_pixel(platform, window, x, y); }
+  return gui_platform_x11_window_pixel(platform, window, x, y);
+}
+
+pub fn gui_platform_next_event(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_next_event(platform); }
+  return gui_platform_x11_next_event(platform);
+}
+
+pub fn gui_platform_event_window(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_event_window(platform); }
+  return gui_platform_x11_event_window(platform);
+}
+
+pub fn gui_platform_event_x(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_event_x(platform); }
+  return gui_platform_x11_event_x(platform);
+}
+
+pub fn gui_platform_event_y(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_event_y(platform); }
+  return gui_platform_x11_event_y(platform);
+}
+
+pub fn gui_platform_event_key(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_event_key(platform); }
+  return gui_platform_x11_event_key(platform);
+}
+
+pub fn gui_platform_event_char(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_event_char(platform); }
+  return gui_platform_x11_event_char(platform);
+}
+
+pub fn gui_platform_window_accessible(platform: int, window: int,
+    role: string, label: string, description: string, language: string)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() { return Result.Ok(0); }
+  return gui_platform_x11_window_accessible(platform, window, role, label,
+    description, language);
+}
+
+pub fn gui_platform_window_accessible_state(platform: int, window: int,
+    flags: int, actions: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return Result.Ok(0); }
+  return gui_platform_x11_window_accessible_state(platform, window, flags,
+    actions);
+}
+
+pub fn gui_platform_window_accessible_text(platform: int, window: int,
+    text: string, caret: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return Result.Ok(0); }
+  return gui_platform_x11_window_accessible_text(platform, window, text, caret);
+}
+
+pub fn gui_platform_event_ime_text(platform: int) -> Result[string, string] {
+  if gui_platform_use_wayland() { return Result.Ok(""); }
+  let output = buffer(8192);
+  let length = 0;
+  unsafe { length = sgp_event_ime_text(platform, bytes_ptr(output), 8192); }
+  if length < 0 { return Result.Err("X11 IME text read failed"); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_event_ime_cursor(platform: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return Result.Ok(0); }
+  let cursor = 0;
+  unsafe { cursor = sgp_event_ime_cursor(platform); }
+  return Result.Ok(cursor);
+}
+
+pub fn gui_platform_test_ime_mark(platform: int, window: int, text: string,
+    cursor: int) -> Result[int, string] {
+  return Result.Err("Linux IME gate uses IBus and real X11 key events");
+}
+
+pub fn gui_platform_test_accessibility_snapshot(platform: int, window: int)
+  -> Result[string, string] {
+  return Result.Ok("");
+}
+
+pub fn gui_platform_test_accessibility_press(platform: int, window: int,
+    label: string) -> Result[int, string] {
+  return Result.Err("Linux AT-SPI gate drives accessibility through the desktop client");
+}
+
+pub fn gui_platform_clipboard_get(platform: int) -> Result[string, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_clipboard_get(platform); }
+  return gui_platform_x11_clipboard_get(platform);
+}
+
+pub fn gui_platform_clipboard_set(platform: int, text: string)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_clipboard_set(platform, text); }
+  return gui_platform_x11_clipboard_set(platform, text);
+}
+
+pub fn gui_platform_pick_folder(platform: int, title: string)
+  -> Result[string, string] {
+  if gui_platform_use_wayland() { return gui_platform_wl_pick_folder(platform, title); }
+  return gui_platform_x11_pick_folder(platform, title);
+}
+
+pub fn gui_platform_dialog_input(platform: int, title: string, prompt: string,
+                                 action: string) -> Result[string, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_dialog_input(platform, title, prompt, action);
+  }
+  return gui_platform_x11_dialog_input(platform, title, prompt, action);
+}
+
+pub fn gui_platform_dialog_password(platform: int, title: string, prompt: string)
+  -> Result[string, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_dialog_password(platform, title, prompt);
+  }
+  return gui_platform_x11_dialog_password(platform, title, prompt);
+}
+
+pub fn gui_platform_dialog_select(platform: int, title: string, prompt: string,
+                                  items: string) -> Result[string, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_dialog_select(platform, title, prompt, items);
+  }
+  return gui_platform_x11_dialog_select(platform, title, prompt, items);
+}
+
+pub fn gui_platform_dialog_quick_open(platform: int, title: string, prompt: string,
+    items: string) -> Result[string, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_dialog_quick_open(platform, title, prompt, items);
+  }
+  return gui_platform_x11_dialog_quick_open(platform, title, prompt, items);
+}
+
+pub fn gui_platform_test_inject_click_window(platform: int, window: int,
+    x: int, y: int) -> Result[int, string] {
+  return Result.Err("Linux gate input is injected by xdotool/Wayland seat, not in-process");
+}
+
+pub fn gui_platform_test_inject_key(platform: int, character: int)
+  -> Result[int, string] {
+  return Result.Err("Linux gate input is injected by xdotool/Wayland seat, not in-process");
+}
+
+pub fn gui_platform_test_resize(platform: int, width: int, height: int)
+  -> Result[int, string] {
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_click_window_unused() -> int { return 0; }
+
+pub fn gui_platform_win32_test_dialog_action(action: int, value: string)
+  -> Result[int, string] {
+  return Result.Err("Windows dialog test hook is Windows-only");
+}
+
+fn gui_platform_x11_pack_i32(ref data: bytes, offset: int, value: int) {
+  let v = value;
+  if v < 0 { v = v + 4294967296; }
+  data[offset] = u8(v & 255);
+  data[offset + 1] = u8((v >> 8) & 255);
+  data[offset + 2] = u8((v >> 16) & 255);
+  data[offset + 3] = u8((v >> 24) & 255);
+}
+
+pub fn gui_platform_window_fill_rect(platform: int, window: int, x: int,
+    y: int, width: int, height: int, rgb: int) -> Result[int, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_window_fill_rect(platform, window, x, y, width,
+      height, rgb);
+  }
+  if width < 1 || height < 1 || width > 32768 || height > 32768 ||
+     x < 0 - 32768 || x > 32767 || y < 0 - 32768 || y > 32767 ||
+     rgb < 0 || rgb > 16777215 {
+    return Result.Err("window rect bounds are out of range");
+  }
+  let packed = buffer(20);
+  gui_platform_x11_pack_i32(ref packed, 0, x);
+  gui_platform_x11_pack_i32(ref packed, 4, y);
+  gui_platform_x11_pack_i32(ref packed, 8, width);
+  gui_platform_x11_pack_i32(ref packed, 12, height);
+  gui_platform_x11_pack_i32(ref packed, 16, rgb);
+  let status = 0;
+  unsafe {
+    status = sgp_window_fill_rect(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("window rect fill failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_text_rgb(platform: int, window: int, x: int,
+    y: int, rgb: int, text: string) -> Result[int, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_window_text_rgb(platform, window, x, y, rgb, text);
+  }
+  if len(text) > 65536 || x < 0 - 32768 || x > 32767 ||
+     y < 0 - 32768 || y > 32767 || rgb < 0 || rgb > 16777215 {
+    return Result.Err("window text color arguments are out of range");
+  }
+  if len(text) == 0 { return Result.Ok(0); }
+  let packed = buffer(12 + len(text));
+  gui_platform_x11_pack_i32(ref packed, 0, x);
+  gui_platform_x11_pack_i32(ref packed, 4, y);
+  gui_platform_x11_pack_i32(ref packed, 8, rgb);
+  let i = 0;
+  while i < len(text) {
+    packed[12 + i] = byte_at(text, i);
+    i = i + 1;
+  }
+  let status = 0;
+  unsafe {
+    status = sgp_window_text_rgb(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("window text color draw failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_linux_cstr(text: string) -> bytes {
+  let out = buffer(len(text) + 1);
+  let i = 0;
+  while i < len(text) { out[i] = u8(byte_at(text, i)); i = i + 1; }
+  out[len(text)] = 0;
+  return out;
+}
+
+pub fn gui_platform_sandbox_confine(root: string, control: string,
+    program: string, capabilities: int) -> Result[int, string] {
+  if capabilities < 0 || capabilities > 3 {
+    return Result.Err("sandbox capabilities exceed the known mask");
+  }
+  let root_bytes = gui_platform_linux_cstr(root);
+  let control_bytes = gui_platform_linux_cstr(control);
+  let program_bytes = gui_platform_linux_cstr(program);
+  let status = 0;
+  unsafe {
+    status = sgp_sandbox_confine(bytes_ptr(root_bytes), bytes_ptr(control_bytes),
+      bytes_ptr(program_bytes), capabilities);
+  }
+  if status != 0 {
+    return Result.Err("kernel sandbox confinement failed (" + str(status) + ")");
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_path_lstat_kind(path: string) -> Result[int, string] {
+  if len(path) == 0 || len(path) > 4096 {
+    return Result.Err("path lstat arguments are invalid");
+  }
+  let raw = gui_platform_linux_cstr(path);
+  let kind = 0;
+  unsafe { kind = sgp_path_lstat_kind(bytes_ptr(raw)); }
+  if kind < 0 - 1 { return Result.Err("path lstat failed"); }
+  return Result.Ok(kind);
+}
+
+pub fn gui_platform_path_delete_allowed(path: string) -> Result[int, string] {
+  if len(path) == 0 || len(path) > 4096 {
+    return Result.Err("path delete check arguments are invalid");
+  }
+  let raw = gui_platform_linux_cstr(path);
+  let allowed = 0;
+  unsafe { allowed = sgp_path_delete_allowed(bytes_ptr(raw)); }
+  if allowed < 0 { return Result.Err("path delete check failed"); }
+  return Result.Ok(allowed);
+}
+
+pub fn gui_platform_test_accessibility_notifications(platform: int,
+    window: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_run_external_ax_probe(probe_path: string,
+    label: string, timeout_ms: int) -> Result[int, string] {
+  return Result.Err("external AXObserver probe is macOS-only");
+}

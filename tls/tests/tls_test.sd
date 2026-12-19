@@ -212,6 +212,21 @@ fn main() {
         "an alpn offer that was never asked for");
   check(tls_encrypted_ok(ref s, from_hex("00080000000474657374")) == TLS_FAIL,
         "a name sent back with bytes in it");
+  // Client ALPN offer + selected-alpn validation (h2/http/1.1 list).
+  let sa = tls_new();
+  check(tls_client_alpn(ref sa) == "", "no ALPN selected before handshake");
+  check(tls_client_set_alpn(ref sa, "h2, http/1.1"), "ALPN offer accepted");
+  check(tls_client_set_alpn(ref sa, "") == false, "empty ALPN rejected");
+  check(tls_encrypted_ok(ref sa, from_hex("0009001000050003026832")) == TLS_OK,
+        "server ALPN h2 accepted: " + tls_error(ref sa));
+  check(tls_client_alpn(ref sa) == "h2", "client selected ALPN h2: " + tls_client_alpn(ref sa));
+  let sb = tls_new();
+  let ign_sb = tls_client_set_alpn(ref sb, "h2,http/1.1");
+  check(tls_encrypted_ok(ref sb, from_hex("0009001000050003036833")) == TLS_FAIL,
+        "server ALPN not offered rejected");
+  let sc = tls_new();
+  check(tls_encrypted_ok(ref sc, from_hex("0009001000050003026832")) == TLS_FAIL,
+        "server ALPN without an offer rejected");
   check(tls_encrypted_ok(ref s, from_hex("0006ff010002abcd")) == TLS_FAIL,
         "renegotiation_info that says something");
   check(tls_error(ref s) != "", "and a refusal says why");

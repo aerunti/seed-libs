@@ -1,0 +1,364 @@
+// htmlsan.sd — conservative allowlist HTML sanitizer for webmail rendering.
+// No scripts, styles, frames, forms, SVG/MathML, event handlers or dangerous
+// URL schemes survive. Text and allowed formatting are re-emitted.
+
+import "../../text/src/text.sd";
+
+fn hs_lower(s: string) -> string {
+  let b = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    append_u8(ref b, c);
+    i = i + 1;
+  }
+  return str(bytes(b));
+}
+
+fn hs_has_ci(hay: string, needle: string) -> bool {
+  return text_contains(hs_lower(hay), hs_lower(needle));
+}
+
+fn hs_is_name_char(c: int) -> bool {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 58 || c == 95;
+}
+
+fn hs_is_ws(c: int) -> bool { return c == 32 || c == 9 || c == 10 || c == 13; }
+
+fn hs_tag_allowed(tag: string) -> bool {
+  let t = hs_lower(tag);
+  if t == "a" || t == "b" || t == "blockquote" || t == "br" || t == "caption" || t == "center" { return true; }
+  if t == "code" || t == "col" || t == "colgroup" || t == "dd" || t == "div" || t == "dl" || t == "dt" { return true; }
+  if t == "em" || t == "font" || t == "h1" || t == "h2" || t == "h3" || t == "h4" || t == "h5" || t == "h6" { return true; }
+  if t == "hr" || t == "i" || t == "img" || t == "li" || t == "ol" || t == "p" || t == "pre" { return true; }
+  if t == "s" || t == "small" || t == "span" || t == "strike" || t == "strong" || t == "sub" || t == "sup" { return true; }
+  if t == "table" || t == "tbody" || t == "td" || t == "tfoot" || t == "th" || t == "thead" || t == "tr" { return true; }
+  if t == "tt" || t == "u" || t == "ul" { return true; }
+  return false;
+}
+
+fn hs_void_tag(tag: string) -> bool {
+  let t = hs_lower(tag);
+  return t == "br" || t == "hr" || t == "img" || t == "col";
+}
+
+fn hs_skip_content(tag: string) -> bool {
+  let t = hs_lower(tag);
+  return t == "script" || t == "style" || t == "textarea" || t == "title" || t == "iframe" || t == "object" || t == "embed" || t == "svg" || t == "math";
+}
+
+fn hs_attr_allowed(tag: string, attr: string) -> bool {
+  let t = hs_lower(tag);
+  let a = hs_lower(attr);
+  if a == "title" || a == "dir" || a == "lang" || a == "align" || a == "valign" { return true; }
+  if t == "a" && a == "href" { return true; }
+  if t == "img" && (a == "src" || a == "alt" || a == "width" || a == "height" || a == "border") { return true; }
+  if (t == "td" || t == "th") {
+    if a == "colspan" || a == "rowspan" || a == "width" || a == "height" || a == "bgcolor" { return true; }
+  }
+  if t == "table" && (a == "border" || a == "cellpadding" || a == "cellspacing" || a == "width" || a == "bgcolor") { return true; }
+  if t == "font" && (a == "color" || a == "size" || a == "face") { return true; }
+  if t == "col" && (a == "span" || a == "width") { return true; }
+  if t == "colgroup" && (a == "span" || a == "width") { return true; }
+  return false;
+}
+
+fn hs_escape_text(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 38 {
+      // keep an existing entity if it looks like one; escape a bare &
+      let semi = text_find(s[i .. len(s)], ";");
+      if semi > 0 && semi < 12 {
+        let ent = s[i + 1 .. i + semi];
+        let ok = len(ent) > 0;
+        let j = 0;
+        while j < len(ent) {
+          let e = byte_at(ent, j);
+          if !((e >= 48 && e <= 57) || (e >= 65 && e <= 90) || (e >= 97 && e <= 122) || e == 35) { ok = false; }
+          j = j + 1;
+        }
+        if ok {
+          let k = 0;
+          while k <= semi { append_u8(ref out, byte_at(s, i + k)); k = k + 1; }
+          i = i + semi + 1;
+          continue;
+        }
+      }
+      append_u8(ref out, 38); append_u8(ref out, 97); append_u8(ref out, 109); append_u8(ref out, 112); append_u8(ref out, 59);
+    } else if c == 60 {
+      append_u8(ref out, 38); append_u8(ref out, 108); append_u8(ref out, 116); append_u8(ref out, 59);
+    } else if c == 62 {
+      append_u8(ref out, 38); append_u8(ref out, 103); append_u8(ref out, 116); append_u8(ref out, 59);
+    } else {
+      append_u8(ref out, c);
+    }
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn hs_escape_attr(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 38 { append_u8(ref out, 38); append_u8(ref out, 97); append_u8(ref out, 109); append_u8(ref out, 112); append_u8(ref out, 59); }
+    else if c == 34 { append_u8(ref out, 38); append_u8(ref out, 113); append_u8(ref out, 117); append_u8(ref out, 111); append_u8(ref out, 116); append_u8(ref out, 59); }
+    else if c == 60 { append_u8(ref out, 38); append_u8(ref out, 108); append_u8(ref out, 116); append_u8(ref out, 59); }
+    else if c == 62 { append_u8(ref out, 38); append_u8(ref out, 103); append_u8(ref out, 116); append_u8(ref out, 59); }
+    else if c == 13 || c == 10 { append_u8(ref out, 32); }
+    else { append_u8(ref out, c); i = i + 1; continue; }
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn hs_safe_url(url: string, image: bool) -> bool {
+  // strip whitespace/control characters and entities for the scheme check
+  let clean = Buf();
+  let i = 0;
+  while i < len(url) {
+    let c = byte_at(url, i);
+    if c > 32 && c != 127 { append_u8(ref clean, c); }
+    i = i + 1;
+  }
+  let s = hs_lower(str(bytes(clean)));
+  if len(s) == 0 { return false; }
+  if byte_at(s, 0) == 35 { return true; }
+  if text_starts_with(s, "http://") || text_starts_with(s, "https://") { return true; }
+  if image && text_starts_with(s, "cid:") { return true; }
+  if !image && text_starts_with(s, "mailto:") { return true; }
+  if !image && (text_starts_with(s, "/") && !text_starts_with(s, "//")) { return false; }
+  return false;
+}
+
+fn hs_decode_entities(s: string) -> string {
+  // decode numeric and a few named entities for scheme checks / output display
+  let out = Buf();
+  let i = 0;
+  let n = len(s);
+  while i < n {
+    let c = byte_at(s, i);
+    if c == 38 {
+      let semi = text_find(s[i .. n], ";");
+      if semi > 0 && semi < 10 {
+        let ent = s[i + 1 .. i + semi];
+        let low = hs_lower(ent);
+        let repl = -1;
+        if low == "amp" { repl = 38; }
+        else if low == "lt" { repl = 60; }
+        else if low == "gt" { repl = 62; }
+        else if low == "quot" { repl = 34; }
+        else if low == "nbsp" { repl = 32; }
+        else if low == "colon" { repl = 58; }
+        else if len(low) > 1 && byte_at(low, 0) == 35 {
+          let digits = low[1 .. len(low)];
+          let base = 10;
+          if byte_at(digits, 0) == 120 { base = 16; digits = digits[1 .. len(digits)]; }
+          let code = 0;
+          let ok = len(digits) > 0;
+          let j = 0;
+          while j < len(digits) {
+            let d = byte_at(digits, j);
+            let v = 0 - 1;
+            if d >= 48 && d <= 57 { v = d - 48; }
+            else if base == 16 && d >= 97 && d <= 102 { v = d - 87; }
+            if v < 0 || v >= base { ok = false; }
+            if ok { code = code * base + v; }
+            j = j + 1;
+          }
+          if ok && code > 0 && code < 128 { repl = code; }
+        }
+        if repl >= 0 {
+          append_u8(ref out, repl);
+          i = i + semi + 1;
+          continue;
+        }
+      }
+    }
+    append_u8(ref out, c);
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn hs_tag_char(c: int) -> bool {
+  if c >= 65 && c <= 90 { return true; }
+  if c >= 97 && c <= 122 { return true; }
+  if c >= 48 && c <= 57 { return true; }
+  return c == 45;
+}
+
+fn hs_attr_name_char(c: int) -> bool {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 58 || c == 95;
+}
+
+// Parse attributes between tag name and closing bracket. Returns sanitized
+// attr string (" name=\"value\"...").
+fn hs_parse_attrs(tag: string, src: string, from: int, to: int) -> string {
+  let out = Buf();
+  let i = from;
+  while i < to {
+    while i < to && hs_is_ws(byte_at(src, i)) { i = i + 1; }
+    if i >= to { break; }
+    if byte_at(src, i) == 47 { i = i + 1; continue; }
+    let ns = i;
+    while i < to && hs_attr_name_char(byte_at(src, i)) { i = i + 1; }
+    if i == ns { i = i + 1; continue; }
+    let aname = hs_lower(src[ns .. i]);
+    while i < to && hs_is_ws(byte_at(src, i)) { i = i + 1; }
+    let aval = "";
+    if i < to && byte_at(src, i) == 61 {
+      i = i + 1;
+      while i < to && hs_is_ws(byte_at(src, i)) { i = i + 1; }
+      if i < to && (byte_at(src, i) == 34 || byte_at(src, i) == 39) {
+        let q = byte_at(src, i);
+        i = i + 1;
+        let vs = i;
+        while i < to && byte_at(src, i) != q { i = i + 1; }
+        let ve = i;
+        if i < to { i = i + 1; }
+        aval = src[vs .. ve];
+      } else {
+        let vs = i;
+        while i < to && !hs_is_ws(byte_at(src, i)) { i = i + 1; }
+        aval = src[vs .. i];
+      }
+    }
+    if !hs_attr_allowed(tag, aname) { continue; }
+    let t = hs_lower(tag);
+    if (t == "a" && aname == "href") || (t == "img" && aname == "src") {
+      let decoded = hs_decode_entities(aval);
+      if !hs_safe_url(decoded, t == "img") { continue; }
+      aval = decoded;
+    }
+    if (t == "img" && (aname == "width" || aname == "height" || aname == "border")) ||
+       ((t == "td" || t == "th") && (aname == "colspan" || aname == "rowspan" || aname == "width" || aname == "height")) ||
+       (t == "table" && (aname == "border" || aname == "cellpadding" || aname == "cellspacing" || aname == "width")) {
+      // numeric attributes only
+      let numok = len(aval) > 0 && len(aval) <= 5;
+      let nk = 0;
+      while nk < len(aval) { let ch = byte_at(aval, nk); if !(ch >= 48 && ch <= 57) { numok = false; } nk = nk + 1; }
+      if !numok { continue; }
+    }
+    let clean = hs_escape_attr(aval);
+    let piece = " " + aname + "=\"" + clean + "\"";
+    let p = 0;
+    while p < len(piece) { append_u8(ref out, byte_at(piece, p)); p = p + 1; }
+  }
+  if hs_lower(tag) == "a" {
+    let extra = " rel=\"noopener noreferrer\"";
+    let p = 0;
+    while p < len(extra) { append_u8(ref out, byte_at(extra, p)); p = p + 1; }
+  }
+  return str(bytes(out));
+}
+
+// Sanitize an untrusted HTML fragment into a safe HTML string.
+pub fn htmlsan_clean(html: string) -> string {
+  let out = Buf();
+  let i = 0;
+  let n = len(html);
+  while i < n {
+    let c = byte_at(html, i);
+    if c != 60 {
+      // text run until next '<'
+      let ts = i;
+      while i < n && byte_at(html, i) != 60 { i = i + 1; }
+      let txt = html[ts .. i];
+      let esc = hs_escape_text(txt);
+      let k = 0;
+      while k < len(esc) { append_u8(ref out, byte_at(esc, k)); k = k + 1; }
+      continue;
+    }
+    // comment
+    if i + 3 < n && html[i .. i + 4] == "<!--" {
+      let end = text_find(html[i + 4 .. n], "-->");
+      if end < 0 { break; }
+      i = i + 4 + end + 3;
+      continue;
+    }
+    let p = i + 1;
+    let closing = false;
+    if p < n && byte_at(html, p) == 47 { closing = true; p = p + 1; }
+    let ns = p;
+    while p < n && hs_tag_char(int(byte_at(html, p))) { p = p + 1; }
+    if p == ns {
+      append_u8(ref out, 38); append_u8(ref out, 108); append_u8(ref out, 116); append_u8(ref out, 59);
+      i = i + 1;
+      continue;
+    }
+    let tag = hs_lower(html[ns .. p]);
+    // find closing '>' respecting quotes
+    let q = p;
+    let inq = 0;
+    while q < n {
+      let ch = byte_at(html, q);
+      if inq != 0 {
+        if ch == inq { inq = 0; }
+      } else {
+        if ch == 34 || ch == 39 { inq = ch; }
+        else if ch == 62 { break; }
+      }
+      q = q + 1;
+    }
+    if q >= n || q - i > 8192 {
+      append_u8(ref out, 38); append_u8(ref out, 108); append_u8(ref out, 116); append_u8(ref out, 59);
+      i = i + 1;
+      continue;
+    }
+    let tag_end = q;
+    i = q + 1;
+    if !closing && hs_skip_content(tag) {
+      // skip until matching closing tag (or end)
+      let close = "</" + tag;
+      let found = -1;
+      let search = i;
+      while search < n {
+        if byte_at(html, search) == 60 && search + len(close) <= n && hs_lower(html[search .. search + len(close)]) == close {
+          found = search;
+          break;
+        }
+        search = search + 1;
+      }
+      if found < 0 { break; }
+      let gt = text_find(html[found .. n], ">");
+      if gt < 0 { break; }
+      i = found + gt + 1;
+      continue;
+    }
+    if !hs_tag_allowed(tag) { continue; }
+    if closing {
+      if hs_void_tag(tag) { continue; }
+      let piece = "</" + tag + ">";
+      let k = 0;
+      while k < len(piece) { append_u8(ref out, byte_at(piece, k)); k = k + 1; }
+      continue;
+    }
+    let attrs = hs_parse_attrs(tag, html, p, tag_end);
+    let open = "<" + tag + attrs + ">";
+    let k = 0;
+    while k < len(open) { append_u8(ref out, byte_at(open, k)); k = k + 1; }
+  }
+  return str(bytes(out));
+}
+
+pub fn htmlsan_text(html: string) -> string {
+  // rough text extraction for previews/search: strip tags after cleaning
+  let clean = htmlsan_clean(html);
+  let out = Buf();
+  let in_tag = false;
+  let i = 0;
+  while i < len(clean) {
+    let c = byte_at(clean, i);
+    if c == 60 { in_tag = true; }
+    else if c == 62 { in_tag = false; append_u8(ref out, 32); }
+    else if !in_tag { append_u8(ref out, c); }
+    i = i + 1;
+  }
+  return str(bytes(out));
+}

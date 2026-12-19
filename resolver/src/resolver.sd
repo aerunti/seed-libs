@@ -1,0 +1,804 @@
+// resolver.sd — UDP DNS client with TCP fallback on TC for mail lookups
+// (A, AAAA, MX, TXT, PTR, SRV), plus a caller-owned TTL cache
+// (`ResCache`/`resolver_lookup_cached`) using a caller-supplied monotonic
+// clock. No mutable globals: the resolver endpoint comes from the environment
+// `SEED_MAIL_RESOLVER=ip:port`, then the first nameserver in /etc/resolv.conf.
+// Responses are returned as newline-joined presentation strings; errors are "".
+
+import "../../dns/src/dns.sd";
+import "../../net/src/net.sd";
+import "../../text/src/text.sd";
+import "../../sqlite/src/sqlite.sd";
+import "../../db/src/db.sd";
+
+fn res_ipv4_bytes(ip: int) -> bytes {
+  let b = buffer(4);
+  b[0] = (ip >> 24) & 255;
+  b[1] = (ip >> 16) & 255;
+  b[2] = (ip >> 8) & 255;
+  b[3] = ip & 255;
+  return b;
+}
+
+// Canonicalize "host[:port]" to "host:port" or "" on bad input.
+fn res_parse_endpoint(text: string) -> string {
+  if len(text) == 0 { return ""; }
+  let host = text;
+  let port = 53;
+  let colon = text_find(text, ":");
+  if colon >= 0 {
+    host = text[0 .. colon];
+    match text_to_int(text[colon + 1 .. len(text)]) {
+      Option.Some(p) => { port = p; }
+      Option.None => { return ""; }
+    }
+  }
+  match net_ipv4_parse(text_trim(host)) {
+    Result.Ok(ip) => { return text_trim(host) + ":" + str(port); }
+    Result.Err(e) => { return ""; }
+  }
+  return "";
+}
+
+fn res_parse_endpoint_list(raw: string) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i < len(raw) {
+    while i < len(raw) {
+      let c = byte_at(raw, i);
+      if c == 44 || c == 32 || c == 9 || c == 10 || c == 13 || c == 59 { i = i + 1; }
+      else { break; }
+    }
+    if i >= len(raw) { break; }
+    let start = i;
+    while i < len(raw) {
+      let c = byte_at(raw, i);
+      if c == 44 || c == 32 || c == 9 || c == 10 || c == 13 || c == 59 { break; }
+      i = i + 1;
+    }
+    let ep = res_parse_endpoint(text_trim(raw[start .. i]));
+    if ep != "" {
+      let dup = false;
+      let j = 0;
+      while j < len(out) {
+        if get(ref out, j) == ep { dup = true; }
+        j = j + 1;
+      }
+      if !dup { push(ref out, ep); }
+    }
+  }
+  return out;
+}
+
+fn res_resolv_servers() -> List[string] {
+  let out = List[string]();
+  match try_read_file("/etc/resolv.conf") {
+    Result.Ok(cfg) => {
+      let lines = text_lines(cfg);
+      let i = 0;
+      while i < len(lines) {
+        let l = text_trim(get(ref lines, i));
+        if text_starts_with(l, "nameserver") {
+          let rest = text_trim(l[10 .. len(l)]);
+          let hash = text_find(rest, "#");
+          if hash >= 0 { rest = text_trim(rest[0 .. hash]); }
+          let sp = text_find(rest, " ");
+          if sp >= 0 { rest = rest[0 .. sp]; }
+          let ep = res_parse_endpoint(rest);
+          if ep != "" { push(ref out, ep); }
+        }
+        i = i + 1;
+      }
+    }
+    Result.Err(e) => { }
+  }
+  return out;
+}
+
+// Configured servers: comma/space separated "ip[:port]" entries. An empty
+// string falls back to SEED_MAIL_RESOLVER, then every nameserver in
+// /etc/resolv.conf in file order.
+fn res_resolve_servers(servers: string) -> List[string] {
+  if len(text_trim(servers)) > 0 { return res_parse_endpoint_list(servers); }
+  let ep = env("SEED_MAIL_RESOLVER");
+  if len(text_trim(ep)) > 0 { return res_parse_endpoint_list(ep); }
+  return res_resolv_servers();
+}
+
+pub fn resolver_parse_servers(servers: string) -> List[string] {
+  return res_parse_endpoint_list(servers);
+}
+
+pub fn resolver_default_servers() -> List[string] {
+  return res_resolve_servers("");
+}
+
+// Join a canonical server list rotated so entry `start % n` is first.
+pub fn resolver_rotate_list(eps: List[string], start: int) -> string {
+  let n = len(eps);
+  if n == 0 { return ""; }
+  let idx = start % n;
+  if idx < 0 { idx = idx + n; }
+  let out = "";
+  let i = 0;
+  while i < n {
+    if i > 0 { out = out + ","; }
+    out = out + get(ref eps, (idx + i) % n);
+    i = i + 1;
+  }
+  return out;
+}
+
+// Canonicalize a server string and rotate its starting server.
+pub fn resolver_rotate_servers(servers: string, start: int) -> string {
+  let eps = res_resolve_servers(servers);
+  return resolver_rotate_list(eps, start);
+}
+
+fn res_ptr_name(ip_text: string) -> string {
+  let digits = List[string]();
+  let part = "";
+  let i = 0;
+  while i <= len(ip_text) {
+    if i == len(ip_text) || byte_at(ip_text, i) == 46 {
+      push(ref digits, part);
+      part = "";
+    } else {
+      part = part + ip_text[i .. i + 1];
+    }
+    i = i + 1;
+  }
+  if len(digits) != 4 { return ""; }
+  return get(ref digits, 3) + "." + get(ref digits, 2) + "." + get(ref digits, 1) + "." + get(ref digits, 0) + ".in-addr.arpa";
+}
+
+struct ResAnswer {
+  value: string;
+  ttl_ms: int;
+  cacheable: bool;
+}
+
+fn res_parse_host_port(ep: string, ref ip: int, ref port: int) -> bool {
+  let colon = text_find(ep, ":");
+  if colon < 0 { return false; }
+  match text_to_int(ep[colon + 1 .. len(ep)]) {
+    Option.Some(p) => { port = p; }
+    Option.None => { return false; }
+  }
+  match net_ipv4_parse(ep[0 .. colon]) {
+    Result.Ok(v) => { ip = v; return true; }
+    Result.Err(e) => { return false; }
+  }
+  return false;
+}
+
+fn res_send_all(ref f: file, data: bytes) -> bool {
+  let off = 0;
+  let spins = 0;
+  while off < len(data) {
+    match net_try_write(f, data[off .. len(data)]) {
+      Result.Ok(n) => {
+        if n <= 0 { return false; }
+        off = off + n;
+        spins = 0;
+      }
+      Result.Err(e) => {
+        spins = spins + 1;
+        if spins > 2000 { return false; }
+        let ign = sleep_ms(2);
+      }
+    }
+  }
+  return true;
+}
+
+fn res_recv_exact(ref f: file, need: int) -> string {
+  let out = "";
+  let guard = 0;
+  while len(out) < need && guard < 4000 {
+    guard = guard + 1;
+    match net_try_read(f, need - len(out)) {
+      Result.Ok(part) => {
+        if len(part) == 0 { return ""; }
+        out = out + part;
+      }
+      Result.Err(e) => {
+        match net_wait_readable(f, f, 3000) {
+          Result.Ok(bits) => { if bits == 0 { return ""; } }
+          Result.Err(e2) => { return ""; }
+        }
+      }
+    }
+  }
+  if len(out) < need { return ""; }
+  return out;
+}
+
+// DNS-over-TCP query (2-byte length prefix + query, 2-byte length + response).
+fn res_query_tcp(ep: string, qb: bytes) -> string {
+  let ip = 0;
+  let port = 0;
+  if !res_parse_host_port(ep, ref ip, ref port) { return ""; }
+  let addr = res_ipv4_bytes(ip);
+  match net_connect(addr, port) {
+    Result.Err(e) => { return ""; }
+    Result.Ok(f) => {
+      let ign = net_set_timeout(f, 3000);
+      let framed = Buf();
+      append_u8(ref framed, (len(qb) >> 8) & 255);
+      append_u8(ref framed, len(qb) & 255);
+      let i = 0;
+      while i < len(qb) { append_u8(ref framed, int(qb[i])); i = i + 1; }
+      if !res_send_all(ref f, bytes(framed)) { close(f); return ""; }
+      let hdr = res_recv_exact(ref f, 2);
+      if len(hdr) != 2 { close(f); return ""; }
+      let n = int(byte_at(hdr, 0)) * 256 + int(byte_at(hdr, 1));
+      if n < 12 || n > 65535 { close(f); return ""; }
+      let body = res_recv_exact(ref f, n);
+      close(f);
+      if len(body) != n { return ""; }
+      return body;
+    }
+  }
+  return "";
+}
+
+fn res_collect_answer(ref m: DnsMessage, qtype: int, rcode: int,
+                       ref ans: ResAnswer) {
+  ans.value = "";
+  ans.ttl_ms = 0;
+  ans.cacheable = false;
+  if rcode == 0 {
+    let out = "";
+    let min_ttl = 0 - 1;
+    let i = 0;
+    while i < len(m.answers) {
+      let r = get(ref m.answers, i);
+      if r.rtype == qtype && r.rdata != "" {
+        if out != "" { out = out + "\n"; }
+        out = out + r.rdata;
+        if min_ttl < 0 || r.ttl < min_ttl { min_ttl = r.ttl; }
+      }
+      i = i + 1;
+    }
+    if out != "" {
+      if min_ttl < 0 { min_ttl = 0; }
+      if min_ttl > 86400 { min_ttl = 86400; }
+      ans.value = out;
+      ans.ttl_ms = min_ttl * 1000;
+      ans.cacheable = true;
+      return;
+    }
+    // NODATA: negative cache TTL from authority SOA (fallback 30s).
+    let neg_ttl = 30;
+    let j = 0;
+    while j < len(m.authority) {
+      let a = get(ref m.authority, j);
+      if a.rtype == 6 {
+        if a.ttl > 0 { neg_ttl = a.ttl; }
+        break;
+      }
+      j = j + 1;
+    }
+    if neg_ttl > 86400 { neg_ttl = 86400; }
+    ans.ttl_ms = neg_ttl * 1000;
+    ans.cacheable = true;
+    return;
+  }
+  if rcode == 3 {
+    // NXDOMAIN: negative TTL from authority SOA or 30s.
+    let neg_ttl = 30;
+    let j = 0;
+    while j < len(m.authority) {
+      let a = get(ref m.authority, j);
+      if a.rtype == 6 {
+        if a.ttl > 0 { neg_ttl = a.ttl; }
+        break;
+      }
+      j = j + 1;
+    }
+    if neg_ttl > 86400 { neg_ttl = 86400; }
+    ans.ttl_ms = neg_ttl * 1000;
+    ans.cacheable = true;
+    return;
+  }
+  // SERVFAIL/REFUSED/FORMERR: do not cache and return empty result.
+  ans.value = "";
+  ans.ttl_ms = 0;
+  ans.cacheable = false;
+}
+
+fn res_query_answer_at(ep: string, name: string, qtype: int,
+                       ref ans: ResAnswer) -> bool {
+  ans.value = "";
+  ans.ttl_ms = 0;
+  ans.cacheable = false;
+  if ep == "" { return false; }
+  let ip = 0;
+  let port = 0;
+  if !res_parse_host_port(ep, ref ip, ref port) { return false; }
+  let addr = res_ipv4_bytes(ip);
+  let id = 0;
+  match net_random_u16() {
+    Result.Ok(v) => { id = v; }
+    Result.Err(e) => { id = (clock_monotonic_ms() & 65535); }
+  }
+  let q = Buf();
+  dns_build_query(ref q, id, name, qtype, true);
+  let qb = bytes(q);
+  let resp = "";
+  match net_udp_exchange_timeout(addr, port, qb, 4096, 3000) {
+    Result.Ok(r) => { resp = r; }
+    Result.Err(e) => { return false; }
+  }
+  if len(resp) < 12 { return false; }
+  let flags = int(byte_at(resp, 2)) * 256 + int(byte_at(resp, 3));
+  if (flags & 512) != 0 {
+    // TC bit: retry the same query over TCP (RFC 1035 4.2.2).
+    resp = res_query_tcp(ep, qb);
+    if len(resp) == 0 { return false; }
+  }
+  let m = dns_message_new();
+  match dns_message_parse(bytes(resp), ref m) {
+    Result.Ok(end) => {
+      let rcode = dns_rcode(m.flags);
+      res_collect_answer(ref m, qtype, rcode, ref ans);
+      return ans.cacheable;
+    }
+    Result.Err(e) => { return false; }
+  }
+  return false;
+}
+
+fn res_query_answer_servers(eps: List[string], name: string, qtype: int,
+                            ref ans: ResAnswer) -> bool {
+  ans.value = "";
+  ans.ttl_ms = 0;
+  ans.cacheable = false;
+  let i = 0;
+  while i < len(eps) {
+    let ep = get(ref eps, i);
+    if res_query_answer_at(ep, name, qtype, ref ans) { return true; }
+    i = i + 1;
+  }
+  ans.value = "";
+  ans.ttl_ms = 0;
+  ans.cacheable = false;
+  return false;
+}
+
+fn res_query_raw_at(ep: string, name: string, qtype: int) -> string {
+  let ans = ResAnswer { value: "", ttl_ms: 0, cacheable: false };
+  if !res_query_answer_at(ep, name, qtype, ref ans) { return ""; }
+  return ans.value;
+}
+
+fn res_prepare_query(name: string, rtype: string, ref out_name: string,
+                     ref out_type: int) -> bool {
+  let t = text_trim(rtype);
+  let qname = text_trim(name);
+  if len(qname) == 0 { return false; }
+  if byte_at(qname, len(qname) - 1) == 46 { qname = qname[0 .. len(qname) - 1]; }
+  let qt = dns_type_from_name(t);
+  if qt <= 0 { return false; }
+  if t == "PTR" {
+    let pn = res_ptr_name(qname);
+    if pn == "" { return false; }
+    qname = pn;
+  }
+  out_name = qname;
+  out_type = qt;
+  return true;
+}
+
+fn resolver_lookup_ep(ep: string, name: string, rtype: string) -> string {
+  if ep == "" { return ""; }
+  let qname = "";
+  let qt = 0;
+  if !res_prepare_query(name, rtype, ref qname, ref qt) { return ""; }
+  return res_query_raw_at(ep, qname, qt);
+}
+
+// Lookup against an ordered list of "ip[:port]" servers (comma/space/newline
+// separated); transport errors, malformed replies and SERVFAIL/REFUSED try the
+// next configured server. Empty `servers` uses SEED_MAIL_RESOLVER or every
+// nameserver in /etc/resolv.conf.
+pub fn resolver_lookup_servers(servers: string, name: string, rtype: string) -> string {
+  let eps = res_resolve_servers(servers);
+  if len(eps) == 0 { return ""; }
+  let qname = "";
+  let qt = 0;
+  if !res_prepare_query(name, rtype, ref qname, ref qt) { return ""; }
+  let ans = ResAnswer { value: "", ttl_ms: 0, cacheable: false };
+  if !res_query_answer_servers(eps, qname, qt, ref ans) { return ""; }
+  return ans.value;
+}
+
+// Lookup a name/type using the default server list; records are joined by
+// newline or "" on none/error.
+pub fn resolver_lookup(name: string, rtype: string) -> string {
+  return resolver_lookup_servers("", name, rtype);
+}
+
+// Same lookup against an explicit single "ip:port" resolver endpoint.
+pub fn resolver_lookup_at(endpoint: string, name: string, rtype: string) -> string {
+  let ep = res_parse_endpoint(endpoint);
+  if ep == "" { return ""; }
+  return resolver_lookup_ep(ep, name, rtype);
+}
+
+// ---------------------------------------------------------------- TTL cache
+pub struct ResCacheEntry {
+  key: string;
+  value: string;
+  expires_ms: int;
+  last_ms: int;
+}
+
+pub struct ResCache {
+  entries: List[ResCacheEntry];
+  capacity: int;
+  db: int;
+}
+
+pub fn resolver_cache_new() -> ResCache {
+  return ResCache { entries: List[ResCacheEntry](), capacity: 1024, db: 0 };
+}
+
+pub fn resolver_cache_new_capacity(capacity: int) -> ResCache {
+  let c = capacity;
+  if c < 1 { c = 1024; }
+  return ResCache { entries: List[ResCacheEntry](), capacity: c, db: 0 };
+}
+
+// SQLite-backed shared cache: entries live in `resolver_cache(key, value,
+// expires, last)` in the caller's DB handle (e.g. mail-filter's filter.db),
+// so separate request tasks/processes share TTL answers. Capacity evicts the
+// least-recently-used rows; the caller creates/maintains the table.
+pub fn resolver_cache_new_db(db: int, capacity: int) -> ResCache {
+  let c = capacity;
+  if c < 1 { c = 1024; }
+  return ResCache { entries: List[ResCacheEntry](), capacity: c, db: db };
+}
+
+pub fn resolver_cache_len(ref cache: ResCache) -> int {
+  if cache.db != 0 {
+    let r = sqlite_query(cache.db, "SELECT COUNT(*) FROM resolver_cache");
+    if db_result_ok(ref r) && db_result_row_count(ref r) > 0 {
+      return db_as_int(db_result_value(ref r, 0, 0));
+    }
+    return 0;
+  }
+  return len(cache.entries);
+}
+
+fn res_cache_find(ref cache: ResCache, key: string) -> int {
+  let i = 0;
+  while i < len(cache.entries) {
+    if get(ref cache.entries, i).key == key { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn res_cache_drop(ref cache: ResCache, idx: int) {
+  let kept = List[ResCacheEntry]();
+  let i = 0;
+  while i < len(cache.entries) {
+    if i != idx { push(ref kept, get(ref cache.entries, i)); }
+    i = i + 1;
+  }
+  cache.entries = kept;
+}
+
+fn res_cache_db_get(ref cache: ResCache, key: string, now_ms: int,
+                     ref hit: bool) -> string {
+  hit = false;
+  let p = List[DbValue]();
+  push(ref p, db_text(key));
+  let r = sqlite_run(cache.db, "SELECT value, expires FROM resolver_cache WHERE key = ?1", p);
+  if !db_result_ok(ref r) || db_result_row_count(ref r) < 1 { return ""; }
+  let val = db_as_text(db_result_value(ref r, 0, 0));
+  let exp = db_as_int(db_result_value(ref r, 0, 1));
+  if exp <= now_ms {
+    let dp = List[DbValue]();
+    push(ref dp, db_text(key));
+    let dr = sqlite_run(cache.db, "DELETE FROM resolver_cache WHERE key = ?1", dp);
+    return "";
+  }
+  let up = List[DbValue]();
+  push(ref up, db_int(now_ms));
+  push(ref up, db_text(key));
+  let ur = sqlite_run(cache.db, "UPDATE resolver_cache SET last = ?1 WHERE key = ?2", up);
+  hit = true;
+  return val;
+}
+
+fn res_cache_db_put(ref cache: ResCache, key: string, value: string,
+                    expires_ms: int, now_ms: int) {
+  let p = List[DbValue]();
+  push(ref p, db_text(key));
+  push(ref p, db_text(value));
+  push(ref p, db_int(expires_ms));
+  push(ref p, db_int(now_ms));
+  let r = sqlite_run(cache.db, "INSERT OR REPLACE INTO resolver_cache(key, value, expires, last) VALUES(?1, ?2, ?3, ?4)", p);
+  let ep = List[DbValue]();
+  push(ref ep, db_int(now_ms));
+  let er = sqlite_run(cache.db, "DELETE FROM resolver_cache WHERE expires <= ?1", ep);
+  let cr = sqlite_query(cache.db, "SELECT COUNT(*) FROM resolver_cache");
+  let count = 0;
+  if db_result_ok(ref cr) && db_result_row_count(ref cr) > 0 {
+    count = db_as_int(db_result_value(ref cr, 0, 0));
+  }
+  if count > cache.capacity {
+    let xp = List[DbValue]();
+    push(ref xp, db_int(count - cache.capacity));
+    let xr = sqlite_run(cache.db, "DELETE FROM resolver_cache WHERE key IN (SELECT key FROM resolver_cache ORDER BY last ASC LIMIT ?1)", xp);
+  }
+}
+
+fn res_cache_get(ref cache: ResCache, key: string, now_ms: int,
+                 ref hit: bool) -> string {
+  hit = false;
+  if cache.db != 0 { return res_cache_db_get(ref cache, key, now_ms, ref hit); }
+  let idx = res_cache_find(ref cache, key);
+  if idx < 0 { return ""; }
+  let e = get(ref cache.entries, idx);
+  if e.expires_ms <= now_ms {
+    res_cache_drop(ref cache, idx);
+    return "";
+  }
+  e.last_ms = now_ms;
+  set(ref cache.entries, idx, e);
+  hit = true;
+  return e.value;
+}
+
+fn res_cache_put(ref cache: ResCache, key: string, value: string,
+                 expires_ms: int, now_ms: int) {
+  if cache.db != 0 {
+    res_cache_db_put(ref cache, key, value, expires_ms, now_ms);
+    return;
+  }
+  let idx = res_cache_find(ref cache, key);
+  if idx >= 0 {
+    set(ref cache.entries, idx,
+        ResCacheEntry { key: key, value: value, expires_ms: expires_ms, last_ms: now_ms });
+    return;
+  }
+  if len(cache.entries) >= cache.capacity {
+    let oldest = 0;
+    let oldest_ms = get(ref cache.entries, 0).last_ms;
+    let i = 1;
+    while i < len(cache.entries) {
+      let lm = get(ref cache.entries, i).last_ms;
+      if lm < oldest_ms { oldest_ms = lm; oldest = i; }
+      i = i + 1;
+    }
+    res_cache_drop(ref cache, oldest);
+  }
+  push(ref cache.entries,
+       ResCacheEntry { key: key, value: value, expires_ms: expires_ms, last_ms: now_ms });
+}
+
+// Caller-owned TTL cache (default capacity 1024 entries) with a monotonic
+// clock supplied in milliseconds. Positive and negative answers are cached
+// for their DNS TTL (negative uses authority SOA TTL or 30s fallback); TTL 0
+// is not cached. `endpoint` is "ip" or "ip:port".
+pub fn resolver_lookup_cached(ref cache: ResCache, endpoint: string,
+                              name: string, rtype: string,
+                              now_ms: int) -> string {
+  let ep = res_parse_endpoint(endpoint);
+  if ep == "" { return ""; }
+  let qname = "";
+  let qt = 0;
+  if !res_prepare_query(name, rtype, ref qname, ref qt) { return ""; }
+  let key = ep + "|" + qname + "|" + str(qt);
+  let hit = false;
+  let cached = res_cache_get(ref cache, key, now_ms, ref hit);
+  if hit { return cached; }
+  let ans = ResAnswer { value: "", ttl_ms: 0, cacheable: false };
+  if !res_query_answer_at(ep, qname, qt, ref ans) { return ""; }
+  if ans.cacheable && ans.ttl_ms > 0 {
+    res_cache_put(ref cache, key, ans.value, now_ms + ans.ttl_ms, now_ms);
+  }
+  return ans.value;
+}
+
+fn res_servers_key(eps: List[string]) -> string {
+  // Order-independent key so round-robin rotations of the same server set
+  // share cached answers.
+  let sorted = List[string]();
+  let i = 0;
+  while i < len(eps) { push(ref sorted, get(ref eps, i)); i = i + 1; }
+  let j = 1;
+  while j < len(sorted) {
+    let key = get(ref sorted, j);
+    let k = j - 1;
+    while k >= 0 && text_cmp(get(ref sorted, k), key) > 0 {
+      set(ref sorted, k + 1, get(ref sorted, k));
+      k = k - 1;
+    }
+    set(ref sorted, k + 1, key);
+    j = j + 1;
+  }
+  let key = "";
+  i = 0;
+  while i < len(sorted) {
+    if i > 0 { key = key + ","; }
+    key = key + get(ref sorted, i);
+    i = i + 1;
+  }
+  return key;
+}
+
+// Cached lookup across an ordered server list with the same fallback rules
+// as resolver_lookup_servers; cache key includes the server list.
+pub fn resolver_lookup_cached_servers(ref cache: ResCache, servers: string,
+                                      name: string, rtype: string,
+                                      now_ms: int) -> string {
+  let eps = res_resolve_servers(servers);
+  if len(eps) == 0 { return ""; }
+  let qname = "";
+  let qt = 0;
+  if !res_prepare_query(name, rtype, ref qname, ref qt) { return ""; }
+  let key = res_servers_key(eps) + "|" + qname + "|" + str(qt);
+  let hit = false;
+  let cached = res_cache_get(ref cache, key, now_ms, ref hit);
+  if hit { return cached; }
+  let ans = ResAnswer { value: "", ttl_ms: 0, cacheable: false };
+  if !res_query_answer_servers(eps, qname, qt, ref ans) { return ""; }
+  if ans.cacheable && ans.ttl_ms > 0 {
+    res_cache_put(ref cache, key, ans.value, now_ms + ans.ttl_ms, now_ms);
+  }
+  return ans.value;
+}
+
+// Convenience wrappers.
+pub fn resolver_a(name: string) -> string { return resolver_lookup(name, "A"); }
+pub fn resolver_aaaa(name: string) -> string { return resolver_lookup(name, "AAAA"); }
+pub fn resolver_txt(name: string) -> string { return resolver_lookup(name, "TXT"); }
+pub fn resolver_mx(name: string) -> string { return resolver_lookup(name, "MX"); }
+
+// Canonicalize "ip[:port]" for callers (empty string on bad input).
+pub fn resolver_parse_hostport(text: string, default_port: int) -> string {
+  let canonical = res_parse_endpoint(text);
+  if canonical == "" { return ""; }
+  if text_find(text, ":") < 0 {
+    return text_trim(text) + ":" + str(default_port);
+  }
+  return canonical;
+}
+
+// ---------------------------------------------------------------- DNSBL
+fn res_hex_char(n: int) -> string {
+  let digits = "0123456789abcdef";
+  return digits[n .. n + 1];
+}
+
+// Reverse IPv4 octets (or IPv6 nibbles) for a DNSBL query name prefix.
+// Returns "" for malformed input.
+pub fn resolver_dnsbl_reverse(ip: string) -> string {
+  let t = text_trim(ip);
+  if text_find(t, ":") < 0 {
+    let parts = text_split_all(t, ".");
+    if len(parts) != 4 { return ""; }
+    let o = List[int]();
+    let i = 0;
+    while i < 4 {
+      match text_to_int(get(ref parts, i)) {
+        Option.Some(n) => { if n < 0 || n > 255 { return ""; } push(ref o, n); }
+        Option.None => { return ""; }
+      }
+      i = i + 1;
+    }
+    return str(get(ref o, 3)) + "." + str(get(ref o, 2)) + "." +
+           str(get(ref o, 1)) + "." + str(get(ref o, 0));
+  }
+  let groups = List[int]();
+  match net_ipv6_parse(t) {
+    Result.Ok(g) => { groups = g; }
+    Result.Err(e) => { return ""; }
+  }
+  if len(groups) != 8 { return ""; }
+  let out = "";
+  let gi = 7;
+  while gi >= 0 {
+    let v = get(ref groups, gi);
+    let shift = 0;
+    while shift < 16 {
+      let nib = (v >> shift) & 15;
+      if out != "" { out = out + "."; }
+      out = out + res_hex_char(nib);
+      shift = shift + 4;
+    }
+    gi = gi - 1;
+  }
+  return out;
+}
+
+fn res_strip_txt_quotes(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c != 34 { out = out + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  return text_trim(out);
+}
+
+// Query zone for a listing of ip (A result 127.0.0.x; optional TXT reason).
+// reason is "" when not listed, "listed" or TXT text when listed.
+fn resolver_dnsbl_lookup_ep(ep: string, ip: string, zone: string,
+                            ref reason: string) -> bool {
+  reason = "";
+  if ep == "" { return false; }
+  let rev = resolver_dnsbl_reverse(ip);
+  let z = text_trim(zone);
+  if rev == "" || z == "" { return false; }
+  let qname = rev + "." + z;
+  let a = resolver_lookup_ep(ep, qname, "A");
+  if a == "" { return false; }
+  let listed = false;
+  let lines = text_lines(a);
+  let i = 0;
+  while i < len(lines) {
+    let l = text_trim(get(ref lines, i));
+    if text_starts_with(l, "127.0.0.") { listed = true; }
+    i = i + 1;
+  }
+  if !listed { return false; }
+  let txt = resolver_lookup_ep(ep, qname, "TXT");
+  if txt != "" {
+    let tl = text_lines(txt);
+    if len(tl) > 0 { reason = res_strip_txt_quotes(get(ref tl, 0)); }
+  }
+  if reason == "" { reason = "listed"; }
+  return true;
+}
+
+fn resolver_dnsbl_lookup_servers_impl(servers: string, ip: string,
+                                      zone: string, ref reason: string) -> bool {
+  reason = "";
+  let eps = res_resolve_servers(servers);
+  if len(eps) == 0 { return false; }
+  let rev = resolver_dnsbl_reverse(ip);
+  let z = text_trim(zone);
+  if rev == "" || z == "" { return false; }
+  let qname = rev + "." + z;
+  let a = resolver_lookup_servers(servers, qname, "A");
+  if a == "" { return false; }
+  let listed = false;
+  let lines = text_lines(a);
+  let i = 0;
+  while i < len(lines) {
+    let l = text_trim(get(ref lines, i));
+    if text_starts_with(l, "127.0.0.") { listed = true; }
+    i = i + 1;
+  }
+  if !listed { return false; }
+  let txt = resolver_lookup_servers(servers, qname, "TXT");
+  if txt != "" {
+    let tl = text_lines(txt);
+    if len(tl) > 0 { reason = res_strip_txt_quotes(get(ref tl, 0)); }
+  }
+  if reason == "" { reason = "listed"; }
+  return true;
+}
+
+pub fn resolver_dnsbl_lookup_servers(servers: string, ip: string,
+                                     zone: string, ref reason: string) -> bool {
+  return resolver_dnsbl_lookup_servers_impl(servers, ip, zone, ref reason);
+}
+
+pub fn resolver_dnsbl_lookup(ip: string, zone: string, ref reason: string) -> bool {
+  return resolver_dnsbl_lookup_servers_impl("", ip, zone, ref reason);
+}
+
+pub fn resolver_dnsbl_lookup_at(endpoint: string, ip: string, zone: string,
+                                ref reason: string) -> bool {
+  let ep = res_parse_endpoint(endpoint);
+  if ep == "" { return false; }
+  return resolver_dnsbl_lookup_ep(ep, ip, zone, ref reason);
+}

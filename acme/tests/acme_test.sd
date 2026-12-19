@@ -326,7 +326,7 @@ fn fake_server(port: int, state_dir: string, chall_dir: string) -> int {
       return 0;
     }
     Result.Err(error) => {
-      io_eprintln("fake acme listen: " + error);
+      eprintln("fake acme listen: " + error);
       return 1;
     }
   }
@@ -468,11 +468,18 @@ fn main() {
     print("ok");
     return;
   }
-  let port = 49000 + io_random_below(8000);
-  let state_dir = "/tmp/acme_fake_state";
-  let chall_dir = "/tmp/acme_challenge";
-  let cert_out = "/tmp/acme_test_cert.pem";
-  let key_out = "/tmp/acme_test_key.pem";
+  let port = 49000 + (clock_monotonic_ms() % 8000);
+  let tmp_base = "/tmp";
+  if env("OS") == "Windows_NT" {
+    tmp_base = env("TEMP");
+    if len(tmp_base) == 0 { tmp_base = env("TMP"); }
+    if len(tmp_base) == 0 { tmp_base = "."; }
+  }
+  let tag = str(pid()) + "_" + str(clock_monotonic_ms());
+  let state_dir = tmp_base + "/acme_fake_state_" + tag;
+  let chall_dir = tmp_base + "/acme_challenge_" + tag;
+  let cert_out = tmp_base + "/acme_test_cert_" + tag + ".pem";
+  let key_out = tmp_base + "/acme_test_key_" + tag + ".pem";
   fs_mkdir(state_dir);
   fs_mkdir(chall_dir);
   spawn fake_server(port, state_dir, chall_dir);

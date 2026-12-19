@@ -22,6 +22,12 @@ fn main() {
   expect(http_contains(html, "<a href=\"/\">home</a>"), "link");
   expect(http_contains(html, "<blockquote>"), "blockquote");
 
+  let table_doc = "| Project | Link |\n|---|---|\n| **One** | [`aerunti/demo`](https://example.test) |\n";
+  let table = md_render(table_doc);
+  expect(http_contains(table, "<div class=\"table-wrap\"><table><thead><tr><th>Project</th><th>Link</th></tr></thead><tbody>"), "table head");
+  expect(http_contains(table, "<tr><td><strong>One</strong></td><td><a href=\"https://example.test\"><code>aerunti/demo</code></a></td></tr></tbody></table></div>"), "table row and inline code in link");
+  expect(http_contains(html, "bold"), "bold text");
+
   print("ok");
 }
 

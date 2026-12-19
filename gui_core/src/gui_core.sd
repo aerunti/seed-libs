@@ -1,0 +1,2662 @@
+// gui_core.sd — portable GUI model for the adaptive UI framework (UI1).
+//
+// No FFI, no window, no renderer. This module is the single source for the
+// Sprout v0.13 tables (widget kinds, anchors, regions, splitters, event
+// codes) and the platform-neutral state backends consume. It never owns a
+// native handle: backends keep their own maps beside this state.
+
+pub const GUI_EVENT_BUTTON_CLICK = 1;
+pub const GUI_EVENT_LIST_ACTIVATE = 2;
+pub const GUI_EVENT_CLOSED = 3;
+pub const GUI_EVENT_TEXT_CHANGED = 4;
+pub const GUI_EVENT_POLL = 5;
+pub const GUI_EVENT_TOGGLE_TERMINAL = 6;
+pub const GUI_EVENT_TERMINAL_SUBMIT = 7;
+pub const GUI_EVENT_LIST_SELECTION = 8;
+pub const GUI_EVENT_TERMINAL_INPUT = 9;
+pub const GUI_EVENT_MENU_COMMAND = 10;
+pub const GUI_EVENT_MAX = 65;
+
+// Input/presentation events are 1..9. Codes 10..65 are application-command
+// requests carried on the same stream by the v0.13 contract; UI0A classifies
+// them here so new backends do not invent their own numbering.
+pub fn gui_core_event_valid(kind: int) -> bool {
+  return kind >= 1 && kind <= GUI_EVENT_MAX;
+}
+
+pub fn gui_core_event_is_input(kind: int) -> bool {
+  return kind >= 1 && kind <= 9;
+}
+
+pub fn gui_core_event_is_command(kind: int) -> bool {
+  return kind >= 10 && kind <= GUI_EVENT_MAX;
+}
+
+pub const GUI_LABEL = 1;
+pub const GUI_BUTTON = 2;
+pub const GUI_TEXT = 3;
+pub const GUI_PANEL = 4;
+pub const GUI_LIST = 5;
+pub const GUI_PASSWORD = 6;
+pub const GUI_STATUS = 7;
+pub const GUI_TABS = 8;
+pub const GUI_IMAGE = 9;
+
+// Widget handles start above the window range so a window id and a widget id
+// can never collide when both are opaque ints (v0.13 has no opaque types).
+pub const GUI_WIDGET_BASE = 1000;
+
+pub const GUI_FIXED = 0;
+pub const GUI_LEFT = 1;
+pub const GUI_RIGHT = 2;
+pub const GUI_FILL = 3;
+pub const GUI_BOTTOM = 4;
+pub const GUI_FILL_INSET = 5;
+pub const GUI_BOTTOM_FILL = 6;
+pub const GUI_FILL_HORIZONTAL = 7;
+pub const GUI_BOTTOM_RIGHT = 8;
+
+// UI5A semantic action bits and IME pre-edit bound.
+pub const GUI_SEMANTIC_ACTION_FOCUS = 1;
+pub const GUI_SEMANTIC_ACTION_ACTIVATE = 2;
+pub const GUI_SEMANTIC_ACTION_SET_TEXT = 4;
+pub const GUI_SEMANTIC_ACTION_SELECT = 8;
+pub const GUI_SEMANTIC_ACTION_SCROLL = 16;
+pub const GUI_IME_PREEDIT_MAX = 256;
+
+pub const GUI_COLUMNS = 0;
+pub const GUI_ROWS = 1;
+pub const GUI_LEADING = 0;
+pub const GUI_TRAILING = 1;
+pub const GUI_LEAF = 0;
+pub const GUI_SPLIT = 1;
+
+pub const GUI_PANEL_EXPLORER = 0;
+pub const GUI_PANEL_TERMINAL = 1;
+pub const GUI_PANEL_EDITOR_SPLIT = 2;
+pub const GUI_PANEL_PREVIEW = 3;
+pub const GUI_PANEL_COUNT = 4;
+
+pub struct GuiWindow {
+  title: string;
+  width: int;
+  height: int;
+  active: bool;
+  root: int;
+  focused: int;
+  last_event: int;
+  last_target: int;
+  region_explorer: int;
+  region_editor: int;
+  region_agent: int;
+  region_terminal: int;
+  region_preview: int;
+}
+
+pub struct GuiWidget {
+  window: int;
+  parent: int;
+  kind: int;
+  text: string;
+  anchor: int;
+  x: int;
+  y: int;
+  width: int;
+  height: int;
+  visible: bool;
+  platform_view: bool;  // hosts a native view; the backend forwards its input
+  items: List[string];
+  selected: int;
+  spec_x: int;
+  spec_y: int;
+  spec_w: int;
+  spec_h: int;
+  tooltip: string;
+  glyph: string;
+  background: int;
+  readonly: bool;
+  masked: bool;
+  symbol_font: bool;
+  code_surface: bool;
+  image_path: string;
+  language: string;
+  cursor_line: int;
+  cursor_column: int;
+  semantic_label: string;
+  ime_preedit: string;
+  ime_cursor: int;
+}
+
+pub struct GuiSplitter {
+  window: int;
+  orientation: int;
+  edge: int;
+  position: int;
+  minimum: int;
+  maximum: int;
+  used: bool;
+  collapsed: bool;
+  open_position: int;
+  auto_collapse: int;
+}
+
+pub struct GuiLayoutNode {
+  window: int;
+  kind: int;
+  widget: int;
+  orientation: int;
+  splitter: int;
+  first: int;
+  second: int;
+  parent: int;
+}
+
+pub struct GuiEvent {
+  window: int;
+  kind: int;
+  target: int;
+}
+
+pub struct GuiMenu {
+  command: int;
+  enabled: bool;
+}
+
+pub struct GuiState {
+  windows: List[GuiWindow];
+  widgets: List[GuiWidget];
+  splitters: List[GuiSplitter];
+  nodes: List[GuiLayoutNode];
+  events: List[GuiEvent];
+  panels: List[int];
+  menus: List[GuiMenu];
+}
+
+// Single-source tables. Backends and the public wrapper call these instead of
+// repeating numeric codes in each file.
+pub fn gui_core_kind_from_name(name: string) -> int {
+  if name == "label" { return GUI_LABEL; }
+  if name == "button" { return GUI_BUTTON; }
+  if name == "text" { return GUI_TEXT; }
+  if name == "panel" { return GUI_PANEL; }
+  if name == "list" { return GUI_LIST; }
+  if name == "password" { return GUI_PASSWORD; }
+  if name == "status" { return GUI_STATUS; }
+  if name == "tabs" { return GUI_TABS; }
+  if name == "image" { return GUI_IMAGE; }
+  return 0;
+}
+
+pub fn gui_core_anchor_from_name(name: string) -> int {
+  if name == "fixed" { return GUI_FIXED; }
+  if name == "left" { return GUI_LEFT; }
+  if name == "right" { return GUI_RIGHT; }
+  if name == "fill" { return GUI_FILL; }
+  if name == "bottom" { return GUI_BOTTOM; }
+  if name == "fill_inset" { return GUI_FILL_INSET; }
+  if name == "bottom_fill" { return GUI_BOTTOM_FILL; }
+  if name == "fill_horizontal" { return GUI_FILL_HORIZONTAL; }
+  if name == "bottom_right" { return GUI_BOTTOM_RIGHT; }
+  return -1;
+}
+
+pub fn gui_core_orientation_from_name(name: string) -> int {
+  if name == "columns" || name == "vertical" { return GUI_COLUMNS; }
+  if name == "rows" || name == "horizontal" { return GUI_ROWS; }
+  return -1;
+}
+
+pub fn gui_core_edge_from_name(name: string) -> int {
+  if name == "leading" { return GUI_LEADING; }
+  if name == "trailing" { return GUI_TRAILING; }
+  return -1;
+}
+
+pub fn gui_core_region_from_name(name: string) -> int {
+  if name == "explorer" { return 0; }
+  if name == "editor" { return 1; }
+  if name == "agent" { return 2; }
+  if name == "terminal" { return 3; }
+  if name == "preview" { return 4; }
+  return -1;
+}
+
+pub fn gui_core_panel_from_name(name: string) -> int {
+  if name == "explorer" { return GUI_PANEL_EXPLORER; }
+  if name == "terminal" { return GUI_PANEL_TERMINAL; }
+  if name == "editor_split" { return GUI_PANEL_EDITOR_SPLIT; }
+  if name == "preview" { return GUI_PANEL_PREVIEW; }
+  return -1;
+}
+
+fn gui_kind_name(kind: int) -> string {
+  if kind == GUI_LABEL { return "label"; }
+  if kind == GUI_BUTTON { return "button"; }
+  if kind == GUI_TEXT { return "text"; }
+  if kind == GUI_PANEL { return "panel"; }
+  if kind == GUI_LIST { return "list"; }
+  if kind == GUI_PASSWORD { return "password"; }
+  if kind == GUI_STATUS { return "status"; }
+  if kind == GUI_TABS { return "tabs"; }
+  if kind == GUI_IMAGE { return "image"; }
+  return "unknown";
+}
+
+fn gui_anchor_name(anchor: int) -> string {
+  if anchor == GUI_FIXED { return "fixed"; }
+  if anchor == GUI_LEFT { return "left"; }
+  if anchor == GUI_RIGHT { return "right"; }
+  if anchor == GUI_FILL { return "fill"; }
+  if anchor == GUI_BOTTOM { return "bottom"; }
+  if anchor == GUI_FILL_INSET { return "fill_inset"; }
+  if anchor == GUI_BOTTOM_FILL { return "bottom_fill"; }
+  if anchor == GUI_FILL_HORIZONTAL { return "fill_horizontal"; }
+  if anchor == GUI_BOTTOM_RIGHT { return "bottom_right"; }
+  return "unknown";
+}
+
+fn gui_orientation_name(orientation: int) -> string {
+  if orientation == GUI_COLUMNS { return "columns"; }
+  if orientation == GUI_ROWS { return "rows"; }
+  return "unknown";
+}
+
+fn gui_edge_name(edge: int) -> string {
+  if edge == GUI_LEADING { return "leading"; }
+  if edge == GUI_TRAILING { return "trailing"; }
+  return "unknown";
+}
+
+fn gui_region_at(ref w: GuiWindow, index: int) -> int {
+  if index == 0 { return w.region_explorer; }
+  if index == 1 { return w.region_editor; }
+  if index == 2 { return w.region_agent; }
+  if index == 3 { return w.region_terminal; }
+  return w.region_preview;
+}
+
+fn gui_set_region_at(ref w: GuiWindow, index: int, value: int) {
+  if index == 0 { w.region_explorer = value; }
+  else if index == 1 { w.region_editor = value; }
+  else if index == 2 { w.region_agent = value; }
+  else if index == 3 { w.region_terminal = value; }
+  else { w.region_preview = value; }
+}
+
+fn gui_valid_window(ref s: GuiState, id: int) -> bool {
+  return id >= 1 && id <= len(s.windows);
+}
+
+fn gui_valid_widget(ref s: GuiState, id: int) -> bool {
+  return id >= GUI_WIDGET_BASE &&
+    id < GUI_WIDGET_BASE + len(s.widgets);
+}
+
+fn gui_valid_splitter(ref s: GuiState, id: int) -> bool {
+  return id >= 1 && id <= len(s.splitters);
+}
+
+fn gui_valid_node(ref s: GuiState, id: int) -> bool {
+  return id >= 1 && id <= len(s.nodes);
+}
+
+fn gui_is_list_kind(kind: int) -> bool {
+  return kind == GUI_LIST || kind == GUI_TABS;
+}
+
+pub fn gui_core_new() -> GuiState {
+  let panels = List[int]();
+  let i = 0;
+  while i < GUI_PANEL_COUNT {
+    push(ref panels, -1);
+    i = i + 1;
+  }
+  return GuiState {
+    windows: List[GuiWindow](),
+    widgets: List[GuiWidget](),
+    splitters: List[GuiSplitter](),
+    nodes: List[GuiLayoutNode](),
+    events: List[GuiEvent](),
+    panels: panels,
+    menus: List[GuiMenu](),
+  };
+}
+
+pub fn gui_core_window_create(ref s: GuiState, title: string,
+                              width: int, height: int) -> Result[int, string] {
+  if width <= 0 || height <= 0 {
+    return Result.Err("window size must be positive");
+  }
+  push(ref s.windows, GuiWindow {
+    title: title, width: width, height: height, active: true,
+    root: 0, focused: 0, last_event: 0, last_target: 0,
+    region_explorer: 0, region_editor: 0, region_agent: 0,
+    region_terminal: 0, region_preview: 0,
+  });
+  return Result.Ok(len(s.windows));
+}
+
+pub fn gui_core_window_close(ref s: GuiState, window: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let w = get(ref s.windows, window - 1);
+  w.active = false;
+  set(ref s.windows, window - 1, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_create(ref s: GuiState, parent: int, kind_name: string,
+                              text: string) -> Result[int, string] {
+  let kind = gui_core_kind_from_name(kind_name);
+  if kind == 0 { return Result.Err("unknown widget kind"); }
+  return gui_core_widget_create_kind(ref s, parent, kind, text);
+}
+
+pub fn gui_core_widget_create_kind(ref s: GuiState, parent: int, kind: int,
+                                   text: string) -> Result[int, string] {
+  if kind < GUI_LABEL || kind > GUI_IMAGE {
+    return Result.Err("unknown widget kind");
+  }
+  let window = 0;
+  if gui_valid_window(ref s, parent) {
+    window = parent;
+  } else if gui_valid_widget(ref s, parent) {
+    let p = get(ref s.widgets, parent - GUI_WIDGET_BASE);
+    if p.kind != GUI_PANEL { return Result.Err("only panels can be parents"); }
+    window = p.window;
+  } else {
+    return Result.Err("invalid parent");
+  }
+  let w = get(ref s.windows, window - 1);
+  if !w.active { return Result.Err("window is closed"); }
+  let masked = kind == GUI_PASSWORD;
+  push(ref s.widgets, GuiWidget {
+    window: window, parent: parent, kind: kind, text: text,
+    anchor: GUI_FIXED, x: 0, y: 0, width: 0, height: 0, visible: true, platform_view: false,
+    items: List[string](), selected: -1,
+    spec_x: 0, spec_y: 0, spec_w: 0, spec_h: 0,
+    tooltip: "", glyph: "", background: 0,
+    readonly: false, masked: masked, symbol_font: false, code_surface: false,
+    image_path: "", language: "",
+    cursor_line: 1, cursor_column: 1,
+    semantic_label: "", ime_preedit: "", ime_cursor: 0,
+  });
+  let widget = GUI_WIDGET_BASE + len(s.widgets) - 1;
+  gui_widget_cursor_from_text(ref s, widget);
+  return Result.Ok(widget);
+}
+
+fn gui_widget_at(ref s: GuiState, id: int) -> GuiWidget {
+  return get(ref s.widgets, id - GUI_WIDGET_BASE);
+}
+
+fn gui_store_widget(ref s: GuiState, id: int, w: GuiWidget) {
+  set(ref s.widgets, id - GUI_WIDGET_BASE, w);
+}
+
+// Records the caret at the end of the text as a UTF-8 character column.
+fn gui_widget_cursor_from_text(ref s: GuiState, widget: int) {
+  let w = gui_widget_at(ref s, widget);
+  let line = 1;
+  let column = 1;
+  let i = 0;
+  while i < len(w.text) {
+    let b = byte_at(w.text, i);
+    if b == 10 {
+      line = line + 1;
+      column = 1;
+    } else if b & 0xC0 != 0x80 {
+      column = column + 1;
+    }
+    i = i + 1;
+  }
+  w.cursor_line = line;
+  w.cursor_column = column;
+  gui_store_widget(ref s, widget, w);
+}
+
+pub fn gui_core_widget_set_text(ref s: GuiState, widget: int,
+                                text: string) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.text = text;
+  gui_store_widget(ref s, widget, w);
+  gui_widget_cursor_from_text(ref s, widget);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_get_text(ref s: GuiState,
+                                widget: int) -> Result[string, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  return Result.Ok(w.text);
+}
+
+pub fn gui_core_widget_set_bounds(ref s: GuiState, widget: int, x: int, y: int,
+                                  width: int, height: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.anchor = GUI_FIXED;
+  w.spec_x = x;
+  w.spec_y = y;
+  w.spec_w = width;
+  w.spec_h = height;
+  w.x = x;
+  w.y = y;
+  w.width = width;
+  w.height = height;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_layout(ref s: GuiState, widget: int,
+    anchor_name: string, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  let anchor = gui_core_anchor_from_name(anchor_name);
+  if anchor < 0 { return Result.Err("unknown anchor"); }
+  return gui_core_widget_set_layout_code(ref s, widget, anchor, x, y,
+                                         width, height);
+}
+
+pub fn gui_core_widget_set_layout_code(ref s: GuiState, widget: int,
+    anchor: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  if anchor < GUI_FIXED || anchor > GUI_BOTTOM_RIGHT {
+    return Result.Err("unknown anchor");
+  }
+  let w = gui_widget_at(ref s, widget);
+  w.anchor = anchor;
+  w.spec_x = x;
+  w.spec_y = y;
+  w.spec_w = width;
+  w.spec_h = height;
+  w.x = x;
+  w.y = y;
+  w.width = width;
+  w.height = height;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_visible(ref s: GuiState, widget: int,
+                                   visible: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.visible = visible;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_platform_view(ref s: GuiState, widget: int,
+                                        enabled: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.platform_view = enabled;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_is_platform_view(ref s: GuiState,
+                                        widget: int) -> Result[bool, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  return Result.Ok(w.platform_view);
+}
+
+pub fn gui_core_widget_set_tooltip(ref s: GuiState, widget: int,
+                                   text: string) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.tooltip = text;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_glyph(ref s: GuiState, widget: int,
+                                 text: string) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.glyph = text;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_background(ref s: GuiState, widget: int,
+                                      color: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.background = color;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_readonly(ref s: GuiState, widget: int,
+                                    readonly: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.readonly = readonly;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_password(ref s: GuiState, widget: int,
+                                    enabled: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.masked = enabled;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_image(ref s: GuiState, widget: int,
+                                 path: string) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.image_path = path;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_symbol_font(ref s: GuiState,
+                                       widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.symbol_font = true;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_code_surface(ref s: GuiState, widget: int,
+                                        enabled: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.code_surface = enabled;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_language(ref s: GuiState, widget: int,
+                                    language: string) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.language = language;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_focus(ref s: GuiState,
+                             widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  let owner = get(ref s.windows, w.window - 1);
+  owner.focused = widget;
+  set(ref s.windows, w.window - 1, owner);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_focused(ref s: GuiState,
+                        window: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let w = get(ref s.windows, window - 1);
+  return Result.Ok(w.focused);
+}
+
+pub fn gui_core_widget_size(ref s: GuiState, widget: int,
+                            axis: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  if axis < 0 || axis > 1 { return Result.Err("unknown size axis"); }
+  let w = gui_widget_at(ref s, widget);
+  if axis == 0 { return Result.Ok(w.width); }
+  return Result.Ok(w.height);
+}
+
+pub fn gui_core_widget_cursor_position(ref s: GuiState, widget: int,
+                                       part: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if part == 0 { return Result.Ok(w.cursor_line); }
+  if part == 1 { return Result.Ok(w.cursor_column); }
+  return Result.Err("unknown cursor part");
+}
+
+pub fn gui_core_widget_set_cursor(ref s: GuiState, widget: int, line: int,
+                                  column: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  if line < 1 || column < 1 { return Result.Err("cursor is outside the text"); }
+  let w = gui_widget_at(ref s, widget);
+  w.cursor_line = line;
+  w.cursor_column = column;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_role(kind: int) -> string {
+  if kind == GUI_BUTTON { return "button"; }
+  if kind == GUI_TEXT { return "textbox"; }
+  if kind == GUI_PANEL { return "panel"; }
+  if kind == GUI_LIST { return "list"; }
+  if kind == GUI_PASSWORD { return "password"; }
+  if kind == GUI_STATUS { return "status"; }
+  if kind == GUI_TABS { return "tablist"; }
+  if kind == GUI_IMAGE { return "image"; }
+  return "label";
+}
+
+pub fn gui_core_widget_semantic_role(ref s: GuiState, widget: int)
+  -> Result[string, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if w.masked { return Result.Ok("password"); }
+  return Result.Ok(gui_core_widget_role(w.kind));
+}
+
+pub fn gui_core_widget_set_semantic_label(ref s: GuiState, widget: int,
+    label: string) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  if len(label) > 1024 {
+    return Result.Err("semantic label exceeds 1024 bytes");
+  }
+  let w = gui_widget_at(ref s, widget);
+  w.semantic_label = label;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_semantic_label(ref s: GuiState, widget: int)
+  -> Result[string, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if len(w.semantic_label) > 0 { return Result.Ok(w.semantic_label); }
+  if w.masked || w.kind == GUI_PASSWORD {
+    if len(w.tooltip) > 0 { return Result.Ok(w.tooltip); }
+    return Result.Ok("Password");
+  }
+  if len(w.text) > 0 { return Result.Ok(w.text); }
+  if len(w.tooltip) > 0 { return Result.Ok(w.tooltip); }
+  if len(w.glyph) > 0 { return Result.Ok(w.glyph); }
+  return Result.Ok(gui_core_widget_role(w.kind));
+}
+
+pub fn gui_core_widget_semantic_actions(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !w.visible { return Result.Ok(0); }
+  if w.kind == GUI_BUTTON {
+    return Result.Ok(GUI_SEMANTIC_ACTION_FOCUS | GUI_SEMANTIC_ACTION_ACTIVATE);
+  }
+  if w.kind == GUI_TEXT || w.kind == GUI_PASSWORD {
+    let actions = GUI_SEMANTIC_ACTION_FOCUS;
+    if !w.readonly { actions = actions | GUI_SEMANTIC_ACTION_SET_TEXT; }
+    return Result.Ok(actions);
+  }
+  if w.kind == GUI_LIST || w.kind == GUI_TABS {
+    return Result.Ok(GUI_SEMANTIC_ACTION_FOCUS | GUI_SEMANTIC_ACTION_SELECT);
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_focusable(ref s: GuiState, widget: int)
+  -> Result[bool, string] {
+  let actions = 0;
+  match gui_core_widget_semantic_actions(ref s, widget) {
+    Result.Ok(v) => { actions = v; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Ok((actions & GUI_SEMANTIC_ACTION_FOCUS) != 0);
+}
+
+// Returns the next focusable widget in stable widget order, wrapping around.
+// Zero means the window has no focusable visible widgets.
+pub fn gui_core_focus_next(ref s: GuiState, window: int, current: int,
+    reverse: bool) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let order = List[int]();
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.window == window {
+      let widget = GUI_WIDGET_BASE + i;
+      let focusable = false;
+      match gui_core_widget_focusable(ref s, widget) {
+        Result.Ok(v) => { focusable = v; }
+        Result.Err(e) => { return Result.Err(e); }
+      }
+      if focusable { push(ref order, widget); }
+    }
+    i = i + 1;
+  }
+  if len(order) == 0 { return Result.Ok(0); }
+  if current == 0 {
+    if reverse { return Result.Ok(get(ref order, len(order) - 1)); }
+    return Result.Ok(get(ref order, 0));
+  }
+  let at = -1;
+  let j = 0;
+  while j < len(order) {
+    if get(ref order, j) == current { at = j; }
+    j = j + 1;
+  }
+  if at < 0 {
+    if reverse { return Result.Ok(get(ref order, len(order) - 1)); }
+    return Result.Ok(get(ref order, 0));
+  }
+  let step = 1;
+  if reverse { step = 0 - 1; }
+  let next = at + step;
+  if next < 0 { next = len(order) - 1; }
+  if next >= len(order) { next = 0; }
+  return Result.Ok(get(ref order, next));
+}
+
+fn gui_widget_ime_editable(w: GuiWidget) -> bool {
+  return (w.kind == GUI_TEXT || w.kind == GUI_PASSWORD) && !w.readonly;
+}
+
+pub fn gui_core_widget_ime_set_preedit(ref s: GuiState, widget: int,
+    text: string, cursor: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_widget_ime_editable(w) {
+    return Result.Err("IME pre-edit requires an editable text widget");
+  }
+  if len(text) > GUI_IME_PREEDIT_MAX {
+    return Result.Err("IME pre-edit exceeds 256 bytes");
+  }
+  if cursor < 0 || cursor > len(text) {
+    return Result.Err("IME pre-edit cursor is outside the text");
+  }
+  if cursor > 0 && cursor < len(text) &&
+      (byte_at(text, cursor) & 0xC0) == 0x80 {
+    return Result.Err("IME pre-edit cursor splits a UTF-8 character");
+  }
+  w.ime_preedit = text;
+  w.ime_cursor = cursor;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_ime_preedit(ref s: GuiState, widget: int)
+  -> Result[string, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  return Result.Ok(w.ime_preedit);
+}
+
+pub fn gui_core_widget_ime_cursor(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  return Result.Ok(w.ime_cursor);
+}
+
+pub fn gui_core_widget_ime_commit(ref s: GuiState, widget: int)
+  -> Result[string, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_widget_ime_editable(w) {
+    return Result.Err("IME commit requires an editable text widget");
+  }
+  let committed = w.ime_preedit;
+  w.ime_preedit = "";
+  w.ime_cursor = 0;
+  if len(committed) > 0 { w.text = w.text + committed; }
+  gui_store_widget(ref s, widget, w);
+  if len(committed) > 0 { gui_widget_cursor_from_text(ref s, widget); }
+  return Result.Ok(committed);
+}
+
+pub fn gui_core_widget_ime_cancel(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_widget_ime_editable(w) {
+    return Result.Err("IME cancel requires an editable text widget");
+  }
+  w.ime_preedit = "";
+  w.ime_cursor = 0;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_semantic_snapshot(ref s: GuiState, window: int) -> string {
+  if !gui_valid_window(ref s, window) { return "invalid-window"; }
+  let out = "semantic-window " + str(window) + "\n";
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.window == window && w.visible {
+      let widget = GUI_WIDGET_BASE + i;
+      let role = "unknown";
+      match gui_core_widget_semantic_role(ref s, widget) {
+        Result.Ok(v) => { role = v; }
+        Result.Err(_) => { }
+      }
+      let label = "";
+      match gui_core_widget_semantic_label(ref s, widget) {
+        Result.Ok(v) => { label = v; }
+        Result.Err(_) => { }
+      }
+      let actions = 0;
+      match gui_core_widget_semantic_actions(ref s, widget) {
+        Result.Ok(v) => { actions = v; }
+        Result.Err(_) => { }
+      }
+      out = out + "semantic widget=" + str(widget) + " role=" + role +
+        " label=" + label + " actions=" + str(actions) +
+        " ime=" + w.ime_preedit + "@" + str(w.ime_cursor) + "\n";
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn gui_core_list_add(ref s: GuiState, widget: int,
+                         text: string) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  let index = len(w.items);
+  push(ref w.items, text);
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(index);
+}
+
+pub fn gui_core_list_clear(ref s: GuiState, widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  w.items = List[string]();
+  w.selected = -1;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_list_count(ref s: GuiState, widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  return Result.Ok(len(w.items));
+}
+
+pub fn gui_core_list_set_item_text(ref s: GuiState, widget: int,
+    index: int, text: string) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  if index < 0 || index >= len(w.items) {
+    return Result.Err("list index is outside the item range");
+  }
+  set(ref w.items, index, text);
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_list_set_selected(ref s: GuiState, widget: int,
+                                  index: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  if index < 0 || index >= len(w.items) {
+    return Result.Err("list index is outside the item range");
+  }
+  w.selected = index;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_list_get_selected_index(ref s: GuiState,
+    widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  if w.selected < 0 || w.selected >= len(w.items) {
+    return Result.Err("no list item is selected");
+  }
+  return Result.Ok(w.selected);
+}
+
+pub fn gui_core_list_get_selected(ref s: GuiState,
+                                  widget: int) -> Result[string, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  if w.selected < 0 || w.selected >= len(w.items) {
+    return Result.Err("no list item is selected");
+  }
+  return Result.Ok(get(ref w.items, w.selected));
+}
+
+pub fn gui_core_list_remove(ref s: GuiState, widget: int,
+                            index: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  if index < 0 || index >= len(w.items) {
+    return Result.Err("list index is outside the item range");
+  }
+  let kept = List[string]();
+  let i = 0;
+  while i < len(w.items) {
+    if i != index { push(ref kept, get(ref w.items, i)); }
+    i = i + 1;
+  }
+  w.items = kept;
+  if w.selected == index { w.selected = -1; }
+  else if w.selected > index { w.selected = w.selected - 1; }
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_window_set_region(ref s: GuiState, window: int,
+    region_name: string, widget: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let index = gui_core_region_from_name(region_name);
+  if index < 0 { return Result.Err("unknown region"); }
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if w.window != window { return Result.Err("widget belongs to another window"); }
+  let owner = get(ref s.windows, window - 1);
+  if gui_region_at(ref owner, index) != 0 {
+    return Result.Err("region already assigned");
+  }
+  gui_set_region_at(ref owner, index, widget);
+  set(ref s.windows, window - 1, owner);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_window_region_size(ref s: GuiState, window: int,
+    region_name: string, axis: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let index = gui_core_region_from_name(region_name);
+  if index < 0 { return Result.Err("unknown region"); }
+  if axis < 0 || axis > 1 { return Result.Err("unknown size axis"); }
+  let owner = get(ref s.windows, window - 1);
+  let widget = gui_region_at(ref owner, index);
+  if widget == 0 { return Result.Err("region is not assigned"); }
+  return gui_core_widget_size(ref s, widget, axis);
+}
+
+pub fn gui_core_splitter_create(ref s: GuiState, window: int,
+    orientation_name: string, edge_name: string, position: int,
+    minimum: int, maximum: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let orientation = gui_core_orientation_from_name(orientation_name);
+  let edge = gui_core_edge_from_name(edge_name);
+  if orientation < 0 || edge < 0 { return Result.Err("unknown splitter geometry"); }
+  if minimum > maximum || position < minimum || position > maximum {
+    return Result.Err("splitter limits are inconsistent");
+  }
+  push(ref s.splitters, GuiSplitter {
+    window: window, orientation: orientation, edge: edge,
+    position: position, minimum: minimum, maximum: maximum, used: false,
+    collapsed: false, open_position: position, auto_collapse: 0,
+  });
+  return Result.Ok(len(s.splitters));
+}
+
+fn gui_valid_window_splitter(ref s: GuiState, window: int,
+                             splitter: int) -> bool {
+  if !gui_valid_window(ref s, window) || !gui_valid_splitter(ref s, splitter) {
+    return false;
+  }
+  let sp = get(ref s.splitters, splitter - 1);
+  return sp.window == window;
+}
+
+fn gui_clamp_position(sp: GuiSplitter, value: int) -> int {
+  if value < sp.minimum { return sp.minimum; }
+  if value > sp.maximum { return sp.maximum; }
+  return value;
+}
+
+fn gui_store_splitter(ref s: GuiState, splitter: int, sp: GuiSplitter) {
+  set(ref s.splitters, splitter - 1, sp);
+}
+
+pub fn gui_core_splitter_set_collapsed(ref s: GuiState, window: int,
+    splitter: int, collapsed: bool) -> Result[int, string] {
+  if !gui_valid_window_splitter(ref s, window, splitter) {
+    return Result.Err("invalid splitter");
+  }
+  let sp = get(ref s.splitters, splitter - 1);
+  if collapsed {
+    if !sp.collapsed { sp.open_position = sp.position; }
+    sp.collapsed = true;
+    sp.position = 0;
+  } else {
+    sp.collapsed = false;
+    sp.position = gui_clamp_position(sp, sp.open_position);
+  }
+  gui_store_splitter(ref s, splitter, sp);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_splitter_set_auto_collapse(ref s: GuiState, window: int,
+    splitter: int, threshold: int) -> Result[int, string] {
+  if !gui_valid_window_splitter(ref s, window, splitter) {
+    return Result.Err("invalid splitter");
+  }
+  if threshold < 0 { return Result.Err("auto-collapse threshold is negative"); }
+  let sp = get(ref s.splitters, splitter - 1);
+  sp.auto_collapse = threshold;
+  gui_store_splitter(ref s, splitter, sp);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_splitter_toggle(ref s: GuiState, window: int,
+                                splitter: int) -> Result[int, string] {
+  if !gui_valid_window_splitter(ref s, window, splitter) {
+    return Result.Err("invalid splitter");
+  }
+  let sp = get(ref s.splitters, splitter - 1);
+  let collapsed = !sp.collapsed;
+  if collapsed {
+    if !sp.collapsed { sp.open_position = sp.position; }
+    sp.collapsed = true;
+    sp.position = 0;
+  } else {
+    sp.collapsed = false;
+    sp.position = gui_clamp_position(sp, sp.open_position);
+  }
+  gui_store_splitter(ref s, splitter, sp);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_splitter_resize(ref s: GuiState, window: int, splitter: int,
+                                delta: int) -> Result[int, string] {
+  if !gui_valid_window_splitter(ref s, window, splitter) {
+    return Result.Err("invalid splitter");
+  }
+  let sp = get(ref s.splitters, splitter - 1);
+  let base = sp.position;
+  if sp.collapsed { base = sp.open_position; }
+  sp.position = gui_clamp_position(sp, base + delta);
+  sp.open_position = sp.position;
+  sp.collapsed = false;
+  gui_store_splitter(ref s, splitter, sp);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_splitter_position(ref s: GuiState, splitter: int)
+    -> Result[int, string] {
+  if !gui_valid_splitter(ref s, splitter) {
+    return Result.Err("invalid splitter");
+  }
+  let sp = get(ref s.splitters, splitter - 1);
+  return Result.Ok(sp.position);
+}
+
+pub fn gui_core_splitter_collapsed(ref s: GuiState, splitter: int)
+    -> Result[bool, string] {
+  if !gui_valid_splitter(ref s, splitter) {
+    return Result.Err("invalid splitter");
+  }
+  let sp = get(ref s.splitters, splitter - 1);
+  return Result.Ok(sp.collapsed);
+}
+
+pub fn gui_core_layout_leaf(ref s: GuiState,
+                            widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  push(ref s.nodes, GuiLayoutNode {
+    window: w.window, kind: GUI_LEAF, widget: widget, orientation: 0,
+    splitter: 0, first: 0, second: 0, parent: 0,
+  });
+  return Result.Ok(len(s.nodes));
+}
+
+pub fn gui_core_layout_split(ref s: GuiState, window: int,
+    orientation_name: string, splitter: int,
+    first: int, second: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let orientation = gui_core_orientation_from_name(orientation_name);
+  if orientation < 0 { return Result.Err("unknown orientation"); }
+  if !gui_valid_splitter(ref s, splitter) { return Result.Err("invalid splitter"); }
+  if !gui_valid_node(ref s, first) || !gui_valid_node(ref s, second) {
+    return Result.Err("invalid layout node");
+  }
+  let sp = get(ref s.splitters, splitter - 1);
+  if sp.used || sp.window != window || sp.orientation != orientation {
+    return Result.Err("splitter is not available");
+  }
+  let a = get(ref s.nodes, first - 1);
+  let b = get(ref s.nodes, second - 1);
+  if a.parent != 0 || b.parent != 0 || a.window != window || b.window != window {
+    return Result.Err("layout node is already parented or from another window");
+  }
+  sp.used = true;
+  set(ref s.splitters, splitter - 1, sp);
+  a.parent = len(s.nodes) + 1;
+  b.parent = len(s.nodes) + 1;
+  set(ref s.nodes, first - 1, a);
+  set(ref s.nodes, second - 1, b);
+  push(ref s.nodes, GuiLayoutNode {
+    window: window, kind: GUI_SPLIT, widget: 0, orientation: orientation,
+    splitter: splitter, first: first, second: second, parent: 0,
+  });
+  return Result.Ok(len(s.nodes));
+}
+
+pub fn gui_core_layout_set_root(ref s: GuiState, window: int,
+                                node: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  if !gui_valid_node(ref s, node) { return Result.Err("invalid layout node"); }
+  let w = get(ref s.windows, window - 1);
+  if w.root != 0 { return Result.Err("layout root already installed"); }
+  let n = get(ref s.nodes, node - 1);
+  if n.window != window || n.parent != 0 {
+    return Result.Err("layout node is not a free root for this window");
+  }
+  w.root = node;
+  set(ref s.windows, window - 1, w);
+  return Result.Ok(0);
+}
+
+fn gui_apply_node(ref s: GuiState, node_id: int, x: int, y: int,
+                  width: int, height: int) {
+  let node = get(ref s.nodes, node_id - 1);
+  if node.kind == GUI_LEAF {
+    let w = get(ref s.widgets, node.widget - GUI_WIDGET_BASE);
+    w.x = x;
+    w.y = y;
+    w.width = width;
+    w.height = height;
+    set(ref s.widgets, node.widget - GUI_WIDGET_BASE, w);
+    return;
+  }
+  let sp = get(ref s.splitters, node.splitter - 1);
+  let total = height;
+  if node.orientation == GUI_COLUMNS { total = width; }
+  let collapsed = sp.collapsed;
+  if !collapsed && sp.auto_collapse > 0 && total < sp.auto_collapse {
+    collapsed = true;
+  }
+  let first_size = 0;
+  let second_size = 0;
+  if collapsed {
+    if sp.edge == GUI_TRAILING {
+      first_size = total;
+      second_size = 0;
+    } else {
+      first_size = 0;
+      second_size = total;
+    }
+  } else {
+    let position = gui_clamp_position(sp, sp.position);
+    if position > total { position = total; }
+    if sp.edge == GUI_TRAILING {
+      second_size = position;
+      first_size = total - position;
+    } else {
+      first_size = position;
+      second_size = total - position;
+    }
+  }
+  if node.orientation == GUI_COLUMNS {
+    gui_apply_node(ref s, node.first, x, y, first_size, height);
+    gui_apply_node(ref s, node.second, x + first_size, y, second_size, height);
+  } else {
+    gui_apply_node(ref s, node.first, x, y, width, first_size);
+    gui_apply_node(ref s, node.second, x, y + first_size, width, second_size);
+  }
+}
+
+fn gui_widget_is_layout_leaf(ref s: GuiState, window: int,
+                             widget: int) -> bool {
+  let i = 0;
+  while i < len(s.nodes) {
+    let node = get(ref s.nodes, i);
+    if node.kind == GUI_LEAF && node.window == window &&
+       node.widget == widget {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+// Applies the v0.13 anchors to widgets that are not layout-tree leaves. The
+// stored spec (x, y, width, height) is the requested relative position/inset;
+// parents are processed before children because parents are created first.
+fn gui_reflow_anchors(ref s: GuiState, window: int) {
+  let owner = get(ref s.windows, window - 1);
+  let i = 0;
+  while i < len(s.widgets) {
+    let widget = get(ref s.widgets, i);
+    if widget.window != window { i = i + 1; continue; }
+    let handle = GUI_WIDGET_BASE + i;
+    if gui_widget_is_layout_leaf(ref s, window, handle) {
+      i = i + 1;
+      continue;
+    }
+    let parent_w = owner.width;
+    let parent_h = owner.height;
+    if widget.parent != window {
+      let parent_index = widget.parent - GUI_WIDGET_BASE;
+      if parent_index < 0 || parent_index >= len(s.widgets) {
+        i = i + 1;
+        continue;
+      }
+      let parent = get(ref s.widgets, parent_index);
+      parent_w = parent.width;
+      parent_h = parent.height;
+    }
+    let x = widget.spec_x;
+    let y = widget.spec_y;
+    let width = widget.spec_w;
+    let height = widget.spec_h;
+    if widget.anchor == GUI_RIGHT {
+      x = parent_w - widget.spec_x - widget.spec_w;
+    } else if widget.anchor == GUI_FILL {
+      width = parent_w - widget.spec_x;
+      height = parent_h - widget.spec_y;
+    } else if widget.anchor == GUI_BOTTOM {
+      y = parent_h - widget.spec_y - widget.spec_h;
+    } else if widget.anchor == GUI_FILL_INSET {
+      width = parent_w - widget.spec_x - widget.spec_w;
+      height = parent_h - widget.spec_y - widget.spec_h;
+    } else if widget.anchor == GUI_BOTTOM_FILL {
+      width = parent_w - widget.spec_x - widget.spec_w;
+      y = parent_h - widget.spec_y - widget.spec_h;
+    } else if widget.anchor == GUI_FILL_HORIZONTAL {
+      width = parent_w - widget.spec_x - widget.spec_w;
+    } else if widget.anchor == GUI_BOTTOM_RIGHT {
+      x = parent_w - widget.spec_x - widget.spec_w;
+      y = parent_h - widget.spec_y - widget.spec_h;
+    }
+    if width < 1 { width = 1; }
+    if height < 1 { height = 1; }
+    widget.x = x;
+    widget.y = y;
+    widget.width = width;
+    widget.height = height;
+    set(ref s.widgets, i, widget);
+    i = i + 1;
+  }
+}
+
+// Recomputes widget rectangles from the layout root, current splitter state
+// and anchors. Backends call this after installing a root or changing a splitter.
+pub fn gui_core_layout_apply(ref s: GuiState,
+                             window: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let w = get(ref s.windows, window - 1);
+  if w.root == 0 { return Result.Err("window has no layout root"); }
+  gui_apply_node(ref s, w.root, 0, 0, w.width, w.height);
+  gui_reflow_anchors(ref s, window);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_window_resize(ref s: GuiState, window: int, width: int,
+                              height: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  if width < 1 || height < 1 { return Result.Err("window size must be positive"); }
+  let w = get(ref s.windows, window - 1);
+  w.width = width;
+  w.height = height;
+  set(ref s.windows, window - 1, w);
+  if w.root != 0 { gui_apply_node(ref s, w.root, 0, 0, width, height); }
+  gui_reflow_anchors(ref s, window);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_panel_visible(ref s: GuiState, panel: int,
+                              fallback: bool) -> Result[bool, string] {
+  if panel < 0 || panel >= GUI_PANEL_COUNT {
+    return Result.Err("unknown panel preference");
+  }
+  if panel < len(s.panels) {
+    let value = get(ref s.panels, panel);
+    if value >= 0 { return Result.Ok(value == 1); }
+  }
+  return Result.Ok(fallback);
+}
+
+pub fn gui_core_set_panel_visible(ref s: GuiState, panel: int,
+                                  visible: bool) -> Result[int, string] {
+  if panel < 0 || panel >= GUI_PANEL_COUNT {
+    return Result.Err("unknown panel preference");
+  }
+  while len(s.panels) <= panel { push(ref s.panels, -1); }
+  let value = 0;
+  if visible { value = 1; }
+  set(ref s.panels, panel, value);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_menu_set_enabled(ref s: GuiState, command: int,
+                                 enabled: bool) -> Result[int, string] {
+  if command <= 0 { return Result.Err("menu command is outside the range"); }
+  let i = 0;
+  while i < len(s.menus) {
+    let menu = get(ref s.menus, i);
+    if menu.command == command {
+      menu.enabled = enabled;
+      set(ref s.menus, i, menu);
+      return Result.Ok(0);
+    }
+    i = i + 1;
+  }
+  push(ref s.menus, GuiMenu { command: command, enabled: enabled });
+  return Result.Ok(0);
+}
+
+pub fn gui_core_menu_enabled(ref s: GuiState, command: int,
+                             fallback: bool) -> bool {
+  let i = 0;
+  while i < len(s.menus) {
+    let menu = get(ref s.menus, i);
+    if menu.command == command { return menu.enabled; }
+    i = i + 1;
+  }
+  return fallback;
+}
+
+pub fn gui_core_post_event(ref s: GuiState, window: int, kind: int,
+                           target: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  if !gui_core_event_valid(kind) {
+    return Result.Err("unknown event kind");
+  }
+  if target != 0 && !gui_valid_widget(ref s, target) {
+    return Result.Err("invalid event target");
+  }
+  push(ref s.events, GuiEvent { window: window, kind: kind, target: target });
+  return Result.Ok(0);
+}
+
+pub fn gui_core_next_event(ref s: GuiState,
+                           window: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let i = 0;
+  while i < len(s.events) {
+    let event = get(ref s.events, i);
+    if event.window == window && event.kind != 0 {
+      let w = get(ref s.windows, window - 1);
+      w.last_event = event.kind;
+      w.last_target = event.target;
+      set(ref s.windows, window - 1, w);
+      set(ref s.events, i, GuiEvent { window: window, kind: 0, target: 0 });
+      return Result.Ok(event.kind);
+    }
+    i = i + 1;
+  }
+  // A headless backend is non-blocking: no event is an ordinary zero.
+  return Result.Ok(0);
+}
+
+pub fn gui_core_event_target(ref s: GuiState,
+                             window: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  let w = get(ref s.windows, window - 1);
+  return Result.Ok(w.last_target);
+}
+
+// Deterministic ordered description used as the golden frame. It covers the
+// state a backend must reproduce: widgets, region assignments, splitters, the
+// layout tree in preorder, panel preferences, menus and the last event.
+pub fn gui_core_snapshot(ref s: GuiState, window: int) -> string {
+  if !gui_valid_window(ref s, window) { return "invalid-window"; }
+  let w = get(ref s.windows, window - 1);
+  let out = "window " + str(w.width) + "x" + str(w.height) +
+    " title=" + w.title + " focused=" + str(w.focused) + "\n";
+  out = out + "regions " + str(w.region_explorer) + "," +
+    str(w.region_editor) + "," + str(w.region_agent) + "," +
+    str(w.region_terminal) + "," + str(w.region_preview) + "\n";
+  let i = 0;
+  while i < len(s.panels) {
+    out = out + "panel " + str(i) + " " + str(get(ref s.panels, i)) + "\n";
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(s.menus) {
+    let menu = get(ref s.menus, i);
+    out = out + "menu " + str(menu.command) + " enabled=" +
+      str(menu.enabled) + "\n";
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(s.widgets) {
+    let widget = get(ref s.widgets, i);
+    if widget.window == window {
+      out = out + "widget " + str(GUI_WIDGET_BASE + i) + " " +
+        gui_kind_name(widget.kind) + " parent=" + str(widget.parent) +
+        " anchor=" + gui_anchor_name(widget.anchor) +
+        " bounds=" + str(widget.x) + "," + str(widget.y) + "," +
+        str(widget.width) + "," + str(widget.height) +
+        " visible=" + str(widget.visible) +
+        " readonly=" + str(widget.readonly) +
+        " masked=" + str(widget.masked) +
+        " cursor=" + str(widget.cursor_line) + ":" +
+        str(widget.cursor_column) +
+        " background=" + str(widget.background) +
+        " tooltip=" + widget.tooltip +
+        " glyph=" + widget.glyph +
+        " language=" + widget.language +
+        " image=" + widget.image_path +
+        " text=" + widget.text + "\n";
+      if gui_is_list_kind(widget.kind) {
+        let j = 0;
+        while j < len(widget.items) {
+          out = out + "item " + str(GUI_WIDGET_BASE + i) + "." + str(j) +
+            " " + if_str(widget.selected == j, "*", " ") +
+            get(ref widget.items, j) + "\n";
+          j = j + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(s.splitters) {
+    let sp = get(ref s.splitters, i);
+    if sp.window == window {
+      out = out + "splitter " + str(i + 1) + " " +
+        gui_orientation_name(sp.orientation) + " " + gui_edge_name(sp.edge) +
+        " " + str(sp.position) + " [" + str(sp.minimum) + "," +
+        str(sp.maximum) + "] collapsed=" + str(sp.collapsed) +
+        " auto=" + str(sp.auto_collapse) + "\n";
+    }
+    i = i + 1;
+  }
+  if w.root != 0 {
+    let stack = List[int]();
+    push(ref stack, w.root);
+    while len(stack) > 0 {
+      let id = pop(ref stack);
+      let node = get(ref s.nodes, id - 1);
+      out = out + "node " + str(id) + " " +
+        (if_str(node.kind == GUI_LEAF, "leaf", "split")) +
+        " parent=" + str(node.parent);
+      if node.kind == GUI_LEAF {
+        out = out + " widget=" + str(node.widget);
+      } else {
+        out = out + " " + gui_orientation_name(node.orientation) +
+          " splitter=" + str(node.splitter) + " first=" + str(node.first) +
+          " second=" + str(node.second);
+        push(ref stack, node.second);
+        push(ref stack, node.first);
+      }
+      out = out + "\n";
+    }
+  }
+  out = out + "event " + str(w.last_event) + " target=" + str(w.last_target) + "\n";
+  return out;
+}
+
+fn if_str(condition: bool, yes: string, no: string) -> string {
+  if condition { return yes; }
+  return no;
+}
+
+// ---------------------------------------------------- UI5 headless text metrics
+// Deterministic UTF-8 measurement and shaping/bidi/emoji segmentation for
+// layout and accessibility probes. Invalid UTF-8 is rejected. Grapheme
+// clusters keep combining marks, variation selectors, emoji modifiers and
+// ZWJ sequences together; emoji/flag/keycap clusters occupy two columns.
+pub struct GuiTextMetrics {
+  codepoints: int;
+  display_width: int;
+  lines: int;
+  wrapped_lines: int;
+}
+
+pub struct GuiTextShape {
+  codepoints: int;
+  clusters: int;
+  runs: int;
+  base_rtl: int;
+  display_width: int;
+  lines: int;
+  wrapped_lines: int;
+  emoji_clusters: int;
+  rtl_clusters: int;
+}
+
+struct GuiShapeState {
+  codepoints: int;
+  clusters: int;
+  runs: int;
+  base_rtl: int;
+  display_width: int;
+  lines: int;
+  wrapped_lines: int;
+  emoji_clusters: int;
+  rtl_clusters: int;
+  visual: int;
+  natural: int;
+  last_run_dir: int;
+  trace: string;
+  trace_enabled: int;
+}
+
+struct GuiClusterState {
+  start: int;
+  bytes: int;
+  cps: int;
+  base_cp: int;
+  has_rtl: int;
+  has_ltr: int;
+  has_emoji: int;
+  has_wide: int;
+  has_mark: int;
+  has_zwj: int;
+  has_vs16: int;
+  has_keycap: int;
+  has_ri: int;
+  has_visible: int;
+  has_control: int;
+  has_zero_format: int;
+  has_tab: int;
+  has_newline: int;
+  has_hangul: int;
+  has_v: int;
+  join_next: int;
+}
+
+fn gui_text_is_continuation(b: int) -> bool {
+  return (b & 0xC0) == 0x80;
+}
+
+fn gui_text_decode_at(text: string, index: int) -> Result[int, string] {
+  let b = byte_at(text, index);
+  if b < 0x80 { return Result.Ok(b); }
+  if b >= 0xC2 && b <= 0xDF {
+    if index + 1 >= len(text) ||
+       !gui_text_is_continuation(byte_at(text, index + 1)) {
+      return Result.Err("text is not valid UTF-8");
+    }
+    return Result.Ok((b - 0xC0) * 64 + (byte_at(text, index + 1) & 0x3F));
+  }
+  if b >= 0xE0 && b <= 0xEF {
+    if index + 2 >= len(text) ||
+       !gui_text_is_continuation(byte_at(text, index + 1)) ||
+       !gui_text_is_continuation(byte_at(text, index + 2)) {
+      return Result.Err("text is not valid UTF-8");
+    }
+    let b1 = byte_at(text, index + 1);
+    let b2 = byte_at(text, index + 2);
+    if (b == 0xE0 && b1 < 0xA0) || (b == 0xED && b1 >= 0xA0) {
+      return Result.Err("text is not valid UTF-8");
+    }
+    return Result.Ok((b - 0xE0) * 4096 + (b1 & 0x3F) * 64 + (b2 & 0x3F));
+  }
+  if b >= 0xF0 && b <= 0xF4 {
+    if index + 3 >= len(text) ||
+       !gui_text_is_continuation(byte_at(text, index + 1)) ||
+       !gui_text_is_continuation(byte_at(text, index + 2)) ||
+       !gui_text_is_continuation(byte_at(text, index + 3)) {
+      return Result.Err("text is not valid UTF-8");
+    }
+    let b1 = byte_at(text, index + 1);
+    let b2 = byte_at(text, index + 2);
+    let b3 = byte_at(text, index + 3);
+    if (b == 0xF0 && b1 < 0x90) || (b == 0xF4 && b1 >= 0x90) {
+      return Result.Err("text is not valid UTF-8");
+    }
+    return Result.Ok((b - 0xF0) * 262144 + (b1 & 0x3F) * 4096 +
+      (b2 & 0x3F) * 64 + (b3 & 0x3F));
+  }
+  return Result.Err("text is not valid UTF-8");
+}
+
+fn gui_text_cp_bytes(cp: int) -> int {
+  if cp < 0x80 { return 1; }
+  if cp < 0x800 { return 2; }
+  if cp < 0x10000 { return 3; }
+  return 4;
+}
+
+fn gui_text_zero_width(cp: int) -> bool {
+  return (cp >= 0x0300 && cp <= 0x036F) ||
+    (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+    (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+    (cp >= 0x20D0 && cp <= 0x20FF) ||
+    (cp >= 0xFE20 && cp <= 0xFE2F) ||
+    (cp >= 0x200B && cp <= 0x200F) ||
+    (cp >= 0x202A && cp <= 0x202E) ||
+    (cp >= 0x2060 && cp <= 0x206F) ||
+    (cp >= 0xFE00 && cp <= 0xFE0F) ||
+    (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+    cp == 0xFEFF;
+}
+
+fn gui_text_wide(cp: int) -> bool {
+  return (cp >= 0x1100 && cp <= 0x115F) ||
+    (cp >= 0x2E80 && cp <= 0xA4CF) ||
+    (cp >= 0xAC00 && cp <= 0xD7A3) ||
+    (cp >= 0xF900 && cp <= 0xFAFF) ||
+    (cp >= 0xFE10 && cp <= 0xFE19) ||
+    (cp >= 0xFE30 && cp <= 0xFE6F) ||
+    (cp >= 0xFF00 && cp <= 0xFF60) ||
+    (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+    (cp >= 0x1F300 && cp <= 0x1FAFF) ||
+    (cp >= 0x20000 && cp <= 0x3FFFD);
+}
+
+fn gui_text_is_digit(cp: int) -> bool {
+  return (cp >= 0x30 && cp <= 0x39) ||
+    (cp >= 0x0660 && cp <= 0x0669) ||
+    (cp >= 0x06F0 && cp <= 0x06F9) ||
+    (cp >= 0x0966 && cp <= 0x096F) ||
+    (cp >= 0x09E6 && cp <= 0x09EF) ||
+    (cp >= 0x0A66 && cp <= 0x0A6F) ||
+    (cp >= 0x0AE6 && cp <= 0x0AEF) ||
+    (cp >= 0x0B66 && cp <= 0x0B6F) ||
+    (cp >= 0x0BE6 && cp <= 0x0BEF) ||
+    (cp >= 0x0C66 && cp <= 0x0C6F) ||
+    (cp >= 0x0CE6 && cp <= 0x0CEF) ||
+    (cp >= 0x0D66 && cp <= 0x0D6F) ||
+    (cp >= 0x0E50 && cp <= 0x0E59) ||
+    (cp >= 0x0ED0 && cp <= 0x0ED9);
+}
+
+fn gui_text_is_rtl_strong(cp: int) -> bool {
+  return (cp >= 0x0590 && cp <= 0x05FF) ||
+    (cp >= 0x0620 && cp <= 0x064A) ||
+    (cp >= 0x066E && cp <= 0x066F) ||
+    (cp >= 0x0671 && cp <= 0x06D3) ||
+    cp == 0x06D5 ||
+    (cp >= 0x06E5 && cp <= 0x06E6) ||
+    (cp >= 0x06EE && cp <= 0x06FF) ||
+    (cp >= 0x0710 && cp <= 0x072F) ||
+    (cp >= 0x0750 && cp <= 0x077F) ||
+    (cp >= 0x0780 && cp <= 0x07BF) ||
+    (cp >= 0x07C0 && cp <= 0x07FF) ||
+    (cp >= 0x0800 && cp <= 0x085F) ||
+    (cp >= 0x08A0 && cp <= 0x08FF) ||
+    (cp >= 0xFB50 && cp <= 0xFDFF) ||
+    (cp >= 0xFE70 && cp <= 0xFEFF);
+}
+
+fn gui_text_is_ltr_strong(cp: int) -> bool {
+  return (cp >= 0x41 && cp <= 0x5A) ||
+    (cp >= 0x61 && cp <= 0x7A) ||
+    (cp >= 0x00C0 && cp <= 0x02AF) ||
+    (cp >= 0x0370 && cp <= 0x03FF) ||
+    (cp >= 0x0400 && cp <= 0x052F) ||
+    (cp >= 0x0530 && cp <= 0x058F) ||
+    (cp >= 0x0900 && cp <= 0x0DFF) ||
+    (cp >= 0x0E00 && cp <= 0x0E7F) ||
+    (cp >= 0x3040 && cp <= 0x30FF) ||
+    (cp >= 0x3400 && cp <= 0x9FFF) ||
+    (cp >= 0xAC00 && cp <= 0xD7A3) ||
+    (cp >= 0xF900 && cp <= 0xFAFF) ||
+    (cp >= 0xFF66 && cp <= 0xFFDC);
+}
+
+fn gui_text_is_extend_cp(cp: int) -> bool {
+  return (cp >= 0x0300 && cp <= 0x036F) ||
+    (cp >= 0x0483 && cp <= 0x0489) ||
+    (cp >= 0x0591 && cp <= 0x05BD) ||
+    cp == 0x05BF ||
+    (cp >= 0x05C1 && cp <= 0x05C2) ||
+    (cp >= 0x05C4 && cp <= 0x05C5) ||
+    cp == 0x05C7 ||
+    (cp >= 0x0610 && cp <= 0x061A) ||
+    (cp >= 0x064B && cp <= 0x065F) ||
+    cp == 0x0670 ||
+    (cp >= 0x06D6 && cp <= 0x06ED) ||
+    cp == 0x0711 ||
+    (cp >= 0x0730 && cp <= 0x074A) ||
+    (cp >= 0x07A6 && cp <= 0x07B0) ||
+    (cp >= 0x07EB && cp <= 0x07F3) ||
+    (cp >= 0x0816 && cp <= 0x082D) ||
+    (cp >= 0x0859 && cp <= 0x085B) ||
+    (cp >= 0x08D3 && cp <= 0x08FF) ||
+    (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+    (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+    (cp >= 0x20D0 && cp <= 0x20FF) ||
+    (cp >= 0x3099 && cp <= 0x309A) ||
+    (cp >= 0xFE20 && cp <= 0xFE2F) ||
+    (cp >= 0xFE00 && cp <= 0xFE0F) ||
+    (cp >= 0xE0100 && cp <= 0xE01EF) ||
+    (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+    (cp >= 0xE0020 && cp <= 0xE007F);
+}
+
+fn gui_text_is_zero_format(cp: int) -> bool {
+  return cp == 0x200B || cp == 0x200C || cp == 0x200E || cp == 0x200F ||
+    (cp >= 0x202A && cp <= 0x202E) ||
+    (cp >= 0x2060 && cp <= 0x206F) ||
+    cp == 0xFEFF;
+}
+
+fn gui_text_is_regional(cp: int) -> bool {
+  return cp >= 0x1F1E6 && cp <= 0x1F1FF;
+}
+
+fn gui_text_is_hangul_l(cp: int) -> bool {
+  return (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0xA960 && cp <= 0xA97C);
+}
+
+fn gui_text_is_hangul_v(cp: int) -> bool {
+  return (cp >= 0x1160 && cp <= 0x11A7) || (cp >= 0xD7B0 && cp <= 0xD7C6);
+}
+
+fn gui_text_is_hangul_t(cp: int) -> bool {
+  return (cp >= 0x11A8 && cp <= 0x11FF) || (cp >= 0xD7CB && cp <= 0xD7FB);
+}
+
+fn gui_cluster_reset(ref cl: GuiClusterState, start: int) {
+  cl.start = start;
+  cl.bytes = 0;
+  cl.cps = 0;
+  cl.base_cp = 0;
+  cl.has_rtl = 0;
+  cl.has_ltr = 0;
+  cl.has_emoji = 0;
+  cl.has_wide = 0;
+  cl.has_mark = 0;
+  cl.has_zwj = 0;
+  cl.has_vs16 = 0;
+  cl.has_keycap = 0;
+  cl.has_ri = 0;
+  cl.has_visible = 0;
+  cl.has_control = 0;
+  cl.has_zero_format = 0;
+  cl.has_tab = 0;
+  cl.has_newline = 0;
+  cl.has_hangul = 0;
+  cl.has_v = 0;
+  cl.join_next = 0;
+}
+
+fn gui_cluster_mark_cp(ref cl: GuiClusterState, cp: int) {
+  if cp == 0x200D {
+    cl.has_zwj = 1;
+    cl.join_next = 1;
+    cl.has_mark = 1;
+    return;
+  }
+  if gui_text_is_extend_cp(cp) {
+    cl.has_mark = 1;
+    if cp == 0xFE0F { cl.has_vs16 = 1; }
+    if cp == 0x20E3 { cl.has_keycap = 1; }
+    return;
+  }
+  if gui_text_is_zero_format(cp) {
+    cl.has_zero_format = 1;
+    return;
+  }
+  if cp == 9 {
+    cl.has_tab = 1;
+    cl.has_visible = 1;
+    return;
+  }
+  if cp == 10 || cp == 13 {
+    cl.has_newline = 1;
+    return;
+  }
+  if cp < 0x20 || cp == 0x7F {
+    cl.has_control = 1;
+    return;
+  }
+  cl.has_visible = 1;
+  if gui_text_is_digit(cp) {
+    return;
+  }
+  if gui_text_is_rtl_strong(cp) { cl.has_rtl = 1; return; }
+  if gui_text_is_ltr_strong(cp) { cl.has_ltr = 1; }
+  if (cp >= 0x2600 && cp <= 0x27BF) ||
+     (cp >= 0x1F000 && cp <= 0x1FAFF) ||
+     gui_text_is_regional(cp) {
+    cl.has_emoji = 1;
+  }
+  if gui_text_is_regional(cp) { cl.has_ri = cl.has_ri + 1; }
+  if gui_text_wide(cp) { cl.has_wide = 1; }
+  if gui_text_is_hangul_l(cp) { cl.has_hangul = 1; cl.has_v = 0; }
+  if gui_text_is_hangul_v(cp) { cl.has_hangul = 1; cl.has_v = 1; }
+  if gui_text_is_hangul_t(cp) { cl.has_hangul = 1; }
+}
+
+fn gui_shape_emit(ref st: GuiShapeState, start: int, bytes: int,
+    is_tab: bool, is_newline: bool, is_control: bool, is_zero: bool,
+    is_emoji: bool, is_wide: bool, is_zwj: bool, is_flag: bool,
+    is_keycap: bool, is_mark: bool, strong_dir: int, tab_width: int,
+    max_width: int) {
+  let width = 1;
+  if is_newline || is_control || is_zero {
+    width = 0;
+  } else if is_tab {
+    width = tab_width - (st.visual % tab_width);
+  } else if is_emoji || is_wide {
+    width = 2;
+  }
+  let resolved = strong_dir;
+  if resolved == 0 {
+    if st.last_run_dir != 0 { resolved = st.last_run_dir; }
+    else if st.base_rtl == 1 { resolved = 2; }
+    else { resolved = 1; }
+  }
+  if resolved != st.last_run_dir {
+    st.runs = st.runs + 1;
+    st.last_run_dir = resolved;
+  }
+  if resolved == 2 { st.rtl_clusters = st.rtl_clusters + 1; }
+  if is_emoji { st.emoji_clusters = st.emoji_clusters + 1; }
+  st.clusters = st.clusters + 1;
+  if is_newline {
+    if st.natural > st.display_width { st.display_width = st.natural; }
+    st.natural = 0;
+    st.visual = 0;
+    st.lines = st.lines + 1;
+    st.wrapped_lines = st.wrapped_lines + 1;
+  } else {
+    if width > 0 && st.visual > 0 && st.visual + width > max_width {
+      st.wrapped_lines = st.wrapped_lines + 1;
+      st.visual = 0;
+    }
+    st.natural = st.natural + width;
+    st.visual = st.visual + width;
+  }
+  if st.trace_enabled == 1 {
+    let flags = "";
+    if is_tab { flags = flags + "t"; }
+    if is_newline { flags = flags + "b"; }
+    if is_control { flags = flags + "c"; }
+    if is_zero { flags = flags + "z"; }
+    if is_emoji { flags = flags + "e"; }
+    if is_wide { flags = flags + "w"; }
+    if is_zwj { flags = flags + "j"; }
+    if is_flag { flags = flags + "f"; }
+    if is_keycap { flags = flags + "k"; }
+    if is_mark { flags = flags + "m"; }
+    let dir = "L";
+    if resolved == 2 { dir = "R"; }
+    if len(st.trace) > 0 { st.trace = st.trace + "|"; }
+    st.trace = st.trace + str(start) + ":" + str(bytes) + ":" + str(width) +
+      ":" + dir + ":" + flags;
+  }
+}
+
+fn gui_cluster_finalize(ref st: GuiShapeState, ref cl: GuiClusterState,
+    tab_width: int, max_width: int) {
+  let is_keycap = cl.has_keycap == 1 &&
+    (cl.base_cp == 0x23 || cl.base_cp == 0x2A ||
+     (cl.base_cp >= 0x30 && cl.base_cp <= 0x39));
+  let is_flag = cl.has_ri >= 2;
+  let is_emoji = cl.has_emoji == 1 || is_keycap || is_flag ||
+    (cl.has_vs16 == 1 && cl.base_cp >= 0x2600 && cl.base_cp <= 0x27BF) ||
+    (cl.has_zwj == 1 && cl.has_emoji == 1);
+  let is_wide = cl.has_wide == 1 && !is_emoji;
+  let is_tab = cl.has_tab == 1;
+  let is_newline = cl.has_newline == 1;
+  let is_control = cl.has_control == 1;
+  let is_zero = !is_emoji && !is_wide && !is_tab && !is_newline &&
+    !is_control && (cl.has_visible == 0 || cl.has_zero_format == 1);
+  let strong_dir = 0;
+  if cl.has_rtl == 1 && cl.has_ltr == 0 { strong_dir = 2; }
+  else if cl.has_ltr == 1 && cl.has_rtl == 0 { strong_dir = 1; }
+  else if cl.has_rtl == 1 && cl.has_ltr == 1 {
+    if st.base_rtl == 1 { strong_dir = 2; } else { strong_dir = 1; }
+  }
+  gui_shape_emit(ref st, cl.start, cl.bytes, is_tab, is_newline, is_control,
+    is_zero, is_emoji, is_wide, cl.has_zwj == 1, is_flag, is_keycap,
+    cl.has_mark == 1, strong_dir, tab_width, max_width);
+}
+
+fn gui_core_text_shape_impl(text: string, tab_width: int, max_width: int,
+    trace_enabled: int, ref shape: GuiTextShape) -> Result[string, string] {
+  if tab_width < 1 || tab_width > 16 || max_width < 1 {
+    return Result.Err("text measurement limits are invalid");
+  }
+  if trace_enabled == 1 && len(text) > 16384 {
+    return Result.Err("text exceeds the 16 KiB shape trace limit");
+  }
+  let base_rtl = 0;
+  let found_strong = 0;
+  let scan = 0;
+  let cp = 0;
+  while scan < len(text) {
+    match gui_text_decode_at(text, scan) {
+      Result.Ok(value) => { cp = value; }
+      Result.Err(why) => { return Result.Err(why); }
+    }
+    if found_strong == 0 {
+      if gui_text_is_digit(cp) {
+      } else if gui_text_is_rtl_strong(cp) {
+        base_rtl = 1;
+        found_strong = 1;
+      } else if gui_text_is_ltr_strong(cp) {
+        base_rtl = 0;
+        found_strong = 1;
+      }
+    }
+    scan = scan + gui_text_cp_bytes(cp);
+  }
+  let st = GuiShapeState {
+    codepoints: 0, clusters: 0, runs: 0, base_rtl: base_rtl,
+    display_width: 0, lines: 1, wrapped_lines: 1, emoji_clusters: 0,
+    rtl_clusters: 0, visual: 0, natural: 0, last_run_dir: 0,
+    trace: "", trace_enabled: trace_enabled
+  };
+  let cl = GuiClusterState {
+    start: 0, bytes: 0, cps: 0, base_cp: 0, has_rtl: 0, has_ltr: 0,
+    has_emoji: 0, has_wide: 0, has_mark: 0, has_zwj: 0, has_vs16: 0,
+    has_keycap: 0, has_ri: 0, has_visible: 0, has_control: 0,
+    has_zero_format: 0, has_tab: 0, has_newline: 0, has_hangul: 0,
+    has_v: 0, join_next: 0
+  };
+  let i = 0;
+  let have_cluster = 0;
+  let last_cp = 0;
+  while i < len(text) {
+    match gui_text_decode_at(text, i) {
+      Result.Ok(value) => { cp = value; }
+      Result.Err(why) => { return Result.Err(why); }
+    }
+    let advance = gui_text_cp_bytes(cp);
+    st.codepoints = st.codepoints + 1;
+    let extend = 0;
+    if have_cluster == 1 {
+      if cl.join_next == 1 { extend = 1; }
+      else if cp == 0x200D { extend = 1; }
+      else if gui_text_is_extend_cp(cp) { extend = 1; }
+      else if gui_text_is_regional(cp) && cl.has_ri == 1 && cl.cps == 1 &&
+              cl.has_zwj == 0 { extend = 1; }
+      else if last_cp == 13 && cp == 10 { extend = 1; }
+      else if gui_text_is_hangul_v(cp) && cl.has_hangul == 1 &&
+              cl.has_v == 0 { extend = 1; }
+      else if gui_text_is_hangul_t(cp) && cl.has_hangul == 1 {
+        extend = 1;
+      }
+    }
+    if extend == 0 {
+      if have_cluster == 1 {
+        gui_cluster_finalize(ref st, ref cl, tab_width, max_width);
+      }
+      gui_cluster_reset(ref cl, i);
+      cl.bytes = advance;
+      cl.cps = 1;
+      cl.base_cp = cp;
+      gui_cluster_mark_cp(ref cl, cp);
+      have_cluster = 1;
+    } else {
+      cl.bytes = cl.bytes + advance;
+      cl.cps = cl.cps + 1;
+      if cp != 0x200D { cl.join_next = 0; }
+      if gui_text_is_regional(cp) { cl.has_ri = cl.has_ri + 1; }
+      if cp == 0x200D {
+        cl.has_zwj = 1;
+        cl.join_next = 1;
+        cl.has_mark = 1;
+      } else if gui_text_is_extend_cp(cp) {
+        cl.has_mark = 1;
+        if cp == 0xFE0F { cl.has_vs16 = 1; }
+        if cp == 0x20E3 { cl.has_keycap = 1; }
+      } else if cp == 10 && last_cp == 13 {
+      } else {
+        cl.join_next = 0;
+        if gui_text_is_hangul_v(cp) { cl.has_hangul = 1; cl.has_v = 1; }
+        if gui_text_is_hangul_t(cp) { cl.has_hangul = 1; }
+      }
+    }
+    last_cp = cp;
+    i = i + advance;
+  }
+  if have_cluster == 1 {
+    gui_cluster_finalize(ref st, ref cl, tab_width, max_width);
+  }
+  if st.natural > st.display_width { st.display_width = st.natural; }
+  shape.codepoints = st.codepoints;
+  shape.clusters = st.clusters;
+  shape.runs = st.runs;
+  shape.base_rtl = st.base_rtl;
+  shape.display_width = st.display_width;
+  shape.lines = st.lines;
+  shape.wrapped_lines = st.wrapped_lines;
+  shape.emoji_clusters = st.emoji_clusters;
+  shape.rtl_clusters = st.rtl_clusters;
+  return Result.Ok(st.trace);
+}
+
+pub fn gui_core_text_shape(text: string, tab_width: int, max_width: int,
+    ref shape: GuiTextShape) -> Result[int, string] {
+  match gui_core_text_shape_impl(text, tab_width, max_width, 0, ref shape) {
+    Result.Ok(_) => { return Result.Ok(0); }
+    Result.Err(why) => { return Result.Err(why); }
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_core_text_shape_trace(text: string, tab_width: int,
+    max_width: int) -> Result[string, string] {
+  let shape = GuiTextShape {
+    codepoints: 0, clusters: 0, runs: 0, base_rtl: 0, display_width: 0,
+    lines: 1, wrapped_lines: 1, emoji_clusters: 0, rtl_clusters: 0
+  };
+  return gui_core_text_shape_impl(text, tab_width, max_width, 1, ref shape);
+}
+
+pub fn gui_core_text_measure(text: string, tab_width: int, max_width: int,
+    ref metrics: GuiTextMetrics) -> Result[int, string] {
+  let shape = GuiTextShape {
+    codepoints: 0, clusters: 0, runs: 0, base_rtl: 0, display_width: 0,
+    lines: 1, wrapped_lines: 1, emoji_clusters: 0, rtl_clusters: 0
+  };
+  match gui_core_text_shape_impl(text, tab_width, max_width, 0, ref shape) {
+    Result.Ok(_) => { }
+    Result.Err(why) => { return Result.Err(why); }
+  }
+  metrics = GuiTextMetrics { codepoints: shape.codepoints,
+    display_width: shape.display_width, lines: shape.lines,
+    wrapped_lines: shape.wrapped_lines };
+  return Result.Ok(0);
+}
+
+// ---- Portable lifecycle and surface state (MF1 mobile) --------------------
+// The same state machine on Android, iOS and desktop: the backend reports
+// lifecycle, size, density and safe-area changes; gui_core keeps them
+// validated so the UI tree does not have to know the platform.
+pub const GUI_LIFECYCLE_CREATED = 0;
+pub const GUI_LIFECYCLE_STARTED = 1;
+pub const GUI_LIFECYCLE_RESUMED = 2;
+pub const GUI_LIFECYCLE_PAUSED = 3;
+pub const GUI_LIFECYCLE_STOPPED = 4;
+pub const GUI_LIFECYCLE_DESTROYED = 5;
+
+struct GuiLifecycle {
+  state: int;
+  width: int;
+  height: int;
+  density: int;   // dpi
+  safe_top: int;
+  safe_bottom: int;
+  safe_left: int;
+  safe_right: int;
+}
+
+pub fn gui_lifecycle_new() -> GuiLifecycle {
+  return GuiLifecycle { state: GUI_LIFECYCLE_CREATED, width: 0, height: 0,
+    density: 0, safe_top: 0, safe_bottom: 0, safe_left: 0, safe_right: 0 };
+}
+
+pub fn gui_lifecycle_state_name(state: int) -> string {
+  if state == GUI_LIFECYCLE_CREATED { return "created"; }
+  if state == GUI_LIFECYCLE_STARTED { return "started"; }
+  if state == GUI_LIFECYCLE_RESUMED { return "resumed"; }
+  if state == GUI_LIFECYCLE_PAUSED { return "paused"; }
+  if state == GUI_LIFECYCLE_STOPPED { return "stopped"; }
+  if state == GUI_LIFECYCLE_DESTROYED { return "destroyed"; }
+  return "unknown";
+}
+
+// Only the transitions an Android/iOS lifecycle actually delivers are legal.
+pub fn gui_lifecycle_transition(ref lc: GuiLifecycle, next: int) -> bool {
+  let cur = lc.state;
+  if cur == GUI_LIFECYCLE_DESTROYED { return false; }
+  let ok = 0;
+  if next == GUI_LIFECYCLE_DESTROYED { ok = 1; }
+  else if cur == GUI_LIFECYCLE_CREATED && next == GUI_LIFECYCLE_STARTED { ok = 1; }
+  else if cur == GUI_LIFECYCLE_STARTED &&
+          (next == GUI_LIFECYCLE_RESUMED || next == GUI_LIFECYCLE_STOPPED) { ok = 1; }
+  else if cur == GUI_LIFECYCLE_RESUMED && next == GUI_LIFECYCLE_PAUSED { ok = 1; }
+  else if cur == GUI_LIFECYCLE_PAUSED &&
+          (next == GUI_LIFECYCLE_RESUMED || next == GUI_LIFECYCLE_STOPPED) { ok = 1; }
+  else if cur == GUI_LIFECYCLE_STOPPED && next == GUI_LIFECYCLE_STARTED { ok = 1; }
+  if ok == 0 { return false; }
+  lc.state = next;
+  return true;
+}
+
+pub fn gui_lifecycle_visible(ref lc: GuiLifecycle) -> bool {
+  return lc.state == GUI_LIFECYCLE_RESUMED;
+}
+
+pub fn gui_lifecycle_resize(ref lc: GuiLifecycle, width: int, height: int,
+                            density: int) -> bool {
+  if width < 1 || width > 16384 || height < 1 || height > 16384 ||
+     density < 1 || density > 1000 {
+    return false;
+  }
+  if lc.safe_top + lc.safe_bottom >= height ||
+     lc.safe_left + lc.safe_right >= width {
+    return false;
+  }
+  lc.width = width;
+  lc.height = height;
+  lc.density = density;
+  return true;
+}
+
+pub fn gui_lifecycle_set_insets(ref lc: GuiLifecycle, top: int, bottom: int,
+                                left: int, right: int) -> bool {
+  if top < 0 || bottom < 0 || left < 0 || right < 0 { return false; }
+  if lc.width > 0 && (left + right >= lc.width || top + bottom >= lc.height) {
+    return false;
+  }
+  lc.safe_top = top;
+  lc.safe_bottom = bottom;
+  lc.safe_left = left;
+  lc.safe_right = right;
+  return true;
+}
+
+pub fn gui_lifecycle_safe_width(ref lc: GuiLifecycle) -> int {
+  return lc.width - lc.safe_left - lc.safe_right;
+}
+
+pub fn gui_lifecycle_safe_height(ref lc: GuiLifecycle) -> int {
+  return lc.height - lc.safe_top - lc.safe_bottom;
+}
+
+// ---- Portable touch input (MF1 mobile) ------------------------------------
+// Parallel lists keep the struct scalar-friendly: pointer id -> position,
+// press origin and active flag. Coordinates are surface pixels validated
+// against the current surface bounds; the backend feeds DOWN/MOVE/UP/CANCEL.
+pub const GUI_TOUCH_MAX_POINTERS = 10;
+pub const GUI_TOUCH_TAP = 0;
+pub const GUI_TOUCH_DRAG = 1;
+
+struct GuiTouchState {
+  ids: List[int];
+  xs: List[int];
+  ys: List[int];
+  start_xs: List[int];
+  start_ys: List[int];
+  plat_widget: int;      // captured platform view handle, 0 when none
+  plat_pointer: int;
+  plat_x: int;           // last local coordinates of the captured pointer
+  plat_y: int;
+  cancel_widget: int;    // pending cancel for the backend to deliver
+  cancel_pointer: int;
+  cancel_x: int;
+  cancel_y: int;
+}
+
+pub fn gui_touch_new() -> GuiTouchState {
+  return GuiTouchState { ids: List[int](), xs: List[int](), ys: List[int](),
+    start_xs: List[int](), start_ys: List[int](), plat_widget: 0,
+    plat_pointer: -1, plat_x: 0, plat_y: 0, cancel_widget: 0,
+    cancel_pointer: -1, cancel_x: 0, cancel_y: 0 };
+}
+
+pub fn gui_touch_platform_widget(ref t: GuiTouchState) -> int {
+  return t.plat_widget;
+}
+pub fn gui_touch_platform_pointer(ref t: GuiTouchState) -> int {
+  return t.plat_pointer;
+}
+pub fn gui_touch_platform_local_x(ref t: GuiTouchState) -> int {
+  return t.plat_x;
+}
+pub fn gui_touch_platform_local_y(ref t: GuiTouchState) -> int {
+  return t.plat_y;
+}
+
+pub fn gui_touch_platform_capture(ref t: GuiTouchState, widget: int, id: int,
+                                  x: int, y: int) {
+  t.plat_widget = widget;
+  t.plat_pointer = id;
+  t.plat_x = x;
+  t.plat_y = y;
+}
+
+pub fn gui_touch_platform_update(ref t: GuiTouchState, x: int, y: int) {
+  t.plat_x = x;
+  t.plat_y = y;
+}
+
+fn gui_touch_platform_cancel(ref t: GuiTouchState) {
+  if t.plat_widget != 0 {
+    t.cancel_widget = t.plat_widget;
+    t.cancel_pointer = t.plat_pointer;
+    t.cancel_x = t.plat_x;
+    t.cancel_y = t.plat_y;
+  }
+  t.plat_widget = 0;
+  t.plat_pointer = -1;
+}
+
+pub fn gui_touch_platform_clear(ref t: GuiTouchState) {
+  t.plat_widget = 0;
+  t.plat_pointer = -1;
+}
+
+pub fn gui_touch_platform_cancel_widget(ref t: GuiTouchState) -> int {
+  return t.cancel_widget;
+}
+pub fn gui_touch_platform_cancel_pointer(ref t: GuiTouchState) -> int {
+  return t.cancel_pointer;
+}
+pub fn gui_touch_platform_cancel_x(ref t: GuiTouchState) -> int {
+  return t.cancel_x;
+}
+pub fn gui_touch_platform_cancel_y(ref t: GuiTouchState) -> int {
+  return t.cancel_y;
+}
+pub fn gui_touch_platform_clear_cancel(ref t: GuiTouchState) {
+  t.cancel_widget = 0;
+  t.cancel_pointer = -1;
+  t.cancel_x = 0;
+  t.cancel_y = 0;
+}
+
+pub fn gui_touch_pointer_count(ref t: GuiTouchState) -> int {
+  return len(t.ids);
+}
+
+pub fn gui_touch_index(ref t: GuiTouchState, id: int) -> int {
+  let i = 0;
+  while i < len(t.ids) {
+    if get(ref t.ids, i) == id { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+pub fn gui_touch_has(ref t: GuiTouchState, id: int) -> bool {
+  return gui_touch_index(ref t, id) >= 0;
+}
+
+fn gui_touch_bounds(x: int, y: int, max_x: int, max_y: int) -> bool {
+  return x >= 0 && y >= 0 && x < max_x && y < max_y;
+}
+
+pub fn gui_touch_down(ref t: GuiTouchState, id: int, x: int, y: int,
+                      max_x: int, max_y: int) -> bool {
+  if id < 0 || !gui_touch_bounds(x, y, max_x, max_y) { return false; }
+  if gui_touch_has(ref t, id) || len(t.ids) >= GUI_TOUCH_MAX_POINTERS {
+    return false;
+  }
+  push(ref t.ids, id);
+  push(ref t.xs, x);
+  push(ref t.ys, y);
+  push(ref t.start_xs, x);
+  push(ref t.start_ys, y);
+  return true;
+}
+
+pub fn gui_touch_move(ref t: GuiTouchState, id: int, x: int, y: int,
+                      max_x: int, max_y: int) -> bool {
+  let i = gui_touch_index(ref t, id);
+  if i < 0 || !gui_touch_bounds(x, y, max_x, max_y) { return false; }
+  set(ref t.xs, i, x);
+  set(ref t.ys, i, y);
+  return true;
+}
+
+// Ends a pointer: 0 for a tap (within `slop` of the press origin on both
+// axes), 1 for a drag, -1 when the pointer or coordinates are invalid. The
+// pointer is removed on success.
+pub fn gui_touch_up(ref t: GuiTouchState, id: int, x: int, y: int,
+                    max_x: int, max_y: int, slop: int) -> int {
+  let i = gui_touch_index(ref t, id);
+  if i < 0 || slop < 0 || !gui_touch_bounds(x, y, max_x, max_y) { return 0 - 1; }
+  let dx = x - get(ref t.start_xs, i);
+  if dx < 0 { dx = 0 - dx; }
+  let dy = y - get(ref t.start_ys, i);
+  if dy < 0 { dy = 0 - dy; }
+  let kind = GUI_TOUCH_DRAG;
+  if dx <= slop && dy <= slop { kind = GUI_TOUCH_TAP; }
+  gui_touch_remove_at(ref t, i);
+  return kind;
+}
+
+pub fn gui_touch_cancel(ref t: GuiTouchState, id: int) -> bool {
+  let i = gui_touch_index(ref t, id);
+  if i < 0 { return false; }
+  if t.plat_widget != 0 && t.plat_pointer == id {
+    gui_touch_platform_cancel(ref t);
+  }
+  gui_touch_remove_at(ref t, i);
+  return true;
+}
+
+fn gui_touch_remove_at(ref t: GuiTouchState, index: int) {
+  let last = len(t.ids) - 1;
+  set(ref t.ids, index, get(ref t.ids, last));
+  set(ref t.xs, index, get(ref t.xs, last));
+  set(ref t.ys, index, get(ref t.ys, last));
+  set(ref t.start_xs, index, get(ref t.start_xs, last));
+  set(ref t.start_ys, index, get(ref t.start_ys, last));
+  let dropped_id = pop(ref t.ids);
+  let dropped_x = pop(ref t.xs);
+  let dropped_y = pop(ref t.ys);
+  let dropped_sx = pop(ref t.start_xs);
+  let dropped_sy = pop(ref t.start_ys);
+}
+
+// Cancel every active pointer (a lost focus or a paused app).
+pub fn gui_touch_cancel_all(ref t: GuiTouchState) -> int {
+  let count = len(t.ids);
+  gui_touch_platform_cancel(ref t);
+  while len(t.ids) > 0 { let dropped = pop(ref t.ids); }
+  while len(t.xs) > 0 { let dropped = pop(ref t.xs); }
+  while len(t.ys) > 0 { let dropped = pop(ref t.ys); }
+  while len(t.start_xs) > 0 { let dropped = pop(ref t.start_xs); }
+  while len(t.start_ys) > 0 { let dropped = pop(ref t.start_ys); }
+  return count;
+}
+
+// Topmost visible widget of `window` containing the logical point, or 0.
+// Widgets are created in paint order, so the reverse walk is the top one.
+pub fn gui_core_widget_at(ref s: GuiState, window: int, x: int,
+                          y: int) -> int {
+  let i = len(s.widgets) - 1;
+  while i >= 0 {
+    let w = get(ref s.widgets, i);
+    if w.window == window && w.visible && x >= w.x && y >= w.y &&
+       x < w.x + w.width && y < w.y + w.height {
+      return GUI_WIDGET_BASE + i;
+    }
+    i = i - 1;
+  }
+  return 0;
+}
+
+// Touch arrives in physical pixels; the layout works in logical units at
+// 160 dpi, so the backend converts at the edge. Invalid density is -1.
+pub fn gui_touch_to_logical(physical: int, density: int) -> int {
+  if density <= 0 { return 0 - 1; }
+  return (physical * 160 + density / 2) / density;
+}
+
+pub fn gui_touch_to_physical(logical: int, density: int) -> int {
+  if density <= 0 { return 0 - 1; }
+  return (logical * density + 80) / 160;
+}
+
+struct GuiTouchEvent {
+  widget: int;   // target handle, 0 when no widget contains the point
+  x: int;        // logical coordinates
+  y: int;
+}
+
+// Route a physical touch point to the topmost widget of `window`, converting
+// to logical units with the surface density.
+pub fn gui_core_touch_dispatch(ref s: GuiState, window: int, x: int, y: int,
+                               density: int) -> GuiTouchEvent {
+  let lx = gui_touch_to_logical(x, density);
+  let ly = gui_touch_to_logical(y, density);
+  let widget = 0;
+  if lx >= 0 && ly >= 0 {
+    widget = gui_core_widget_at(ref s, window, lx, ly);
+  }
+  return GuiTouchEvent { widget: widget, x: lx, y: ly };
+}
+
+pub fn gui_touch_delta_x(ref t: GuiTouchState, id: int) -> int {
+  let i = gui_touch_index(ref t, id);
+  if i < 0 { return 0; }
+  return get(ref t.xs, i) - get(ref t.start_xs, i);
+}
+
+pub fn gui_touch_delta_y(ref t: GuiTouchState, id: int) -> int {
+  let i = gui_touch_index(ref t, id);
+  if i < 0 { return 0; }
+  return get(ref t.ys, i) - get(ref t.start_ys, i);
+}
+
+// Held past `threshold_ms` without leaving `slop` of the press origin.
+pub fn gui_touch_long_press(ref t: GuiTouchState, id: int, elapsed_ms: int,
+                            threshold_ms: int, slop: int) -> bool {
+  let i = gui_touch_index(ref t, id);
+  if i < 0 || threshold_ms < 0 || slop < 0 || elapsed_ms < threshold_ms {
+    return false;
+  }
+  let dx = get(ref t.xs, i) - get(ref t.start_xs, i);
+  if dx < 0 { dx = 0 - dx; }
+  let dy = get(ref t.ys, i) - get(ref t.start_ys, i);
+  if dy < 0 { dy = 0 - dy; }
+  return dx <= slop && dy <= slop;
+}
+
+fn gui_isqrt(v: int) -> int {
+  if v <= 0 { return 0; }
+  let lo = 0;
+  let hi = 65536;
+  if v < hi * hi { hi = v; }
+  while lo + 1 < hi {
+    let mid = (lo + hi) / 2;
+    if mid * mid <= v { lo = mid; } else { hi = mid; }
+  }
+  return lo;
+}
+
+// Two-finger pinch scale in per-mille (1000 = unchanged) from the distance
+// between the pointers now over the distance at press time.
+pub fn gui_touch_pinch_scale(ref t: GuiTouchState, a: int, b: int) -> int {
+  let ia = gui_touch_index(ref t, a);
+  let ib = gui_touch_index(ref t, b);
+  if ia < 0 || ib < 0 { return 1000; }
+  let sx = get(ref t.start_xs, ia) - get(ref t.start_xs, ib);
+  let sy = get(ref t.start_ys, ia) - get(ref t.start_ys, ib);
+  let d0 = gui_isqrt(sx * sx + sy * sy);
+  if d0 == 0 { return 1000; }
+  let dx = get(ref t.xs, ia) - get(ref t.xs, ib);
+  let dy = get(ref t.ys, ia) - get(ref t.ys, ib);
+  let d1 = gui_isqrt(dx * dx + dy * dy);
+  return d1 * 1000 / d0;
+}
+
+// Deterministic display list for the visible widget tree of a window, in
+// paint order (creation order). Platform views are marked so a backend can
+// punch a native hole instead of painting them.
+pub fn gui_core_display_list(ref s: GuiState, window: int) -> string {
+  if !gui_valid_window(ref s, window) { return "invalid-window"; }
+  let out = "";
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.window == window && w.visible {
+      out = out + "draw " + str(GUI_WIDGET_BASE + i) + " " +
+        gui_kind_name(w.kind) + " " + str(w.x) + "," + str(w.y) + "," +
+        str(w.width) + "," + str(w.height) + " bg=" + str(w.background) +
+        " platform=" + if_str(w.platform_view, "1", "0") + " text=" +
+        w.text + "\n";
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// ---- Basic software surface -------------------------------------------------
+// Renderer-neutral display list plus a tiny deterministic software raster:
+// rectangles in paint order, clipped to the canvas; text shaping/pixels stay
+// with the platform text layer for now. Pixels are 0xRRGGBB values.
+pub const GUI_RENDER_PLATFORM_COLOR = 0x00C853; // marker for a native-view hole
+
+struct GuiCanvas {
+  width: int;
+  height: int;
+  pixels: List[int];
+}
+
+pub fn gui_canvas_new(width: int, height: int) -> GuiCanvas {
+  let w = width;
+  let h = height;
+  if w < 1 { w = 1; }
+  if h < 1 { h = 1; }
+  if w > 1024 { w = 1024; }
+  if h > 1024 { h = 1024; }
+  let pixels = List[int]();
+  let i = 0;
+  while i < w * h {
+    push(ref pixels, 0);
+    i = i + 1;
+  }
+  return GuiCanvas { width: w, height: h, pixels: pixels };
+}
+
+pub fn gui_canvas_width(ref c: GuiCanvas) -> int { return c.width; }
+pub fn gui_canvas_height(ref c: GuiCanvas) -> int { return c.height; }
+
+pub fn gui_canvas_clear(ref c: GuiCanvas, color: int) {
+  let i = 0;
+  while i < len(c.pixels) {
+    set(ref c.pixels, i, color);
+    i = i + 1;
+  }
+}
+
+// Fill the clipped intersection of the rectangle and the canvas; returns the
+// number of pixels written (0 when nothing is visible).
+pub fn gui_canvas_fill_rect(ref c: GuiCanvas, x: int, y: int, width: int,
+                            height: int, color: int) -> int {
+  if width <= 0 || height <= 0 { return 0; }
+  let x0 = x;
+  if x0 < 0 { x0 = 0; }
+  let y0 = y;
+  if y0 < 0 { y0 = 0; }
+  let x1 = x + width;
+  if x1 > c.width { x1 = c.width; }
+  let y1 = y + height;
+  if y1 > c.height { y1 = c.height; }
+  if x0 >= x1 || y0 >= y1 { return 0; }
+  let written = 0;
+  let py = y0;
+  while py < y1 {
+    let px = x0;
+    while px < x1 {
+      set(ref c.pixels, py * c.width + px, color);
+      written = written + 1;
+      px = px + 1;
+    }
+    py = py + 1;
+  }
+  return written;
+}
+
+pub fn gui_canvas_pixel(ref c: GuiCanvas, x: int, y: int) -> int {
+  if x < 0 || y < 0 || x >= c.width || y >= c.height { return 0 - 1; }
+  return get(ref c.pixels, y * c.width + x);
+}
+
+// Paint the window's visible widget tree in creation order. Each widget fills
+// its bounds with its background (or `default_bg` when 0); platform views use
+// GUI_RENDER_PLATFORM_COLOR so the backend can punch a native hole. Returns
+// the number of widgets painted, or -1 for an invalid window.
+pub fn gui_core_render_tree(ref s: GuiState, window: int, ref c: GuiCanvas,
+                            default_bg: int) -> int {
+  if !gui_valid_window(ref s, window) { return 0 - 1; }
+  let painted = 0;
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.window == window && w.visible {
+      let color = w.background;
+      if w.platform_view { color = GUI_RENDER_PLATFORM_COLOR; }
+      else if color == 0 { color = default_bg; }
+      let ignored = gui_canvas_fill_rect(ref c, w.x, w.y, w.width, w.height,
+        color);
+      painted = painted + 1;
+    }
+    i = i + 1;
+  }
+  return painted;
+}
+
+// ---- ASCII bitmap font (8x9, console PSF) ----------------------------------
+// ~95 glyphs (ASCII 32..126), 9 row bytes each, hex encoded. Only this compact
+// bitmap face is built in; shaped/vector text stays with the platform layer.
+fn gui_font_hex() -> string {
+  return "0000000000000000003078783030003000006c6c6c0000000000006c6cfe6cfe6c6c0000307c" +
+    "c0780cf830000000c6cc183066c60000386c3876dccc7600006060c000000000000018306060" +
+    "603018000060301818183060000000663cff3c66000000003030fc3030000000000000000030" +
+    "306000000000fc0000000000000000000030300000060c183060c08000007cc6cedef6e67c00" +
+    "00307030303030fc000078cc0c3860ccfc000078cc0c380ccc7800001c3c6cccfe0c1e0000fc" +
+    "c0f80c0ccc7800003860c0f8cccc780000fccc0c18303030000078cccc78cccc78000078cccc" +
+    "7c0c18700000003030000030300000003030000030306000183060c060301800000000fc0000" +
+    "fc0000006030180c183060000078cc0c1830003000007cc6dededec07800003078ccccfccccc" +
+    "0000fc66667c6666fc00003c66c0c0c0663c0000f86c6666666cf80000fe6268786862fe0000" +
+    "fe6268786860f000003c66c0c0ce663e0000ccccccfccccccc00007830303030307800001e0c" +
+    "0c0ccccc780000e6666c786c66e60000f06060606266fe0000c6eefefed6c6c60000c6e6f6de" +
+    "cec6c60000386cc6c6c66c380000fc66667c6060f0000078ccccccdc781c0000fc66667c6c66" +
+    "e6000078cce0701ccc780000fcb430303030780000ccccccccccccfc0000cccccccccc783000" +
+    "00c6c6c6d6feeec60000c6c66c38386cc60000cccccc783030780000fec68c183266fe000078" +
+    "6060606060780000c06030180c0602000078181818181878000010386cc60000000000000000" +
+    "00000000ff003030180000000000000000780c7ccc760000e060607c6666dc0000000078ccc0" +
+    "cc7800001c0c0c7ccccc760000000078ccfcc0780000386c60f06060f00000000076cccc7c0c" +
+    "f800e0606c766666e600003000703030307800000c000c0c0ccccc7800e060666c786ce60000" +
+    "7030303030307800000000ccfefed6c600000000f8cccccccc0000000078cccccc7800000000" +
+    "dc66667c60f000000076cccc7c0c1e000000dc766660f0000000007cc0780cf8000010307c30" +
+    "30341800000000cccccccc7600000000cccccc783000000000c6d6fefe6c00000000c66c386c" +
+    "c600000000cccccc7c0cf8000000fc983064fc00001c3030e030301c00001818180018181800" +
+    "00e030301c3030e0000076dc00000000000000";
+}
+
+fn gui_hex_nibble(b: int) -> int {
+  if b >= 48 && b <= 57 { return b - 48; }
+  if b >= 97 && b <= 102 { return b - 87; }
+  if b >= 65 && b <= 70 { return b - 55; }
+  return 0;
+}
+
+// One glyph row (bits 7..0, left to right) for ASCII `code`, or 0 outside
+// 32..126/0..8.
+pub fn gui_font_row(code: int, row: int) -> int {
+  if code < 32 || code > 126 || row < 0 || row > 8 { return 0; }
+  let hex = gui_font_hex();
+  let at = ((code - 32) * 9 + row) * 2;
+  if at < 0 || at + 1 >= len(hex) { return 0; }
+  return gui_hex_nibble(byte_at(hex, at)) * 16 +
+    gui_hex_nibble(byte_at(hex, at + 1));
+}
+
+// Draw upright ASCII text at (x, y) with 8 px advance and 9 px rows; `\n`
+// moves to the next line at the original x. Pixels outside the canvas are
+// clipped; non-ASCII bytes draw '?'. Returns the number of pixels written.
+pub fn gui_canvas_draw_text(ref c: GuiCanvas, x: int, y: int,
+                            text: string, color: int) -> int {
+  let start_x = x;
+  let cx = x;
+  let cy = y;
+  let written = 0;
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b == 10 {
+      cx = start_x;
+      cy = cy + 10;
+      i = i + 1;
+      continue;
+    }
+    let code = b;
+    if code < 32 || code > 126 { code = 63; }
+    let row = 0;
+    while row < 9 {
+      let bits = gui_font_row(code, row);
+      let col = 0;
+      while col < 8 {
+        if ((bits >> (7 - col)) & 1) != 0 {
+          let px = cx + col;
+          let py = cy + row;
+          if px >= 0 && py >= 0 && px < c.width && py < c.height {
+            set(ref c.pixels, py * c.width + px, color);
+            written = written + 1;
+          }
+        }
+        col = col + 1;
+      }
+      row = row + 1;
+    }
+    cx = cx + 8;
+    i = i + 1;
+  }
+  return written;
+}
+
+// Background pass (same as gui_core_render_tree) plus visible widget text in
+// `text_color` at (x+2, y+2). Password widgets never draw their text; platform
+// views keep only their marker. Returns widgets painted or -1.
+pub fn gui_core_render_tree_text(ref s: GuiState, window: int,
+                                 ref c: GuiCanvas, default_bg: int,
+                                 text_color: int) -> int {
+  let painted = gui_core_render_tree(ref s, window, ref c, default_bg);
+  if painted < 0 { return painted; }
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.window == window && w.visible && !w.platform_view && !w.masked &&
+       len(w.text) > 0 {
+      let ignored = gui_canvas_draw_text(ref c, w.x + 2, w.y + 2, w.text,
+        text_color);
+    }
+    i = i + 1;
+  }
+  return painted;
+}

@@ -1,0 +1,143 @@
+// macos_sandbox_launcher.sd — dedicated seed-process Seatbelt launcher.
+// Usage: launcher --root ROOT --control DIR --capabilities N --program PROG -- [args...]
+import "std.os";
+
+extern fn sandbox_init(profile: ptr u8, flags: int, errorp: ptr u8) -> int
+  from "libSystem.B.dylib";
+extern fn execvp(path: ptr u8, argv: ptr u8) -> int from "libSystem.B.dylib";
+extern fn _exit(code: int) -> int from "libSystem.B.dylib";
+
+fn launcher_cstr(text: string) -> bytes {
+  let out = buffer(len(text) + 1);
+  let i = 0;
+  while i < len(text) { out[i] = u8(byte_at(text, i)); i = i + 1; }
+  out[len(text)] = 0;
+  return out;
+}
+
+fn launcher_normalize_path(path: string) -> string {
+  let out = "";
+  let prev_slash = false;
+  let i = 0;
+  while i < len(path) {
+    let b = byte_at(path, i);
+    if b == 47 {
+      if !prev_slash { out = out + "/"; }
+      prev_slash = true;
+    } else {
+      out = out + path[i .. i + 1];
+      prev_slash = false;
+    }
+    i = i + 1;
+  }
+  while len(out) > 1 && byte_at(out, len(out) - 1) == 47 {
+    out = out[0 .. len(out) - 1];
+  }
+  return out;
+}
+
+fn launcher_add_path(ref profile: string, path: string, permission: string) {
+  profile = profile + "(" + permission + " (subpath \"" + path + "\"))";
+  if len(path) >= 5 && (path[0 .. 5] == "/tmp/" || path[0 .. 5] == "/var/") {
+    profile = profile + "(" + permission + " (subpath \"/private" + path + "\"))";
+  } else if len(path) >= 13 && path[0 .. 13] == "/private/tmp/" {
+    profile = profile + "(" + permission + " (subpath \"" + path[8 .. len(path)] + "\"))";
+  } else if len(path) >= 13 && path[0 .. 13] == "/private/var/" {
+    profile = profile + "(" + permission + " (subpath \"" + path[8 .. len(path)] + "\"))";
+  }
+}
+
+fn launcher_add_literal(ref profile: string, path: string, permission: string) {
+  profile = profile + "(" + permission + " (literal \"" + path + "\"))";
+  if len(path) >= 5 && (path[0 .. 5] == "/tmp/" || path[0 .. 5] == "/var/") {
+    profile = profile + "(" + permission + " (literal \"/private" + path + "\"))";
+  } else if len(path) >= 13 && path[0 .. 13] == "/private/tmp/" {
+    profile = profile + "(" + permission + " (literal \"" + path[8 .. len(path)] + "\"))";
+  } else if len(path) >= 13 && path[0 .. 13] == "/private/var/" {
+    profile = profile + "(" + permission + " (literal \"" + path[8 .. len(path)] + "\"))";
+  }
+}
+
+fn main() {
+  let a = args();
+  let root = "";
+  let control = "";
+  let program = "";
+  let capabilities = 0;
+  let target = List[string]();
+  let i = 0;
+  while i < len(a) {
+    if a[i] == "--" {
+      i = i + 1;
+      while i < len(a) { push(ref target, a[i]); i = i + 1; }
+      break;
+    } else if a[i] == "--root" && i + 1 < len(a) { root = a[i + 1]; i = i + 2; }
+    else if a[i] == "--control" && i + 1 < len(a) { control = a[i + 1]; i = i + 2; }
+    else if a[i] == "--program" && i + 1 < len(a) { program = a[i + 1]; i = i + 2; }
+    else if a[i] == "--capabilities" && i + 1 < len(a) {
+      let text = a[i + 1];
+      let j = 0;
+      let value = 0;
+      while j < len(text) { value = value * 10 + (byte_at(text, j) - 48); j = j + 1; }
+      capabilities = value;
+      i = i + 2;
+    } else { i = i + 1; }
+  }
+  if len(root) == 0 || len(control) == 0 || len(program) == 0 {
+    die("sandbox launcher requires root, control and program");
+  }
+  root = launcher_normalize_path(root);
+  control = launcher_normalize_path(control);
+  program = launcher_normalize_path(program);
+  let prog = launcher_cstr(program);
+  let argc = len(target) + 1;
+  let data = Buf();
+  let offsets = List[int]();
+  let length = 0;
+  append_bytes(ref data, program);
+  append_u8(ref data, 0);
+  push(ref offsets, 0);
+  length = len(program) + 1;
+  let k = 0;
+  while k < len(target) {
+    let arg = target[k];
+    push(ref offsets, length);
+    append_bytes(ref data, arg);
+    append_u8(ref data, 0);
+    length = length + len(arg) + 1;
+    k = k + 1;
+  }
+  let raw = bytes(data);
+  let table = buffer((argc + 1) * 8);
+  unsafe {
+    let base: ptr u8 = bytes_ptr(raw);
+    let t = 0;
+    while t < argc {
+      poke64(bytes_ptr(table) + t * 8, base + get(ref offsets, t));
+      t = t + 1;
+    }
+    poke64(bytes_ptr(table) + argc * 8, 0);
+  }
+  let profile = "(version 1)(deny default)(allow process*)(allow sysctl-read)(allow mach-lookup)(allow file-read-metadata)(allow file-read* (literal \"/\") (subpath \"/usr\") (subpath \"/System\") (subpath \"/System/Volumes\") (subpath \"/private/preboot\") (subpath \"/Library\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/dev\") (subpath \"/private/etc\"))";
+  launcher_add_path(ref profile, control, "allow file-read* file-write*");
+  if (capabilities & 1) != 0 {
+    launcher_add_path(ref profile, root, "allow file-read*");
+  }
+  if (capabilities & 2) != 0 {
+    launcher_add_path(ref profile, root, "allow file-read* file-write*");
+  }
+  launcher_add_literal(ref profile, program, "allow file-read*");
+  let profile_c = launcher_cstr(profile);
+  let error_slot = buffer(8);
+  let rc = 0;
+  unsafe {
+    rc = sandbox_init(bytes_ptr(profile_c), 0, bytes_ptr(error_slot));
+  }
+  if rc != 0 {
+    die("sandbox launcher: sandbox_init failed");
+  }
+  unsafe {
+    let ignored = execvp(bytes_ptr(prog), bytes_ptr(table));
+    let ignored_exit = _exit(127);
+  }
+}

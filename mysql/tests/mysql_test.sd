@@ -80,6 +80,65 @@ fn live() {
       let bad = mysql_query(ref socket, "select * from seed_mysql_missing");
       check(!db_result_ok(ref bad), "bad query error");
 
+      // Server-side prepared statements (COM_STMT_PREPARE/EXECUTE/CLOSE):
+      // parameters are bound as binary values, never interpolated as SQL.
+      let prep_drop = mysql_query(ref socket,
+        "drop table if exists seed_mysql_prepared");
+      check(db_result_ok(ref prep_drop), "prepared drop");
+      let prep_ddl = mysql_query(ref socket,
+        "create table seed_mysql_prepared (id int primary key, name varchar(64), data blob, note text)");
+      check(db_result_ok(ref prep_ddl), "prepared create");
+
+      let prep_params = List[DbValue]();
+      push(ref prep_params, db_int(1));
+      push(ref prep_params, db_text("O'Reilly; drop table x; --"));
+      push(ref prep_params, db_blob(bytes("xyz")));
+      push(ref prep_params, db_null());
+      let prep_insert = mysql_run_prepared(ref socket,
+        "insert into seed_mysql_prepared (id, name, data, note) values (?, ?, ?, ?)",
+        prep_params);
+      check(db_result_ok(ref prep_insert), "prepared insert ok");
+      check(prep_insert.affected == 1, "prepared insert affected");
+
+      let prep_selector = List[DbValue]();
+      push(ref prep_selector, db_int(1));
+      let prep_select = mysql_run_prepared(ref socket,
+        "select name, data, note from seed_mysql_prepared where id = ?",
+        prep_selector);
+      check(db_result_ok(ref prep_select), "prepared select falls back");
+      check(db_result_row_count(ref prep_select) == 1, "prepared select row");
+      check(db_as_text(db_result_value(ref prep_select, 0, 0)) ==
+        "O'Reilly; drop table x; --", "quoted text roundtrip");
+      check(db_as_text(db_result_value(ref prep_select, 0, 1)) == "78797a",
+        "blob roundtrip");
+      check(db_is_null(db_result_value(ref prep_select, 0, 2)),
+        "null roundtrip");
+
+      let prep_negative = List[DbValue]();
+      push(ref prep_negative, db_int(0 - 42));
+      push(ref prep_negative, db_text("negative"));
+      push(ref prep_negative, db_null());
+      push(ref prep_negative, db_text("n"));
+      let prep_negative_insert = mysql_run_prepared(ref socket,
+        "insert into seed_mysql_prepared (id, name, data, note) values (?, ?, ?, ?)",
+        prep_negative);
+      check(db_result_ok(ref prep_negative_insert), "negative int prepared");
+      let prep_count = mysql_query(ref socket,
+        "select count(*) from seed_mysql_prepared where id = -42");
+      check(db_result_ok(ref prep_count) &&
+        db_as_int(db_result_value(ref prep_count, 0, 0)) == 1,
+        "negative int stored exactly");
+
+      let prep_bad_selector = List[DbValue]();
+      push(ref prep_bad_selector, db_int(1));
+      let prep_bad = mysql_run_prepared(ref socket,
+        "update seed_mysql_missing set x = ?", prep_bad_selector);
+      check(!db_result_ok(ref prep_bad), "prepared statement error");
+
+      let prep_cleanup = mysql_query(ref socket,
+        "drop table seed_mysql_prepared");
+      check(db_result_ok(ref prep_cleanup), "prepared cleanup");
+
       mysql_query(ref socket, "drop table seed_mysql_test");
       mysql_close(socket);
     }

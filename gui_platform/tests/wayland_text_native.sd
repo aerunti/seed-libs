@@ -1,0 +1,37 @@
+import "std.os";
+
+extern fn sgpwl_text_shaping_available() -> int
+  from "libseed_gui_wayland.so.1";
+extern fn sgpwl_text_width(platform: int, text: ptr u8, length: int) -> int
+  from "libseed_gui_wayland.so.1";
+
+fn width(text: string) -> int {
+  let raw = bytes(text);
+  let width = 0;
+  unsafe {
+    width = sgpwl_text_width(0, bytes_ptr(raw), len(raw));
+  }
+  return width;
+}
+
+fn main() {
+  let shaping = 0;
+  unsafe { shaping = sgpwl_text_shaping_available(); }
+  print("WAYLAND_SHAPING=" + str(shaping));
+  if shaping != 1 { die("PangoCairo shaping is not available on Linux Wayland"); }
+  let latin = width("abc مرحبا 123");
+  let arabic = width("مرحبا");
+  let family = width("👩‍👩‍👧‍👦");
+  let separate = width("👩👩👧👦");
+  print("WAYLAND_WIDTHS latin=" + str(latin) + " arabic=" + str(arabic) +
+    " family=" + str(family) + " separate=" + str(separate));
+  if latin <= 0 || arabic <= 0 || family <= 0 || separate <= 0 {
+    die("Wayland shaped text width is empty");
+  }
+  if family > separate {
+    die("Wayland ZWJ family shaped wider than separate emoji");
+  }
+  print("PASS: Linux Wayland PangoCairo shaping metrics");
+  print("wayland-text-native: ok");
+  exit(0);
+}

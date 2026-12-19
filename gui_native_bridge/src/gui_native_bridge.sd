@@ -1,0 +1,4684 @@
+// gui_native_bridge.sd — bounded native-service bridge (UI6 first slice).
+//
+// The platform contract lives in seed-libs/gui_platform; this package owns the
+// application-facing policy so callers do not depend on raw platforms:
+// clipboard text is capped at 4096 valid UTF-8 bytes and handles stay opaque.
+
+import "std.os";
+import "../../gui_platform/src/gui_platform.sd";
+import "../../zstd/src/zstd.sd";
+import "../../crypto/src/crypto.sd";
+import "../../ed25519/src/ed25519.sd";
+import "../../x509/src/x509.sd";
+
+pub const NATIVE_BRIDGE_CLIPBOARD_MAX = 4096;
+
+fn native_bridge_utf8_valid(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b < 0x80 {
+      i = i + 1;
+    } else if b >= 0xC2 && b <= 0xDF {
+      if i + 1 >= len(text) { return false; }
+      if (byte_at(text, i + 1) & 0xC0) != 0x80 { return false; }
+      i = i + 2;
+    } else if b >= 0xE0 && b <= 0xEF {
+      if i + 2 >= len(text) { return false; }
+      let b1 = byte_at(text, i + 1);
+      let b2 = byte_at(text, i + 2);
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false; }
+      if b == 0xE0 && b1 < 0xA0 { return false; }
+      if b == 0xED && b1 >= 0xA0 { return false; }
+      i = i + 3;
+    } else if b >= 0xF0 && b <= 0xF4 {
+      if i + 3 >= len(text) { return false; }
+      let b1 = byte_at(text, i + 1);
+      let b2 = byte_at(text, i + 2);
+      let b3 = byte_at(text, i + 3);
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 ||
+         (b3 & 0xC0) != 0x80 { return false; }
+      if b == 0xF0 && b1 < 0x90 { return false; }
+      if b == 0xF4 && b1 >= 0x90 { return false; }
+      i = i + 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+pub fn native_bridge_open() -> Result[int, string] {
+  return gui_platform_open();
+}
+
+pub fn native_bridge_close(platform: int) -> Result[int, string] {
+  return gui_platform_close(platform);
+}
+
+pub fn native_bridge_clipboard_get(platform: int) -> Result[string, string] {
+  let text = "";
+  match gui_platform_clipboard_get(platform) {
+    Result.Ok(value) => { text = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  if len(text) > NATIVE_BRIDGE_CLIPBOARD_MAX {
+    return Result.Err("clipboard text exceeds the 4096-byte bridge limit");
+  }
+  if !native_bridge_utf8_valid(text) {
+    return Result.Err("clipboard text is not valid UTF-8");
+  }
+  return Result.Ok(text);
+}
+
+pub fn native_bridge_clipboard_set(platform: int, text: string)
+  -> Result[int, string] {
+  if len(text) > NATIVE_BRIDGE_CLIPBOARD_MAX {
+    return Result.Err("clipboard text exceeds the 4096-byte bridge limit");
+  }
+  if !native_bridge_utf8_valid(text) {
+    return Result.Err("clipboard text is not valid UTF-8");
+  }
+  return gui_platform_clipboard_set(platform, text);
+}
+
+pub fn native_bridge_pick_folder(platform: int, title: string)
+  -> Result[string, string] {
+  if len(title) > 256 {
+    return Result.Err("folder picker title exceeds 256 bytes");
+  }
+  return gui_platform_pick_folder(platform, title);
+}
+
+pub fn native_bridge_dialog_input(platform: int, title: string, prompt: string,
+                                  action: string) -> Result[string, string] {
+  if len(title) > 256 || len(prompt) > 2048 || len(action) > 256 {
+    return Result.Err("dialog text exceeds its bridge bound");
+  }
+  return gui_platform_dialog_input(platform, title, prompt, action);
+}
+
+pub fn native_bridge_dialog_password(platform: int, title: string,
+                                     prompt: string) -> Result[string, string] {
+  if len(title) > 256 || len(prompt) > 2048 {
+    return Result.Err("dialog text exceeds its bridge bound");
+  }
+  return gui_platform_dialog_password(platform, title, prompt);
+}
+
+pub fn native_bridge_dialog_select(platform: int, title: string, prompt: string,
+                                   items: string) -> Result[string, string] {
+  if len(title) > 256 || len(prompt) > 2048 || len(items) == 0 ||
+     len(items) > 524288 {
+    return Result.Err("selection list is empty or exceeds 512 KiB");
+  }
+  return gui_platform_dialog_select(platform, title, prompt, items);
+}
+
+pub fn native_bridge_dialog_quick_open(platform: int, title: string,
+    prompt: string, items: string) -> Result[string, string] {
+  if len(title) > 256 || len(prompt) > 2048 || len(items) == 0 ||
+     len(items) > 524288 {
+    return Result.Err("Quick Open file list is empty or exceeds 512 KiB");
+  }
+  return gui_platform_dialog_quick_open(platform, title, prompt, items);
+}
+
+// --- Plugin / platform-view capability boundary ---------------------------
+//
+// Plugins are opaque handles with a bounded capability mask. Every native
+// service entry point that a plugin can reach checks the capability and the
+// handle before touching gui_platform; platform views are child native windows
+// owned by exactly one plugin and platform.
+
+pub const NATIVE_BRIDGE_CAP_CLIPBOARD_READ = 1;
+pub const NATIVE_BRIDGE_CAP_CLIPBOARD_WRITE = 2;
+pub const NATIVE_BRIDGE_CAP_DIALOGS = 4;
+pub const NATIVE_BRIDGE_CAP_PICKER = 8;
+pub const NATIVE_BRIDGE_CAP_PLATFORM_VIEW = 16;
+pub const NATIVE_BRIDGE_CAP_TERMINAL = 32;
+pub const NATIVE_BRIDGE_CAP_ALL = 63;
+pub const NATIVE_BRIDGE_PLUGIN_MAX = 64;
+pub const NATIVE_BRIDGE_PLUGIN_NAME_MAX = 128;
+pub const NATIVE_BRIDGE_VIEW_MAX = 128;
+pub const NATIVE_BRIDGE_VIEW_EXTENT_MAX = 16384;
+pub const NATIVE_BRIDGE_TERMINAL_OUTPUT_MAX = 65536;
+pub const NATIVE_BRIDGE_TERMINAL_INPUT_MAX = 2048;
+pub const NATIVE_BRIDGE_PLUGIN_ROOTS_MAX = 8;
+pub const NATIVE_BRIDGE_DISCOVERED_MAX = 32;
+pub const NATIVE_BRIDGE_MANIFEST_MAX = 4096;
+pub const NATIVE_BRIDGE_SANDBOX_FS_READ = 1;
+pub const NATIVE_BRIDGE_SANDBOX_FS_WRITE = 2;
+pub const NATIVE_BRIDGE_SANDBOX_ALL = 3;
+pub const NATIVE_BRIDGE_SANDBOX_REQUEST_MAX = 4096;
+pub const NATIVE_BRIDGE_SANDBOX_RESPONSE_MAX = 65536;
+pub const NATIVE_BRIDGE_TRUSTED_DIGESTS_MAX = 16;
+pub const NATIVE_BRIDGE_TRUSTED_PUBLIC_KEYS_MAX = 16;
+
+let G_PLUGIN_NAMES = List[string]();
+let G_PLUGIN_CAPS = List[int]();
+let G_PLUGIN_ACTIVE = List[int]();
+let G_VIEW_PLUGINS = List[int]();
+let G_VIEW_PLATFORMS = List[int]();
+let G_VIEW_HANDLES = List[int]();
+let G_VIEW_ACTIVE = List[int]();
+let G_VIEW_TERMINAL = List[int]();
+let G_VIEW_OUTPUT = List[string]();
+let G_VIEW_INPUT = List[string]();
+let G_VIEW_COLS = List[int]();
+let G_VIEW_ROWS = List[int]();
+let G_VIEW_SESSION = List[int]();
+let G_VIEW_VT_SCREEN = List[string]();
+let G_VIEW_VT_HISTORY = List[string]();
+let G_VIEW_VT_ALT = List[int]();
+let G_VIEW_VT_ROW = List[int]();
+let G_VIEW_VT_COL = List[int]();
+let G_VIEW_VT_SAVE_ROW = List[int]();
+let G_VIEW_VT_SAVE_COL = List[int]();
+let G_VIEW_VT_STATE = List[int]();
+let G_VIEW_VT_CSI = List[string]();
+let G_VIEW_VT_PRIMARY_SCREEN = List[string]();
+let G_VIEW_VT_PRIMARY_HISTORY = List[string]();
+let G_VIEW_VT_PRIMARY_ROW = List[int]();
+let G_VIEW_VT_PRIMARY_COL = List[int]();
+let G_VIEW_VT_PRIMARY_SAVE_ROW = List[int]();
+let G_VIEW_VT_PRIMARY_SAVE_COL = List[int]();
+let G_VIEW_VT_ATTR = List[int]();
+let G_VIEW_VT_JOIN = List[int]();
+let G_VIEW_VT_SCROLL_TOP = List[int]();
+let G_VIEW_VT_SCROLL_BOTTOM = List[int]();
+let G_VIEW_VT_SEL_ACTIVE = List[int]();
+let G_VIEW_VT_SEL_START_ROW = List[int]();
+let G_VIEW_VT_SEL_START_COL = List[int]();
+let G_VIEW_VT_SEL_END_ROW = List[int]();
+let G_VIEW_VT_SEL_END_COL = List[int]();
+let G_VIEW_VT_BLINK_PHASE = List[int]();
+let G_TRUSTED_DIGESTS = List[string]();
+let G_TRUSTED_PUBLIC_KEYS = List[string]();
+let G_KEYRING_GENERATION = 0;
+// Trusted plugin key (hex) -> certificate serial (hex), bound by a CA-signed
+// certificate. Revocation lists are matched against this serial. Parallel
+// lists: the current subset's maps hold int values only.
+let G_SERIAL_KEYS = List[string]();
+let G_SERIAL_VALUES = List[string]();
+// Optional pinned trust anchor: certificate SHA-256 (hex) the CA cert must
+// match before CRL/OCSP answers from it are accepted. Empty means no pin.
+let G_PINNED_CA_SPKI = "";
+let G_PLUGIN_ROOTS = List[string]();
+let G_DISC_NAMES = List[string]();
+let G_DISC_CAPS = List[int]();
+let G_DISC_PATHS = List[string]();
+let G_DISC_MANIFESTS = List[string]();
+let G_DISC_STATES = List[int]();
+let G_DISC_APPROVED = List[int]();
+let G_DISC_HANDLES = List[int]();
+
+struct NativeBridgeManifest {
+  name: string;
+  capabilities: int;
+}
+
+fn native_bridge_int_at(ref xs: List[int], index: int) -> int {
+  if index >= 0 && index < len(xs) { return get(ref xs, index); }
+  return 0;
+}
+
+fn native_bridge_int_put(ref xs: List[int], index: int, value: int) {
+  while len(xs) <= index { push(ref xs, 0); }
+  set(ref xs, index, value);
+}
+
+fn native_bridge_text_at(ref xs: List[string], index: int) -> string {
+  if index >= 0 && index < len(xs) { return get(ref xs, index); }
+  return "";
+}
+
+fn native_bridge_text_put(ref xs: List[string], index: int, value: string) {
+  while len(xs) <= index { push(ref xs, ""); }
+  set(ref xs, index, value);
+}
+
+const NATIVE_BRIDGE_VT_FIELD_SEP = 28;
+const NATIVE_BRIDGE_VT_ROW_SEP = 30;
+const NATIVE_BRIDGE_VT_CELL_SEP = 31;
+
+fn native_bridge_vt_fs() -> string { return str(rune(28)); }
+fn native_bridge_vt_rs() -> string { return str(rune(30)); }
+fn native_bridge_vt_cs() -> string { return str(rune(31)); }
+
+fn native_bridge_vt_parse_int(text: string) -> int {
+  let value = 0;
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b >= 48 && b <= 57 {
+      value = value * 10 + (b - 48);
+    }
+    i = i + 1;
+  }
+  return value;
+}
+
+fn native_bridge_vt_blank(cols: int, rows: int) -> string {
+  let fs = native_bridge_vt_fs();
+  let rs = native_bridge_vt_rs();
+  let cs = native_bridge_vt_cs();
+  let cell = " " + fs + "0" + fs + "1";
+  let out = "";
+  let row = 0;
+  while row < rows {
+    if row > 0 { out = out + rs; }
+    let col = 0;
+    while col < cols {
+      if col > 0 { out = out + cs; }
+      out = out + cell;
+      col = col + 1;
+    }
+    row = row + 1;
+  }
+  return out;
+}
+
+// Decode one UTF-8 code point as (codepoint << 4) | byte_width.
+fn native_bridge_vt_next_cp(text: string, idx: int) -> int {
+  let first = byte_at(text, idx);
+  if first < 0x80 { return (first << 4) | 1; }
+  if first >= 0xC2 && first <= 0xDF && idx + 1 < len(text) {
+    let b1 = byte_at(text, idx + 1);
+    if (b1 & 0xC0) == 0x80 {
+      let cp = ((first & 31) << 6) | (b1 & 63);
+      return (cp << 4) | 2;
+    }
+  } else if first >= 0xE0 && first <= 0xEF && idx + 2 < len(text) {
+    let b1 = byte_at(text, idx + 1);
+    let b2 = byte_at(text, idx + 2);
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+      let valid = true;
+      if first == 0xE0 && b1 < 0xA0 { valid = false; }
+      if first == 0xED && b1 >= 0xA0 { valid = false; }
+      if valid {
+        let cp = ((first & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+        return (cp << 4) | 3;
+      }
+    }
+  } else if first >= 0xF0 && first <= 0xF4 && idx + 3 < len(text) {
+    let b1 = byte_at(text, idx + 1);
+    let b2 = byte_at(text, idx + 2);
+    let b3 = byte_at(text, idx + 3);
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+      let valid = true;
+      if first == 0xF0 && b1 < 0x90 { valid = false; }
+      if first == 0xF4 && b1 >= 0x90 { valid = false; }
+      if valid {
+        let cp = ((first & 7) << 18) | ((b1 & 63) << 12) |
+          ((b2 & 63) << 6) | (b3 & 63);
+        return (cp << 4) | 4;
+      }
+    }
+  }
+  return (32 << 4) | 1;
+}
+
+fn native_bridge_vt_load(screen: string, cols: int, rows: int,
+    ref texts: List[string], ref attrs: List[int], ref widths: List[int]) {
+  while len(texts) > 0 { pop(ref texts); }
+  while len(attrs) > 0 { pop(ref attrs); }
+  while len(widths) > 0 { pop(ref widths); }
+  let fs = 28;
+  let rs = 30;
+  let cs = 31;
+  let i = 0;
+  let row = 0;
+  while row < rows {
+    let col = 0;
+    while col < cols {
+      let start = i;
+      while i < len(screen) && byte_at(screen, i) != cs &&
+            byte_at(screen, i) != rs {
+        i = i + 1;
+      }
+      let token = screen[start .. i];
+      let text = " ";
+      let attr = 0;
+      let width = 1;
+      if len(token) > 0 {
+        let f1 = 0;
+        while f1 < len(token) && byte_at(token, f1) != fs { f1 = f1 + 1; }
+        text = token[0 .. f1];
+        if f1 < len(token) && byte_at(token, f1) == fs {
+          let f2 = f1 + 1;
+          let f3 = f2;
+          while f3 < len(token) && byte_at(token, f3) != fs { f3 = f3 + 1; }
+          attr = native_bridge_vt_parse_int(token[f2 .. f3]);
+          if f3 < len(token) && byte_at(token, f3) == fs {
+            width = native_bridge_vt_parse_int(token[f3 + 1 .. len(token)]);
+          }
+        }
+      }
+      push(ref texts, text);
+      push(ref attrs, attr);
+      push(ref widths, width);
+      if i < len(screen) && byte_at(screen, i) == cs { i = i + 1; }
+      col = col + 1;
+    }
+    if i < len(screen) && byte_at(screen, i) == rs { i = i + 1; }
+    row = row + 1;
+  }
+}
+
+fn native_bridge_vt_store(ref texts: List[string], ref attrs: List[int],
+    ref widths: List[int], cols: int, rows: int) -> string {
+  let fs = native_bridge_vt_fs();
+  let rs = native_bridge_vt_rs();
+  let cs = native_bridge_vt_cs();
+  let out = "";
+  let row = 0;
+  while row < rows {
+    if row > 0 { out = out + rs; }
+    let col = 0;
+    while col < cols {
+      if col > 0 { out = out + cs; }
+      let idx = row * cols + col;
+      out = out + get(ref texts, idx) + fs + str(get(ref attrs, idx)) +
+        fs + str(get(ref widths, idx));
+      col = col + 1;
+    }
+    row = row + 1;
+  }
+  return out;
+}
+
+fn native_bridge_vt_row_text(ref texts: List[string], ref widths: List[int],
+    row: int, cols: int) -> string {
+  let out = "";
+  let col = 0;
+  while col < cols {
+    let idx = row * cols + col;
+    if get(ref widths, idx) != 0 { out = out + get(ref texts, idx); }
+    col = col + 1;
+  }
+  return out;
+}
+
+fn native_bridge_vt_trim_right(text: string) -> string {
+  let end = len(text);
+  while end > 0 && byte_at(text, end - 1) == 32 { end = end - 1; }
+  return text[0 .. end];
+}
+
+fn native_bridge_vt_history_add(view_index: int, line: string, alt: int) {
+  if alt != 0 { return; }
+  let hist = native_bridge_text_at(ref G_VIEW_VT_HISTORY, view_index);
+  let trimmed = native_bridge_vt_trim_right(line);
+  if len(hist) > 0 { hist = hist + "\n"; }
+  hist = hist + trimmed;
+  let count = 0;
+  let i = 0;
+  while i < len(hist) {
+    if byte_at(hist, i) == 10 { count = count + 1; }
+    i = i + 1;
+  }
+  while count >= 200 {
+    let nl = 0;
+    while nl < len(hist) && byte_at(hist, nl) != 10 { nl = nl + 1; }
+    if nl >= len(hist) {
+      hist = "";
+      count = 0;
+    } else {
+      hist = hist[nl + 1 .. len(hist)];
+      count = count - 1;
+    }
+  }
+  native_bridge_text_put(ref G_VIEW_VT_HISTORY, view_index, hist);
+}
+
+fn native_bridge_vt_is_zero_width(cp: int) -> bool {
+  if cp == 0x200D || cp == 0x200B || cp == 0x200C { return true; }
+  if cp >= 0x0300 && cp <= 0x036F { return true; }
+  if cp >= 0x1AB0 && cp <= 0x1AFF { return true; }
+  if cp >= 0x1DC0 && cp <= 0x1DFF { return true; }
+  if cp >= 0x20D0 && cp <= 0x20FF { return true; }
+  if cp >= 0xFE00 && cp <= 0xFE0F { return true; }
+  if cp >= 0xFE20 && cp <= 0xFE2F { return true; }
+  if cp >= 0x1F3FB && cp <= 0x1F3FF { return true; }
+  if cp >= 0xE0100 && cp <= 0xE01EF { return true; }
+  return false;
+}
+
+fn native_bridge_vt_is_regional(cp: int) -> bool {
+  return cp >= 0x1F1E6 && cp <= 0x1F1FF;
+}
+
+fn native_bridge_vt_char_width(cp: int) -> int {
+  if native_bridge_vt_is_zero_width(cp) { return 0; }
+  if cp >= 0x1100 && cp <= 0x115F { return 2; }
+  if cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F { return 2; }
+  if cp >= 0xAC00 && cp <= 0xD7A3 { return 2; }
+  if cp >= 0xF900 && cp <= 0xFAFF { return 2; }
+  if cp >= 0xFE10 && cp <= 0xFE19 { return 2; }
+  if cp >= 0xFE30 && cp <= 0xFE6F { return 2; }
+  if cp >= 0xFF00 && cp <= 0xFF60 { return 2; }
+  if cp >= 0xFFE0 && cp <= 0xFFE6 { return 2; }
+  if cp >= 0x1F000 && cp <= 0x1FAFF { return 2; }
+  if cp >= 0x2600 && cp <= 0x27BF { return 2; }
+  if cp == 0x231A || cp == 0x231B || cp == 0x23E9 || cp == 0x23EA ||
+     cp == 0x23F0 || cp == 0x23F3 || cp == 0x25FD || cp == 0x25FE ||
+     cp == 0x2614 || cp == 0x2615 || cp == 0x2693 || cp == 0x26A1 ||
+     cp == 0x26AA || cp == 0x26AB || cp == 0x26BD || cp == 0x26BE ||
+     cp == 0x26C4 || cp == 0x26C5 || cp == 0x26CE || cp == 0x26D4 ||
+     cp == 0x26EA || cp == 0x26F2 || cp == 0x26F3 || cp == 0x26F5 ||
+     cp == 0x26FA || cp == 0x26FD || cp == 0x2705 || cp == 0x270A ||
+     cp == 0x270B || cp == 0x2728 || cp == 0x274C || cp == 0x274E ||
+     cp == 0x2753 || cp == 0x2754 || cp == 0x2755 || cp == 0x2757 ||
+     cp == 0x2795 || cp == 0x2796 || cp == 0x2797 || cp == 0x2B1B ||
+     cp == 0x2B1C || cp == 0x2B50 || cp == 0x2B55 { return 2; }
+  return 1;
+}
+
+fn native_bridge_vt_clear_cell(ref texts: List[string], ref attrs: List[int],
+    ref widths: List[int], idx: int, attr: int) {
+  set(ref texts, idx, " ");
+  set(ref attrs, idx, attr);
+  set(ref widths, idx, 1);
+}
+
+fn native_bridge_vt_clear_row(ref texts: List[string], ref attrs: List[int],
+    ref widths: List[int], cols: int, row: int, from_col: int, to_col: int,
+    attr: int) {
+  let col = from_col;
+  if col < 0 { col = 0; }
+  if to_col > cols { to_col = cols; }
+  while col < to_col {
+    native_bridge_vt_clear_cell(ref texts, ref attrs, ref widths,
+      row * cols + col, attr);
+    col = col + 1;
+  }
+}
+
+fn native_bridge_vt_copy_cell(ref st: List[string], ref sa: List[int],
+    ref sw: List[int], src: int, ref dt: List[string], ref da: List[int],
+    ref dw: List[int], dst: int) {
+  set(ref dt, dst, get(ref st, src));
+  set(ref da, dst, get(ref sa, src));
+  set(ref dw, dst, get(ref sw, src));
+}
+
+fn native_bridge_vt_copy_row(ref texts: List[string], ref attrs: List[int],
+    ref widths: List[int], cols: int, src_row: int, dst_row: int) {
+  let col = 0;
+  while col < cols {
+    let si = src_row * cols + col;
+    let di = dst_row * cols + col;
+    set(ref texts, di, get(ref texts, si));
+    set(ref attrs, di, get(ref attrs, si));
+    set(ref widths, di, get(ref widths, si));
+    col = col + 1;
+  }
+}
+
+fn native_bridge_vt_scroll_up(ref texts: List[string], ref attrs: List[int],
+    ref widths: List[int], cols: int, rows: int, top: int, bottom: int,
+    count: int, attr: int, view_index: int, alt: int) {
+  let n = count;
+  if n < 1 { n = 1; }
+  let step = 0;
+  while step < n && top <= bottom {
+    if top == 0 && bottom == rows - 1 && alt == 0 {
+      native_bridge_vt_history_add(view_index,
+        native_bridge_vt_row_text(ref texts, ref widths, top, cols), alt);
+    }
+    let row = top;
+    while row < bottom {
+      native_bridge_vt_copy_row(ref texts, ref attrs, ref widths, cols,
+        row + 1, row);
+      row = row + 1;
+    }
+    native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols, bottom,
+      0, cols, attr);
+    step = step + 1;
+  }
+}
+
+fn native_bridge_vt_scroll_down(ref texts: List[string], ref attrs: List[int],
+    ref widths: List[int], cols: int, top: int, bottom: int, count: int,
+    attr: int) {
+  let n = count;
+  if n < 1 { n = 1; }
+  let step = 0;
+  while step < n && top <= bottom {
+    let row = bottom;
+    while row > top {
+      native_bridge_vt_copy_row(ref texts, ref attrs, ref widths, cols,
+        row - 1, row);
+      row = row - 1;
+    }
+    native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols, top,
+      0, cols, attr);
+    step = step + 1;
+  }
+}
+
+fn native_bridge_vt_linefeed(ref texts: List[string], ref attrs: List[int],
+    ref widths: List[int], cols: int, rows: int, top: int, bottom: int,
+    ref row: int, attr: int, view_index: int, alt: int) {
+  if row < top || row > bottom {
+    if row + 1 < rows {
+      row = row + 1;
+    } else {
+      native_bridge_vt_scroll_up(ref texts, ref attrs, ref widths, cols, rows,
+        0, rows - 1, 1, attr, view_index, alt);
+    }
+  } else if row < bottom {
+    row = row + 1;
+  } else {
+    native_bridge_vt_scroll_up(ref texts, ref attrs, ref widths, cols, rows,
+      top, bottom, 1, attr, view_index, alt);
+  }
+}
+
+fn native_bridge_vt_reverse_index(ref texts: List[string], ref attrs: List[int],
+    ref widths: List[int], cols: int, rows: int, top: int, bottom: int,
+    ref row: int, attr: int) {
+  if row < top || row > bottom {
+    if row > 0 { row = row - 1; }
+  } else if row > top {
+    row = row - 1;
+  } else {
+    native_bridge_vt_scroll_down(ref texts, ref attrs, ref widths, cols, top,
+      bottom, 1, attr);
+  }
+}
+
+fn native_bridge_vt_param(csi: string, index: int, fallback: int) -> int {
+  let current = 0;
+  let has_digit = 0;
+  let part = 0;
+  let i = 0;
+  while i < len(csi) {
+    let b = byte_at(csi, i);
+    if b == 59 {
+      if part == index {
+        if has_digit == 0 { return fallback; }
+        return current;
+      }
+      part = part + 1;
+      current = 0;
+      has_digit = 0;
+    } else if b >= 48 && b <= 57 {
+      current = current * 10 + (b - 48);
+      if current > 100000 { current = 100000; }
+      has_digit = 1;
+    }
+    i = i + 1;
+  }
+  if part == index && has_digit == 1 { return current; }
+  return fallback;
+}
+
+fn native_bridge_vt_prev_index(ref texts: List[string], ref widths: List[int],
+    cols: int, row: int, col: int) -> int {
+  if col <= 0 { return 0 - 1; }
+  let target = col - 1;
+  let idx = row * cols + target;
+  if get(ref widths, idx) == 0 && target > 0 { target = target - 1; idx = idx - 1; }
+  if target < 0 { return 0 - 1; }
+  return idx;
+}
+
+fn native_bridge_vt_append_prev(ref texts: List[string], ref widths: List[int],
+    cols: int, row: int, col: int, cp: int) {
+  let idx = native_bridge_vt_prev_index(ref texts, ref widths, cols, row, col);
+  if idx < 0 { return; }
+  set(ref texts, idx, get(ref texts, idx) + str(rune(cp)));
+}
+
+fn native_bridge_vt_prev_is_regional(ref texts: List[string],
+    ref widths: List[int], cols: int, row: int, col: int) -> bool {
+  let idx = native_bridge_vt_prev_index(ref texts, ref widths, cols, row, col);
+  if idx < 0 { return false; }
+  let value = get(ref texts, idx);
+  if len(value) == 0 { return false; }
+  let cp = native_bridge_vt_next_cp(value, 0) >> 4;
+  return native_bridge_vt_is_regional(cp);
+}
+
+fn native_bridge_vt_attr_set_fg(attr: int, mode: int, value: int) -> int {
+  let mask = (3 << 8) | (0xFFFFFF << 10);
+  let cleared = attr & (0 - (mask + 1));
+  let bits = ((mode & 3) << 8) | ((value & 0xFFFFFF) << 10);
+  return cleared | bits;
+}
+
+fn native_bridge_vt_attr_set_bg(attr: int, mode: int, value: int) -> int {
+  let mask = (3 << 34) | (0xFFFFFF << 36);
+  let cleared = attr & (0 - (mask + 1));
+  let bits = ((mode & 3) << 34) | ((value & 0xFFFFFF) << 36);
+  return cleared | bits;
+}
+
+fn native_bridge_vt_sgr_apply(attr: int, params: string) -> int {
+  let nums = List[int]();
+  let current = 0;
+  let has_digit = 0;
+  let i = 0;
+  while i <= len(params) {
+    if i == len(params) || byte_at(params, i) == 59 {
+      if has_digit == 1 { push(ref nums, current); }
+      else { push(ref nums, 0); }
+      current = 0;
+      has_digit = 0;
+    } else {
+      let b = byte_at(params, i);
+      if b >= 48 && b <= 57 {
+        current = current * 10 + (b - 48);
+        if current > 1000000 { current = 1000000; }
+        has_digit = 1;
+      }
+    }
+    i = i + 1;
+  }
+  let out = attr;
+  let n = 0;
+  while n < len(nums) {
+    let code = get(ref nums, n);
+    if code == 0 {
+      out = 0;
+    } else if code == 1 {
+      out = out | 1;
+    } else if code == 2 {
+      out = out | 2;
+    } else if code == 3 {
+      out = out | 4;
+    } else if code == 4 {
+      out = out | 8;
+    } else if code == 5 {
+      out = out | 16;
+    } else if code == 7 {
+      out = out | 32;
+    } else if code == 8 {
+      out = out | 64;
+    } else if code == 9 {
+      out = out | 128;
+    } else if code == 22 {
+      out = out & (0 - 4);
+    } else if code == 23 {
+      out = out & (0 - 5);
+    } else if code == 24 {
+      out = out & (0 - 9);
+    } else if code == 25 {
+      out = out & (0 - 17);
+    } else if code == 27 {
+      out = out & (0 - 33);
+    } else if code == 28 {
+      out = out & (0 - 65);
+    } else if code == 29 {
+      out = out & (0 - 129);
+    } else if code >= 30 && code <= 37 {
+      out = native_bridge_vt_attr_set_fg(out, 1, code - 30);
+    } else if code == 39 {
+      out = native_bridge_vt_attr_set_fg(out, 0, 0);
+    } else if code >= 40 && code <= 47 {
+      out = native_bridge_vt_attr_set_bg(out, 1, code - 40);
+    } else if code == 49 {
+      out = native_bridge_vt_attr_set_bg(out, 0, 0);
+    } else if code >= 90 && code <= 97 {
+      out = native_bridge_vt_attr_set_fg(out, 1, code - 90 + 8);
+    } else if code >= 100 && code <= 107 {
+      out = native_bridge_vt_attr_set_bg(out, 1, code - 100 + 8);
+    } else if code == 38 || code == 48 {
+      let mode = 0;
+      let value = 0;
+      if n + 2 < len(nums) && get(ref nums, n + 1) == 5 {
+        mode = 1;
+        value = get(ref nums, n + 2);
+        n = n + 2;
+      } else if n + 4 < len(nums) && get(ref nums, n + 1) == 2 {
+        mode = 2;
+        let r = get(ref nums, n + 2);
+        let g = get(ref nums, n + 3);
+        let b = get(ref nums, n + 4);
+        if r < 0 { r = 0; }
+        if r > 255 { r = 255; }
+        if g < 0 { g = 0; }
+        if g > 255 { g = 255; }
+        if b < 0 { b = 0; }
+        if b > 255 { b = 255; }
+        value = (r << 16) | (g << 8) | b;
+        n = n + 4;
+      }
+      if mode != 0 {
+        if code == 38 { out = native_bridge_vt_attr_set_fg(out, mode, value); }
+        else { out = native_bridge_vt_attr_set_bg(out, mode, value); }
+      }
+    }
+    n = n + 1;
+  }
+  return out;
+}
+
+fn native_bridge_vt_feed(view_index: int, text: string) {
+  let cols = native_bridge_int_at(ref G_VIEW_COLS, view_index);
+  let rows = native_bridge_int_at(ref G_VIEW_ROWS, view_index);
+  if cols < 1 || rows < 1 { return; }
+  let screen = native_bridge_text_at(ref G_VIEW_VT_SCREEN, view_index);
+  if len(screen) == 0 { screen = native_bridge_vt_blank(cols, rows); }
+  let texts = List[string]();
+  let attrs = List[int]();
+  let widths = List[int]();
+  native_bridge_vt_load(screen, cols, rows, ref texts, ref attrs, ref widths);
+  let row = native_bridge_int_at(ref G_VIEW_VT_ROW, view_index);
+  let col = native_bridge_int_at(ref G_VIEW_VT_COL, view_index);
+  let save_row = native_bridge_int_at(ref G_VIEW_VT_SAVE_ROW, view_index);
+  let save_col = native_bridge_int_at(ref G_VIEW_VT_SAVE_COL, view_index);
+  let alt = native_bridge_int_at(ref G_VIEW_VT_ALT, view_index);
+  let state = native_bridge_int_at(ref G_VIEW_VT_STATE, view_index);
+  let csi = native_bridge_text_at(ref G_VIEW_VT_CSI, view_index);
+  let attr = native_bridge_int_at(ref G_VIEW_VT_ATTR, view_index);
+  let join_pending = native_bridge_int_at(ref G_VIEW_VT_JOIN, view_index);
+  let scroll_top = native_bridge_int_at(ref G_VIEW_VT_SCROLL_TOP, view_index);
+  let scroll_bottom = native_bridge_int_at(ref G_VIEW_VT_SCROLL_BOTTOM,
+    view_index);
+  if scroll_bottom >= rows { scroll_bottom = rows - 1; }
+  if scroll_top < 0 { scroll_top = 0; }
+  if scroll_top > scroll_bottom {
+    scroll_top = 0;
+    scroll_bottom = rows - 1;
+  }
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if state == 0 {
+      if b == 27 {
+        state = 1;
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 13 {
+        col = 0;
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 10 {
+        native_bridge_vt_linefeed(ref texts, ref attrs, ref widths, cols,
+          rows, scroll_top, scroll_bottom, ref row, attr, view_index, alt);
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 8 {
+        if col > 0 { col = col - 1; }
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 9 {
+        col = ((col / 8) + 1) * 8;
+        if col >= cols { col = cols - 1; }
+        join_pending = 0;
+        i = i + 1;
+      } else if b < 32 || b == 127 {
+        i = i + 1;
+      } else {
+        let decoded = native_bridge_vt_next_cp(text, i);
+        let byte_width = decoded & 15;
+        if byte_width < 1 { byte_width = 1; }
+        let cp = decoded >> 4;
+        let cw = native_bridge_vt_char_width(cp);
+        if cw == 0 {
+          native_bridge_vt_append_prev(ref texts, ref widths, cols, row, col,
+            cp);
+          if cp == 0x200D { join_pending = 1; }
+          i = i + byte_width;
+        } else if join_pending == 1 {
+          native_bridge_vt_append_prev(ref texts, ref widths, cols, row, col,
+            cp);
+          join_pending = 0;
+          i = i + byte_width;
+        } else {
+          let regional_pair = false;
+          if native_bridge_vt_is_regional(cp) {
+            regional_pair = native_bridge_vt_prev_is_regional(ref texts,
+              ref widths, cols, row, col);
+          }
+          if regional_pair {
+            native_bridge_vt_append_prev(ref texts, ref widths, cols, row, col,
+              cp);
+            i = i + byte_width;
+          } else {
+          if cw == 2 && cols < 2 { cw = 1; }
+          if col >= cols {
+            col = 0;
+            native_bridge_vt_linefeed(ref texts, ref attrs, ref widths, cols,
+              rows, scroll_top, scroll_bottom, ref row, attr, view_index, alt);
+          }
+          if cw == 2 && col + 1 >= cols {
+            col = 0;
+            native_bridge_vt_linefeed(ref texts, ref attrs, ref widths, cols,
+              rows, scroll_top, scroll_bottom, ref row, attr, view_index, alt);
+          }
+          let idx = row * cols + col;
+          if col > 0 && get(ref widths, idx) == 0 {
+            native_bridge_vt_clear_cell(ref texts, ref attrs, ref widths,
+              idx - 1, attr);
+          }
+          if get(ref widths, idx) == 2 && col + 1 < cols {
+            native_bridge_vt_clear_cell(ref texts, ref attrs, ref widths,
+              idx + 1, attr);
+          }
+          set(ref texts, idx, str(rune(cp)));
+          set(ref attrs, idx, attr);
+          set(ref widths, idx, cw);
+          if cw == 2 {
+            set(ref texts, idx + 1, "");
+            set(ref attrs, idx + 1, attr);
+            set(ref widths, idx + 1, 0);
+          }
+          col = col + cw;
+          join_pending = 0;
+          i = i + byte_width;
+          }
+        }
+      }
+    } else if state == 1 {
+      if b == 91 {
+        state = 2;
+        csi = "";
+        i = i + 1;
+      } else if b == 93 {
+        state = 3;
+        i = i + 1;
+      } else if b == 40 || b == 41 {
+        state = 5;
+        i = i + 1;
+      } else if b == 55 {
+        save_row = row;
+        save_col = col;
+        state = 0;
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 56 {
+        row = save_row;
+        col = save_col;
+        if row < 0 { row = 0; }
+        if row >= rows { row = rows - 1; }
+        if col < 0 { col = 0; }
+        if col >= cols { col = cols - 1; }
+        state = 0;
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 68 {
+        native_bridge_vt_linefeed(ref texts, ref attrs, ref widths, cols,
+          rows, scroll_top, scroll_bottom, ref row, attr, view_index, alt);
+        state = 0;
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 69 {
+        col = 0;
+        native_bridge_vt_linefeed(ref texts, ref attrs, ref widths, cols,
+          rows, scroll_top, scroll_bottom, ref row, attr, view_index, alt);
+        state = 0;
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 77 {
+        native_bridge_vt_reverse_index(ref texts, ref attrs, ref widths, cols,
+          rows, scroll_top, scroll_bottom, ref row, attr);
+        state = 0;
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 99 {
+        screen = native_bridge_vt_blank(cols, rows);
+        native_bridge_vt_load(screen, cols, rows, ref texts, ref attrs,
+          ref widths);
+        row = 0;
+        col = 0;
+        save_row = 0;
+        save_col = 0;
+        alt = 0;
+        attr = 0;
+        join_pending = 0;
+        scroll_top = 0;
+        scroll_bottom = rows - 1;
+        native_bridge_text_put(ref G_VIEW_VT_HISTORY, view_index, "");
+        state = 0;
+        i = i + 1;
+      } else if b == 27 {
+        state = 1;
+        i = i + 1;
+      } else {
+        state = 0;
+        i = i + 1;
+      }
+    } else if state == 2 {
+      if b == 27 {
+        state = 1;
+        csi = "";
+        join_pending = 0;
+        i = i + 1;
+      } else if b == 8 || b == 127 {
+        if len(csi) > 0 { csi = csi[0 .. len(csi) - 1]; }
+        i = i + 1;
+      } else if b >= 0x40 && b <= 0x7E {
+        let private_mode = 0;
+        let params = csi;
+        if len(params) > 0 && byte_at(params, 0) == 63 {
+          private_mode = 1;
+          params = params[1 .. len(params)];
+        }
+        let p0 = native_bridge_vt_param(params, 0, 0);
+        let p1 = native_bridge_vt_param(params, 1, 0);
+        if b == 65 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          row = row - n;
+          if row < 0 { row = 0; }
+          join_pending = 0;
+        } else if b == 66 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          row = row + n;
+          if row >= rows { row = rows - 1; }
+          join_pending = 0;
+        } else if b == 67 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          col = col + n;
+          if col >= cols { col = cols - 1; }
+          join_pending = 0;
+        } else if b == 68 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          col = col - n;
+          if col < 0 { col = 0; }
+          join_pending = 0;
+        } else if b == 69 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          let steps = 0;
+          while steps < n {
+            native_bridge_vt_linefeed(ref texts, ref attrs, ref widths, cols,
+              rows, scroll_top, scroll_bottom, ref row, attr, view_index, alt);
+            steps = steps + 1;
+          }
+          col = 0;
+          join_pending = 0;
+        } else if b == 70 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          row = row - n;
+          if row < 0 { row = 0; }
+          col = 0;
+          join_pending = 0;
+        } else if b == 71 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          col = n - 1;
+          if col < 0 { col = 0; }
+          if col >= cols { col = cols - 1; }
+          join_pending = 0;
+        } else if b == 72 || b == 102 {
+          let r = p0;
+          let c = p1;
+          if r < 1 { r = 1; }
+          if c < 1 { c = 1; }
+          row = r - 1;
+          col = c - 1;
+          if row < 0 { row = 0; }
+          if row >= rows { row = rows - 1; }
+          if col < 0 { col = 0; }
+          if col >= cols { col = cols - 1; }
+          join_pending = 0;
+        } else if b == 74 {
+          if p0 == 2 || p0 == 3 {
+            let r = 0;
+            while r < rows {
+              native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+                r, 0, cols, attr);
+              r = r + 1;
+            }
+          } else if p0 == 1 {
+            let r = 0;
+            while r < row {
+              native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+                r, 0, cols, attr);
+              r = r + 1;
+            }
+            native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+              row, 0, col + 1, attr);
+          } else {
+            native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+              row, col, cols, attr);
+            let r = row + 1;
+            while r < rows {
+              native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+                r, 0, cols, attr);
+              r = r + 1;
+            }
+          }
+        } else if b == 75 {
+          if p0 == 2 {
+            native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+              row, 0, cols, attr);
+          } else if p0 == 1 {
+            native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+              row, 0, col + 1, attr);
+          } else {
+            native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+              row, col, cols, attr);
+          }
+        } else if b == 80 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          let c = col;
+          while c + n < cols {
+            let dst = row * cols + c;
+            let src = row * cols + c + n;
+            set(ref texts, dst, get(ref texts, src));
+            set(ref attrs, dst, get(ref attrs, src));
+            set(ref widths, dst, get(ref widths, src));
+            c = c + 1;
+          }
+          while c < cols {
+            native_bridge_vt_clear_cell(ref texts, ref attrs, ref widths,
+              row * cols + c, attr);
+            c = c + 1;
+          }
+        } else if b == 64 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          let c = cols - 1;
+          while c >= col + n {
+            let dst = row * cols + c;
+            let src = row * cols + c - n;
+            set(ref texts, dst, get(ref texts, src));
+            set(ref attrs, dst, get(ref attrs, src));
+            set(ref widths, dst, get(ref widths, src));
+            c = c - 1;
+          }
+          while c >= col {
+            native_bridge_vt_clear_cell(ref texts, ref attrs, ref widths,
+              row * cols + c, attr);
+            c = c - 1;
+          }
+        } else if b == 88 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+            row, col, col + n, attr);
+        } else if b == 76 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          let bottom = scroll_bottom;
+          if row < scroll_top || row > scroll_bottom { bottom = rows - 1; }
+          let r = bottom;
+          while r >= row + n {
+            native_bridge_vt_copy_row(ref texts, ref attrs, ref widths, cols,
+              r - n, r);
+            r = r - 1;
+          }
+          r = row;
+          while r < row + n && r <= bottom {
+            native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+              r, 0, cols, attr);
+            r = r + 1;
+          }
+        } else if b == 77 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          let bottom = scroll_bottom;
+          if row < scroll_top || row > scroll_bottom { bottom = rows - 1; }
+          let r = row;
+          while r + n <= bottom {
+            native_bridge_vt_copy_row(ref texts, ref attrs, ref widths, cols,
+              r + n, r);
+            r = r + 1;
+          }
+          while r <= bottom {
+            native_bridge_vt_clear_row(ref texts, ref attrs, ref widths, cols,
+              r, 0, cols, attr);
+            r = r + 1;
+          }
+        } else if b == 83 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          native_bridge_vt_scroll_up(ref texts, ref attrs, ref widths, cols,
+            rows, scroll_top, scroll_bottom, n, attr, view_index, alt);
+        } else if b == 84 {
+          let n = p0;
+          if n < 1 { n = 1; }
+          native_bridge_vt_scroll_down(ref texts, ref attrs, ref widths, cols,
+            scroll_top, scroll_bottom, n, attr);
+        } else if b == 114 && private_mode == 0 {
+          let top = p0;
+          let bottom = p1;
+          if top < 1 { top = 1; }
+          if bottom < 1 { bottom = rows; }
+          if top < bottom && bottom <= rows {
+            scroll_top = top - 1;
+            scroll_bottom = bottom - 1;
+            row = 0;
+            col = 0;
+            join_pending = 0;
+          }
+        } else if b == 115 && private_mode == 0 {
+          save_row = row;
+          save_col = col;
+        } else if b == 117 && private_mode == 0 {
+          row = save_row;
+          col = save_col;
+          if row < 0 { row = 0; }
+          if row >= rows { row = rows - 1; }
+          if col < 0 { col = 0; }
+          if col >= cols { col = cols - 1; }
+          join_pending = 0;
+        } else if b == 109 && private_mode == 0 {
+          attr = native_bridge_vt_sgr_apply(attr, params);
+        } else if (b == 104 || b == 108) && private_mode == 1 &&
+                   (p0 == 1049 || p0 == 1047 || p0 == 47) {
+          if b == 104 && alt == 0 {
+            let current_screen = native_bridge_vt_store(ref texts, ref attrs,
+              ref widths, cols, rows);
+            native_bridge_text_put(ref G_VIEW_VT_PRIMARY_SCREEN,
+              view_index, current_screen);
+            native_bridge_text_put(ref G_VIEW_VT_PRIMARY_HISTORY, view_index,
+              native_bridge_text_at(ref G_VIEW_VT_HISTORY, view_index));
+            native_bridge_int_put(ref G_VIEW_VT_PRIMARY_ROW, view_index, row);
+            native_bridge_int_put(ref G_VIEW_VT_PRIMARY_COL, view_index, col);
+            native_bridge_int_put(ref G_VIEW_VT_PRIMARY_SAVE_ROW,
+              view_index, save_row);
+            native_bridge_int_put(ref G_VIEW_VT_PRIMARY_SAVE_COL,
+              view_index, save_col);
+            native_bridge_text_put(ref G_VIEW_VT_HISTORY, view_index, "");
+            alt = 1;
+            screen = native_bridge_vt_blank(cols, rows);
+            native_bridge_vt_load(screen, cols, rows, ref texts, ref attrs,
+              ref widths);
+            row = 0;
+            col = 0;
+            save_row = 0;
+            save_col = 0;
+          } else if b == 108 && alt == 1 {
+            let restored = native_bridge_text_at(
+              ref G_VIEW_VT_PRIMARY_SCREEN, view_index);
+            if len(restored) == 0 {
+              restored = native_bridge_vt_blank(cols, rows);
+            }
+            native_bridge_vt_load(restored, cols, rows, ref texts, ref attrs,
+              ref widths);
+            native_bridge_text_put(ref G_VIEW_VT_HISTORY, view_index,
+              native_bridge_text_at(ref G_VIEW_VT_PRIMARY_HISTORY,
+                view_index));
+            row = native_bridge_int_at(ref G_VIEW_VT_PRIMARY_ROW, view_index);
+            col = native_bridge_int_at(ref G_VIEW_VT_PRIMARY_COL, view_index);
+            save_row = native_bridge_int_at(
+              ref G_VIEW_VT_PRIMARY_SAVE_ROW, view_index);
+            save_col = native_bridge_int_at(
+              ref G_VIEW_VT_PRIMARY_SAVE_COL, view_index);
+            alt = 0;
+          }
+        }
+        csi = "";
+        state = 0;
+        join_pending = 0;
+        i = i + 1;
+      } else {
+        if len(csi) < 64 && b >= 0x20 && b <= 0x3F {
+          csi = csi + text[i .. i + 1];
+        }
+        i = i + 1;
+      }
+    } else if state == 3 {
+      if b == 7 {
+        state = 0;
+      } else if b == 27 {
+        state = 4;
+      }
+      i = i + 1;
+    } else if state == 4 {
+      if b == 92 {
+        state = 0;
+      } else if b != 27 {
+        state = 3;
+      }
+      i = i + 1;
+    } else if state == 5 {
+      state = 0;
+      i = i + 1;
+    } else {
+      state = 0;
+      i = i + 1;
+    }
+  }
+  screen = native_bridge_vt_store(ref texts, ref attrs, ref widths, cols, rows);
+  native_bridge_text_put(ref G_VIEW_VT_SCREEN, view_index, screen);
+  native_bridge_int_put(ref G_VIEW_VT_ROW, view_index, row);
+  native_bridge_int_put(ref G_VIEW_VT_COL, view_index, col);
+  native_bridge_int_put(ref G_VIEW_VT_SAVE_ROW, view_index, save_row);
+  native_bridge_int_put(ref G_VIEW_VT_SAVE_COL, view_index, save_col);
+  native_bridge_int_put(ref G_VIEW_VT_ALT, view_index, alt);
+  native_bridge_int_put(ref G_VIEW_VT_STATE, view_index, state);
+  native_bridge_text_put(ref G_VIEW_VT_CSI, view_index, csi);
+  native_bridge_int_put(ref G_VIEW_VT_ATTR, view_index, attr);
+  native_bridge_int_put(ref G_VIEW_VT_JOIN, view_index, join_pending);
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_TOP, view_index, scroll_top);
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_BOTTOM, view_index, scroll_bottom);
+}
+
+fn native_bridge_vt_screen_text(view_index: int) -> string {
+  let cols = native_bridge_int_at(ref G_VIEW_COLS, view_index);
+  let rows = native_bridge_int_at(ref G_VIEW_ROWS, view_index);
+  if cols < 1 || rows < 1 { return ""; }
+  let screen = native_bridge_text_at(ref G_VIEW_VT_SCREEN, view_index);
+  if len(screen) == 0 { return ""; }
+  let texts = List[string]();
+  let attrs = List[int]();
+  let widths = List[int]();
+  native_bridge_vt_load(screen, cols, rows, ref texts, ref attrs, ref widths);
+  let out = "";
+  let row = 0;
+  while row < rows {
+    if row > 0 { out = out + "\n"; }
+    out = out + native_bridge_vt_trim_right(
+      native_bridge_vt_row_text(ref texts, ref widths, row, cols));
+    row = row + 1;
+  }
+  let end = len(out);
+  while end > 0 && byte_at(out, end - 1) == 10 { end = end - 1; }
+  return out[0 .. end];
+}
+
+fn native_bridge_vt_palette_level(value: int) -> int {
+  if value <= 0 { return 0; }
+  if value == 1 { return 95; }
+  if value == 2 { return 135; }
+  if value == 3 { return 175; }
+  if value == 4 { return 215; }
+  return 255;
+}
+
+fn native_bridge_vt_palette(index: int) -> int {
+  let idx = index;
+  if idx < 0 { idx = 0; }
+  if idx > 255 { idx = 255; }
+  if idx < 16 {
+    if idx == 0 { return 0x000000; }
+    if idx == 1 { return 0x800000; }
+    if idx == 2 { return 0x008000; }
+    if idx == 3 { return 0x808000; }
+    if idx == 4 { return 0x000080; }
+    if idx == 5 { return 0x800080; }
+    if idx == 6 { return 0x008080; }
+    if idx == 7 { return 0xC0C0C0; }
+    if idx == 8 { return 0x808080; }
+    if idx == 9 { return 0xFF0000; }
+    if idx == 10 { return 0x00FF00; }
+    if idx == 11 { return 0xFFFF00; }
+    if idx == 12 { return 0x0000FF; }
+    if idx == 13 { return 0xFF00FF; }
+    if idx == 14 { return 0x00FFFF; }
+    return 0xFFFFFF;
+  }
+  if idx < 232 {
+    let cube = idx - 16;
+    let r = native_bridge_vt_palette_level(cube / 36);
+    let g = native_bridge_vt_palette_level((cube / 6) % 6);
+    let b = native_bridge_vt_palette_level(cube % 6);
+    return (r << 16) | (g << 8) | b;
+  }
+  let gray = 8 + (idx - 232) * 10;
+  return (gray << 16) | (gray << 8) | gray;
+}
+
+fn native_bridge_vt_color_from_mode(mode: int, value: int) -> int {
+  if mode == 2 { return value & 0xFFFFFF; }
+  if mode == 1 { return native_bridge_vt_palette(value); }
+  return 0;
+}
+
+fn native_bridge_vt_cell_colors(attr: int, selected: int,
+    ref fg: int, ref bg: int) {
+  fg = 0x000000;
+  bg = 0xFFFFFF;
+  let fg_mode = (attr >> 8) & 3;
+  let fg_value = (attr >> 10) & 0xFFFFFF;
+  let bg_mode = (attr >> 34) & 3;
+  let bg_value = (attr >> 36) & 0xFFFFFF;
+  if fg_mode != 0 { fg = native_bridge_vt_color_from_mode(fg_mode, fg_value); }
+  if bg_mode != 0 { bg = native_bridge_vt_color_from_mode(bg_mode, bg_value); }
+  let flags = attr & 255;
+  if (flags & 32) != 0 {
+    let swap = fg;
+    fg = bg;
+    bg = swap;
+  }
+  if (flags & 64) != 0 { fg = bg; }
+  if selected != 0 {
+    fg = 0xFFFFFF;
+    bg = 0x264F78;
+  }
+}
+
+fn native_bridge_vt_has_nonspace(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) != 32 && byte_at(text, i) != 0 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn native_bridge_vt_blend_colors(fg: int, bg: int, fg_weight: int) -> int {
+  let fr = (fg >> 16) & 255;
+  let fgc = (fg >> 8) & 255;
+  let fb = fg & 255;
+  let br = (bg >> 16) & 255;
+  let bgc = (bg >> 8) & 255;
+  let bb = bg & 255;
+  let r = (fr * fg_weight + br * (100 - fg_weight)) / 100;
+  let g = (fgc * fg_weight + bgc * (100 - fg_weight)) / 100;
+  let b = (fb * fg_weight + bb * (100 - fg_weight)) / 100;
+  return (r << 16) | (g << 8) | b;
+}
+
+fn native_bridge_vt_render(platform: int, view_index: int) -> string {
+  let cols = native_bridge_int_at(ref G_VIEW_COLS, view_index);
+  let rows = native_bridge_int_at(ref G_VIEW_ROWS, view_index);
+  let handle = native_bridge_int_at(ref G_VIEW_HANDLES, view_index);
+  if cols < 1 || rows < 1 || handle <= 0 { return ""; }
+  match gui_platform_window_fill(platform, handle, 0xFFFFFF) {
+    Result.Ok(_) => { }
+    Result.Err(why) => { return "terminal view fill failed: " + why; }
+  }
+  let screen = native_bridge_text_at(ref G_VIEW_VT_SCREEN, view_index);
+  let texts = List[string]();
+  let attrs = List[int]();
+  let widths = List[int]();
+  native_bridge_vt_load(screen, cols, rows, ref texts, ref attrs, ref widths);
+  let blink_phase = native_bridge_int_at(ref G_VIEW_VT_BLINK_PHASE,
+    view_index);
+  let row = 0;
+  while row < rows {
+    let row_y = row * 16;
+    let run_active = false;
+    let run_col = 0;
+    let run_cols = 0;
+    let run_fg = 0;
+    let run_bg = 0;
+    let run_effects = 0;
+    let run_visible = true;
+    let run_text = "";
+    let col = 0;
+    while col < cols {
+      let idx = row * cols + col;
+      let cell_width = get(ref widths, idx);
+      if cell_width == 0 {
+        col = col + 1;
+        continue;
+      }
+      let span = cell_width;
+      if span < 1 { span = 1; }
+      if col + span > cols { span = 1; }
+      let selected = 0;
+      if native_bridge_vt_cell_selected(view_index, row, col) ||
+         (span == 2 && col + 1 < cols &&
+          native_bridge_vt_cell_selected(view_index, row, col + 1)) {
+        selected = 1;
+      }
+      let cell_attr = get(ref attrs, idx);
+      let flags = cell_attr & 255;
+      let effects = flags & (2 | 8 | 16 | 128);
+      let fg = 0;
+      let bg = 0;
+      native_bridge_vt_cell_colors(cell_attr, selected, ref fg, ref bg);
+      if (effects & 2) != 0 {
+        fg = native_bridge_vt_blend_colors(fg, bg, 50);
+      }
+      let cell_visible = true;
+      if (effects & 16) != 0 && blink_phase == 0 { cell_visible = false; }
+      let cell_text = get(ref texts, idx);
+      if span == 2 && col + 1 < cols {
+        if get(ref widths, idx + 1) != 0 { span = 1; }
+      }
+      if run_active && (col != run_col + run_cols || fg != run_fg ||
+          bg != run_bg || effects != run_effects ||
+          cell_visible != run_visible) {
+        if run_bg != 0xFFFFFF {
+          match gui_platform_window_fill_rect(platform, handle,
+              4 + run_col * 8, row_y, run_cols * 8, 16, run_bg) {
+            Result.Ok(_) => { }
+            Result.Err(why) => { return "terminal view rect failed: " + why; }
+          }
+        }
+        if run_visible {
+          if native_bridge_vt_has_nonspace(run_text) {
+            match gui_platform_window_text_rgb(platform, handle,
+                4 + run_col * 8, row_y + 14, run_fg, run_text) {
+              Result.Ok(_) => { }
+              Result.Err(why) => { return "terminal view text failed: " + why; }
+            }
+          }
+          if (run_effects & 8) != 0 {
+            match gui_platform_window_fill_rect(platform, handle,
+                4 + run_col * 8, row_y + 15, run_cols * 8, 1, run_fg) {
+              Result.Ok(_) => { }
+              Result.Err(why) => { return "terminal view underline failed: " + why; }
+            }
+          }
+          if (run_effects & 128) != 0 {
+            match gui_platform_window_fill_rect(platform, handle,
+                4 + run_col * 8, row_y + 8, run_cols * 8, 1, run_fg) {
+              Result.Ok(_) => { }
+              Result.Err(why) => { return "terminal view strike failed: " + why; }
+            }
+          }
+        }
+        run_active = false;
+      }
+      if !run_active {
+        run_active = true;
+        run_col = col;
+        run_cols = 0;
+        run_fg = fg;
+        run_bg = bg;
+        run_effects = effects;
+        run_visible = cell_visible;
+        run_text = "";
+      }
+      run_text = run_text + cell_text;
+      run_cols = run_cols + span;
+      col = col + span;
+    }
+    if run_active {
+      if run_bg != 0xFFFFFF {
+        match gui_platform_window_fill_rect(platform, handle,
+            4 + run_col * 8, row_y, run_cols * 8, 16, run_bg) {
+          Result.Ok(_) => { }
+          Result.Err(why) => { return "terminal view rect failed: " + why; }
+        }
+      }
+      if run_visible {
+        if native_bridge_vt_has_nonspace(run_text) {
+          match gui_platform_window_text_rgb(platform, handle,
+              4 + run_col * 8, row_y + 14, run_fg, run_text) {
+            Result.Ok(_) => { }
+            Result.Err(why) => { return "terminal view text failed: " + why; }
+          }
+        }
+        if (run_effects & 8) != 0 {
+          match gui_platform_window_fill_rect(platform, handle,
+              4 + run_col * 8, row_y + 15, run_cols * 8, 1, run_fg) {
+            Result.Ok(_) => { }
+            Result.Err(why) => { return "terminal view underline failed: " + why; }
+          }
+        }
+        if (run_effects & 128) != 0 {
+          match gui_platform_window_fill_rect(platform, handle,
+              4 + run_col * 8, row_y + 8, run_cols * 8, 1, run_fg) {
+            Result.Ok(_) => { }
+            Result.Err(why) => { return "terminal view strike failed: " + why; }
+          }
+        }
+      }
+    }
+    row = row + 1;
+  }
+  match gui_platform_flush(platform) {
+    Result.Ok(_) => { }
+    Result.Err(why) => { return "terminal view flush failed: " + why; }
+  }
+  return "";
+}
+
+fn native_bridge_vt_cell_selected(view_index: int, row: int, col: int)
+  -> bool {
+  if native_bridge_int_at(ref G_VIEW_VT_SEL_ACTIVE, view_index) != 1 {
+    return false;
+  }
+  let cols = native_bridge_int_at(ref G_VIEW_COLS, view_index);
+  let start = native_bridge_int_at(ref G_VIEW_VT_SEL_START_ROW, view_index) *
+    cols + native_bridge_int_at(ref G_VIEW_VT_SEL_START_COL, view_index);
+  let end = native_bridge_int_at(ref G_VIEW_VT_SEL_END_ROW, view_index) *
+    cols + native_bridge_int_at(ref G_VIEW_VT_SEL_END_COL, view_index);
+  let idx = row * cols + col;
+  return idx >= start && idx <= end;
+}
+
+fn native_bridge_vt_selection_text(view_index: int) -> string {
+  if native_bridge_int_at(ref G_VIEW_VT_SEL_ACTIVE, view_index) != 1 {
+    return "";
+  }
+  let cols = native_bridge_int_at(ref G_VIEW_COLS, view_index);
+  let rows = native_bridge_int_at(ref G_VIEW_ROWS, view_index);
+  let screen = native_bridge_text_at(ref G_VIEW_VT_SCREEN, view_index);
+  let texts = List[string]();
+  let attrs = List[int]();
+  let widths = List[int]();
+  native_bridge_vt_load(screen, cols, rows, ref texts, ref attrs, ref widths);
+  let start_row = native_bridge_int_at(ref G_VIEW_VT_SEL_START_ROW, view_index);
+  let start_col = native_bridge_int_at(ref G_VIEW_VT_SEL_START_COL, view_index);
+  let end_row = native_bridge_int_at(ref G_VIEW_VT_SEL_END_ROW, view_index);
+  let end_col = native_bridge_int_at(ref G_VIEW_VT_SEL_END_COL, view_index);
+  let out = "";
+  let row = start_row;
+  while row <= end_row {
+    let from = 0;
+    if row == start_row { from = start_col; }
+    let to = cols - 1;
+    if row == end_row { to = end_col; }
+    let col = from;
+    while col <= to {
+      let idx = row * cols + col;
+      if get(ref widths, idx) != 0 { out = out + get(ref texts, idx); }
+      col = col + 1;
+    }
+    if row < end_row { out = out + "\n"; }
+    row = row + 1;
+  }
+  return out;
+}
+
+fn native_bridge_capability_name(capability: int) -> string {
+  if capability == NATIVE_BRIDGE_CAP_CLIPBOARD_READ { return "clipboard read"; }
+  if capability == NATIVE_BRIDGE_CAP_CLIPBOARD_WRITE { return "clipboard write"; }
+  if capability == NATIVE_BRIDGE_CAP_DIALOGS { return "dialogs"; }
+  if capability == NATIVE_BRIDGE_CAP_PICKER { return "folder picker"; }
+  if capability == NATIVE_BRIDGE_CAP_PLATFORM_VIEW { return "platform view"; }
+  if capability == NATIVE_BRIDGE_CAP_TERMINAL { return "terminal"; }
+  return "unknown";
+}
+
+fn native_bridge_plugin_error(plugin: int, capability: int) -> string {
+  if plugin <= 0 || plugin > len(G_PLUGIN_ACTIVE) ||
+     native_bridge_int_at(ref G_PLUGIN_ACTIVE, plugin - 1) != 1 {
+    return "unknown or revoked plugin handle";
+  }
+  let caps = native_bridge_int_at(ref G_PLUGIN_CAPS, plugin - 1);
+  if capability != 0 && (caps & capability) == 0 {
+    return "plugin capability denied: " +
+      native_bridge_capability_name(capability);
+  }
+  return "";
+}
+
+pub fn native_bridge_plugin_register(name: string, capabilities: int)
+  -> Result[int, string] {
+  if len(name) == 0 || len(name) > NATIVE_BRIDGE_PLUGIN_NAME_MAX ||
+     !native_bridge_utf8_valid(name) {
+    return Result.Err("plugin name must be 1..128 valid UTF-8 bytes");
+  }
+  if capabilities < 0 || capabilities > NATIVE_BRIDGE_CAP_ALL {
+    return Result.Err("plugin capabilities exceed the known mask");
+  }
+  let free = 0 - 1;
+  let index = 0;
+  while index < len(G_PLUGIN_ACTIVE) {
+    if native_bridge_int_at(ref G_PLUGIN_ACTIVE, index) == 1 {
+      if native_bridge_text_at(ref G_PLUGIN_NAMES, index) == name {
+        return Result.Err("plugin name already registered");
+      }
+    } else if free < 0 {
+      free = index;
+    }
+    index = index + 1;
+  }
+  if free < 0 {
+    if len(G_PLUGIN_ACTIVE) >= NATIVE_BRIDGE_PLUGIN_MAX {
+      return Result.Err("plugin limit reached");
+    }
+    free = len(G_PLUGIN_ACTIVE);
+  }
+  native_bridge_text_put(ref G_PLUGIN_NAMES, free, name);
+  native_bridge_int_put(ref G_PLUGIN_CAPS, free, capabilities);
+  native_bridge_int_put(ref G_PLUGIN_ACTIVE, free, 1);
+  return Result.Ok(free + 1);
+}
+
+pub fn native_bridge_plugin_capabilities(plugin: int)
+  -> Result[int, string] {
+  let error = native_bridge_plugin_error(plugin, 0);
+  if len(error) > 0 { return Result.Err(error); }
+  return Result.Ok(native_bridge_int_at(ref G_PLUGIN_CAPS, plugin - 1));
+}
+
+fn native_bridge_view_clear(index: int) {
+  native_bridge_int_put(ref G_VIEW_ACTIVE, index, 0);
+  native_bridge_int_put(ref G_VIEW_TERMINAL, index, 0);
+  native_bridge_int_put(ref G_VIEW_SESSION, index, 0);
+  native_bridge_int_put(ref G_VIEW_COLS, index, 0);
+  native_bridge_int_put(ref G_VIEW_ROWS, index, 0);
+  native_bridge_text_put(ref G_VIEW_OUTPUT, index, "");
+  native_bridge_text_put(ref G_VIEW_INPUT, index, "");
+  native_bridge_text_put(ref G_VIEW_VT_SCREEN, index, "");
+  native_bridge_text_put(ref G_VIEW_VT_HISTORY, index, "");
+  native_bridge_int_put(ref G_VIEW_VT_ALT, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SAVE_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SAVE_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_STATE, index, 0);
+  native_bridge_text_put(ref G_VIEW_VT_CSI, index, "");
+  native_bridge_text_put(ref G_VIEW_VT_PRIMARY_SCREEN, index, "");
+  native_bridge_text_put(ref G_VIEW_VT_PRIMARY_HISTORY, index, "");
+  native_bridge_int_put(ref G_VIEW_VT_PRIMARY_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_PRIMARY_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_PRIMARY_SAVE_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_PRIMARY_SAVE_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_ATTR, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_JOIN, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_TOP, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_BOTTOM, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_ACTIVE, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_START_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_START_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_END_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_END_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_BLINK_PHASE, index, 1);
+}
+
+fn native_bridge_terminal_session_close(index: int) {
+  let session = native_bridge_int_at(ref G_VIEW_SESSION, index);
+  if session > 0 {
+    match gui_platform_terminal_close(session, true) {
+      Result.Ok(_) => { }
+      Result.Err(_) => { }
+    }
+    native_bridge_int_put(ref G_VIEW_SESSION, index, 0);
+  }
+}
+
+pub fn native_bridge_plugin_unregister(plugin: int)
+  -> Result[int, string] {
+  let error = native_bridge_plugin_error(plugin, 0);
+  if len(error) > 0 { return Result.Err(error); }
+  let index = 0;
+  while index < len(G_VIEW_ACTIVE) {
+    if native_bridge_int_at(ref G_VIEW_ACTIVE, index) == 1 &&
+       native_bridge_int_at(ref G_VIEW_PLUGINS, index) == plugin {
+      let platform = native_bridge_int_at(ref G_VIEW_PLATFORMS, index);
+      let handle = native_bridge_int_at(ref G_VIEW_HANDLES, index);
+      native_bridge_terminal_session_close(index);
+      match gui_platform_window_destroy(platform, handle) {
+        Result.Ok(_) => { }
+        Result.Err(why) => {
+          return Result.Err("platform view cleanup failed: " + why);
+        }
+      }
+      native_bridge_view_clear(index);
+    }
+    index = index + 1;
+  }
+  native_bridge_int_put(ref G_PLUGIN_ACTIVE, plugin - 1, 0);
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_clipboard_get(plugin: int, platform: int)
+  -> Result[string, string] {
+  let error = native_bridge_plugin_error(plugin,
+    NATIVE_BRIDGE_CAP_CLIPBOARD_READ);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_clipboard_get(platform);
+}
+
+pub fn native_bridge_plugin_clipboard_set(plugin: int, platform: int,
+    text: string) -> Result[int, string] {
+  let error = native_bridge_plugin_error(plugin,
+    NATIVE_BRIDGE_CAP_CLIPBOARD_WRITE);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_clipboard_set(platform, text);
+}
+
+pub fn native_bridge_plugin_dialog_input(plugin: int, platform: int,
+    title: string, prompt: string, action: string)
+  -> Result[string, string] {
+  let error = native_bridge_plugin_error(plugin, NATIVE_BRIDGE_CAP_DIALOGS);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_dialog_input(platform, title, prompt, action);
+}
+
+pub fn native_bridge_plugin_dialog_password(plugin: int, platform: int,
+    title: string, prompt: string) -> Result[string, string] {
+  let error = native_bridge_plugin_error(plugin, NATIVE_BRIDGE_CAP_DIALOGS);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_dialog_password(platform, title, prompt);
+}
+
+pub fn native_bridge_plugin_dialog_select(plugin: int, platform: int,
+    title: string, prompt: string, items: string)
+  -> Result[string, string] {
+  let error = native_bridge_plugin_error(plugin, NATIVE_BRIDGE_CAP_DIALOGS);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_dialog_select(platform, title, prompt, items);
+}
+
+pub fn native_bridge_plugin_dialog_quick_open(plugin: int, platform: int,
+    title: string, prompt: string, items: string)
+  -> Result[string, string] {
+  let error = native_bridge_plugin_error(plugin, NATIVE_BRIDGE_CAP_DIALOGS);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_dialog_quick_open(platform, title, prompt, items);
+}
+
+pub fn native_bridge_plugin_pick_folder(plugin: int, platform: int,
+    title: string) -> Result[string, string] {
+  let error = native_bridge_plugin_error(plugin, NATIVE_BRIDGE_CAP_PICKER);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_pick_folder(platform, title);
+}
+
+fn native_bridge_view_bounds_error(x: int, y: int, width: int,
+    height: int) -> string {
+  if x < -32768 || x > 32767 || y < -32768 || y > 32767 {
+    return "platform view bounds are out of range";
+  }
+  if width < 1 || width > NATIVE_BRIDGE_VIEW_EXTENT_MAX ||
+     height < 1 || height > NATIVE_BRIDGE_VIEW_EXTENT_MAX {
+    return "platform view size is out of range";
+  }
+  return "";
+}
+
+fn native_bridge_view_ownership_error(plugin: int, platform: int,
+    view: int) -> string {
+  if view <= 0 || view > len(G_VIEW_ACTIVE) ||
+     native_bridge_int_at(ref G_VIEW_ACTIVE, view - 1) != 1 {
+    return "unknown or foreign platform view";
+  }
+  if native_bridge_int_at(ref G_VIEW_PLUGINS, view - 1) != plugin ||
+     native_bridge_int_at(ref G_VIEW_PLATFORMS, view - 1) != platform {
+    return "unknown or foreign platform view";
+  }
+  return "";
+}
+
+fn native_bridge_view_create_common(plugin: int, platform: int,
+    parent: int, x: int, y: int, width: int, height: int, terminal: int,
+    columns: int, rows: int) -> Result[int, string] {
+  if parent <= 0 { return Result.Err("platform view requires a parent window"); }
+  let bounds_error = native_bridge_view_bounds_error(x, y, width, height);
+  if len(bounds_error) > 0 { return Result.Err(bounds_error); }
+  let free = 0 - 1;
+  let index = 0;
+  while index < len(G_VIEW_ACTIVE) {
+    if native_bridge_int_at(ref G_VIEW_ACTIVE, index) == 0 && free < 0 {
+      free = index;
+    }
+    index = index + 1;
+  }
+  if free < 0 {
+    if len(G_VIEW_ACTIVE) >= NATIVE_BRIDGE_VIEW_MAX {
+      return Result.Err("platform view limit reached");
+    }
+    free = len(G_VIEW_ACTIVE);
+  }
+  let handle = 0;
+  match gui_platform_window_create(platform, parent, x, y, width, height) {
+    Result.Ok(value) => { handle = value; }
+    Result.Err(why) => {
+      return Result.Err("platform view create failed: " + why);
+    }
+  }
+  native_bridge_int_put(ref G_VIEW_PLUGINS, free, plugin);
+  native_bridge_int_put(ref G_VIEW_PLATFORMS, free, platform);
+  native_bridge_int_put(ref G_VIEW_HANDLES, free, handle);
+  native_bridge_int_put(ref G_VIEW_ACTIVE, free, 1);
+  native_bridge_int_put(ref G_VIEW_TERMINAL, free, terminal);
+  native_bridge_int_put(ref G_VIEW_COLS, free, columns);
+  native_bridge_int_put(ref G_VIEW_ROWS, free, rows);
+  native_bridge_int_put(ref G_VIEW_SESSION, free, 0);
+  native_bridge_text_put(ref G_VIEW_OUTPUT, free, "");
+  native_bridge_text_put(ref G_VIEW_INPUT, free, "");
+  native_bridge_text_put(ref G_VIEW_VT_HISTORY, free, "");
+  native_bridge_int_put(ref G_VIEW_VT_ALT, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_ROW, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_COL, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SAVE_ROW, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SAVE_COL, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_STATE, free, 0);
+  native_bridge_text_put(ref G_VIEW_VT_CSI, free, "");
+  native_bridge_int_put(ref G_VIEW_VT_ATTR, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_JOIN, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_TOP, free, 0);
+  let scroll_bottom = 0;
+  if rows > 0 { scroll_bottom = rows - 1; }
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_BOTTOM, free, scroll_bottom);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_ACTIVE, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_START_ROW, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_START_COL, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_END_ROW, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_END_COL, free, 0);
+  native_bridge_int_put(ref G_VIEW_VT_BLINK_PHASE, free, 1);
+  if terminal == 1 {
+    native_bridge_text_put(ref G_VIEW_VT_SCREEN, free,
+      native_bridge_vt_blank(columns, rows));
+    match gui_platform_window_show(platform, handle, true) {
+      Result.Ok(_) => { }
+      Result.Err(why) => {
+        match gui_platform_window_destroy(platform, handle) {
+          Result.Ok(_) => { }
+          Result.Err(_) => { }
+        }
+        native_bridge_view_clear(free);
+        return Result.Err("platform view show failed: " + why);
+      }
+    }
+  } else {
+    native_bridge_text_put(ref G_VIEW_VT_SCREEN, free, "");
+  }
+  return Result.Ok(free + 1);
+}
+
+pub fn native_bridge_plugin_platform_view_create(plugin: int, platform: int,
+    parent: int, x: int, y: int, width: int, height: int)
+  -> Result[int, string] {
+  let denied = native_bridge_plugin_error(plugin,
+    NATIVE_BRIDGE_CAP_PLATFORM_VIEW);
+  if len(denied) > 0 { return Result.Err(denied); }
+  return native_bridge_view_create_common(plugin, platform, parent, x, y,
+    width, height, 0, 0, 0);
+}
+
+pub fn native_bridge_plugin_terminal_view_create(plugin: int, platform: int,
+    parent: int, x: int, y: int, width: int, height: int, columns: int,
+    rows: int) -> Result[int, string] {
+  let denied_view = native_bridge_plugin_error(plugin,
+    NATIVE_BRIDGE_CAP_PLATFORM_VIEW);
+  if len(denied_view) > 0 { return Result.Err(denied_view); }
+  let denied_terminal = native_bridge_plugin_error(plugin,
+    NATIVE_BRIDGE_CAP_TERMINAL);
+  if len(denied_terminal) > 0 { return Result.Err(denied_terminal); }
+  if columns < 1 || columns > 500 || rows < 1 || rows > 200 {
+    return Result.Err("terminal view grid is out of range");
+  }
+  return native_bridge_view_create_common(plugin, platform, parent, x, y,
+    width, height, 1, columns, rows);
+}
+
+fn native_bridge_terminal_view_error(plugin: int, platform: int,
+    view: int) -> string {
+  let denied = native_bridge_plugin_error(plugin, NATIVE_BRIDGE_CAP_TERMINAL);
+  if len(denied) > 0 { return denied; }
+  let owner_error = native_bridge_view_ownership_error(plugin, platform, view);
+  if len(owner_error) > 0 { return owner_error; }
+  if native_bridge_int_at(ref G_VIEW_TERMINAL, view - 1) != 1 {
+    return "platform view is not a terminal surface";
+  }
+  return "";
+}
+
+fn native_bridge_terminal_no_nul(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 0 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn native_bridge_plugin_terminal_view_start(plugin: int, platform: int,
+    view: int, program: string, arguments: string, directory: string)
+  -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  if len(program) == 0 || len(program) > 1024 ||
+     len(arguments) > 4096 || len(directory) > 1024 ||
+     !native_bridge_utf8_valid(program) ||
+     !native_bridge_utf8_valid(arguments) ||
+     !native_bridge_utf8_valid(directory) ||
+     !native_bridge_terminal_no_nul(program) ||
+     !native_bridge_terminal_no_nul(arguments) ||
+     !native_bridge_terminal_no_nul(directory) {
+    return Result.Err("terminal start arguments are out of bounds");
+  }
+  let index = view - 1;
+  if native_bridge_int_at(ref G_VIEW_SESSION, index) > 0 {
+    return Result.Err("terminal view already has a running session");
+  }
+  let cols = native_bridge_int_at(ref G_VIEW_COLS, index);
+  let rows = native_bridge_int_at(ref G_VIEW_ROWS, index);
+  if cols < 2 || cols > 500 || rows < 1 || rows > 200 {
+    return Result.Err("terminal view grid is too small for a PTY session");
+  }
+  let session = 0;
+  match gui_platform_terminal_start(program, arguments, directory, cols,
+      rows) {
+    Result.Ok(value) => { session = value; }
+    Result.Err(why) => {
+      return Result.Err("terminal session start failed: " + why);
+    }
+  }
+  native_bridge_int_put(ref G_VIEW_SESSION, index, session);
+  native_bridge_text_put(ref G_VIEW_OUTPUT, index, "");
+  native_bridge_text_put(ref G_VIEW_INPUT, index, "");
+  native_bridge_text_put(ref G_VIEW_VT_SCREEN, index,
+    native_bridge_vt_blank(cols, rows));
+  native_bridge_text_put(ref G_VIEW_VT_HISTORY, index, "");
+  native_bridge_int_put(ref G_VIEW_VT_ALT, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SAVE_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SAVE_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_STATE, index, 0);
+  native_bridge_text_put(ref G_VIEW_VT_CSI, index, "");
+  native_bridge_int_put(ref G_VIEW_VT_ATTR, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_JOIN, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_TOP, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_BOTTOM, index, rows - 1);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_ACTIVE, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_START_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_START_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_END_ROW, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_END_COL, index, 0);
+  native_bridge_int_put(ref G_VIEW_VT_BLINK_PHASE, index, 1);
+  let render_error = native_bridge_vt_render(platform, index);
+  if len(render_error) > 0 {
+    match gui_platform_terminal_close(session, true) {
+      Result.Ok(_) => { }
+      Result.Err(_) => { }
+    }
+    native_bridge_int_put(ref G_VIEW_SESSION, index, 0);
+    return Result.Err(render_error);
+  }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_terminal_view_resize(plugin: int, platform: int,
+    view: int, columns: int, rows: int) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  if columns < 2 || columns > 500 || rows < 1 || rows > 200 {
+    return Result.Err("terminal view grid is out of range");
+  }
+  let index = view - 1;
+  let session = native_bridge_int_at(ref G_VIEW_SESSION, index);
+  if session <= 0 {
+    return Result.Err("terminal view has no running session");
+  }
+  match gui_platform_terminal_resize(session, columns, rows) {
+    Result.Ok(_) => { }
+    Result.Err(why) => {
+      return Result.Err("terminal PTY resize failed: " + why);
+    }
+  }
+  let old_cols = native_bridge_int_at(ref G_VIEW_COLS, index);
+  let old_rows = native_bridge_int_at(ref G_VIEW_ROWS, index);
+  let old_screen = native_bridge_text_at(ref G_VIEW_VT_SCREEN, index);
+  let old_texts = List[string]();
+  let old_attrs = List[int]();
+  let old_widths = List[int]();
+  native_bridge_vt_load(old_screen, old_cols, old_rows, ref old_texts,
+    ref old_attrs, ref old_widths);
+  let new_texts = List[string]();
+  let new_attrs = List[int]();
+  let new_widths = List[int]();
+  native_bridge_vt_load(native_bridge_vt_blank(columns, rows), columns, rows,
+    ref new_texts, ref new_attrs, ref new_widths);
+  let copy_rows = old_rows;
+  if rows < copy_rows { copy_rows = rows; }
+  let copy_cols = old_cols;
+  if columns < copy_cols { copy_cols = columns; }
+  let r = 0;
+  while r < copy_rows {
+    let c = 0;
+    while c < copy_cols {
+      let src = r * old_cols + c;
+      let dst = r * columns + c;
+      set(ref new_texts, dst, get(ref old_texts, src));
+      set(ref new_attrs, dst, get(ref old_attrs, src));
+      set(ref new_widths, dst, get(ref old_widths, src));
+      c = c + 1;
+    }
+    r = r + 1;
+  }
+  native_bridge_int_put(ref G_VIEW_COLS, index, columns);
+  native_bridge_int_put(ref G_VIEW_ROWS, index, rows);
+  native_bridge_text_put(ref G_VIEW_VT_SCREEN, index,
+    native_bridge_vt_store(ref new_texts, ref new_attrs, ref new_widths,
+      columns, rows));
+  let cur_row = native_bridge_int_at(ref G_VIEW_VT_ROW, index);
+  let cur_col = native_bridge_int_at(ref G_VIEW_VT_COL, index);
+  if cur_row >= rows { cur_row = rows - 1; }
+  if cur_col >= columns { cur_col = columns - 1; }
+  native_bridge_int_put(ref G_VIEW_VT_ROW, index, cur_row);
+  native_bridge_int_put(ref G_VIEW_VT_COL, index, cur_col);
+  let scroll_top = native_bridge_int_at(ref G_VIEW_VT_SCROLL_TOP, index);
+  let scroll_bottom = native_bridge_int_at(ref G_VIEW_VT_SCROLL_BOTTOM,
+    index);
+  if scroll_top >= rows { scroll_top = 0; }
+  if scroll_bottom >= rows { scroll_bottom = rows - 1; }
+  if scroll_top >= scroll_bottom {
+    scroll_top = 0;
+    scroll_bottom = rows - 1;
+  }
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_TOP, index, scroll_top);
+  native_bridge_int_put(ref G_VIEW_VT_SCROLL_BOTTOM, index, scroll_bottom);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_ACTIVE, index, 0);
+  let render_error = native_bridge_vt_render(platform, index);
+  if len(render_error) > 0 { return Result.Err(render_error); }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_terminal_view_poll(plugin: int, platform: int,
+    view: int, timeout_ms: int) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  if timeout_ms < 0 || timeout_ms > 1000 {
+    return Result.Err("terminal poll timeout is outside 0..1000 ms");
+  }
+  let index = view - 1;
+  let session = native_bridge_int_at(ref G_VIEW_SESSION, index);
+  if session <= 0 {
+    return Result.Err("terminal view has no running session");
+  }
+  let chunk = "";
+  match gui_platform_terminal_read(session, 4096, timeout_ms) {
+    Result.Ok(value) => { chunk = value; }
+    Result.Err(why) => {
+      return Result.Err("terminal output read failed: " + why);
+    }
+  }
+  if len(chunk) == 0 { return Result.Ok(0); }
+  let existing = native_bridge_text_at(ref G_VIEW_OUTPUT, index);
+  if len(existing) + len(chunk) > NATIVE_BRIDGE_TERMINAL_OUTPUT_MAX {
+    return Result.Err("terminal output exceeds the 64 KiB bridge buffer");
+  }
+  native_bridge_text_put(ref G_VIEW_OUTPUT, index, existing + chunk);
+  native_bridge_vt_feed(index, chunk);
+  let render_error = native_bridge_vt_render(platform, index);
+  if len(render_error) > 0 { return Result.Err(render_error); }
+  return Result.Ok(len(chunk));
+}
+
+pub fn native_bridge_plugin_terminal_view_screen(plugin: int, platform: int,
+    view: int) -> Result[string, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  return Result.Ok(native_bridge_vt_screen_text(view - 1));
+}
+
+pub fn native_bridge_plugin_terminal_view_cursor(plugin: int, platform: int,
+    view: int) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  let index = view - 1;
+  let row = native_bridge_int_at(ref G_VIEW_VT_ROW, index);
+  let col = native_bridge_int_at(ref G_VIEW_VT_COL, index);
+  return Result.Ok((row << 16) | col);
+}
+
+fn native_bridge_terminal_cell_error(plugin: int, platform: int,
+    view: int, row: int, col: int) -> string {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return error; }
+  let index = view - 1;
+  let rows = native_bridge_int_at(ref G_VIEW_ROWS, index);
+  let cols = native_bridge_int_at(ref G_VIEW_COLS, index);
+  if row < 0 || row >= rows || col < 0 || col >= cols {
+    return "terminal cell coordinates are out of range";
+  }
+  return "";
+}
+
+fn native_bridge_terminal_cell_lookup(view_index: int, row: int, col: int,
+    ref out_text: string, ref out_attr: int, ref out_width: int) {
+  let cols = native_bridge_int_at(ref G_VIEW_COLS, view_index);
+  let rows = native_bridge_int_at(ref G_VIEW_ROWS, view_index);
+  let screen = native_bridge_text_at(ref G_VIEW_VT_SCREEN, view_index);
+  let texts = List[string]();
+  let attrs = List[int]();
+  let widths = List[int]();
+  native_bridge_vt_load(screen, cols, rows, ref texts, ref attrs, ref widths);
+  let idx = row * cols + col;
+  out_text = get(ref texts, idx);
+  out_attr = get(ref attrs, idx);
+  out_width = get(ref widths, idx);
+}
+
+pub fn native_bridge_plugin_terminal_view_cell_text(plugin: int,
+    platform: int, view: int, row: int, col: int)
+  -> Result[string, string] {
+  let error = native_bridge_terminal_cell_error(plugin, platform, view, row,
+    col);
+  if len(error) > 0 { return Result.Err(error); }
+  let text = "";
+  let attr = 0;
+  let width = 1;
+  native_bridge_terminal_cell_lookup(view - 1, row, col, ref text, ref attr,
+    ref width);
+  return Result.Ok(text);
+}
+
+pub fn native_bridge_plugin_terminal_view_cell_attr(plugin: int,
+    platform: int, view: int, row: int, col: int)
+  -> Result[int, string] {
+  let error = native_bridge_terminal_cell_error(plugin, platform, view, row,
+    col);
+  if len(error) > 0 { return Result.Err(error); }
+  let text = "";
+  let attr = 0;
+  let width = 1;
+  native_bridge_terminal_cell_lookup(view - 1, row, col, ref text, ref attr,
+    ref width);
+  return Result.Ok(attr);
+}
+
+pub fn native_bridge_plugin_terminal_view_cell_width(plugin: int,
+    platform: int, view: int, row: int, col: int)
+  -> Result[int, string] {
+  let error = native_bridge_terminal_cell_error(plugin, platform, view, row,
+    col);
+  if len(error) > 0 { return Result.Err(error); }
+  let text = "";
+  let attr = 0;
+  let width = 1;
+  native_bridge_terminal_cell_lookup(view - 1, row, col, ref text, ref attr,
+    ref width);
+  return Result.Ok(width);
+}
+
+pub fn native_bridge_plugin_terminal_view_cell_selected(plugin: int,
+    platform: int, view: int, row: int, col: int)
+  -> Result[int, string] {
+  let error = native_bridge_terminal_cell_error(plugin, platform, view, row,
+    col);
+  if len(error) > 0 { return Result.Err(error); }
+  if native_bridge_vt_cell_selected(view - 1, row, col) { return Result.Ok(1); }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_terminal_view_selection_set(plugin: int,
+    platform: int, view: int, start_row: int, start_col: int,
+    end_row: int, end_col: int) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  let index = view - 1;
+  let rows = native_bridge_int_at(ref G_VIEW_ROWS, index);
+  let cols = native_bridge_int_at(ref G_VIEW_COLS, index);
+  if start_row < 0 || start_row >= rows || end_row < 0 || end_row >= rows ||
+     start_col < 0 || start_col >= cols || end_col < 0 || end_col >= cols {
+    return Result.Err("terminal selection coordinates are out of range");
+  }
+  let sr = start_row;
+  let sc = start_col;
+  let er = end_row;
+  let ec = end_col;
+  if er * cols + ec < sr * cols + sc {
+    sr = end_row;
+    sc = end_col;
+    er = start_row;
+    ec = start_col;
+  }
+  native_bridge_int_put(ref G_VIEW_VT_SEL_START_ROW, index, sr);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_START_COL, index, sc);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_END_ROW, index, er);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_END_COL, index, ec);
+  native_bridge_int_put(ref G_VIEW_VT_SEL_ACTIVE, index, 1);
+  let render_error = native_bridge_vt_render(platform, index);
+  if len(render_error) > 0 { return Result.Err(render_error); }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_terminal_view_selection_clear(plugin: int,
+    platform: int, view: int) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  native_bridge_int_put(ref G_VIEW_VT_SEL_ACTIVE, view - 1, 0);
+  let render_error = native_bridge_vt_render(platform, view - 1);
+  if len(render_error) > 0 { return Result.Err(render_error); }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_terminal_view_selection_text(plugin: int,
+    platform: int, view: int) -> Result[string, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  return Result.Ok(native_bridge_vt_selection_text(view - 1));
+}
+
+pub fn native_bridge_plugin_terminal_view_pixel(plugin: int, platform: int,
+    view: int, x: int, y: int) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  if x < 0 || y < 0 || x > 32767 || y > 32767 {
+    return Result.Err("terminal view pixel coordinates are out of range");
+  }
+  let handle = native_bridge_int_at(ref G_VIEW_HANDLES, view - 1);
+  match gui_platform_window_pixel(platform, handle, x, y) {
+    Result.Ok(value) => { return Result.Ok(value); }
+    Result.Err(why) => {
+      return Result.Err("terminal view pixel read failed: " + why);
+    }
+  }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_terminal_view_set_blink_phase(plugin: int,
+    platform: int, view: int, phase: int) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  if phase != 0 && phase != 1 {
+    return Result.Err("terminal blink phase must be 0 or 1");
+  }
+  native_bridge_int_put(ref G_VIEW_VT_BLINK_PHASE, view - 1, phase);
+  let render_error = native_bridge_vt_render(platform, view - 1);
+  if len(render_error) > 0 { return Result.Err(render_error); }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_terminal_view_status(plugin: int, platform: int,
+    view: int) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  let session = native_bridge_int_at(ref G_VIEW_SESSION, view - 1);
+  if session <= 0 {
+    return Result.Err("terminal view has no running session");
+  }
+  match gui_platform_terminal_status(session) {
+    Result.Ok(value) => { return Result.Ok(value); }
+    Result.Err(why) => {
+      return Result.Err("terminal session status failed: " + why);
+    }
+  }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_terminal_view_stop(plugin: int, platform: int,
+    view: int) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  let index = view - 1;
+  let session = native_bridge_int_at(ref G_VIEW_SESSION, index);
+  if session <= 0 {
+    return Result.Err("terminal view has no running session");
+  }
+  match gui_platform_terminal_close(session, true) {
+    Result.Ok(_) => { }
+    Result.Err(why) => {
+      return Result.Err("terminal session close failed: " + why);
+    }
+  }
+  native_bridge_int_put(ref G_VIEW_SESSION, index, 0);
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_terminal_view_feed(plugin: int, platform: int,
+    view: int, text: string) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  if len(text) == 0 || len(text) > 4096 ||
+     !native_bridge_utf8_valid(text) {
+    return Result.Err("terminal feed must be 1..4096 valid UTF-8 bytes");
+  }
+  let existing = native_bridge_text_at(ref G_VIEW_OUTPUT, view - 1);
+  if len(existing) + len(text) > NATIVE_BRIDGE_TERMINAL_OUTPUT_MAX {
+    return Result.Err("terminal output exceeds the 64 KiB bridge buffer");
+  }
+  native_bridge_text_put(ref G_VIEW_OUTPUT, view - 1, existing + text);
+  native_bridge_vt_feed(view - 1, text);
+  let render_error = native_bridge_vt_render(platform, view - 1);
+  if len(render_error) > 0 { return Result.Err(render_error); }
+  return Result.Ok(len(text));
+}
+
+pub fn native_bridge_plugin_terminal_view_readback(plugin: int,
+    platform: int, view: int) -> Result[string, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  return Result.Ok(native_bridge_text_at(ref G_VIEW_OUTPUT, view - 1));
+}
+
+pub fn native_bridge_plugin_terminal_view_input(plugin: int, platform: int,
+    view: int, text: string) -> Result[int, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  if len(text) == 0 || len(text) > NATIVE_BRIDGE_TERMINAL_INPUT_MAX ||
+     !native_bridge_utf8_valid(text) {
+    return Result.Err("terminal input must be 1..2048 valid UTF-8 bytes");
+  }
+  let existing = native_bridge_text_at(ref G_VIEW_INPUT, view - 1);
+  if len(existing) + len(text) > NATIVE_BRIDGE_TERMINAL_INPUT_MAX {
+    return Result.Err("terminal input exceeds the 2 KiB bridge buffer");
+  }
+  let session = native_bridge_int_at(ref G_VIEW_SESSION, view - 1);
+  if session > 0 {
+    match gui_platform_terminal_write(session, text) {
+      Result.Ok(_) => { }
+      Result.Err(why) => {
+        return Result.Err("terminal input write failed: " + why);
+      }
+    }
+  }
+  native_bridge_text_put(ref G_VIEW_INPUT, view - 1, existing + text);
+  return Result.Ok(len(text));
+}
+
+pub fn native_bridge_plugin_terminal_view_take_input(plugin: int,
+    platform: int, view: int) -> Result[string, string] {
+  let error = native_bridge_terminal_view_error(plugin, platform, view);
+  if len(error) > 0 { return Result.Err(error); }
+  let pending = native_bridge_text_at(ref G_VIEW_INPUT, view - 1);
+  native_bridge_text_put(ref G_VIEW_INPUT, view - 1, "");
+  return Result.Ok(pending);
+}
+
+pub fn native_bridge_plugin_platform_view_move(plugin: int, platform: int,
+    view: int, x: int, y: int, width: int, height: int)
+  -> Result[int, string] {
+  let denied = native_bridge_plugin_error(plugin,
+    NATIVE_BRIDGE_CAP_PLATFORM_VIEW);
+  if len(denied) > 0 { return Result.Err(denied); }
+  let owner_error = native_bridge_view_ownership_error(plugin, platform, view);
+  if len(owner_error) > 0 { return Result.Err(owner_error); }
+  let bounds_error = native_bridge_view_bounds_error(x, y, width, height);
+  if len(bounds_error) > 0 { return Result.Err(bounds_error); }
+  let handle = native_bridge_int_at(ref G_VIEW_HANDLES, view - 1);
+  match gui_platform_window_move(platform, handle, x, y, width, height) {
+    Result.Ok(_) => { }
+    Result.Err(why) => {
+      return Result.Err("platform view move failed: " + why);
+    }
+  }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_platform_view_destroy(plugin: int, platform: int,
+    view: int) -> Result[int, string] {
+  let denied = native_bridge_plugin_error(plugin,
+    NATIVE_BRIDGE_CAP_PLATFORM_VIEW);
+  if len(denied) > 0 { return Result.Err(denied); }
+  let owner_error = native_bridge_view_ownership_error(plugin, platform, view);
+  if len(owner_error) > 0 { return Result.Err(owner_error); }
+  let handle = native_bridge_int_at(ref G_VIEW_HANDLES, view - 1);
+  native_bridge_terminal_session_close(view - 1);
+  match gui_platform_window_destroy(platform, handle) {
+    Result.Ok(_) => { }
+    Result.Err(why) => {
+      return Result.Err("platform view destroy failed: " + why);
+    }
+  }
+  native_bridge_view_clear(view - 1);
+  return Result.Ok(0);
+}
+
+// --- Plugin discovery, manifest review and allowlisted package sandbox ----
+
+fn native_bridge_manifest_file() -> string {
+  return "plugin.manifest";
+}
+
+fn native_bridge_trim_text(s: string) -> string {
+  let start = 0;
+  let end = len(s);
+  while start < end {
+    let b = byte_at(s, start);
+    if b == 32 || b == 9 || b == 10 || b == 13 { start = start + 1; }
+    else { break; }
+  }
+  while end > start {
+    let b = byte_at(s, end - 1);
+    if b == 32 || b == 9 || b == 10 || b == 13 { end = end - 1; }
+    else { break; }
+  }
+  return s[start .. end];
+}
+
+fn native_bridge_package_name_valid(name: string) -> bool {
+  if len(name) < 1 || len(name) > 64 { return false; }
+  let i = 0;
+  while i < len(name) {
+    let b = byte_at(name, i);
+    let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+      (b >= 48 && b <= 57) || b == 95 || b == 45;
+    if !ok { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn native_bridge_capability_from_name(name: string) -> int {
+  if name == "clipboard_read" { return NATIVE_BRIDGE_CAP_CLIPBOARD_READ; }
+  if name == "clipboard_write" { return NATIVE_BRIDGE_CAP_CLIPBOARD_WRITE; }
+  if name == "dialogs" { return NATIVE_BRIDGE_CAP_DIALOGS; }
+  if name == "picker" { return NATIVE_BRIDGE_CAP_PICKER; }
+  if name == "platform_view" { return NATIVE_BRIDGE_CAP_PLATFORM_VIEW; }
+  if name == "terminal" { return NATIVE_BRIDGE_CAP_TERMINAL; }
+  if name == "all" { return NATIVE_BRIDGE_CAP_ALL; }
+  return 0 - 1;
+}
+
+fn native_bridge_parse_capability_list(value: string)
+  -> Result[int, string] {
+  let masked = native_bridge_trim_text(value);
+  if len(masked) == 0 { return Result.Ok(0); }
+  let caps = 0;
+  let start = 0;
+  let i = 0;
+  while i <= len(masked) {
+    if i == len(masked) || byte_at(masked, i) == 44 {
+      let token = native_bridge_trim_text(masked[start .. i]);
+      if len(token) == 0 {
+        return Result.Err("plugin manifest has an empty capability name");
+      }
+      let bit = native_bridge_capability_from_name(token);
+      if bit < 0 {
+        return Result.Err("plugin manifest has unknown capability: " + token);
+      }
+      caps = caps | bit;
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return Result.Ok(caps);
+}
+
+fn native_bridge_parse_manifest(text: string,
+    ref out: NativeBridgeManifest) -> string {
+  if !native_bridge_utf8_valid(text) {
+    return "plugin manifest is not valid UTF-8";
+  }
+  if len(text) > NATIVE_BRIDGE_MANIFEST_MAX {
+    return "plugin manifest exceeds 4 KiB";
+  }
+  let name = "";
+  let caps = 0;
+  let have_name = 0;
+  let have_caps = 0;
+  let start = 0;
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 10 {
+      let line = text[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      let trimmed = native_bridge_trim_text(line);
+      if len(trimmed) > 0 && byte_at(trimmed, 0) != 35 {
+        let eq = 0 - 1;
+        let j = 0;
+        while j < len(trimmed) {
+          if byte_at(trimmed, j) == 61 { eq = j; break; }
+          j = j + 1;
+        }
+        if eq <= 0 { return "plugin manifest has a malformed line"; }
+        let key = native_bridge_trim_text(trimmed[0 .. eq]);
+        let value = native_bridge_trim_text(trimmed[eq + 1 .. len(trimmed)]);
+        if key == "name" {
+          if have_name == 1 { return "plugin manifest repeats name"; }
+          if !native_bridge_package_name_valid(value) {
+            return "plugin manifest name is invalid";
+          }
+          name = value;
+          have_name = 1;
+        } else if key == "capabilities" {
+          if have_caps == 1 {
+            return "plugin manifest repeats capabilities";
+          }
+          match native_bridge_parse_capability_list(value) {
+            Result.Ok(parsed) => { caps = parsed; }
+            Result.Err(why) => { return why; }
+          }
+          have_caps = 1;
+        } else {
+          return "plugin manifest has unknown key: " + key;
+        }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if have_name == 0 || have_caps == 0 {
+    return "plugin manifest requires name and capabilities";
+  }
+  out.name = name;
+  out.capabilities = caps;
+  return "";
+}
+
+fn native_bridge_capability_list(mask: int) -> string {
+  let out = "";
+  if (mask & NATIVE_BRIDGE_CAP_CLIPBOARD_READ) != 0 {
+    if len(out) > 0 { out = out + ","; }
+    out = out + "clipboard_read";
+  }
+  if (mask & NATIVE_BRIDGE_CAP_CLIPBOARD_WRITE) != 0 {
+    if len(out) > 0 { out = out + ","; }
+    out = out + "clipboard_write";
+  }
+  if (mask & NATIVE_BRIDGE_CAP_DIALOGS) != 0 {
+    if len(out) > 0 { out = out + ","; }
+    out = out + "dialogs";
+  }
+  if (mask & NATIVE_BRIDGE_CAP_PICKER) != 0 {
+    if len(out) > 0 { out = out + ","; }
+    out = out + "picker";
+  }
+  if (mask & NATIVE_BRIDGE_CAP_PLATFORM_VIEW) != 0 {
+    if len(out) > 0 { out = out + ","; }
+    out = out + "platform_view";
+  }
+  if (mask & NATIVE_BRIDGE_CAP_TERMINAL) != 0 {
+    if len(out) > 0 { out = out + ","; }
+    out = out + "terminal";
+  }
+  return out;
+}
+
+fn native_bridge_discovery_state_name(state: int) -> string {
+  if state == 1 { return "approved"; }
+  if state == 2 { return "denied"; }
+  if state == 3 { return "loaded"; }
+  return "discovered";
+}
+
+fn native_bridge_discovery_clear() {
+  while len(G_DISC_NAMES) > 0 { pop(ref G_DISC_NAMES); }
+  while len(G_DISC_CAPS) > 0 { pop(ref G_DISC_CAPS); }
+  while len(G_DISC_PATHS) > 0 { pop(ref G_DISC_PATHS); }
+  while len(G_DISC_MANIFESTS) > 0 { pop(ref G_DISC_MANIFESTS); }
+  while len(G_DISC_STATES) > 0 { pop(ref G_DISC_STATES); }
+  while len(G_DISC_APPROVED) > 0 { pop(ref G_DISC_APPROVED); }
+  while len(G_DISC_HANDLES) > 0 { pop(ref G_DISC_HANDLES); }
+}
+
+fn native_bridge_trim_root(root: string) -> string {
+  let end = len(root);
+  while end > 1 {
+    let b = byte_at(root, end - 1);
+    if b == 47 || b == 92 { end = end - 1; } else { break; }
+  }
+  return root[0 .. end];
+}
+
+fn native_bridge_join_path(root: string, leaf: string) -> string {
+  if len(root) == 0 { return leaf; }
+  let last = byte_at(root, len(root) - 1);
+  if last == 47 || last == 92 { return root + leaf; }
+  return root + "/" + leaf;
+}
+
+fn native_bridge_str_less(a: string, b: string) -> bool {
+  let limit = len(a);
+  if len(b) < limit { limit = len(b); }
+  let i = 0;
+  while i < limit {
+    let ca = byte_at(a, i);
+    let cb = byte_at(b, i);
+    if ca < cb { return true; }
+    if ca > cb { return false; }
+    i = i + 1;
+  }
+  return len(a) < len(b);
+}
+
+fn native_bridge_sort_entries(ref entries: List[string]) {
+  let i = 1;
+  while i < len(entries) {
+    let value = get(ref entries, i);
+    let j = i - 1;
+    while j >= 0 && native_bridge_str_less(value, get(ref entries, j)) {
+      set(ref entries, j + 1, get(ref entries, j));
+      j = j - 1;
+    }
+    set(ref entries, j + 1, value);
+    i = i + 1;
+  }
+}
+
+fn native_bridge_root_dir_list(dir: string) -> Result[List[string], string] {
+  let empty = List[string]();
+  match read_dir(dir) {
+    Result.Ok(text) => {
+      let entries = List[string]();
+      let start = 0;
+      let i = 0;
+      while i <= len(text) {
+        if i == len(text) || byte_at(text, i) == 10 {
+          let line = text[start .. i];
+          if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+            line = line[0 .. len(line) - 1];
+          }
+          if len(line) > 0 {
+            let tab = 0;
+            while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
+            let name = line[0 .. tab];
+            if len(name) > 0 && name != "." && name != ".." {
+              push(ref entries, name);
+            }
+          }
+          start = i + 1;
+        }
+        i = i + 1;
+      }
+      native_bridge_sort_entries(ref entries);
+      return Result.Ok(entries);
+    }
+    Result.Err(why) => { return Result.Err(why); }
+  }
+  return Result.Ok(empty);
+}
+
+pub fn native_bridge_plugin_policy_add_root(root: string)
+  -> Result[int, string] {
+  if len(root) == 0 || len(root) > 1024 || !native_bridge_utf8_valid(root) {
+    return Result.Err("plugin root must be 1..1024 valid UTF-8 bytes");
+  }
+  let normalized = native_bridge_trim_root(root);
+  if stat(normalized) != 1 {
+    return Result.Err("plugin root must be an existing directory");
+  }
+  let i = 0;
+  while i < len(G_PLUGIN_ROOTS) {
+    if get(ref G_PLUGIN_ROOTS, i) == normalized {
+      return Result.Err("plugin root already allowed");
+    }
+    i = i + 1;
+  }
+  if len(G_PLUGIN_ROOTS) >= NATIVE_BRIDGE_PLUGIN_ROOTS_MAX {
+    return Result.Err("plugin root limit reached");
+  }
+  push(ref G_PLUGIN_ROOTS, normalized);
+  return Result.Ok(len(G_PLUGIN_ROOTS));
+}
+
+pub fn native_bridge_plugin_policy_root_count() -> Result[int, string] {
+  return Result.Ok(len(G_PLUGIN_ROOTS));
+}
+
+// shortcut: directory packages under allowlisted roots only; no archive
+// extraction or OS-level process isolation, add when a plugin ABI ships.
+fn native_bridge_discover_scan(root: string) -> Result[int, string] {
+  let entries = List[string]();
+  match native_bridge_root_dir_list(root) {
+    Result.Ok(list) => { entries = list; }
+    Result.Err(why) => {
+      return Result.Err("plugin root scan failed: " + why);
+    }
+  }
+  let count = 0;
+  let ei = 0;
+  while ei < len(entries) {
+    let name = get(ref entries, ei);
+    ei = ei + 1;
+    if !native_bridge_package_name_valid(name) { continue; }
+    let package_path = native_bridge_join_path(root, name);
+    if native_bridge_lstat_kind(package_path) != 1 { continue; }
+    let manifest_path = native_bridge_join_path(package_path,
+      native_bridge_manifest_file());
+    if native_bridge_lstat_kind(manifest_path) != 0 { continue; }
+    let manifest_text = "";
+    match try_read_file(manifest_path) {
+      Result.Ok(text) => { manifest_text = text; }
+      Result.Err(why) => {
+        return Result.Err("plugin manifest read failed: " + why);
+      }
+    }
+    let parsed = NativeBridgeManifest { name: "", capabilities: 0 };
+    let parse_error = native_bridge_parse_manifest(manifest_text, ref parsed);
+    if len(parse_error) > 0 { return Result.Err(parse_error); }
+    if parsed.name != name {
+      return Result.Err("plugin manifest name does not match package directory");
+    }
+    let di = 0;
+    while di < len(G_DISC_NAMES) {
+      if get(ref G_DISC_NAMES, di) == parsed.name {
+        return Result.Err("duplicate plugin manifest name: " + parsed.name);
+      }
+      di = di + 1;
+    }
+    if len(G_DISC_NAMES) >= NATIVE_BRIDGE_DISCOVERED_MAX {
+      return Result.Err("discovered plugin limit reached");
+    }
+    push(ref G_DISC_NAMES, parsed.name);
+    push(ref G_DISC_CAPS, parsed.capabilities);
+    push(ref G_DISC_PATHS, package_path);
+    push(ref G_DISC_MANIFESTS, manifest_text);
+    push(ref G_DISC_STATES, 0);
+    push(ref G_DISC_APPROVED, 0);
+    push(ref G_DISC_HANDLES, 0);
+    count = count + 1;
+  }
+  return Result.Ok(count);
+}
+
+pub fn native_bridge_plugin_discover(root_slot: int) -> Result[int, string] {
+  if root_slot < 1 || root_slot > len(G_PLUGIN_ROOTS) {
+    return Result.Err("unknown plugin root");
+  }
+  let i = 0;
+  while i < len(G_DISC_STATES) {
+    if get(ref G_DISC_STATES, i) == 3 {
+      return Result.Err("cannot rediscover while plugins are loaded");
+    }
+    i = i + 1;
+  }
+  native_bridge_discovery_clear();
+  let root = get(ref G_PLUGIN_ROOTS, root_slot - 1);
+  match native_bridge_discover_scan(root) {
+    Result.Ok(count) => { return Result.Ok(count); }
+    Result.Err(why) => {
+      native_bridge_discovery_clear();
+      return Result.Err(why);
+    }
+  }
+  return Result.Err("plugin discovery failed");
+}
+
+fn native_bridge_discovered_index_check(index: int) -> string {
+  if index < 1 || index > len(G_DISC_NAMES) {
+    return "unknown discovered plugin";
+  }
+  return "";
+}
+
+pub fn native_bridge_plugin_review(index: int) -> Result[string, string] {
+  let error = native_bridge_discovered_index_check(index);
+  if len(error) > 0 { return Result.Err(error); }
+  let idx = index - 1;
+  let name = get(ref G_DISC_NAMES, idx);
+  let caps = get(ref G_DISC_CAPS, idx);
+  let state = get(ref G_DISC_STATES, idx);
+  return Result.Ok("name=" + name + "; capabilities=" +
+    native_bridge_capability_list(caps) + "; state=" +
+    native_bridge_discovery_state_name(state));
+}
+
+pub fn native_bridge_plugin_approve(index: int, allowed_capabilities: int)
+  -> Result[int, string] {
+  let error = native_bridge_discovered_index_check(index);
+  if len(error) > 0 { return Result.Err(error); }
+  let idx = index - 1;
+  let state = get(ref G_DISC_STATES, idx);
+  if state == 2 { return Result.Err("plugin was denied by policy"); }
+  if state == 3 { return Result.Err("plugin is already loaded"); }
+  if allowed_capabilities < 0 ||
+     allowed_capabilities > NATIVE_BRIDGE_CAP_ALL {
+    return Result.Err("approved capabilities exceed the known mask");
+  }
+  let manifest_caps = get(ref G_DISC_CAPS, idx);
+  if (allowed_capabilities & manifest_caps) != allowed_capabilities {
+    return Result.Err("approved capabilities exceed the manifest");
+  }
+  native_bridge_int_put(ref G_DISC_STATES, idx, 1);
+  native_bridge_int_put(ref G_DISC_APPROVED, idx, allowed_capabilities);
+  return Result.Ok(allowed_capabilities);
+}
+
+pub fn native_bridge_plugin_deny(index: int) -> Result[int, string] {
+  let error = native_bridge_discovered_index_check(index);
+  if len(error) > 0 { return Result.Err(error); }
+  let idx = index - 1;
+  if get(ref G_DISC_STATES, idx) == 3 {
+    return Result.Err("cannot deny a loaded plugin");
+  }
+  native_bridge_int_put(ref G_DISC_STATES, idx, 2);
+  native_bridge_int_put(ref G_DISC_APPROVED, idx, 0);
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_load(index: int) -> Result[int, string] {
+  let error = native_bridge_discovered_index_check(index);
+  if len(error) > 0 { return Result.Err(error); }
+  let idx = index - 1;
+  let state = get(ref G_DISC_STATES, idx);
+  if state == 2 { return Result.Err("plugin was denied by policy"); }
+  if state == 3 { return Result.Err("plugin is already loaded"); }
+  if state != 1 { return Result.Err("plugin requires policy approval"); }
+  let name = get(ref G_DISC_NAMES, idx);
+  let stored_path = get(ref G_DISC_PATHS, idx);
+  let root_ok = 0;
+  let ri = 0;
+  while ri < len(G_PLUGIN_ROOTS) {
+    let candidate = get(ref G_PLUGIN_ROOTS, ri);
+    if stored_path == native_bridge_join_path(candidate, name) &&
+       native_bridge_package_name_valid(name) {
+      root_ok = 1;
+    }
+    ri = ri + 1;
+  }
+  if root_ok != 1 {
+    return Result.Err("plugin package is outside the allowlisted roots");
+  }
+  if native_bridge_lstat_kind(stored_path) != 1 {
+    return Result.Err("plugin package path contains a symlink or is missing");
+  }
+  let manifest_path = native_bridge_join_path(stored_path,
+    native_bridge_manifest_file());
+  if native_bridge_lstat_kind(manifest_path) != 0 {
+    return Result.Err("plugin manifest is no longer readable");
+  }
+  match try_read_file(manifest_path) {
+    Result.Ok(text) => {
+      if text != get(ref G_DISC_MANIFESTS, idx) {
+        return Result.Err("plugin manifest changed after discovery");
+      }
+    }
+    Result.Err(_) => {
+      return Result.Err("plugin manifest is no longer readable");
+    }
+  }
+  let approved = get(ref G_DISC_APPROVED, idx);
+  let handle = 0;
+  match native_bridge_plugin_register(name, approved) {
+    Result.Ok(value) => { handle = value; }
+    Result.Err(why) => { return Result.Err(why); }
+  }
+  native_bridge_int_put(ref G_DISC_STATES, idx, 3);
+  native_bridge_int_put(ref G_DISC_HANDLES, idx, handle);
+  return Result.Ok(handle);
+}
+
+pub fn native_bridge_plugin_unload(index: int) -> Result[int, string] {
+  let error = native_bridge_discovered_index_check(index);
+  if len(error) > 0 { return Result.Err(error); }
+  let idx = index - 1;
+  if get(ref G_DISC_STATES, idx) != 3 {
+    return Result.Err("plugin is not loaded");
+  }
+  let handle = get(ref G_DISC_HANDLES, idx);
+  match native_bridge_plugin_unregister(handle) {
+    Result.Ok(_) => { }
+    Result.Err(why) => { return Result.Err(why); }
+  }
+  native_bridge_int_put(ref G_DISC_STATES, idx, 1);
+  native_bridge_int_put(ref G_DISC_HANDLES, idx, 0);
+  return Result.Ok(0);
+}
+
+// --- Bounded plugin package archive extraction (allowlisted install) -------
+
+fn native_bridge_archive_octal(data: bytes, offset: int, length: int) -> int {
+  let value = 0;
+  let seen = 0;
+  let i = 0;
+  while i < length {
+    let b = int(data[offset + i]);
+    if b == 0 || b == 32 || b == 9 {
+      if seen == 1 { break; }
+    } else if b >= 48 && b <= 55 {
+      seen = 1;
+      value = value * 8 + (b - 48);
+      if value > 1000000000 { return 0 - 1; }
+    } else {
+      return 0 - 1;
+    }
+    i = i + 1;
+  }
+  if seen == 0 { return 0 - 1; }
+  return value;
+}
+
+fn native_bridge_archive_zero_block(data: bytes, offset: int) -> bool {
+  let i = 0;
+  while i < 512 {
+    if int(data[offset + i]) != 0 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn native_bridge_archive_checksum(data: bytes, offset: int) -> int {
+  let total = 0;
+  let i = 0;
+  while i < 512 {
+    let b = int(data[offset + i]);
+    if i >= 148 && i < 156 { b = 32; }
+    total = total + b;
+    i = i + 1;
+  }
+  return total;
+}
+
+fn native_bridge_archive_path_valid(path: string) -> bool {
+  if len(path) < 1 || len(path) > 128 || !native_bridge_utf8_valid(path) {
+    return false;
+  }
+  let i = 0;
+  let start = 0;
+  let depth = 0;
+  while i <= len(path) {
+    if i == len(path) || byte_at(path, i) == 47 {
+      let part_len = i - start;
+      if part_len < 1 || part_len > 64 { return false; }
+      if part_len == 1 && byte_at(path, start) == 46 { return false; }
+      if part_len == 2 && byte_at(path, start) == 46 &&
+         byte_at(path, start + 1) == 46 { return false; }
+      depth = depth + 1;
+      if depth > 8 { return false; }
+      start = i + 1;
+    } else {
+      let b = byte_at(path, i);
+      if b == 0 || b == 92 || b == 58 { return false; }
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn native_bridge_archive_cleanup(ref created: List[string]) {
+  let i = len(created);
+  while i > 0 {
+    i = i - 1;
+    let ignored = remove(get(ref created, i));
+  }
+}
+
+fn native_bridge_lstat_kind(path: string) -> int {
+  match gui_platform_path_lstat_kind(path) {
+    Result.Ok(kind) => { return kind; }
+    Result.Err(_) => { return -2; }
+  }
+  return -2;
+}
+
+fn native_bridge_archive_ensure_parents(temp: string, name: string,
+    ref created: List[string]) -> bool {
+  let i = 0;
+  while i < len(name) {
+    if byte_at(name, i) == 47 {
+      let dir = temp + "/" + name[0 .. i];
+      let kind = native_bridge_lstat_kind(dir);
+      if kind == 0 - 1 {
+        let ignored = mkdir(dir);
+        if native_bridge_lstat_kind(dir) != 1 { return false; }
+        push(ref created, dir);
+      } else if kind != 1 {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn native_bridge_archive_name(data: bytes, offset: int) -> string {
+  let name_bytes = buffer(100);
+  let i = 0;
+  while i < 100 && int(data[offset + i]) != 0 {
+    name_bytes[i] = data[offset + i];
+    i = i + 1;
+  }
+  return string_from_bytes(name_bytes, i);
+}
+
+let G_PLUGIN_BACKUP_DELETE_LIMIT = -1;
+let G_PLUGIN_BACKUP_DELETE_USED = 0;
+
+pub fn native_bridge_plugin_test_backup_delete_limit(limit: int) {
+  if limit < 0 {
+    G_PLUGIN_BACKUP_DELETE_LIMIT = -1;
+  } else {
+    G_PLUGIN_BACKUP_DELETE_LIMIT = limit;
+  }
+}
+
+fn native_bridge_archive_remove_tree(path: string) -> bool {
+  if G_PLUGIN_BACKUP_DELETE_LIMIT >= 0 &&
+     G_PLUGIN_BACKUP_DELETE_USED >= G_PLUGIN_BACKUP_DELETE_LIMIT {
+    return false;
+  }
+  let kind = native_bridge_lstat_kind(path);
+  if kind == 0 - 1 { return true; }
+  if kind < 0 { return false; }
+  if kind == 1 {
+    let listing = "";
+    match read_dir(path) {
+      Result.Ok(text) => { listing = text; }
+      Result.Err(_) => { return false; }
+    }
+    let start = 0;
+    let i = 0;
+    while i <= len(listing) {
+      if i == len(listing) || byte_at(listing, i) == 10 {
+        let line = listing[start .. i];
+        if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+          line = line[0 .. len(line) - 1];
+        }
+        let tab = 0;
+        while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
+        let name = line[0 .. tab];
+        if len(name) > 0 && name != "." && name != ".." {
+          if !native_bridge_archive_remove_tree(path + "/" + name) {
+            return false;
+          }
+        }
+        start = i + 1;
+      }
+      i = i + 1;
+    }
+  }
+  let ignored = remove(path);
+  if G_PLUGIN_BACKUP_DELETE_LIMIT >= 0 {
+    G_PLUGIN_BACKUP_DELETE_USED = G_PLUGIN_BACKUP_DELETE_USED + 1;
+  }
+  return native_bridge_lstat_kind(path) == 0 - 1;
+}
+
+fn native_bridge_archive_remove_tree_limited(path: string) -> bool {
+  G_PLUGIN_BACKUP_DELETE_USED = 0;
+  let result = native_bridge_archive_remove_tree(path);
+  G_PLUGIN_BACKUP_DELETE_LIMIT = -1;
+  return result;
+}
+
+fn native_bridge_archive_tree_unsafe(path: string, depth: int) -> bool {
+  if depth > 32 { return true; }
+  let kind = native_bridge_lstat_kind(path);
+  if kind == 0 - 1 { return false; }
+  if kind < 0 { return true; }
+  if kind == 2 || kind == 3 { return true; }
+  if kind != 1 { return false; }
+  let listing = "";
+  match read_dir(path) {
+    Result.Ok(text) => { listing = text; }
+    Result.Err(_) => { return true; }
+  }
+  let start = 0;
+  let i = 0;
+  while i <= len(listing) {
+    if i == len(listing) || byte_at(listing, i) == 10 {
+      let line = listing[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      let tab = 0;
+      while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
+      let name = line[0 .. tab];
+      if len(name) > 0 && name != "." && name != ".." {
+        if native_bridge_archive_tree_unsafe(path + "/" + name, depth + 1) {
+          return true;
+        }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn native_bridge_lstat_delete_allowed(path: string) -> bool {
+  match gui_platform_path_delete_allowed(path) {
+    Result.Ok(allowed) => { return allowed == 1; }
+    Result.Err(_) => { return false; }
+  }
+  return false;
+}
+
+fn native_bridge_archive_tree_removable(path: string, depth: int) -> bool {
+  if depth > 32 { return false; }
+  let kind = native_bridge_lstat_kind(path);
+  if kind == 0 - 1 { return true; }
+  if kind < 0 { return false; }
+  if !native_bridge_lstat_delete_allowed(path) { return false; }
+  if kind != 1 { return true; }
+  let listing = "";
+  match read_dir(path) {
+    Result.Ok(text) => { listing = text; }
+    Result.Err(_) => { return false; }
+  }
+  let start = 0;
+  let i = 0;
+  while i <= len(listing) {
+    if i == len(listing) || byte_at(listing, i) == 10 {
+      let line = listing[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      let tab = 0;
+      while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
+      let name = line[0 .. tab];
+      if len(name) > 0 && name != "." && name != ".." {
+        if !native_bridge_archive_tree_removable(path + "/" + name, depth + 1) {
+          return false;
+        }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn native_bridge_archive_install_raw(root_slot: int, archive: bytes,
+    upgrade: int) -> Result[int, string] {
+  if root_slot < 1 || root_slot > len(G_PLUGIN_ROOTS) {
+    return Result.Err("unknown plugin root");
+  }
+  let root = get(ref G_PLUGIN_ROOTS, root_slot - 1);
+  if stat(root) != 1 {
+    return Result.Err("plugin root is not an existing directory");
+  }
+  if len(archive) == 0 || len(archive) > 524288 {
+    return Result.Err("plugin archive must be 1..524288 bytes");
+  }
+  let temp = root + "/.seed-install-" + str(clock_epoch_ms()) + "-" +
+    str(pid());
+  if native_bridge_lstat_kind(temp) != 0 - 1 {
+    return Result.Err("plugin temporary directory already exists");
+  }
+  let ignored = mkdir(temp);
+  if native_bridge_lstat_kind(temp) != 1 {
+    return Result.Err("plugin temporary directory could not be created");
+  }
+  let created = List[string]();
+  push(ref created, temp);
+  let offset = 0;
+  let file_count = 0;
+  let total_bytes = 0;
+  let error = "";
+  while offset + 512 <= len(archive) && len(error) == 0 {
+    if native_bridge_archive_zero_block(archive, offset) { break; }
+    let stored = native_bridge_archive_octal(archive, offset + 148, 8);
+    if stored < 0 || stored != native_bridge_archive_checksum(archive, offset) {
+      error = "plugin archive checksum mismatch";
+      break;
+    }
+    let name = native_bridge_archive_name(archive, offset);
+    let typeflag = int(archive[offset + 156]);
+    if typeflag == 0 { typeflag = 48; }
+    if typeflag != 48 && typeflag != 53 {
+      error = "plugin archive entry type is unsupported";
+      break;
+    }
+    let size = native_bridge_archive_octal(archive, offset + 124, 12);
+    if size < 0 {
+      error = "plugin archive size field is invalid";
+      break;
+    }
+    let data_start = offset + 512;
+    let padded = size + ((512 - (size % 512)) % 512);
+    if data_start + padded > len(archive) {
+      error = "plugin archive entry is truncated";
+      break;
+    }
+    if typeflag == 53 {
+      let dirname = name;
+      if len(dirname) > 0 && byte_at(dirname, len(dirname) - 1) == 47 {
+        dirname = dirname[0 .. len(dirname) - 1];
+      }
+      if !native_bridge_archive_path_valid(dirname) {
+        error = "plugin archive path is invalid";
+        break;
+      }
+      if size != 0 {
+        error = "plugin archive directory entry has data";
+        break;
+      }
+      offset = data_start + padded;
+      continue;
+    }
+    if size > 65536 {
+      error = "plugin archive entry exceeds its size limit";
+      break;
+    }
+    file_count = file_count + 1;
+    total_bytes = total_bytes + size;
+    if file_count > 32 {
+      error = "plugin archive contains too many files";
+      break;
+    }
+    if total_bytes > 262144 {
+      error = "plugin archive exceeds its extracted size limit";
+      break;
+    }
+    if !native_bridge_archive_path_valid(name) {
+      error = "plugin archive path is invalid";
+      break;
+    }
+    if !native_bridge_archive_ensure_parents(temp, name, ref created) {
+      error = "plugin archive parent directory could not be created";
+      break;
+    }
+    let target = temp + "/" + name;
+    if stat(target) != 0 - 1 {
+      error = "plugin archive contains a duplicate file";
+      break;
+    }
+    let payload = buffer(size);
+    let i = 0;
+    while i < size {
+      payload[i] = archive[data_start + i];
+      i = i + 1;
+    }
+    write_file(target, payload);
+    if stat(target) != 0 {
+      error = "plugin archive file could not be written";
+      break;
+    }
+    push(ref created, target);
+    offset = data_start + padded;
+  }
+  if len(error) == 0 && offset < len(archive) && offset + 512 > len(archive) {
+    error = "plugin archive header is truncated";
+  }
+  if len(error) == 0 && file_count == 0 {
+    error = "plugin archive is empty";
+  }
+  let installed_name = "";
+  if len(error) == 0 {
+    let manifest_path = temp + "/plugin.manifest";
+    if !file_exists(manifest_path) {
+      error = "plugin archive is missing plugin.manifest";
+    } else {
+      let manifest_text = "";
+      match try_read_file(manifest_path) {
+        Result.Ok(value) => { manifest_text = value; }
+        Result.Err(_) => { error = "plugin archive manifest could not be read"; }
+      }
+      if len(error) == 0 {
+        let parsed = NativeBridgeManifest { name: "", capabilities: 0 };
+        let parse_error = native_bridge_parse_manifest(manifest_text,
+          ref parsed);
+        if len(parse_error) > 0 {
+          error = parse_error;
+        } else {
+          let target = root + "/" + parsed.name;
+          if upgrade == 0 {
+            let target_kind = native_bridge_lstat_kind(target);
+            if target_kind == 2 {
+              error = "plugin package path contains a symlink";
+            } else if target_kind != 0 - 1 {
+              error = "plugin package already installed: " + parsed.name;
+            } else {
+              let renamed = rename(temp, target);
+              if renamed != 0 || native_bridge_lstat_kind(target) != 1 {
+                error = "plugin package install failed";
+              } else {
+                installed_name = parsed.name;
+              }
+            }
+          } else {
+            let target_kind = native_bridge_lstat_kind(target);
+            if target_kind == 2 {
+              error = "plugin package path contains a symlink";
+            } else if target_kind != 1 {
+              error = "plugin package is not installed: " + parsed.name;
+            } else {
+              let backup = root + "/.seed-backup-" + str(clock_epoch_ms()) +
+                "-" + str(pid());
+              if native_bridge_lstat_kind(backup) != 0 - 1 {
+                error = "plugin upgrade backup directory already exists";
+              } else if rename(target, backup) != 0 {
+                error = "plugin package upgrade backup failed";
+              } else if rename(temp, target) != 0 {
+                let rollback = rename(backup, target);
+                error = "plugin package upgrade failed";
+              } else {
+                let rollback_error = "";
+                if native_bridge_archive_tree_unsafe(backup, 0) {
+                  rollback_error = "plugin package contains a symlink";
+                } else if !native_bridge_archive_tree_removable(backup, 0) {
+                  rollback_error = "plugin package backup is not removable";
+                }
+                if len(rollback_error) > 0 {
+                  let moved_new = rename(target, temp);
+                  let restored = 0 - 1;
+                  if moved_new == 0 {
+                    restored = rename(backup, target);
+                  }
+                  if restored == 0 {
+                    let cleanup_new = native_bridge_archive_remove_tree(temp);
+                    error = rollback_error;
+                  } else {
+                    if moved_new == 0 {
+                      let keep_new = rename(temp, target);
+                    }
+                    error = "plugin package upgrade rollback failed";
+                  }
+                } else if !native_bridge_archive_remove_tree_limited(backup) {
+                  error = "plugin package upgrade backup cleanup failed";
+                } else {
+                  installed_name = parsed.name;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if len(error) > 0 {
+    native_bridge_archive_cleanup(ref created);
+    return Result.Err(error);
+  }
+  if len(installed_name) == 0 {
+    native_bridge_archive_cleanup(ref created);
+    return Result.Err("plugin package install failed");
+  }
+  return Result.Ok(file_count);
+}
+
+pub fn native_bridge_plugin_install_archive(root_slot: int, archive: bytes)
+  -> Result[int, string] {
+  if len(archive) == 0 || len(archive) > 524288 {
+    return Result.Err("plugin archive must be 1..524288 bytes");
+  }
+  if len(archive) >= 4 && int(archive[0]) == 0x28 &&
+     int(archive[1]) == 0xB5 && int(archive[2]) == 0x2F &&
+     int(archive[3]) == 0xFD {
+    let decoded_length = 0;
+    let decode_error = "";
+    let decoded = zstd_decompress(archive, ref decoded_length,
+      ref decode_error);
+    if decoded_length < 0 || len(decode_error) > 0 ||
+       len(decoded) != decoded_length {
+      return Result.Err("plugin archive could not be decompressed");
+    }
+    if len(decoded) == 0 || len(decoded) > 524288 {
+      return Result.Err("plugin archive is empty or exceeds 524288 bytes");
+    }
+    return native_bridge_archive_install_raw(root_slot, decoded, 0);
+  }
+  return native_bridge_archive_install_raw(root_slot, archive, 0);
+}
+
+pub fn native_bridge_plugin_upgrade_archive(root_slot: int, archive: bytes)
+  -> Result[int, string] {
+  if len(archive) == 0 || len(archive) > 524288 {
+    return Result.Err("plugin archive must be 1..524288 bytes");
+  }
+  if len(archive) >= 4 && int(archive[0]) == 0x28 &&
+     int(archive[1]) == 0xB5 && int(archive[2]) == 0x2F &&
+     int(archive[3]) == 0xFD {
+    let decoded_length = 0;
+    let decode_error = "";
+    let decoded = zstd_decompress(archive, ref decoded_length,
+      ref decode_error);
+    if decoded_length < 0 || len(decode_error) > 0 ||
+       len(decoded) != decoded_length {
+      return Result.Err("plugin archive could not be decompressed");
+    }
+    if len(decoded) == 0 || len(decoded) > 524288 {
+      return Result.Err("plugin archive is empty or exceeds 524288 bytes");
+    }
+    return native_bridge_archive_install_raw(root_slot, decoded, 1);
+  }
+  return native_bridge_archive_install_raw(root_slot, archive, 1);
+}
+
+pub fn native_bridge_plugin_remove(root_slot: int, name: string)
+  -> Result[int, string] {
+  if root_slot < 1 || root_slot > len(G_PLUGIN_ROOTS) {
+    return Result.Err("unknown plugin root");
+  }
+  if !native_bridge_package_name_valid(name) {
+    return Result.Err("plugin package name is invalid");
+  }
+  let root = get(ref G_PLUGIN_ROOTS, root_slot - 1);
+  if stat(root) != 1 {
+    return Result.Err("plugin root is not an existing directory");
+  }
+  let target = root + "/" + name;
+  let target_kind = native_bridge_lstat_kind(target);
+  if target_kind == 2 {
+    return Result.Err("plugin package path contains a symlink");
+  }
+  if target_kind != 1 {
+    return Result.Err("plugin package is not installed: " + name);
+  }
+  let i = 0;
+  while i < len(G_DISC_NAMES) {
+    if get(ref G_DISC_NAMES, i) == name &&
+       get(ref G_DISC_STATES, i) == 3 {
+      return Result.Err("plugin is loaded and cannot be removed");
+    }
+    i = i + 1;
+  }
+  if !native_bridge_archive_remove_tree(target) {
+    return Result.Err("plugin package could not be removed");
+  }
+  return Result.Ok(0);
+}
+
+pub fn native_bridge_plugin_recover(root_slot: int)
+  -> Result[int, string] {
+  if root_slot < 1 || root_slot > len(G_PLUGIN_ROOTS) {
+    return Result.Err("unknown plugin root");
+  }
+  let root = get(ref G_PLUGIN_ROOTS, root_slot - 1);
+  if stat(root) != 1 {
+    return Result.Err("plugin root is not an existing directory");
+  }
+  let listing = "";
+  match read_dir(root) {
+    Result.Ok(text) => { listing = text; }
+    Result.Err(_) => {
+      return Result.Err("plugin root could not be listed for recovery");
+    }
+  }
+  let recovered = 0;
+  let start = 0;
+  let i = 0;
+  while i <= len(listing) {
+    if i == len(listing) || byte_at(listing, i) == 10 {
+      let line = listing[start .. i];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      let tab = 0;
+      while tab < len(line) && byte_at(line, tab) != 9 { tab = tab + 1; }
+      let name = line[0 .. tab];
+      if len(name) > 13 && name[0 .. 13] == ".seed-backup-" {
+        let backup = root + "/" + name;
+        let kind = native_bridge_lstat_kind(backup);
+        if kind == 2 {
+          return Result.Err("plugin backup recovery path contains a symlink");
+        }
+        if kind == 1 {
+          if native_bridge_archive_tree_unsafe(backup, 0) {
+            return Result.Err("plugin package backup contains a symlink");
+          }
+          let restored = 0;
+          let manifest_path = backup + "/plugin.manifest";
+          if file_exists(manifest_path) {
+            let manifest_text = "";
+            let read_ok = 0;
+            match try_read_file(manifest_path) {
+              Result.Ok(value) => {
+                manifest_text = value;
+                read_ok = 1;
+              }
+              Result.Err(_) => { read_ok = 0; }
+            }
+            if read_ok == 1 {
+              let parsed = NativeBridgeManifest { name: "", capabilities: 0 };
+              let parse_error = native_bridge_parse_manifest(manifest_text,
+                ref parsed);
+              if len(parse_error) == 0 &&
+                 native_bridge_package_name_valid(parsed.name) {
+                let target = root + "/" + parsed.name;
+                if native_bridge_lstat_kind(target) == 0 - 1 {
+                  if rename(backup, target) != 0 ||
+                     native_bridge_lstat_kind(target) != 1 {
+                    return Result.Err(
+                      "plugin package backup recovery restore failed");
+                  }
+                  restored = 1;
+                }
+              }
+            }
+          }
+          if restored == 1 {
+            recovered = recovered + 1;
+          } else {
+            if !native_bridge_archive_tree_removable(backup, 0) {
+              return Result.Err("plugin package backup is not removable");
+            }
+            if !native_bridge_archive_remove_tree_limited(backup) {
+              return Result.Err(
+                "plugin package backup recovery cleanup failed");
+            }
+            recovered = recovered + 1;
+          }
+        }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return Result.Ok(recovered);
+}
+
+// --- Process-isolated plugin capability broker ------------------------------
+//
+// The host never performs the plugin's file operation itself: it stages a
+// bounded request in a unique directory under the allowlisted root, spawns an
+// OS child process through gui_platform_terminal_start (forkpty/ConPTY), and
+// reads back one bounded OK/ERR response. The worker enforces the file root
+// and capability mask outside the host process; timeout kills the child.
+
+fn native_bridge_sandbox_quote(text: string) -> string {
+  let out = "\"";
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b == 34 {
+      out = out + "\\\"";
+    } else if b == 92 {
+      out = out + "\\\\";
+    } else {
+      out = out + text[i .. i + 1];
+    }
+    i = i + 1;
+  }
+  return out + "\"";
+}
+
+fn native_bridge_sandbox_no_nul(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 0 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn native_bridge_plugin_sandbox_run(program: string, arguments: string,
+    allowed_root: string, capabilities: int, request: string,
+    timeout_ms: int) -> Result[string, string] {
+  if len(program) == 0 || len(program) > 1024 ||
+     len(arguments) > 2048 || len(allowed_root) == 0 ||
+     len(allowed_root) > 1024 ||
+     len(request) == 0 || len(request) > NATIVE_BRIDGE_SANDBOX_REQUEST_MAX ||
+     !native_bridge_utf8_valid(program) ||
+     !native_bridge_utf8_valid(arguments) ||
+     !native_bridge_utf8_valid(allowed_root) ||
+     !native_bridge_utf8_valid(request) ||
+     !native_bridge_sandbox_no_nul(program) ||
+     !native_bridge_sandbox_no_nul(arguments) ||
+     !native_bridge_sandbox_no_nul(allowed_root) ||
+     !native_bridge_sandbox_no_nul(request) {
+    return Result.Err("plugin sandbox arguments are out of bounds");
+  }
+  if capabilities < 0 || capabilities > NATIVE_BRIDGE_SANDBOX_ALL {
+    return Result.Err("plugin sandbox capabilities exceed the known mask");
+  }
+  if timeout_ms < 1 || timeout_ms > 60000 {
+    return Result.Err("plugin sandbox timeout is out of range");
+  }
+  let root = native_bridge_trim_root(allowed_root);
+  if stat(root) != 1 {
+    return Result.Err("plugin sandbox root must be an existing directory");
+  }
+  let temp = root + "/.seed-sandbox-" + str(clock_epoch_ms()) + "-" +
+    str(pid());
+  if stat(temp) != 0 - 1 {
+    return Result.Err("plugin sandbox temporary directory already exists");
+  }
+  let created = mkdir(temp);
+  if stat(temp) != 1 {
+    return Result.Err("plugin sandbox temporary directory could not be created");
+  }
+  let request_path = temp + "/request.txt";
+  let response_path = temp + "/response.txt";
+  write_file(request_path, request);
+  if stat(request_path) != 0 {
+    let cleanup = remove(temp);
+    return Result.Err("plugin sandbox request could not be written");
+  }
+  let quoted_root = native_bridge_sandbox_quote(root);
+  let quoted_request = native_bridge_sandbox_quote(request_path);
+  let quoted_response = native_bridge_sandbox_quote(response_path);
+  let base_arguments = "";
+  if len(arguments) > 0 { base_arguments = arguments + " "; }
+  let quoted_program = native_bridge_sandbox_quote(program);
+  base_arguments = base_arguments + "--root " + quoted_root +
+    " --capabilities " + str(capabilities) +
+    " --program " + quoted_program +
+    " --request " + quoted_request +
+    " --response " + quoted_response;
+  let confined_arguments = base_arguments + " --kernel-confined 1";
+  let session = 0;
+  match gui_platform_terminal_start_confined(program, confined_arguments,
+      root, 80, 24, temp, capabilities) {
+    Result.Ok(value) => { session = value; }
+    Result.Err(why) => {
+      let cleanup_request = remove(request_path);
+      let cleanup_dir = remove(temp);
+      return Result.Err("plugin sandbox worker could not start: " + why);
+    }
+  }
+  let deadline = clock_monotonic_ms() + timeout_ms;
+  let status = 0 - 1;
+  while clock_monotonic_ms() < deadline {
+    match gui_platform_terminal_status(session) {
+      Result.Ok(value) => {
+        if value >= 0 {
+          status = value;
+          break;
+        }
+      }
+      Result.Err(_) => { }
+    }
+    sleep_ms(10);
+  }
+  if status < 0 {
+    match gui_platform_terminal_close(session, true) {
+      Result.Ok(_) => { }
+      Result.Err(_) => { }
+    }
+    let cleanup_request = remove(request_path);
+    let cleanup_response = remove(response_path);
+    let cleanup_dir = remove(temp);
+    return Result.Err("plugin sandbox worker timed out");
+  }
+  match gui_platform_terminal_close(session, true) {
+    Result.Ok(_) => { }
+    Result.Err(_) => { }
+  }
+  if status != 0 {
+    let cleanup_request = remove(request_path);
+    let cleanup_response = remove(response_path);
+    let cleanup_dir = remove(temp);
+    return Result.Err("plugin sandbox worker failed with status " +
+      str(status));
+  }
+  let response = "";
+  if !file_exists(response_path) {
+    let cleanup_request = remove(request_path);
+    let cleanup_dir = remove(temp);
+    return Result.Err("plugin sandbox worker produced no response");
+  }
+  match try_read_file(response_path) {
+    Result.Ok(value) => { response = value; }
+    Result.Err(_) => {
+      let cleanup_request = remove(request_path);
+      let cleanup_response = remove(response_path);
+      let cleanup_dir = remove(temp);
+      return Result.Err("plugin sandbox response could not be read");
+    }
+  }
+  let cleanup_request = remove(request_path);
+  let cleanup_response = remove(response_path);
+  let cleanup_dir = remove(temp);
+  if len(response) > NATIVE_BRIDGE_SANDBOX_RESPONSE_MAX {
+    return Result.Err("plugin sandbox response exceeds 64 KiB");
+  }
+  if len(response) >= 3 && response[0 .. 3] == "OK\n" {
+    return Result.Ok(response[3 .. len(response)]);
+  }
+  if len(response) >= 4 && response[0 .. 4] == "ERR\n" {
+    return Result.Err(response[4 .. len(response)]);
+  }
+  return Result.Err("plugin sandbox worker returned a malformed response");
+}
+
+// --- Archive SHA-256 digest pinning (authenticity allowlist) ----------------
+
+fn native_bridge_digest_hex(data: bytes) -> string {
+  let digits = "0123456789abcdef";
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    let value = int(data[i]);
+    out = out + digits[value >> 4 .. (value >> 4) + 1] +
+      digits[value & 15 .. (value & 15) + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn native_bridge_plugin_archive_digest(archive: bytes)
+  -> Result[string, string] {
+  if len(archive) == 0 || len(archive) > 524288 {
+    return Result.Err("plugin archive must be 1..524288 bytes");
+  }
+  let digest = sha256(archive);
+  let hex = native_bridge_digest_hex(digest);
+  return Result.Ok(hex);
+}
+
+fn native_bridge_hex_normalize(text: string, expected: int) -> string {
+  if len(text) != expected { return ""; }
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b >= 48 && b <= 57 { out = out + text[i .. i + 1]; }
+    else if b >= 97 && b <= 102 { out = out + text[i .. i + 1]; }
+    else if b >= 65 && b <= 70 {
+      let lower = b + 32;
+      out = out + str(rune(lower));
+    } else {
+      return "";
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn native_bridge_hex_decode(normalized: string) -> bytes {
+  let n = len(normalized) / 2;
+  let out = buffer(n);
+  let i = 0;
+  let j = 0;
+  while i < len(normalized) {
+    let a = byte_at(normalized, i);
+    let b = byte_at(normalized, i + 1);
+    let hi = a - 48;
+    if a >= 97 { hi = a - 87; }
+    let lo = b - 48;
+    if b >= 97 { lo = b - 87; }
+    out[j] = u8(hi * 16 + lo);
+    i = i + 2;
+    j = j + 1;
+  }
+  return out;
+}
+
+fn native_bridge_digest_normalize(text: string) -> string {
+  return native_bridge_hex_normalize(text, 64);
+}
+
+pub fn native_bridge_plugin_policy_add_digest(digest: string)
+  -> Result[int, string] {
+  let normalized = native_bridge_digest_normalize(digest);
+  if len(normalized) != 64 {
+    return Result.Err("plugin archive digest must be 64 hex characters");
+  }
+  let i = 0;
+  while i < len(G_TRUSTED_DIGESTS) {
+    if get(ref G_TRUSTED_DIGESTS, i) == normalized {
+      return Result.Err("plugin archive digest already trusted");
+    }
+    i = i + 1;
+  }
+  if len(G_TRUSTED_DIGESTS) >= NATIVE_BRIDGE_TRUSTED_DIGESTS_MAX {
+    return Result.Err("plugin trusted digest limit reached");
+  }
+  push(ref G_TRUSTED_DIGESTS, normalized);
+  return Result.Ok(len(G_TRUSTED_DIGESTS));
+}
+
+pub fn native_bridge_plugin_policy_digest_count() -> Result[int, string] {
+  return Result.Ok(len(G_TRUSTED_DIGESTS));
+}
+
+fn native_bridge_digest_is_trusted(digest: string) -> bool {
+  let i = 0;
+  while i < len(G_TRUSTED_DIGESTS) {
+    if get(ref G_TRUSTED_DIGESTS, i) == digest { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn native_bridge_digest_gate(archive: bytes) -> string {
+  if len(archive) == 0 || len(archive) > 524288 {
+    return "plugin archive must be 1..524288 bytes";
+  }
+  let digest = native_bridge_digest_hex(sha256(archive));
+  if !native_bridge_digest_is_trusted(digest) {
+    return "plugin archive digest is not trusted";
+  }
+  return "";
+}
+
+pub fn native_bridge_plugin_install_verified_archive(root_slot: int,
+    archive: bytes) -> Result[int, string] {
+  let error = native_bridge_digest_gate(archive);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_plugin_install_archive(root_slot, archive);
+}
+
+pub fn native_bridge_plugin_upgrade_verified_archive(root_slot: int,
+    archive: bytes) -> Result[int, string] {
+  let error = native_bridge_digest_gate(archive);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_plugin_upgrade_archive(root_slot, archive);
+}
+
+// --- Archive Ed25519 public-key signatures --------------------------------
+
+pub fn native_bridge_plugin_policy_add_public_key(public_key_hex: string)
+  -> Result[int, string] {
+  let normalized = native_bridge_hex_normalize(public_key_hex, 64);
+  if len(normalized) != 64 {
+    return Result.Err("plugin public key must be 64 hex characters");
+  }
+  let i = 0;
+  while i < len(G_TRUSTED_PUBLIC_KEYS) {
+    if get(ref G_TRUSTED_PUBLIC_KEYS, i) == normalized {
+      return Result.Err("plugin public key already trusted");
+    }
+    i = i + 1;
+  }
+  if len(G_TRUSTED_PUBLIC_KEYS) >= NATIVE_BRIDGE_TRUSTED_PUBLIC_KEYS_MAX {
+    return Result.Err("plugin trusted public key limit reached");
+  }
+  push(ref G_TRUSTED_PUBLIC_KEYS, normalized);
+  return Result.Ok(len(G_TRUSTED_PUBLIC_KEYS));
+}
+
+pub fn native_bridge_plugin_policy_public_key_count()
+  -> Result[int, string] {
+  return Result.Ok(len(G_TRUSTED_PUBLIC_KEYS));
+}
+
+pub fn native_bridge_plugin_policy_remove_public_key(public_key_hex: string)
+  -> Result[int, string] {
+  let normalized = native_bridge_hex_normalize(public_key_hex, 64);
+  if len(normalized) != 64 {
+    return Result.Err("plugin public key must be 64 hex characters");
+  }
+  let found = 0;
+  let remaining = List[string]();
+  let i = 0;
+  while i < len(G_TRUSTED_PUBLIC_KEYS) {
+    if get(ref G_TRUSTED_PUBLIC_KEYS, i) == normalized {
+      found = found + 1;
+    } else {
+      push(ref remaining, get(ref G_TRUSTED_PUBLIC_KEYS, i));
+    }
+    i = i + 1;
+  }
+  if found == 0 {
+    return Result.Err("plugin public key is not trusted");
+  }
+  while len(G_TRUSTED_PUBLIC_KEYS) > 0 {
+    let dropped = pop(ref G_TRUSTED_PUBLIC_KEYS);
+  }
+  let r = 0;
+  while r < len(remaining) {
+    push(ref G_TRUSTED_PUBLIC_KEYS, get(ref remaining, r));
+    r = r + 1;
+  }
+  return Result.Ok(len(G_TRUSTED_PUBLIC_KEYS));
+}
+
+pub fn native_bridge_plugin_policy_save_keyring(path: string)
+  -> Result[int, string] {
+  if len(path) == 0 || len(path) > 1024 ||
+     !native_bridge_sandbox_no_nul(path) {
+    return Result.Err("plugin keyring path is invalid");
+  }
+  let content = "seed-keyring-v1\ngeneration=" + str(G_KEYRING_GENERATION) + "\n";
+  let i = 0;
+  while i < len(G_TRUSTED_PUBLIC_KEYS) {
+    let key = get(ref G_TRUSTED_PUBLIC_KEYS, i);
+    content = content + "key=" + key + "\n";
+    let serial = native_bridge_serial_get(key);
+    if len(serial) > 0 {
+      content = content + "serial=" + key + ":" + serial + "\n";
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(G_TRUSTED_DIGESTS) {
+    content = content + "digest=" + get(ref G_TRUSTED_DIGESTS, i) + "\n";
+    i = i + 1;
+  }
+  if len(content) > 8192 {
+    return Result.Err("plugin keyring exceeds 8192 bytes");
+  }
+  write_file(path, content);
+  if stat(path) != 0 {
+    return Result.Err("plugin keyring could not be written");
+  }
+  return Result.Ok(len(G_TRUSTED_PUBLIC_KEYS) + len(G_TRUSTED_DIGESTS));
+}
+
+fn native_bridge_keyring_generation(content: string) -> int {
+  let line_index = 0;
+  let generation = 0;
+  let seen = 0;
+  let start = 0;
+  let i = 0;
+  while i <= len(content) {
+    if i == len(content) || byte_at(content, i) == 10 {
+      let line = native_bridge_trim_text(content[start .. i]);
+      if line_index > 0 && len(line) >= 11 && line[0 .. 11] == "generation=" {
+        if seen != 0 { return 0 - 1; }
+        let text = line[11 .. len(line)];
+        if len(text) == 0 || len(text) > 10 { return 0 - 1; }
+        let j = 0;
+        let value = 0;
+        while j < len(text) {
+          let b = byte_at(text, j);
+          if b < 48 || b > 57 { return 0 - 1; }
+          value = value * 10 + (b - 48);
+          j = j + 1;
+        }
+        generation = value;
+        seen = 1;
+      }
+      line_index = line_index + 1;
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return generation;
+}
+
+fn native_bridge_keyring_apply(content: string) -> Result[int, string] {
+  if len(content) == 0 || len(content) > 8192 {
+    return Result.Err("plugin keyring is empty or exceeds 8192 bytes");
+  }
+  if native_bridge_keyring_generation(content) < 0 {
+    return Result.Err("plugin keyring generation is invalid");
+  }
+  let keys = List[string]();
+  let digests = List[string]();
+  let serial_keys = List[string]();
+  let serial_values = List[string]();
+  let line_index = 0;
+  let start = 0;
+  let i = 0;
+  while i <= len(content) {
+    if i == len(content) || byte_at(content, i) == 10 {
+      let line = native_bridge_trim_text(content[start .. i]);
+      if line_index == 0 {
+        if line != "seed-keyring-v1" {
+          return Result.Err("plugin keyring version is unsupported");
+        }
+      } else if len(line) > 0 {
+        if len(line) >= 11 && line[0 .. 11] == "generation=" {
+          // validated by native_bridge_keyring_generation
+        } else if len(line) >= 4 && line[0 .. 4] == "key=" {
+          let normalized = native_bridge_hex_normalize(line[4 .. len(line)], 64);
+          if len(normalized) != 64 {
+            return Result.Err("plugin keyring contains an invalid key");
+          }
+          let k = 0;
+          while k < len(keys) {
+            if get(ref keys, k) == normalized {
+              return Result.Err("plugin keyring contains a duplicate key");
+            }
+            k = k + 1;
+          }
+          if len(keys) >= NATIVE_BRIDGE_TRUSTED_PUBLIC_KEYS_MAX {
+            return Result.Err("plugin trusted public key limit reached");
+          }
+          push(ref keys, normalized);
+        } else if len(line) >= 7 && line[0 .. 7] == "serial=" {
+          let pair = line[7 .. len(line)];
+          let colon = 0 - 1;
+          let pi = 0;
+          while pi < len(pair) {
+            if byte_at(pair, pi) == 58 { colon = pi; }
+            pi = pi + 1;
+          }
+          if colon < 0 {
+            return Result.Err("plugin keyring serial line is invalid");
+          }
+          let key_part = native_bridge_hex_normalize(pair[0 .. colon], 64);
+          let serial_part = native_bridge_hex_normalize(
+            pair[colon + 1 .. len(pair)], len(pair) - colon - 1);
+          if len(key_part) != 64 || len(serial_part) < 2 ||
+             len(serial_part) % 2 != 0 {
+            return Result.Err("plugin keyring serial line is invalid");
+          }
+          push(ref serial_keys, key_part);
+          push(ref serial_values, serial_part);
+        } else if len(line) >= 7 && line[0 .. 7] == "digest=" {
+          let normalized = native_bridge_hex_normalize(line[7 .. len(line)], 64);
+          if len(normalized) != 64 {
+            return Result.Err("plugin keyring contains an invalid digest");
+          }
+          let d = 0;
+          while d < len(digests) {
+            if get(ref digests, d) == normalized {
+              return Result.Err("plugin keyring contains a duplicate digest");
+            }
+            d = d + 1;
+          }
+          if len(digests) >= NATIVE_BRIDGE_TRUSTED_DIGESTS_MAX {
+            return Result.Err("plugin trusted digest limit reached");
+          }
+          push(ref digests, normalized);
+        } else {
+          return Result.Err("plugin keyring line is invalid");
+        }
+      }
+      line_index = line_index + 1;
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if line_index == 0 {
+    return Result.Err("plugin keyring is empty or exceeds 8192 bytes");
+  }
+  while len(G_TRUSTED_PUBLIC_KEYS) > 0 {
+    let dropped_key = pop(ref G_TRUSTED_PUBLIC_KEYS);
+  }
+  while len(G_TRUSTED_DIGESTS) > 0 {
+    let dropped_digest = pop(ref G_TRUSTED_DIGESTS);
+  }
+  let ki = 0;
+  while ki < len(keys) {
+    push(ref G_TRUSTED_PUBLIC_KEYS, get(ref keys, ki));
+    ki = ki + 1;
+  }
+  let di = 0;
+  while di < len(digests) {
+    push(ref G_TRUSTED_DIGESTS, get(ref digests, di));
+    di = di + 1;
+  }
+  while len(G_SERIAL_KEYS) > 0 { let dropped = pop(ref G_SERIAL_KEYS); }
+  while len(G_SERIAL_VALUES) > 0 { let dropped = pop(ref G_SERIAL_VALUES); }
+  let si = 0;
+  while si < len(serial_keys) {
+    push(ref G_SERIAL_KEYS, get(ref serial_keys, si));
+    push(ref G_SERIAL_VALUES, get(ref serial_values, si));
+    si = si + 1;
+  }
+  return Result.Ok(len(G_TRUSTED_PUBLIC_KEYS) + len(G_TRUSTED_DIGESTS));
+}
+
+pub fn native_bridge_plugin_policy_keyring_generation()
+  -> Result[int, string] {
+  return Result.Ok(G_KEYRING_GENERATION);
+}
+
+pub fn native_bridge_plugin_policy_save_keyring_floor(path: string)
+  -> Result[int, string] {
+  if len(path) == 0 || len(path) > 1024 ||
+     !native_bridge_sandbox_no_nul(path) {
+    return Result.Err("plugin keyring floor path is invalid");
+  }
+  write_file(path, str(G_KEYRING_GENERATION) + "\n");
+  if stat(path) != 0 {
+    return Result.Err("plugin keyring floor could not be written");
+  }
+  return Result.Ok(G_KEYRING_GENERATION);
+}
+
+pub fn native_bridge_plugin_policy_load_keyring_floor(path: string)
+  -> Result[int, string] {
+  if len(path) == 0 || len(path) > 1024 ||
+     !native_bridge_sandbox_no_nul(path) {
+    return Result.Err("plugin keyring floor path is invalid");
+  }
+  let content = "";
+  match try_read_file(path) {
+    Result.Ok(value) => { content = value; }
+    Result.Err(_) => { return Result.Err("plugin keyring floor could not be read"); }
+  }
+  let text = native_bridge_trim_text(content);
+  if len(text) == 0 || len(text) > 10 {
+    return Result.Err("plugin keyring floor is invalid");
+  }
+  let i = 0;
+  let value = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b < 48 || b > 57 {
+      return Result.Err("plugin keyring floor is invalid");
+    }
+    value = value * 10 + (b - 48);
+    i = i + 1;
+  }
+  if value > G_KEYRING_GENERATION {
+    G_KEYRING_GENERATION = value;
+  }
+  return Result.Ok(G_KEYRING_GENERATION);
+}
+
+pub fn native_bridge_plugin_policy_load_keyring(path: string)
+  -> Result[int, string] {
+  if len(path) == 0 || len(path) > 1024 ||
+     !native_bridge_sandbox_no_nul(path) {
+    return Result.Err("plugin keyring path is invalid");
+  }
+  let content = "";
+  match try_read_file(path) {
+    Result.Ok(value) => { content = value; }
+    Result.Err(_) => { return Result.Err("plugin keyring could not be read"); }
+  }
+  return native_bridge_keyring_apply(content);
+}
+
+fn native_bridge_keyring_domain_payload(prefix: string, content: string)
+  -> bytes {
+  let raw = bytes(content);
+  let payload = buffer(len(prefix) + len(raw));
+  let i = 0;
+  while i < len(prefix) {
+    payload[i] = u8(byte_at(prefix, i));
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(raw) {
+    payload[len(prefix) + i] = raw[i];
+    i = i + 1;
+  }
+  return payload;
+}
+
+fn native_bridge_keyring_accept_signed_content(content: string,
+    signature_hex: string) -> Result[int, string] {
+  if len(content) == 0 || len(content) > 8192 {
+    return Result.Err("plugin keyring is empty or exceeds 8192 bytes");
+  }
+  let normalized = native_bridge_hex_normalize(signature_hex, 128);
+  if len(normalized) != 128 {
+    return Result.Err("plugin keyring signature must be 128 hex characters");
+  }
+  if len(G_TRUSTED_PUBLIC_KEYS) == 0 {
+    return Result.Err("plugin keyring signature is not trusted");
+  }
+  let payload = native_bridge_keyring_domain_payload(
+    "seed-plugin-keyring-v1\n", content);
+  let signature = native_bridge_hex_decode(normalized);
+  let verified = 0;
+  let k = 0;
+  while k < len(G_TRUSTED_PUBLIC_KEYS) {
+    let key = native_bridge_hex_decode(get(ref G_TRUSTED_PUBLIC_KEYS, k));
+    if ed25519_verify(key, payload, signature) {
+      verified = 1;
+      break;
+    }
+    k = k + 1;
+  }
+  if verified == 0 {
+    return Result.Err("plugin keyring signature is not trusted");
+  }
+  let generation = native_bridge_keyring_generation(content);
+  if generation < 0 {
+    return Result.Err("plugin keyring generation is invalid");
+  }
+  if generation <= G_KEYRING_GENERATION {
+    return Result.Err("plugin keyring generation is stale");
+  }
+  let applied = native_bridge_keyring_apply(content);
+  match applied {
+    Result.Ok(value) => {
+      G_KEYRING_GENERATION = generation;
+      return Result.Ok(value);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return applied;
+}
+
+pub fn native_bridge_plugin_policy_receive_signed_keyring(content: string,
+    signature_hex: string) -> Result[int, string] {
+  return native_bridge_keyring_accept_signed_content(content, signature_hex);
+}
+
+pub fn native_bridge_plugin_policy_bootstrap_keyring(
+    pinned_public_key_hex: string, content: string, signature_hex: string)
+  -> Result[int, string] {
+  let pinned = native_bridge_hex_normalize(pinned_public_key_hex, 64);
+  if len(pinned) != 64 {
+    return Result.Err("plugin bootstrap pinned key must be 64 hex characters");
+  }
+  if len(G_TRUSTED_PUBLIC_KEYS) != 0 || len(G_TRUSTED_DIGESTS) != 0 {
+    return Result.Err("plugin trust is already bootstrapped");
+  }
+  if len(content) == 0 || len(content) > 8192 {
+    return Result.Err("plugin keyring is empty or exceeds 8192 bytes");
+  }
+  let normalized = native_bridge_hex_normalize(signature_hex, 128);
+  if len(normalized) != 128 {
+    return Result.Err("plugin keyring signature must be 128 hex characters");
+  }
+  let payload = native_bridge_keyring_domain_payload(
+    "seed-plugin-bootstrap-v1\n", content);
+  let signature = native_bridge_hex_decode(normalized);
+  let key = native_bridge_hex_decode(pinned);
+  if !ed25519_verify(key, payload, signature) {
+    return Result.Err("plugin bootstrap signature is not trusted");
+  }
+  let generation = native_bridge_keyring_generation(content);
+  if generation < 0 {
+    return Result.Err("plugin keyring generation is invalid");
+  }
+  if generation <= G_KEYRING_GENERATION {
+    return Result.Err("plugin keyring generation is stale");
+  }
+  let applied = native_bridge_keyring_apply(content);
+  match applied {
+    Result.Ok(value) => {
+      if value == 0 {
+        return Result.Err("plugin bootstrap keyring has no trusted keys");
+      }
+      G_KEYRING_GENERATION = generation;
+      return Result.Ok(value);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return applied;
+}
+
+pub fn native_bridge_plugin_policy_load_signed_keyring(path: string,
+    signature_hex: string) -> Result[int, string] {
+  if len(path) == 0 || len(path) > 1024 ||
+     !native_bridge_sandbox_no_nul(path) {
+    return Result.Err("plugin keyring path is invalid");
+  }
+  let content = "";
+  match try_read_file(path) {
+    Result.Ok(value) => { content = value; }
+    Result.Err(_) => { return Result.Err("plugin keyring could not be read"); }
+  }
+  return native_bridge_keyring_accept_signed_content(content, signature_hex);
+}
+
+fn native_bridge_signature_gate(archive: bytes, signature_hex: string)
+  -> string {
+  if len(archive) == 0 || len(archive) > 524288 {
+    return "plugin archive must be 1..524288 bytes";
+  }
+  let normalized = native_bridge_hex_normalize(signature_hex, 128);
+  if len(normalized) != 128 {
+    return "plugin archive signature must be 128 hex characters";
+  }
+  if len(G_TRUSTED_PUBLIC_KEYS) == 0 {
+    return "plugin archive signature is not trusted";
+  }
+  let signature = native_bridge_hex_decode(normalized);
+  let i = 0;
+  while i < len(G_TRUSTED_PUBLIC_KEYS) {
+    let key_hex = get(ref G_TRUSTED_PUBLIC_KEYS, i);
+    let key = native_bridge_hex_decode(key_hex);
+    if ed25519_verify(key, archive, signature) {
+      return "";
+    }
+    i = i + 1;
+  }
+  return "plugin archive signature is not trusted";
+}
+
+pub fn native_bridge_plugin_install_signed_archive(root_slot: int,
+    archive: bytes, signature_hex: string) -> Result[int, string] {
+  let error = native_bridge_signature_gate(archive, signature_hex);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_plugin_install_archive(root_slot, archive);
+}
+
+pub fn native_bridge_plugin_upgrade_signed_archive(root_slot: int,
+    archive: bytes, signature_hex: string) -> Result[int, string] {
+  let error = native_bridge_signature_gate(archive, signature_hex);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_plugin_upgrade_archive(root_slot, archive);
+}
+
+fn native_bridge_worker_signature_gate(program: string, signature_hex: string)
+  -> string {
+  if len(program) == 0 || len(program) > 1024 {
+    return "plugin worker path is invalid";
+  }
+  let normalized = native_bridge_hex_normalize(signature_hex, 128);
+  if len(normalized) != 128 {
+    return "plugin worker signature must be 128 hex characters";
+  }
+  if len(G_TRUSTED_PUBLIC_KEYS) == 0 {
+    return "plugin worker signature is not trusted";
+  }
+  let file_text = "";
+  match try_read_file(program) {
+    Result.Ok(value) => { file_text = value; }
+    Result.Err(_) => {
+      return "plugin worker could not be read for signature verification";
+    }
+  }
+  let prefix = "seed-plugin-worker-v1\n";
+  let body = bytes(file_text);
+  let payload = buffer(len(prefix) + len(body));
+  let i = 0;
+  while i < len(prefix) {
+    payload[i] = u8(byte_at(prefix, i));
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(body) {
+    payload[len(prefix) + i] = body[i];
+    i = i + 1;
+  }
+  let signature = native_bridge_hex_decode(normalized);
+  let k = 0;
+  while k < len(G_TRUSTED_PUBLIC_KEYS) {
+    let key = native_bridge_hex_decode(get(ref G_TRUSTED_PUBLIC_KEYS, k));
+    if ed25519_verify(key, payload, signature) {
+      return "";
+    }
+    k = k + 1;
+  }
+  return "plugin worker signature is not trusted";
+}
+
+pub fn native_bridge_plugin_sandbox_run_signed(program: string,
+    arguments: string, allowed_root: string, capabilities: int,
+    request: string, timeout_ms: int, signature_hex: string)
+  -> Result[string, string] {
+  let error = native_bridge_worker_signature_gate(program, signature_hex);
+  if len(error) > 0 { return Result.Err(error); }
+  return native_bridge_plugin_sandbox_run(program, arguments, allowed_root,
+    capabilities, request, timeout_ms);
+}
+
+// --- Certificate-backed plugin keys and revocation --------------------------
+//
+// The keyring trusts raw Ed25519 keys. A CA-signed certificate for such a key
+// gives it a serial, which is what a CRL or an OCSP response names; a key with
+// no bound certificate simply has no serial and cannot be revoked this way.
+
+fn native_bridge_hex_encode(ref data: bytes, start: int, length: int)
+  -> string {
+  let digits = "0123456789abcdef";
+  let out = "";
+  let i = 0;
+  while i < length {
+    let b = int(data[start + i]);
+    out = out + str(rune(byte_at(digits, (b >> 4) & 15)));
+    out = out + str(rune(byte_at(digits, b & 15)));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn native_bridge_read_der(path: string, what: string)
+  -> Result[string, string] {
+  if len(path) == 0 || len(path) > 1024 || !native_bridge_sandbox_no_nul(path) {
+    return Result.Err(what + " path is invalid");
+  }
+  let content = "";
+  match try_read_file(path) {
+    Result.Ok(value) => { content = value; }
+    Result.Err(_) => { return Result.Err(what + " could not be read"); }
+  }
+  if len(content) == 0 || len(content) > 65536 {
+    return Result.Err(what + " is empty or exceeds 65536 bytes");
+  }
+  return Result.Ok(content);
+}
+
+pub fn native_bridge_plugin_policy_pin_ca(fingerprint_hex: string)
+  -> Result[int, string] {
+  if len(fingerprint_hex) == 0 {
+    G_PINNED_CA_SPKI = "";
+    return Result.Ok(0);
+  }
+  let normalized = native_bridge_hex_normalize(fingerprint_hex, 64);
+  if len(normalized) != 64 {
+    return Result.Err("plugin CA pin must be 64 hex characters");
+  }
+  G_PINNED_CA_SPKI = normalized;
+  return Result.Ok(1);
+}
+
+// Parse the CA file as a chain: the first certificate is the pinned trust
+// anchor, the last one is the issuer that signs CRL/OCSP answers.
+fn native_bridge_ca_issuer(ref ca_data: bytes, ref issuer: X509Cert) -> string {
+  let starts = List[int]();
+  let ends = List[int]();
+  if !x509_chain_bounds(ref ca_data, len(ca_data), ref starts, ref ends) ||
+     len(starts) < 1 {
+    return "plugin CA certificate is not a valid certificate";
+  }
+  let root = x509_empty();
+  if !x509_parse_from(ref ca_data, get(ref starts, 0), get(ref ends, 0),
+      ref root) {
+    return "plugin CA certificate is not a valid certificate";
+  }
+  if len(G_PINNED_CA_SPKI) > 0 {
+    let root_bytes = clone(ca_data[get(ref starts, 0) .. get(ref ends, 0)]);
+    let digest = sha256(root_bytes);
+    let hex = native_bridge_hex_encode(ref digest, 0, len(digest));
+    if hex != G_PINNED_CA_SPKI {
+      return "plugin CA certificate does not match the pinned anchor";
+    }
+  }
+  if len(starts) > 1 {
+    // The file is anchor-first; x509_chain_validate takes leaf-first, so
+    // reverse the certificates into a scratch buffer.
+    let reversed = buffer(len(ca_data));
+    let w = 0;
+    let k = 0;
+    while k < len(starts) {
+      let index = len(starts) - 1 - k;
+      let from = get(ref starts, index);
+      let to = get(ref ends, index);
+      let m = 0;
+      while from + m < to {
+        reversed[w + m] = ca_data[from + m];
+        m = m + 1;
+      }
+      w = w + m;
+      k = k + 1;
+    }
+    let now = clock_epoch_ms() / 1000;
+    if !x509_chain_validate(ref reversed, w, now) {
+      return "plugin CA certificate chain is not valid";
+    }
+  }
+  if !x509_parse_from(ref ca_data, get(ref starts, len(starts) - 1),
+      get(ref ends, len(starts) - 1), ref issuer) {
+    return "plugin CA certificate is not a valid certificate";
+  }
+  return "";
+}
+
+fn native_bridge_serial_get(key_hex: string) -> string {
+  let i = 0;
+  while i < len(G_SERIAL_KEYS) {
+    if get(ref G_SERIAL_KEYS, i) == key_hex {
+      return get(ref G_SERIAL_VALUES, i);
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn native_bridge_serial_set(key_hex: string, serial_hex: string) {
+  let i = 0;
+  while i < len(G_SERIAL_KEYS) {
+    if get(ref G_SERIAL_KEYS, i) == key_hex {
+      set(ref G_SERIAL_VALUES, i, serial_hex);
+      return;
+    }
+    i = i + 1;
+  }
+  push(ref G_SERIAL_KEYS, key_hex);
+  push(ref G_SERIAL_VALUES, serial_hex);
+}
+
+fn native_bridge_key_trusted(key_hex: string) -> bool {
+  let i = 0;
+  while i < len(G_TRUSTED_PUBLIC_KEYS) {
+    if get(ref G_TRUSTED_PUBLIC_KEYS, i) == key_hex { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn native_bridge_remove_trusted_key(key_hex: string) {
+  let kept = List[string]();
+  let i = 0;
+  while i < len(G_TRUSTED_PUBLIC_KEYS) {
+    let key = get(ref G_TRUSTED_PUBLIC_KEYS, i);
+    if key != key_hex { push(ref kept, key); }
+    i = i + 1;
+  }
+  while len(G_TRUSTED_PUBLIC_KEYS) > 0 {
+    let dropped = pop(ref G_TRUSTED_PUBLIC_KEYS);
+  }
+  i = 0;
+  while i < len(kept) {
+    push(ref G_TRUSTED_PUBLIC_KEYS, get(ref kept, i));
+    i = i + 1;
+  }
+}
+
+pub fn native_bridge_plugin_policy_bind_certificate(ca_cert_path: string,
+    cert_path: string) -> Result[int, string] {
+  if len(G_TRUSTED_PUBLIC_KEYS) == 0 {
+    return Result.Err("plugin trust is empty");
+  }
+  let ca_data = buffer(0);
+  let cert_data = buffer(0);
+  match native_bridge_read_der(ca_cert_path, "plugin CA certificate") {
+    Result.Ok(value) => { ca_data = bytes(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  match native_bridge_read_der(cert_path, "plugin certificate") {
+    Result.Ok(value) => { cert_data = bytes(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let ca = x509_empty();
+  let ca_error = native_bridge_ca_issuer(ref ca_data, ref ca);
+  if len(ca_error) > 0 { return Result.Err(ca_error); }
+  let cert = x509_empty();
+  if !x509_parse(ref cert_data, len(cert_data), ref cert) {
+    return Result.Err("plugin certificate is not a valid certificate");
+  }
+  if !ca.has_ca || !ca.ca {
+    return Result.Err("plugin CA certificate is not a CA");
+  }
+  if cert.issuer != ca.subject {
+    return Result.Err("plugin certificate was not issued by the CA");
+  }
+  if !x509_verify(cert_data, cert, ca_data, ca) {
+    return Result.Err("plugin certificate signature is not trusted");
+  }
+  if cert.key_alg != "1.3.101.112" || cert.key_len != 32 {
+    return Result.Err("plugin certificate key is not Ed25519");
+  }
+  let key_hex = native_bridge_hex_encode(ref cert_data, cert.key_start,
+    cert.key_len);
+  if !native_bridge_key_trusted(key_hex) {
+    return Result.Err("plugin certificate key is not trusted");
+  }
+  native_bridge_serial_set(key_hex, x509_serial_hex(ref cert, ref cert_data));
+  return Result.Ok(1);
+}
+
+pub fn native_bridge_plugin_policy_apply_crl(ca_cert_path: string,
+    crl_path: string) -> Result[int, string] {
+  let ca_data = buffer(0);
+  let crl_data = buffer(0);
+  match native_bridge_read_der(ca_cert_path, "plugin CA certificate") {
+    Result.Ok(value) => { ca_data = bytes(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  match native_bridge_read_der(crl_path, "plugin CRL") {
+    Result.Ok(value) => { crl_data = bytes(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let ca = x509_empty();
+  let ca_error = native_bridge_ca_issuer(ref ca_data, ref ca);
+  if len(ca_error) > 0 { return Result.Err(ca_error); }
+  let crl = x509_crl_empty();
+  if !x509_crl_parse(ref crl_data, len(crl_data), ref crl) {
+    return Result.Err("plugin CRL is not a valid CRL");
+  }
+  if !ca.has_ca || !ca.ca || crl.issuer != ca.subject {
+    return Result.Err("plugin CRL issuer does not match the CA");
+  }
+  if !x509_crl_verify(crl_data, crl, ca_data, ca) {
+    return Result.Err("plugin CRL signature is not trusted");
+  }
+  let revoked = 0;
+  let kept = List[string]();
+  let i = 0;
+  while i < len(G_TRUSTED_PUBLIC_KEYS) {
+    let key = get(ref G_TRUSTED_PUBLIC_KEYS, i);
+    let drop = 0;
+    let serial = native_bridge_serial_get(key);
+    if len(serial) > 0 {
+      let normalized = native_bridge_hex_normalize(serial, len(serial));
+      if len(normalized) > 0 {
+        let serial_bytes = native_bridge_hex_decode(normalized);
+        if x509_crl_revoked(ref crl_data, ref crl, serial_bytes) {
+          drop = 1;
+          revoked = revoked + 1;
+        }
+      }
+    }
+    if drop == 0 { push(ref kept, key); }
+    i = i + 1;
+  }
+  while len(G_TRUSTED_PUBLIC_KEYS) > 0 {
+    let dropped = pop(ref G_TRUSTED_PUBLIC_KEYS);
+  }
+  i = 0;
+  while i < len(kept) {
+    push(ref G_TRUSTED_PUBLIC_KEYS, get(ref kept, i));
+    i = i + 1;
+  }
+  return Result.Ok(revoked);
+}
+
+pub fn native_bridge_plugin_policy_apply_ocsp(ca_cert_path: string,
+    ocsp_path: string) -> Result[int, string] {
+  let ca_data = buffer(0);
+  let ocsp_data = buffer(0);
+  match native_bridge_read_der(ca_cert_path, "plugin CA certificate") {
+    Result.Ok(value) => { ca_data = bytes(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  match native_bridge_read_der(ocsp_path, "plugin OCSP response") {
+    Result.Ok(value) => { ocsp_data = bytes(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let ca = x509_empty();
+  let ca_error = native_bridge_ca_issuer(ref ca_data, ref ca);
+  if len(ca_error) > 0 { return Result.Err(ca_error); }
+  let ocsp = x509_ocsp_empty();
+  if !x509_ocsp_parse(ref ocsp_data, len(ocsp_data), ref ocsp) {
+    return Result.Err("plugin OCSP response is not a successful response");
+  }
+  if !ca.has_ca || !ca.ca {
+    return Result.Err("plugin CA certificate is not a CA");
+  }
+  if !x509_ocsp_authorized(ref ca) {
+    return Result.Err("plugin OCSP responder is not authorized");
+  }
+  if !x509_ocsp_verify(ocsp_data, ocsp, ca_data, ca) {
+    return Result.Err("plugin OCSP signature is not trusted");
+  }
+  return Result.Ok(native_bridge_ocsp_revoke(ref ocsp_data, ref ocsp));
+}
+
+fn native_bridge_ocsp_revoke(ref ocsp_data: bytes, ref ocsp: X509Ocsp)
+  -> int {
+  let revoked = 0;
+  let kept = List[string]();
+  let i = 0;
+  while i < len(G_TRUSTED_PUBLIC_KEYS) {
+    let key = get(ref G_TRUSTED_PUBLIC_KEYS, i);
+    let drop = 0;
+    let serial = native_bridge_serial_get(key);
+    if len(serial) > 0 {
+      let normalized = native_bridge_hex_normalize(serial, len(serial));
+      if len(normalized) > 0 {
+        let serial_bytes = native_bridge_hex_decode(normalized);
+        if x509_ocsp_status(ref ocsp_data, ref ocsp, serial_bytes) == 1 {
+          drop = 1;
+          revoked = revoked + 1;
+        }
+      }
+    }
+    if drop == 0 { push(ref kept, key); }
+    i = i + 1;
+  }
+  while len(G_TRUSTED_PUBLIC_KEYS) > 0 {
+    let dropped = pop(ref G_TRUSTED_PUBLIC_KEYS);
+  }
+  i = 0;
+  while i < len(kept) {
+    push(ref G_TRUSTED_PUBLIC_KEYS, get(ref kept, i));
+    i = i + 1;
+  }
+  return revoked;
+}
+
+// A response signed by a delegated responder instead of the CA: the responder
+// certificate must be CA-issued, carry id-kp-OCSPSigning and sign the answer.
+pub fn native_bridge_plugin_policy_apply_ocsp_delegated(
+    ca_cert_path: string, responder_cert_path: string, ocsp_path: string)
+  -> Result[int, string] {
+  let ca_data = buffer(0);
+  match native_bridge_read_der(ca_cert_path, "plugin CA certificate") {
+    Result.Ok(value) => { ca_data = bytes(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let responder_data = buffer(0);
+  match native_bridge_read_der(responder_cert_path,
+      "plugin OCSP responder certificate") {
+    Result.Ok(value) => { responder_data = bytes(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let ocsp_data = buffer(0);
+  match native_bridge_read_der(ocsp_path, "plugin OCSP response") {
+    Result.Ok(value) => { ocsp_data = bytes(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let ca = x509_empty();
+  let ca_error = native_bridge_ca_issuer(ref ca_data, ref ca);
+  if len(ca_error) > 0 { return Result.Err(ca_error); }
+  let responder = x509_empty();
+  if !x509_parse(ref responder_data, len(responder_data), ref responder) {
+    return Result.Err("plugin OCSP responder certificate is not valid");
+  }
+  let ocsp = x509_ocsp_empty();
+  if !x509_ocsp_parse(ref ocsp_data, len(ocsp_data), ref ocsp) {
+    return Result.Err("plugin OCSP response is not a successful response");
+  }
+  if !ca.has_ca || !ca.ca {
+    return Result.Err("plugin CA certificate is not a CA");
+  }
+  let now = clock_epoch_ms() / 1000;
+  if !x509_issued_by(responder_data, responder, ca_data, ca, now) {
+    return Result.Err("plugin OCSP responder was not issued by the CA");
+  }
+  if !x509_ocsp_authorized(ref responder) {
+    return Result.Err("plugin OCSP responder is not authorized");
+  }
+  if !x509_ocsp_verify(ocsp_data, ocsp, responder_data, responder) {
+    return Result.Err("plugin OCSP signature is not trusted");
+  }
+  return Result.Ok(native_bridge_ocsp_revoke(ref ocsp_data, ref ocsp));
+}

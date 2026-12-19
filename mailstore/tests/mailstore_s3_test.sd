@@ -1,0 +1,268 @@
+import "../src/mailstore.sd";
+import "../../s3/src/s3.sd";
+import "../../fs/src/fs.sd";
+import "../../net/src/net.sd";
+import "../../text/src/text.sd";
+
+const TEST_PORT = 15361;
+
+fn check(ok: bool, msg: string) { if !ok { print("FAIL: " + msg); die("mailstore s3 test failed: " + msg); } }
+
+fn replace_simple(text: string, from: string, to: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    if i + len(from) <= len(text) && text[i .. i + len(from)] == from { out = out + to; i = i + len(from); }
+    else { out = out + text[i .. i + 1]; i = i + 1; }
+  }
+  return out;
+}
+
+fn lowp(s: string) -> string {
+  let b = Buf(); let i = 0;
+  while i < len(s) { let c = byte_at(s, i); if c >= 65 && c <= 90 { c = c + 32; } append_u8(ref b, c); i = i + 1; }
+  return str(bytes(b));
+}
+
+fn write_plain(ref s: file, text: string) -> bool {
+  let raw = bytes(text); let off = 0; let spins = 0;
+  while off < len(raw) {
+    match net_try_write(s, raw[off .. len(raw)]) {
+      Result.Ok(n) => { if n <= 0 { return false; } off = off + n; spins = 0; }
+      Result.Err(e) => { spins = spins + 1; if spins > 200 { return false; } let ign = sleep_ms(5); }
+    }
+  }
+  return true;
+}
+
+fn fake_s3(port: int) -> int {
+  let addr = buffer(4); addr[0] = 127; addr[3] = 1;
+  match net_listen(addr, port) {
+    Result.Ok(listener) => {
+      let keys = List[string]();
+      let vals = List[string]();
+      let t0 = clock_monotonic_ms();
+      while clock_monotonic_ms() - t0 < 6000 {
+        match net_wait_readable(listener, listener, 20) {
+          Result.Ok(bits) => {
+            if (bits & 1) != 0 {
+              match net_accept(listener) {
+                Result.Ok(sock) => {
+                  let ign = net_set_timeout(sock, 3000);
+                  let req = "";
+                  let guard = 0;
+                  let sep = -1;
+                  while sep < 0 && guard < 100 {
+                    guard = guard + 1;
+                    let part = net_read(sock, 4096);
+                    if len(part) == 0 { break; }
+                    req = req + part;
+                    sep = text_find(req, "\r\n\r\n");
+                  }
+                  let head = "";
+                  let body = "";
+                  if sep >= 0 { head = req[0 .. sep]; body = req[sep + 4 .. len(req)]; }
+                  let lines = text_split_all(head, "\r\n");
+                  let first = "";
+                  if len(lines) > 0 { first = get(ref lines, 0); }
+                  let parts = text_split_all(first, " ");
+                  let method = ""; let path = ""; let query = "";
+                  if len(parts) >= 2 { method = get(ref parts, 0); path = get(ref parts, 1); }
+                  let qpos = text_find(path, "?");
+                  if qpos >= 0 { query = path[qpos + 1 .. len(path)]; path = path[0 .. qpos]; }
+                  let cl = 0;
+                  let auth_ok = false;
+                  let li = 0;
+                  while li < len(lines) {
+                    let l = get(ref lines, li);
+                    if text_contains(lowp(l), "content-length:") {
+                      let c = text_find(l, ":");
+                      match text_to_int(text_trim(l[c + 1 .. len(l)])) { Option.Some(n) => { cl = n; } Option.None => { } }
+                    }
+                    if text_contains(l, "Authorization: AWS4-HMAC-SHA256 Credential=AKIATEST/") { auth_ok = true; }
+                    li = li + 1;
+                  }
+                  if auth_ok {
+                    while len(body) < cl {
+                      let part = net_read(sock, 4096);
+                      if len(part) == 0 { break; }
+                      body = body + part;
+                    }
+                  }
+                  let resp = "";
+                  if !auth_ok {
+                    resp = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                  } else if method == "PUT" {
+                    let found = -1; let ki = 0;
+                    while ki < len(keys) { if get(ref keys, ki) == path { found = ki; } ki = ki + 1; }
+                    if found < 0 { push(ref keys, path); push(ref vals, body); } else { set(ref vals, found, body); }
+                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                  } else if method == "GET" {
+                    if text_contains(query, "list-type=2") {
+                      let prefix = "";
+                      let pp = text_find(query, "prefix=");
+                      if pp >= 0 { prefix = query[pp + 7 .. len(query)]; prefix = replace_simple(prefix, "%2F", "/"); prefix = replace_simple(prefix, "%40", "@"); }
+                      let xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
+                      let ki = 0;
+                      while ki < len(keys) {
+                        let kk = get(ref keys, ki);
+                        let rel = kk;
+                        if text_starts_with(kk, "/test/") { rel = kk[6 .. len(kk)]; }
+                        if text_starts_with(rel, prefix) {
+                          xml = xml + "<Contents><Key>" + rel + "</Key></Contents>";
+                        }
+                        ki = ki + 1;
+                      }
+                      xml = xml + "</ListBucketResult>";
+                      resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + str(len(xml)) + "\r\n\r\n" + xml;
+                    } else {
+                      let found = -1; let ki = 0;
+                      while ki < len(keys) { if get(ref keys, ki) == path { found = ki; } ki = ki + 1; }
+                      if found < 0 {
+                        let x = "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>";
+                        resp = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: " + str(len(x)) + "\r\n\r\n" + x;
+                      } else {
+                        let v = get(ref vals, found);
+                        resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + str(len(v)) + "\r\n\r\n" + v;
+                      }
+                    }
+                  } else if method == "DELETE" {
+                    let found = -1; let ki = 0;
+                    while ki < len(keys) { if get(ref keys, ki) == path { found = ki; } ki = ki + 1; }
+                    if found >= 0 {
+                      let nk = List[string](); let nv = List[string]();
+                      let j = 0;
+                      while j < len(keys) { if j != found { push(ref nk, get(ref keys, j)); push(ref nv, get(ref vals, j)); } j = j + 1; }
+                      keys = nk; vals = nv;
+                    }
+                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                  } else {
+                    resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                  }
+                  let ign2 = write_plain(ref sock, resp);
+                  close(sock);
+                }
+                Result.Err(e) => { }
+              }
+            }
+          }
+          Result.Err(e) => { }
+        }
+      }
+      close(listener);
+      return 0;
+    }
+    Result.Err(e) => { return 0; }
+  }
+}
+
+fn main() {
+  let tmp = "";
+  match fs_temp_dir("ms-s3-test-") {
+    Result.Ok(p) => { tmp = p + "/"; }
+    Result.Err(e) => { die("tmp: " + e); }
+  }
+  let ak_path = tmp + "ak";
+  let sk_path = tmp + "sk";
+  let ign1 = fs_write_text(ak_path, "AKIATEST\n");
+  let ign2 = fs_write_text(sk_path, "secret\n");
+  let cache_root = tmp + "cache";
+  spawn fake_s3(TEST_PORT);
+  sleep_ms(100);
+  let db = mailstore_open_with_backend(tmp + "store", "u1", "s3", "127.0.0.1:" + str(TEST_PORT),
+                                       "us-east-1", "test", ak_path, sk_path, 1, 0, "", cache_root, 1048576);
+  check(db != 0, "open s3 backend");
+  let inbox = mailstore_mailbox_id(db, "INBOX");
+  let raw = "From: a@example.com\r\nSubject: S3 message\r\n\r\ncorpo no bucket\r\n";
+  let uid = mailstore_append(db, tmp + "store", "u1", inbox, raw, 0, 1700000000);
+  check(uid == 1, "append via s3");
+  let sha = mailstore_sha(raw);
+  let cfg = S3Config { endpoint: "127.0.0.1:" + str(TEST_PORT), region: "us-east-1", bucket: "test", access_key: "AKIATEST", secret_key: "secret", path_style: true, tls_on: 0, ca_pem: "" };
+  let err = "";
+  let obj = "";
+  check(s3_get(ref cfg, "accounts/u1/" + sha[0 .. 2] + "/" + sha, ref obj, ref err), "object exists in s3: " + err);
+  check(obj == raw, "object bytes match");
+  let cache_file = cache_root + "/u1/" + sha[0 .. 2] + "/" + sha;
+  check(file_exists(cache_file), "cache populated on put");
+  // read from cache
+  check(mailstore_read_raw(tmp + "store", "u1", sha) == raw, "read from cache");
+  // drop cache; read back from S3 and repopulate
+  let ign3 = fs_remove(cache_file);
+  check(!file_exists(cache_file), "cache removed");
+  check(mailstore_read_raw(tmp + "store", "u1", sha) == raw, "read from s3 after cache miss");
+  check(file_exists(cache_file), "cache repopulated");
+  // append duplicate (dedup) then delete one reference; object stays
+  let uid2 = mailstore_append(db, tmp + "store", "u1", inbox, raw, 0, 1700000001);
+  check(uid2 == 2, "second append");
+  let okdel = mailstore_delete_message(db, tmp + "store", "u1", inbox, 1);
+  check(okdel, "delete uid1");
+  check(mailstore_read_raw(tmp + "store", "u1", sha) == raw, "blob retained while referenced");
+  let okdel2 = mailstore_delete_message(db, tmp + "store", "u1", inbox, 2);
+  check(okdel2, "delete uid2");
+  let missing = "";
+  let err2 = "";
+  check(!s3_get(ref cfg, "accounts/u1/" + sha[0 .. 2] + "/" + sha, ref missing, ref err2), "object deleted when refs zero");
+  check(err2 == "not_found", "deleted error not_found got " + err2);
+  // orphan GC: put an unreferenced object, gc removes it
+  let orphan = "deadbeef00000000000000000000000000000000000000000000000000000000";
+  let ob = bytes("orphan");
+  let e3 = "";
+  check(s3_put(ref cfg, "accounts/u1/de/" + orphan, ob, "application/octet-stream", ref e3), "put orphan");
+  let ign4 = fs_remove(cache_file);
+  let n = mailstore_gc_orphans(tmp + "store", "u1");
+  check(n == 1, "gc orphans deleted " + str(n));
+  let got = "";
+  let e4 = "";
+  check(!s3_get(ref cfg, "accounts/u1/de/" + orphan, ref got, ref e4), "orphan gone");
+  // migration refuses an account whose current backend does not match --from
+  let mc = 0; let md = 0; let me = "";
+  check(!mailstore_migrate_fs_to_s3(tmp + "store", "u1", "127.0.0.1:" + str(TEST_PORT),
+                                    "us-east-1", "test", ak_path, sk_path, 1, 0,
+                                    "", cache_root, 1048576, false,
+                                    ref mc, ref md, ref me),
+        "fs->s3 refuses s3 account");
+  check(text_contains(me, "expected fs"), "refusal message: " + me);
+  mailstore_close(db);
+  // fs -> s3 -> fs roundtrip with delete-source on a fresh account
+  let raw2 = "From: b@example.com\r\nSubject: migrate\r\n\r\nblob para migrar\r\n";
+  let db2 = mailstore_open(tmp + "store", "u2");
+  check(db2 != 0, "open u2 fs");
+  let inbox2 = mailstore_mailbox_id(db2, "INBOX");
+  check(mailstore_append(db2, tmp + "store", "u2", inbox2, raw2, 0, 1700000000) == 1,
+        "append u2 fs");
+  mailstore_close(db2);
+  let sha2 = mailstore_sha(raw2);
+  let fsblob = tmp + "store/blobs/u2/" + sha2[0 .. 2] + "/" + sha2;
+  check(fs_is_file(fsblob), "u2 fs blob exists");
+  let c1 = 0; let d1 = 0; let e1 = "";
+  check(mailstore_migrate_fs_to_s3(tmp + "store", "u2",
+                                   "127.0.0.1:" + str(TEST_PORT), "us-east-1",
+                                   "test", ak_path, sk_path, 1, 0, "",
+                                   cache_root, 1048576, true,
+                                   ref c1, ref d1, ref e1),
+        "migrate u2 fs->s3: " + e1);
+  check(c1 == 1 && d1 == 1 && e1 == "", "fs->s3 counts " + str(c1) + "/" + str(d1) + " " + e1);
+  check(text_contains(read_file(tmp + "store/accounts/u2/backend.conf"), "kind=s3"),
+        "backend.conf switched to s3");
+  check(!fs_is_file(fsblob), "fs source removed after switch");
+  check(mailstore_read_raw(tmp + "store", "u2", sha2) == raw2, "read u2 via s3");
+  let o2 = "";
+  let e2 = "";
+  check(s3_get(ref cfg, "accounts/u2/" + sha2[0 .. 2] + "/" + sha2, ref o2, ref e2),
+        "u2 object exists in bucket: " + e2);
+  check(o2 == raw2, "u2 object content");
+  let c2 = 0; let d2 = 0; let e5 = "";
+  check(mailstore_migrate_s3_to_fs(tmp + "store", "u2", true,
+                                   ref c2, ref d2, ref e5),
+        "migrate u2 s3->fs: " + e5);
+  check(c2 == 1 && d2 == 1 && e5 == "", "s3->fs counts " + str(c2) + "/" + str(d2) + " " + e5);
+  check(text_contains(read_file(tmp + "store/accounts/u2/backend.conf"), "kind=fs"),
+        "backend.conf switched back to fs");
+  check(fs_is_file(fsblob), "fs target blob restored");
+  check(mailstore_read_raw(tmp + "store", "u2", sha2) == raw2, "read u2 via fs");
+  let o3 = "";
+  let e3 = "";
+  check(!s3_get(ref cfg, "accounts/u2/" + sha2[0 .. 2] + "/" + sha2, ref o3, ref e3) &&
+        e3 == "not_found", "s3 source deleted after switch: " + e3);
+  print("ok");
+}

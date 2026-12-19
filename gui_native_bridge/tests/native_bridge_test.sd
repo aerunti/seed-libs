@@ -1,0 +1,59 @@
+import "../src/gui_native_bridge.sd";
+
+fn val(result: Result[int, string], msg: string) -> int {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(msg + ": " + error); }
+  }
+  return 0;
+}
+
+fn txt(result: Result[string, string], msg: string) -> string {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(msg + ": " + error); }
+  }
+  return "";
+}
+
+fn rejected(result: Result[int, string], msg: string) {
+  match result {
+    Result.Ok(_) => { die(msg + " was accepted"); }
+    Result.Err(_) => { }
+  }
+}
+
+fn main() {
+  let arguments = args();
+  let platform = val(native_bridge_open(), "open");
+  if len(arguments) > 0 && get(ref arguments, 0) == "get" {
+    print(txt(native_bridge_clipboard_get(platform), "get clipboard"));
+    val(native_bridge_close(platform), "close");
+    return;
+  }
+
+  let sample = "Seed bridge çao 中 🌱";
+  val(native_bridge_clipboard_set(platform, sample), "set sample");
+  if txt(native_bridge_clipboard_get(platform), "get sample") != sample {
+    die("clipboard round-trip lost the UTF-8 sample");
+  }
+
+  val(native_bridge_clipboard_set(platform, ""), "set empty");
+  if len(txt(native_bridge_clipboard_get(platform), "get empty")) != 0 {
+    die("empty clipboard did not stay empty");
+  }
+
+  let limit = "";
+  while len(limit) < NATIVE_BRIDGE_CLIPBOARD_MAX { limit = limit + "a"; }
+  val(native_bridge_clipboard_set(platform, limit), "set 4096 bytes");
+  if len(txt(native_bridge_clipboard_get(platform), "get 4096 bytes")) !=
+     NATIVE_BRIDGE_CLIPBOARD_MAX {
+    die("4096-byte clipboard limit did not round-trip");
+  }
+  let too_long = limit + "b";
+  rejected(native_bridge_clipboard_set(platform, too_long),
+    "clipboard over 4096 bytes");
+
+  val(native_bridge_close(platform), "close");
+  print("ok");
+}

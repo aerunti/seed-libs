@@ -1,4 +1,5 @@
-// tls.sd — a TLS 1.3 and 1.2 client with no OpenSSL in the process (P4, P5a).
+// tls.sd — a TLS 1.3 and 1.2 client plus a TLS 1.3/1.2 server (ECDSA P-256
+// or TLS 1.2 RSA leaf) with no OpenSSL in the process (P4, P5a).
 //
 // The point of this library is that HTTPS stops depending on libssl: the
 // handshake, the record protection and the certificate checks all run on the
@@ -35,12 +36,16 @@
 //     serves many connections from one wait.
 //
 // Deliberately narrow, so that what is here is what is tested:
-//   - the client half only; the server half lands with P5;
+//   - the server half implements TLS 1.3 (x25519/hybrid, ECDSA P-256 or
+//     RSA-PSS SHA-256) and,
+//     for TLS 1.2 clients, ECDHE-ECDSA-AES-256-GCM-SHA384 (0xC02C) with an
+//     ECDSA P-256 leaf or ECDHE-RSA-AES-256-GCM-SHA384 (0xC030) with an RSA
+//     leaf, x25519/P-256 ephemeral keys and optional ALPN;
 //   - TLS 1.3 with one suite, TLS_AES_256_GCM_SHA384 (0x1302) and two key share
 //     groups (X25519MLKEM768 offered first, then x25519; a server answers
 //     with the hybrid when the client's share is usable), plus TLS 1.2
 //     with the two ECDHE AES-256-GCM-SHA384 suites
-//     (0xC030 with an RSA leaf, 0xC024 with an ECDSA one) — the same cipher and the
+//     (0xC030 with an RSA leaf, 0xC02C with an ECDSA one) — the same cipher and the
 //     same hash behind the PRF, so one set of primitives serves both versions and
 //     the only 1.2 machinery of its own is the record format, the P_SHA key
 //     schedule and the ServerKeyExchange. A 1.2-only peer used to be refused here;
@@ -53,8 +58,16 @@
 //     shares are the hybrid and x25519 ones above. 1.2 asks for four
 //     groups, because a peer frozen at that version reads x25519 as 30 and not 29,
 //     and a P-384 leaf's server refuses a hello that names only the former;
-//   - no session tickets, no 0-RTT, no renegotiation, and a HelloRetryRequest
-//     ends the handshake with its own message instead of silently retrying.
+//   - no session tickets/resumption, no 0-RTT, no renegotiation (only the
+//     empty renegotiation_info echo in 1.2), and a HelloRetryRequest ends the
+//     handshake with its own message instead of silently retrying. The server
+//     handles ECDSA P-256 or RSA leaves when the key material is a 32-byte
+//     scalar or 1032-byte padded modulus||d; an RSA key completes TLS 1.3
+//     with rsa_pss_rsae_sha256 (rsaEncryption leaf) or rsa_pss_pss_sha256
+//     (id-RSASSA-PSS leaf) in both the TCP server and the QUIC pump, and
+//     TLS 1.2 with rsa_pkcs1_sha256 or rsa_pss_pss_sha256 respectively. The
+//     TLS 1.2 fallback also covers legacy ECDHE-ECDSA/RSA-AES-256-CBC-SHA384
+//     (0xC024/0xC028) for old SMTP/IMAP clients; GCM suites remain preferred.
 //
 // One session is one buffer: v0.1 structs cannot hold `bytes` fields, so the
 // layout below is the struct, with thirty-six 8-byte slots and then the byte areas.
@@ -70,7 +83,13 @@ import "../../mlkem/src/mlkem.sd";
 // ------------------------------------------------------------- protocol numbers
 const TLS_SUITE = 4866;        // 0x1302 TLS_AES_256_GCM_SHA384
 const TLS_SUITE_RSA12 = 49200; // 0xC030 ECDHE-RSA-AES-256-GCM-SHA384
-const TLS_SUITE_ECDSA12 = 49188;   // 0xC024 ECDHE-ECDSA-AES-256-GCM-SHA384
+const TLS_SUITE_ECDSA12 = 49196;   // 0xC02C ECDHE-ECDSA-AES-256-GCM-SHA384
+const TLS_SUITE_RSA12_CBC = 49192;   // 0xC028 ECDHE-RSA-AES-256-CBC-SHA384
+const TLS_SUITE_ECDSA12_CBC = 49188; // 0xC024 ECDHE-ECDSA-AES-256-CBC-SHA384
+const TLS_CBC_MAC = 48;
+const TLS_CBC_EXPL = 16;
+const TLS_CBC_BLOCK = 16;
+const K_SUITE = 257; // 2 bytes in spare A_K2 tail (after K_MASTER 48)
 const TLS_VERSION = 772;       // 0x0304, the version the handshake really is
 const TLS_12_VERSION = 771;    // 0x0303, what a 1.2 peer negotiated
 const TLS_LEGACY = 771;        // 0x0303, the version fields lie on purpose
@@ -90,6 +109,7 @@ const TLS_SALT = 4;            // the fixed half of a 1.2 GCM nonce
 const TLS_EXPL = 8;            // the explicit nonce a 1.2 record carries
 const TLS_VERIFY12 = 12;       // verify_data, which is the PRF's hash size, not 48
 const TLS_TAG = 16;
+const TLS_RSA_KEY_LEN = 1032;    // RSA server key: 516-byte modulus || 516-byte d
 const TLS_HDR = 5;
 const TLS_RECORD_MAX = 16384;
 const TLS_CTX = 9216;          // a gcm context for a 32-byte key
@@ -130,7 +150,8 @@ const EXT_SUPPORTED_VERSIONS = 43;
 const EXT_KEY_SHARE = 51;
 const EXT_RENEGOTIATION = 65281;   // 0xff01, RFC 5746
 
-const SIG_RSA_PSS_SHA256 = 2052;     // 0x0804
+const SIG_RSA_PSS_SHA256 = 2052;     // 0x0804 rsa_pss_rsae_sha256
+const SIG_RSA_PSS_PSS_SHA256 = 2057; // 0x0809 rsa_pss_pss_sha256
 const SIG_RSA_SHA256 = 1025;         // 0x0401, PKCS#1 v1.5, the 1.2 default
 const SIG_ECDSA_P256_SHA256 = 1027;  // 0x0403
 const SIG_ECDSA_P384_SHA384 = 1283;  // 0x0503
@@ -148,6 +169,7 @@ const SIGN_RSA_PSS = 6;
 // holds one number in this subset, so these are functions.
 fn oid_ec_public() -> string { return "1.2.840.10045.2.1"; }
 fn oid_rsa() -> string { return "1.2.840.113549.1.1.1"; }
+fn oid_rsassa_pss() -> string { return "1.2.840.113549.1.1.10"; }
 
 const AL_CLOSE_NOTIFY = 0;
 const AL_HANDSHAKE_FAILURE = 40;
@@ -757,6 +779,137 @@ pub fn tls12_open_at(ref ctx: bytes, ref salt: bytes, seq: int, ref rec: bytes,
   return ct_len;
 }
 
+// ------------------------------------------------------- TLS 1.2 CBC records
+// Legacy ECDHE-*-AES-256-CBC-SHA384 suites (0xC024/0xC028). Context layout
+// inside the existing 9216-byte GCM area: marker 1, 48-byte MAC key, 240-byte
+// AES-256 round keys, 768-byte AES tables. TLS 1.2 CBC uses a fresh explicit
+// 16-byte IV carried in each record rather than the fixed key-block IV.
+fn tls12_cbc_pad_val(p_len: int) -> int {
+  let rem = (p_len + TLS_CBC_MAC + 1) % TLS_CBC_BLOCK;
+  if rem == 0 { return 0; }
+  return TLS_CBC_BLOCK - rem;
+}
+
+pub fn tls12_cbc_seal_at(ref ctx: bytes, seq: int, ctype: int,
+                         ref plain: bytes, p_off: int, p_len: int,
+                         ref dst: bytes, d_off: int) -> bool {
+  if len(ctx) < 1057 || ctx[0] != 1 { return false; }
+  if p_off < 0 || p_len < 0 || d_off < 0 { return false; }
+  if p_off + p_len > len(plain) { return false; }
+  let padval = tls12_cbc_pad_val(p_len);
+  let body_len = p_len + TLS_CBC_MAC + padval + 1;
+  let total = TLS_CBC_EXPL + body_len;
+  if total > 65535 { return false; }
+  if d_off + TLS_HDR + total > len(dst) { return false; }
+  let block = buffer(body_len);
+  let i = 0;
+  while i < p_len { block[i] = plain[p_off + i]; i = i + 1; }
+  let mac_key = clone(ctx[1 .. 1 + TLS_CBC_MAC]);
+  let aad = tls12_aad(buffer(13), seq, ctype, p_len);
+  let mac_in = buffer(13 + p_len);
+  i = 0;
+  while i < 13 { mac_in[i] = aad[i]; i = i + 1; }
+  i = 0;
+  while i < p_len { mac_in[13 + i] = plain[p_off + i]; i = i + 1; }
+  let mac = hmac_sha384(mac_key, mac_in);
+  i = 0;
+  while i < TLS_CBC_MAC { block[p_len + i] = mac[i]; i = i + 1; }
+  i = p_len + TLS_CBC_MAC;
+  while i < body_len { block[i] = padval; i = i + 1; }
+  let iv = buffer(TLS_CBC_EXPL);
+  io_random(ref iv);
+  dst[d_off] = ctype;
+  dst[d_off + 1] = 3;
+  dst[d_off + 2] = 3;
+  dst[d_off + 3] = (total >> 8) & 255;
+  dst[d_off + 4] = total & 255;
+  i = 0;
+  while i < TLS_CBC_EXPL { dst[d_off + TLS_HDR + i] = iv[i]; i = i + 1; }
+  let rk = clone(ctx[49 .. 49 + 240]);
+  let tb = clone(ctx[289 .. 289 + 768]);
+  let prev = buffer(16);
+  i = 0;
+  while i < 16 { prev[i] = iv[i]; i = i + 1; }
+  let off = 0;
+  while off < body_len {
+    let x = buffer(16);
+    i = 0;
+    while i < 16 { x[i] = block[off + i] ^ prev[i]; i = i + 1; }
+    let outb = buffer(16);
+    if !aes_encrypt_rk_into(ref x, ref rk, ref tb, ref outb) { return false; }
+    i = 0;
+    while i < 16 {
+      dst[d_off + TLS_HDR + TLS_CBC_EXPL + off + i] = outb[i];
+      prev[i] = outb[i];
+      i = i + 1;
+    }
+    off = off + 16;
+  }
+  mem_fill_at(ref mac_key, 0, len(mac_key), 0);
+  return true;
+}
+
+pub fn tls12_cbc_open_at(ref ctx: bytes, seq: int, ref rec: bytes,
+                         r_off: int, ref ctype: int) -> int {
+  ctype = 0 - 1;
+  if len(ctx) < 1057 || ctx[0] != 1 { return 0 - 1; }
+  if r_off < 0 || r_off + TLS_HDR + TLS_CBC_EXPL + 64 > len(rec) { return 0 - 1; }
+  let rt = rec[r_off];
+  if rt > RT_APP { return 0 - 1; }
+  let n = r16(ref rec, r_off + 3);
+  if n < TLS_CBC_EXPL + 64 { return 0 - 1; }
+  if ((n - TLS_CBC_EXPL) % TLS_CBC_BLOCK) != 0 { return 0 - 1; }
+  if r_off + TLS_HDR + n > len(rec) { return 0 - 1; }
+  let enc_len = n - TLS_CBC_EXPL;
+  let ct_off = r_off + TLS_HDR + TLS_CBC_EXPL;
+  let rk = clone(ctx[49 .. 49 + 240]);
+  let tb = clone(ctx[289 .. 289 + 768]);
+  let mac_key = clone(ctx[1 .. 1 + TLS_CBC_MAC]);
+  let prev = buffer(16);
+  let i = 0;
+  while i < 16 { prev[i] = rec[r_off + TLS_HDR + i]; i = i + 1; }
+  let plain = buffer(enc_len);
+  let off = 0;
+  while off < enc_len {
+    let cblk = buffer(16);
+    i = 0;
+    while i < 16 { cblk[i] = rec[ct_off + off + i]; i = i + 1; }
+    let dec = buffer(16);
+    if !aes_decrypt_rk_into(ref cblk, ref rk, ref tb, ref dec) { return 0 - 1; }
+    i = 0;
+    while i < 16 {
+      plain[off + i] = dec[i] ^ prev[i];
+      prev[i] = cblk[i];
+      i = i + 1;
+    }
+    off = off + 16;
+  }
+  let padval = plain[enc_len - 1];
+  let pad_total = padval + 1;
+  if pad_total > enc_len { return 0 - 1; }
+  let bad = 0;
+  i = enc_len - pad_total;
+  while i < enc_len { bad = bad | (plain[i] ^ padval); i = i + 1; }
+  if bad != 0 { return 0 - 1; }
+  if enc_len - pad_total < TLS_CBC_MAC { return 0 - 1; }
+  let content_len = enc_len - pad_total - TLS_CBC_MAC;
+  let aad = tls12_aad(buffer(13), seq, rt, content_len);
+  let mac_in = buffer(13 + content_len);
+  i = 0;
+  while i < 13 { mac_in[i] = aad[i]; i = i + 1; }
+  i = 0;
+  while i < content_len { mac_in[13 + i] = plain[i]; i = i + 1; }
+  let want = hmac_sha384(mac_key, mac_in);
+  let got = clone(plain[content_len .. content_len + TLS_CBC_MAC]);
+  let ok = const_eq(want, got);
+  mem_fill_at(ref mac_key, 0, len(mac_key), 0);
+  if !ok { return 0 - 1; }
+  i = 0;
+  while i < content_len { rec[r_off + TLS_HDR + i] = plain[i]; i = i + 1; }
+  ctype = rt;
+  return content_len;
+}
+
 // ------------------------------------------------------------------- transport
 // A deadline is a number on the library's own clock, and a caller-owned transport
 // has neither: it waits in its own poll, so every would-block is a return rather
@@ -780,7 +933,12 @@ fn tls_wait(ref s: bytes, for_write: bool, deadline: int) -> int {
     ep = io_epoll_new();
     if ep < 0 { return fail(ref s, "tls: epoll_create1 failed"); }
     si(ref s, S_EP, ep);
-    io_epoll_add(ep, gi(ref s, S_FD), true, true, 0);
+    io_epoll_add(ep, gi(ref s, S_FD), !for_write, for_write, 0);
+  } else {
+    // Arm only the direction this wait needs: leaving the socket writable
+    // makes epoll_wait return immediately on a fresh connection and spins
+    // out the whole wait loop in ~70 ms instead of waiting for the deadline.
+    io_epoll_mod(ep, gi(ref s, S_FD), !for_write, for_write, 0);
   }
   let spins = 0;
   while spins < 65536 {
@@ -923,6 +1081,22 @@ fn install_raw(ref s: bytes, area: int, iv_off: int, key: bytes, iv: bytes) {
   while i < len(ctx) { s[area + i] = ctx[i]; i = i + 1; }
   i = 0;
   while i < TLS_IV { s[iv_off + i] = iv[i]; i = i + 1; }
+}
+
+fn install_raw_cbc(ref s: bytes, area: int, mac_key: bytes, key: bytes) {
+  if !crypto_aesni_available() {
+    die("tls: AES-NI unavailable; refusing secret session keys on table AES");
+  }
+  if len(mac_key) != TLS_CBC_MAC || len(key) != TLS_KEY { return; }
+  let tb = aes_tables();
+  let rk = aes_expand(key, ref tb);
+  s[area] = 1;
+  let i = 0;
+  while i < TLS_CBC_MAC { s[area + 1 + i] = mac_key[i]; i = i + 1; }
+  i = 0;
+  while i < len(rk) && i < 240 { s[area + 49 + i] = rk[i]; i = i + 1; }
+  i = 0;
+  while i < 768 { s[area + 289 + i] = tb[i]; i = i + 1; }
 }
 
 // A 1.2 GCM iv is the four-octet salt and eight octets of nothing: the record itself
@@ -1096,11 +1270,21 @@ fn tls_send_view(ref s: bytes, ref src: bytes, src_off: int, src_len: int,
   let seq = gi(ref s, S_TXSEQ);
   let out = TLS_HDR + src_len + 1 + TLS_TAG;
   if is_12(ref s) {
-    if !tls12_seal_at(ref s[A_TXC .. A_TXC + TLS_CTX], ref s[A_IV + TLS_IV .. A_IV + 2 * TLS_IV],
-                      seq, ict, ref src, src_off, src_len, ref s, A_SEND) {
-      return fail(ref s, "tls: the record does not fit the session");
+    if s[A_TXC] == 1 {
+      let total = TLS_CBC_EXPL + src_len + TLS_CBC_MAC +
+                  tls12_cbc_pad_val(src_len) + 1;
+      if !tls12_cbc_seal_at(ref s[A_TXC .. A_TXC + TLS_CTX], seq, ict,
+                            ref src, src_off, src_len, ref s, A_SEND) {
+        return fail(ref s, "tls: the CBC record does not fit the session");
+      }
+      out = TLS_HDR + total;
+    } else {
+      if !tls12_seal_at(ref s[A_TXC .. A_TXC + TLS_CTX], ref s[A_IV + TLS_IV .. A_IV + 2 * TLS_IV],
+                        seq, ict, ref src, src_off, src_len, ref s, A_SEND) {
+        return fail(ref s, "tls: the record does not fit the session");
+      }
+      out = TLS_HDR + TLS_EXPL + src_len + TLS_TAG;
     }
-    out = TLS_HDR + TLS_EXPL + src_len + TLS_TAG;
   } else if !tls_seal_at(ref s[A_TXC .. A_TXC + TLS_CTX],
                          ref s[A_IV + TLS_IV .. A_IV + 2 * TLS_IV], seq, ict,
                          ref src, src_off, src_len, ref s, A_SEND) {
@@ -1216,8 +1400,13 @@ fn tls_record_in(ref s: bytes, deadline: int) -> int {
   // The record is opened where it lies: the payload ends up at A_REC + 5, so the
   // only copy is the one the caller asks for.
   if is_12(ref s) {
-    plen = tls12_open_at(ref s[A_RXC .. A_RXC + TLS_CTX], ref s[A_IV .. A_IV + TLS_IV],
-                         seq, ref s, A_REC, ref ctype);
+    if s[A_RXC] == 1 {
+      plen = tls12_cbc_open_at(ref s[A_RXC .. A_RXC + TLS_CTX], seq,
+                               ref s, A_REC, ref ctype);
+    } else {
+      plen = tls12_open_at(ref s[A_RXC .. A_RXC + TLS_CTX], ref s[A_IV .. A_IV + TLS_IV],
+                           seq, ref s, A_REC, ref ctype);
+    }
   } else {
     plen = tls_open_at(ref s[A_RXC .. A_RXC + TLS_CTX], ref s[A_IV .. A_IV + TLS_IV],
                        seq, ref s, A_REC, ref ctype);
@@ -1366,6 +1555,49 @@ fn tls_varint_len_of(v: int) -> int {
   return 1;
 }
 
+// Offer a comma-separated ALPN protocol list on a TCP client session before
+// tls_handshake. The list is stored in the A_OUT scratch area (max 63 wire
+// bytes) and emitted as extension 16 in ClientHello. `tls_client_alpn` returns
+// the protocol selected by the server after the handshake.
+pub fn tls_client_set_alpn(ref s: bytes, protocols: string) -> bool {
+  if is_quic(ref s) { return false; }
+  let tmp = buffer(64);
+  let n = 0;
+  let count = 0;
+  let i = 0;
+  while i <= len(protocols) {
+    let start = i;
+    while i < len(protocols) && byte_at(protocols, i) != 44 { i = i + 1; }
+    let ts = start;
+    let te = i;
+    while ts < te && (byte_at(protocols, ts) == 32 || byte_at(protocols, ts) == 9) { ts = ts + 1; }
+    while te > ts && (byte_at(protocols, te - 1) == 32 || byte_at(protocols, te - 1) == 9) { te = te - 1; }
+    let tl = te - ts;
+    if tl > 0 {
+      if tl > 255 || n + 1 + tl > 63 { return false; }
+      tmp[n] = tl;
+      n = n + 1;
+      let j = 0;
+      while j < tl { tmp[n] = byte_at(protocols, ts + j); n = n + 1; j = j + 1; }
+      count = count + 1;
+    }
+    if i >= len(protocols) { break; }
+    i = i + 1;
+  }
+  if count == 0 || n > 63 { return false; }
+  s[A_OUT] = n;
+  let k = 0;
+  while k < n { s[A_OUT + 1 + k] = tmp[k]; k = k + 1; }
+  return true;
+}
+
+pub fn tls_client_alpn(ref s: bytes) -> string {
+  let n = s[A_OUT];
+  if n <= 0 || n > 63 { return ""; }
+  let raw = clone(s[A_OUT + 1 .. A_OUT + 1 + n]);
+  return str(raw);
+}
+
 fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
                     sid: bytes) -> int {
   let p = A_TR + 4;
@@ -1384,10 +1616,12 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
     p = w16(ref s, p, 2);
     p = w16(ref s, p, TLS_SUITE);
   } else {
-    p = w16(ref s, p, 6);
+    p = w16(ref s, p, 10);
     p = w16(ref s, p, TLS_SUITE);
     p = w16(ref s, p, TLS_SUITE_RSA12);
     p = w16(ref s, p, TLS_SUITE_ECDSA12);
+    p = w16(ref s, p, TLS_SUITE_RSA12_CBC);
+    p = w16(ref s, p, TLS_SUITE_ECDSA12_CBC);
   }
   p = w8(ref s, p, 1);
   p = w8(ref s, p, 0);
@@ -1420,8 +1654,9 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
   // the signature a certificate authority that has not moved to PSS uses, and the same
   // verification serves both versions.
   p = w16(ref s, p, EXT_SIG_ALGS);
+  p = w16(ref s, p, 12);
   p = w16(ref s, p, 10);
-  p = w16(ref s, p, 8);
+  p = w16(ref s, p, SIG_RSA_PSS_PSS_SHA256);
   p = w16(ref s, p, SIG_RSA_PSS_SHA256);
   p = w16(ref s, p, SIG_ECDSA_P384_SHA384);
   p = w16(ref s, p, SIG_ECDSA_P256_SHA256);
@@ -1458,6 +1693,15 @@ fn tls_client_hello(ref s: bytes, host_len: int, share: bytes, rand: bytes,
   p = w16(ref s, p, EXT_RENEGOTIATION);
   p = w16(ref s, p, 1);
   p = w8(ref s, p, 0);
+  if !is_quic(ref s) && s[A_OUT] > 0 && s[A_OUT] <= 63 {
+    let alen = s[A_OUT];
+    p = w16(ref s, p, 16);
+    p = w16(ref s, p, alen + 2);
+    p = w16(ref s, p, alen);
+    let ai = 0;
+    while ai < alen { s[p + ai] = s[A_OUT + 1 + ai]; ai = ai + 1; }
+    p = p + alen;
+  }
   if is_quic(ref s) {
     // RFC 9001 §4.2: the ClientHello MUST carry an ALPN extension
     // and the parties MUST agree; a QUIC endpoint that cannot speak
@@ -1527,9 +1771,11 @@ fn tls_server_hello(ref s: bytes, body: bytes) -> bytes {
   p = p + 1 + sid_len;
   if p + 5 > len(body) { return why(ref s, "tls: ServerHello is truncated"); }
   let suite = r16(ref body, p);
-  if suite != TLS_SUITE && suite != TLS_SUITE_RSA12 && suite != TLS_SUITE_ECDSA12 {
+  if suite != TLS_SUITE && suite != TLS_SUITE_RSA12 && suite != TLS_SUITE_ECDSA12 &&
+     suite != TLS_SUITE_RSA12_CBC && suite != TLS_SUITE_ECDSA12_CBC {
     return why(ref s, "tls: the server chose a suite this client cannot use");
   }
+  w16(ref s, A_K2 + K_SUITE, suite);
   p = p + 3;
   if p + 2 > len(body) { return why(ref s, "tls: ServerHello is truncated"); }
   let stop = p + 2 + r16(ref body, p);
@@ -1671,15 +1917,50 @@ pub fn tls_encrypted_ok(ref s: bytes, body: bytes) -> int {
     } else if et == EXT_SUPPORTED_GROUPS {
       if seen_groups { return fail(ref s, "tls: duplicate supported_groups"); }
       seen_groups = true;
-    } else if et == 16 && is_quic(ref s) {
-      // ALPN (RFC 9001 §4.2): a QUIC server answers with the agreed
-      // protocol; h3 is the only one this client offers, so the
-      // answer is exactly [len=3][len=2]"h3".
+    } else if et == 16 {
+      // ALPN (RFC 9001 §4.2 for QUIC, RFC 7301 for TCP): the server
+      // answers with exactly one protocol from our offered list.
       if seen_alpn { return fail(ref s, "tls: duplicate ALPN"); }
       seen_alpn = true;
-      if el != 5 || r16(ref body, v) != 3 || body[v + 2] != 2 ||
-         body[v + 3] != 104 || body[v + 4] != 51 {
-        return fail(ref s, "tls: server selected an ALPN this client did not offer");
+      if el < 4 || r16(ref body, v) != el - 2 {
+        return fail(ref s, "tls: malformed ALPN EncryptedExtensions");
+      }
+      let plen = body[v + 2];
+      if plen < 1 || 3 + plen != el {
+        return fail(ref s, "tls: malformed ALPN protocol name");
+      }
+      let proto = clone(body[v + 3 .. v + 3 + plen]);
+      if is_quic(ref s) {
+        if plen != 2 || proto[0] != 104 || proto[1] != 51 {
+          return fail(ref s, "tls: server selected an ALPN this client did not offer");
+        }
+      } else {
+        let offered = s[A_OUT];
+        if offered <= 0 || offered > 63 {
+          return fail(ref s, "tls: server selected ALPN when none was offered");
+        }
+        let p = 0;
+        let found = false;
+        while p < offered {
+          let l = s[A_OUT + 1 + p];
+          if p + 1 + l > offered { break; }
+          if l == plen {
+            let same = true;
+            let j = 0;
+            while j < plen {
+              if s[A_OUT + 1 + p + 1 + j] != proto[j] { same = false; }
+              j = j + 1;
+            }
+            if same { found = true; }
+          }
+          p = p + 1 + l;
+        }
+        if !found {
+          return fail(ref s, "tls: server selected an ALPN this client did not offer");
+        }
+        s[A_OUT] = plen;
+        let k = 0;
+        while k < plen { s[A_OUT + 1 + k] = proto[k]; k = k + 1; }
       }
     } else if et == 57 && is_quic(ref s) {
       // quic_transport_parameters (RFC 9001 §8.2): the QUIC layer
@@ -1727,6 +2008,72 @@ fn tls_leaf_ok(ref s: bytes, der0: bytes, server_name: string, now: int,
   return TLS_OK;
 }
 
+// A DANE anchor is a self-describing bundle of one or more TLSA associations
+// built by tls_dane_anchor: "DANE", usage, selector, matching, assoc length
+// (u16), assoc bytes, PKIX anchor length (u16), PKIX anchor DER. Passing it
+// as the anchor_der of tls_handshake selects DANE verification instead of
+// plain PKIX chain building. Usage 3 (DANE-EE) matches the leaf; usage 1
+// (PKIX-EE) matches the leaf and still requires the embedded PKIX anchor;
+// usage 2 (DANE-TA) matches an issuer certificate in the presented chain.
+pub fn tls_dane_anchor(usage: int, selector: int, matching: int,
+                       assoc: bytes, pkix_anchor: bytes) -> bytes {
+  let empty = buffer(0);
+  if usage < 1 || usage > 3 || selector < 0 || selector > 1 ||
+     matching < 0 || matching > 2 || len(assoc) == 0 ||
+     len(assoc) > 65535 || len(pkix_anchor) > 65535 {
+    return empty;
+  }
+  if matching == 1 && len(assoc) != 32 { return empty; }
+  if matching == 2 && len(assoc) != 64 { return empty; }
+  let total = 4 + 3 + 2 + len(assoc) + 2 + len(pkix_anchor);
+  let out = buffer(total);
+  out[0] = 68; out[1] = 65; out[2] = 78; out[3] = 69;
+  out[4] = usage;
+  out[5] = selector;
+  out[6] = matching;
+  out[7] = (len(assoc) / 256) & 255;
+  out[8] = len(assoc) & 255;
+  let i = 0;
+  while i < len(assoc) { out[9 + i] = assoc[i]; i = i + 1; }
+  let p = 9 + len(assoc);
+  out[p] = (len(pkix_anchor) / 256) & 255;
+  out[p + 1] = len(pkix_anchor) & 255;
+  let j = 0;
+  while j < len(pkix_anchor) { out[p + 2 + j] = pkix_anchor[j]; j = j + 1; }
+  return out;
+}
+
+fn tls_is_dane_anchor(a: bytes) -> bool {
+  if len(a) < 9 { return false; }
+  return a[0] == 68 && a[1] == 65 && a[2] == 78 && a[3] == 69;
+}
+
+fn tls_dane_match_cert(der: bytes, cert: X509Cert, selector: int,
+                       matching: int, assoc: bytes) -> bool {
+  let material = der;
+  if selector == 1 {
+    if cert.spki_start < 0 || cert.spki_len <= 0 ||
+       cert.spki_start + cert.spki_len > len(der) { return false; }
+    material = der[cert.spki_start .. cert.spki_start + cert.spki_len];
+  } else if selector != 0 {
+    return false;
+  }
+  if matching == 0 {
+    return len(material) == len(assoc) && const_eq(material, assoc);
+  }
+  if matching == 1 {
+    if len(assoc) != 32 { return false; }
+    let h = sha256(material);
+    return const_eq(h, assoc);
+  }
+  if matching == 2 {
+    if len(assoc) != 64 { return false; }
+    let h = sha512(material);
+    return const_eq(h, assoc);
+  }
+  return false;
+}
+
 // The certificates after the leaf. Each entry is a uint24 length, the DER and, in 1.3
 // only, a uint16 of per-certificate extensions; only the DER is looked at, since the
 // extensions describe things this client never asked for, status requests above
@@ -1738,8 +2085,8 @@ fn tls_leaf_ok(ref s: bytes, der0: bytes, server_name: string, now: int,
 // than become a link the client cannot verify. An empty anchor is a decision the
 // caller made, not an oversight: then the chain must end in a self-signed
 // certificate.
-fn tls_chain_ok(ref s: bytes, body: bytes, at: int, end: int, der0: bytes,
-                cert0: X509Cert, anchor: bytes, now: int, ext: int) -> int {
+fn tls_chain_pkix(ref s: bytes, body: bytes, at: int, end: int, der0: bytes,
+                  cert0: X509Cert, anchor: bytes, now: int, ext: int) -> int {
   let a = clone(anchor);
   let top = x509_empty();
   if len(a) > 0 {
@@ -1816,6 +2163,105 @@ fn tls_chain_ok(ref s: bytes, body: bytes, at: int, end: int, der0: bytes,
   return TLS_OK;
 }
 
+fn tls_chain_dane_ta(ref s: bytes, body: bytes, at: int, end: int,
+                     der0: bytes, cert0: X509Cert, selector: int,
+                     matching: int, assoc: bytes, now: int, ext: int) -> int {
+  let above = der0;
+  let above_cert = cert0;
+  let depth = 0;
+  let p = at;
+  let below = buffer(0);
+  let below_cert = x509_empty();
+  while p < end {
+    if p + 3 + ext > end { return fail(ref s, "tls: a certificate entry is truncated"); }
+    let n = r24(ref body, p);
+    if p + 3 + ext + n > end { return fail(ref s, "tls: a certificate runs past the message"); }
+    below = mem_take(ref body, p + 3, n);
+    below_cert = x509_empty();
+    if !x509_parse(ref below, len(below), ref below_cert) {
+      return fail(ref s, "tls: a certificate in the chain does not parse");
+    }
+    if !x509_verify(above, above_cert, below, below_cert) {
+      return fail(ref s, "tls: the chain does not link");
+    }
+    if tls_dane_match_cert(below, below_cert, selector, matching, assoc) {
+      return TLS_OK;
+    }
+    depth = depth + 1;
+    if !below_cert.ca {
+      return fail(ref s, "tls: a chain intermediate is not a CA certificate");
+    }
+    if !x509_time_ok(ref below_cert, now) {
+      return fail(ref s, "tls: a chain intermediate is not valid now");
+    }
+    if below_cert.has_eku && !below_cert.server_auth {
+      return fail(ref s, "tls: a chain intermediate is not issued for server authentication");
+    }
+    if below_cert.has_path_len && depth - 1 > below_cert.path_len {
+      return fail(ref s, "tls: a chain intermediate exceeds its path length");
+    }
+    let el = ext;
+    if ext > 0 { el = ext + r16(ref body, p + 3 + n); }
+    p = p + 3 + n + el;
+    if p > end { return fail(ref s, "tls: a certificate extension runs past the list"); }
+    above = below;
+    above_cert = below_cert;
+  }
+  return fail(ref s, "tls: DANE-TA association does not match the presented chain");
+}
+
+fn tls_chain_ok(ref s: bytes, body: bytes, at: int, end: int, der0: bytes,
+                cert0: X509Cert, anchor: bytes, now: int, ext: int) -> int {
+  if !tls_is_dane_anchor(anchor) {
+    return tls_chain_pkix(ref s, body, at, end, der0, cert0, anchor, now, ext);
+  }
+  let off = 0;
+  let count = 0;
+  while off < len(anchor) {
+    if off + 9 > len(anchor) {
+      return fail(ref s, "tls: malformed DANE anchor bundle");
+    }
+    if anchor[off] != 68 || anchor[off + 1] != 65 ||
+       anchor[off + 2] != 78 || anchor[off + 3] != 69 {
+      return fail(ref s, "tls: malformed DANE anchor bundle");
+    }
+    let usage = anchor[off + 4];
+    let selector = anchor[off + 5];
+    let matching = anchor[off + 6];
+    let alen = anchor[off + 7] * 256 + anchor[off + 8];
+    let p = off + 9;
+    if p + alen + 2 > len(anchor) {
+      return fail(ref s, "tls: malformed DANE anchor bundle");
+    }
+    let assoc = clone(anchor[p .. p + alen]);
+    let plen = anchor[p + alen] * 256 + anchor[p + alen + 1];
+    let q = p + alen + 2;
+    if q + plen > len(anchor) {
+      return fail(ref s, "tls: malformed DANE anchor bundle");
+    }
+    let pkix = clone(anchor[q .. q + plen]);
+    off = q + plen;
+    count = count + 1;
+    if usage == 3 {
+      if tls_dane_match_cert(der0, cert0, selector, matching, assoc) {
+        return TLS_OK;
+      }
+    } else if usage == 1 {
+      if tls_dane_match_cert(der0, cert0, selector, matching, assoc) {
+        let rc = tls_chain_pkix(ref s, body, at, end, der0, cert0, pkix,
+                                now, ext);
+        if rc == TLS_OK { return TLS_OK; }
+      }
+    } else if usage == 2 {
+      let rc = tls_chain_dane_ta(ref s, body, at, end, der0, cert0,
+                                 selector, matching, assoc, now, ext);
+      if rc == TLS_OK { return TLS_OK; }
+    }
+  }
+  if count == 0 { return fail(ref s, "tls: empty DANE anchor bundle"); }
+  return fail(ref s, "tls: DANE association did not match the server certificate");
+}
+
 // ------------------------------------------------------------ CertificateVerify
 fn tls_verify_cert_verify(ref s: bytes, body: bytes, th: bytes, der: bytes,
                           cert: X509Cert) -> int {
@@ -1856,9 +2302,13 @@ fn tls_verify_cert_verify(ref s: bytes, body: bytes, th: bytes, der: bytes,
     }
     return TLS_OK;
   }
-  if scheme == SIG_RSA_PSS_SHA256 {
-    if cert.key_alg != oid_rsa() {
-      return fail(ref s, "tls: an RSA signature needs an RSA public key");
+  if scheme == SIG_RSA_PSS_SHA256 || scheme == SIG_RSA_PSS_PSS_SHA256 {
+    if scheme == SIG_RSA_PSS_SHA256 {
+      if cert.key_alg != oid_rsa() {
+        return fail(ref s, "tls: rsa_pss_rsae needs an rsaEncryption public key");
+      }
+    } else if cert.key_alg != oid_rsassa_pss() {
+      return fail(ref s, "tls: rsa_pss_pss needs an id-RSASSA-PSS public key");
     }
     let digest = sha256(content);
     let pos = 0;
@@ -2710,8 +3160,15 @@ fn tls_verify12(ref s: bytes, hash_alg: int, sign_alg: int, sig: bytes,
     hash = HASH_SHA256;
     sign = SIGN_RSA_PSS;
   }
+  if hash == 8 && sign == 9 {
+    hash = HASH_SHA256;
+    sign = SIGN_RSA_PSS;
+  }
   if hash != HASH_SHA256 && hash != HASH_SHA384 {
     return fail(ref s, "tls: the server hashed with something this client cannot check");
+  }
+  if cert.key_alg == oid_rsassa_pss() && sign != SIGN_RSA_PSS {
+    return fail(ref s, "tls: an RSA-PSS key certificate needs an RSA-PSS signature");
   }
   let key = clone(der[cert.key_start .. cert.key_start + cert.key_len]);
   if sign == SIGN_ECDSA {
@@ -2730,8 +3187,12 @@ fn tls_verify12(ref s: bytes, hash_alg: int, sign_alg: int, sig: bytes,
     return TLS_OK;
   }
   if sign == SIGN_RSA || sign == SIGN_RSA_PSS {
-    if cert.key_alg != oid_rsa() {
-      return fail(ref s, "tls: an RSA signature needs an RSA public key");
+    if sign == SIGN_RSA && cert.key_alg != oid_rsa() {
+      return fail(ref s, "tls: an RSA signature needs an rsaEncryption public key");
+    }
+    if sign == SIGN_RSA_PSS && cert.key_alg != oid_rsa() &&
+       cert.key_alg != oid_rsassa_pss() {
+      return fail(ref s, "tls: an RSA-PSS signature needs an RSA public key");
     }
     if hash != HASH_SHA256 {
       return fail(ref s, "tls: the server signed RSA with a hash this client cannot check");
@@ -2773,24 +3234,44 @@ fn tls_hs_done12(ref s: bytes, dl: int) -> int {
   let ms = clone(s[A_K2 + K_MASTER .. A_K2 + K_MASTER + TLS_HASH]);
   let crand = clone(s[A_K2 + K_CRAND .. A_K2 + K_CRAND + 32]);
   let srand = clone(s[A_K2 + K_SRAND .. A_K2 + K_SRAND + 32]);
-  let block = prf_sha384(ms, bytes("key expansion"), concat(srand, crand),
-                         2 * TLS_KEY + 2 * TLS_SALT);
-  let cli_key = clone(block[0 .. TLS_KEY]);
-  let srv_key = clone(block[TLS_KEY .. 2 * TLS_KEY]);
-  let cli_salt = clone(block[2 * TLS_KEY .. 2 * TLS_KEY + TLS_SALT]);
-  let srv_salt = clone(block[2 * TLS_KEY + TLS_SALT .. 2 * TLS_KEY + 2 * TLS_SALT]);
-  // Installed now and used later: the sending side starts sealing when our own
-  // ChangeCipherSpec has gone out, the receiving side when theirs arrives. Both are
-  // records of this connection's own, and a session that sealed on the strength of a key
-  // it had merely computed would write a record the peer is not yet ready to read.
-  install_raw(ref s, A_TXC, A_IV + TLS_IV, cli_key, iv12(cli_salt));
-  install_raw(ref s, A_RXC, A_IV, srv_key, iv12(srv_salt));
+  let suite_sel = r16(ref s, A_K2 + K_SUITE);
+  let use_cbc = suite_sel == TLS_SUITE_RSA12_CBC ||
+                suite_sel == TLS_SUITE_ECDSA12_CBC;
+  let block = buffer(0);
+  if use_cbc {
+    block = prf_sha384(ms, bytes("key expansion"), concat(srand, crand),
+                       2 * TLS_CBC_MAC + 2 * TLS_KEY + 2 * TLS_CBC_EXPL);
+    let cli_mac = clone(block[0 .. TLS_CBC_MAC]);
+    let srv_mac = clone(block[TLS_CBC_MAC .. 2 * TLS_CBC_MAC]);
+    let koff = 2 * TLS_CBC_MAC;
+    let cli_key = clone(block[koff .. koff + TLS_KEY]);
+    let srv_key = clone(block[koff + TLS_KEY .. koff + 2 * TLS_KEY]);
+    install_raw_cbc(ref s, A_TXC, cli_mac, cli_key);
+    install_raw_cbc(ref s, A_RXC, srv_mac, srv_key);
+    mem_fill_at(ref cli_mac, 0, len(cli_mac), 0);
+    mem_fill_at(ref srv_mac, 0, len(srv_mac), 0);
+    mem_fill_at(ref cli_key, 0, len(cli_key), 0);
+    mem_fill_at(ref srv_key, 0, len(srv_key), 0);
+  } else {
+    block = prf_sha384(ms, bytes("key expansion"), concat(srand, crand),
+                       2 * TLS_KEY + 2 * TLS_SALT);
+    let cli_key = clone(block[0 .. TLS_KEY]);
+    let srv_key = clone(block[TLS_KEY .. 2 * TLS_KEY]);
+    let cli_salt = clone(block[2 * TLS_KEY .. 2 * TLS_KEY + TLS_SALT]);
+    let srv_salt = clone(block[2 * TLS_KEY + TLS_SALT .. 2 * TLS_KEY + 2 * TLS_SALT]);
+    // Installed now and used later: the sending side starts sealing when our own
+    // ChangeCipherSpec has gone out, the receiving side when theirs arrives. Both are
+    // records of this connection's own, and a session that sealed on the strength of a key
+    // it had merely computed would write a record the peer is not yet ready to read.
+    install_raw(ref s, A_TXC, A_IV + TLS_IV, cli_key, iv12(cli_salt));
+    install_raw(ref s, A_RXC, A_IV, srv_key, iv12(srv_salt));
+    mem_fill_at(ref cli_key, 0, len(cli_key), 0);
+    mem_fill_at(ref srv_key, 0, len(srv_key), 0);
+    mem_fill_at(ref cli_salt, 0, len(cli_salt), 0);
+    mem_fill_at(ref srv_salt, 0, len(srv_salt), 0);
+  }
   mem_fill_at(ref ms, 0, len(ms), 0);
   mem_fill_at(ref block, 0, len(block), 0);
-  mem_fill_at(ref cli_key, 0, len(cli_key), 0);
-  mem_fill_at(ref srv_key, 0, len(srv_key), 0);
-  mem_fill_at(ref cli_salt, 0, len(cli_salt), 0);
-  mem_fill_at(ref srv_salt, 0, len(srv_salt), 0);
   si(ref s, S_HSTEP, STEP_12_REPLY);
   return TLS_OK;
 }
@@ -3196,14 +3677,14 @@ pub fn tls_open_next(ref s: bytes, ref rec: bytes, at: int, have: int,
 //
 // The server half reuses the record layer, the transcript, the key schedule
 // helpers and the session layout of the client above. It negotiates the one
-// suite the client knows (TLS_AES_256_GCM_SHA384), one x25519 share and the
-// ecdsa_secp256r1_sha256 signature scheme, so the certificate key must be P-256
-// and the private scalar is a caller's 32-byte value. It is a straight line,
+// suite the client knows (TLS_AES_256_GCM_SHA384), one x25519 share and one
+// signature scheme (ecdsa_secp256r1_sha256 for a 32-byte P-256 scalar, or
+// rsa_pss_rsae_sha256 for a 1032-byte RSA key). It is a straight line,
 // not a resumable state machine: a server handshake in this slice owns the
 // deadline and completes or fails inside one call.
 //
 // Not here yet: session tickets, 0-RTT, HelloRetryRequest, client certificates,
-// ALPN beyond http/1.1, RSA certificates and TLS 1.2 as a server.
+// and ALPN beyond h2/http/1.1.
 
 fn srv_append(ref s: bytes, mtype: int, body: bytes) -> int {
   let hdr = buffer(4);
@@ -3232,7 +3713,7 @@ fn srv_send(ref s: bytes, mtype: int, body: bytes, dl: int) -> int {
 // and flags in the 1.2-only slots. This is the same "one session is one
 // buffer" rule the client follows, and it avoids reassigning a bytes ref
 // parameter, which the subset does not support.
-fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
+fn srv_hello_parse(ref s: bytes, ch: bytes, allow_h2: int, rsa_key: int) -> int {
   si(ref s, S_MLHAV, 0);
   if len(ch) < 2 + 32 + 1 + 2 + 1 + 2 {
     return fail(ref s, "tls: ClientHello is too short");
@@ -3346,7 +3827,10 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
       let q = pos + 2;
       let send = pos + elen;
       while q + 2 <= send {
-        if r16(ref ch, q) == SIG_ECDSA_P256_SHA256 { sig_ok = true; }
+        let sa = r16(ref ch, q);
+        if rsa_key == 0 && sa == SIG_ECDSA_P256_SHA256 { sig_ok = true; }
+        if rsa_key == 1 && sa == SIG_RSA_PSS_SHA256 { sig_ok = true; }
+        if rsa_key == 2 && sa == SIG_RSA_PSS_PSS_SHA256 { sig_ok = true; }
         q = q + 2;
       }
     }
@@ -3385,7 +3869,7 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
       }
       let chosen = "";
       if is_quic(ref s) && has_h3 { chosen = "h3"; }
-      else if has_h2 { chosen = "h2"; }
+      else if has_h2 && allow_h2 != 0 { chosen = "h2"; }
       else if has_h11 { chosen = "http/1.1"; }
       if chosen != "" {
         let cb = bytes(chosen);
@@ -3399,6 +3883,12 @@ fn srv_hello_parse(ref s: bytes, ch: bytes) -> int {
   if !versions { return fail(ref s, "tls: the client does not offer TLS 1.3"); }
   if !share_ok { return fail(ref s, "tls: the client offered no x25519 key share"); }
   if !sig_ok {
+    if rsa_key == 2 {
+      return fail(ref s, "tls: the client does not offer rsa_pss_pss_sha256");
+    }
+    if rsa_key == 1 {
+      return fail(ref s, "tls: the client does not offer rsa_pss_rsae_sha256");
+    }
     return fail(ref s, "tls: the client does not offer ecdsa_secp256r1_sha256");
   }
   return TLS_OK;
@@ -3534,19 +4024,55 @@ fn srv_signed_digest(th: bytes) -> bytes {
   return sha256(content);
 }
 
-fn srv_cert_verify_body(th: bytes, secret: bytes) -> bytes {
-  let r = buffer(32);
-  let ss = buffer(32);
-  let none = buffer(0);
-  if !ecdsa_sign(secret, srv_signed_digest(th), ref r, ref ss) {
-    return none;
-  }
-  let sig = der_sig(r, ss);
+// 0 = ECDSA/other, 1 = rsaEncryption, 2 = id-RSASSA-PSS public key.
+fn tls_cert_rsa_kind(cert_der: bytes) -> int {
+  let der = clone(cert_der);
+  let cert = x509_empty();
+  if !x509_parse(ref der, len(der), ref cert) { return 0; }
+  if cert.key_alg == oid_rsassa_pss() { return 2; }
+  if cert.key_alg == oid_rsa() { return 1; }
+  return 0;
+}
+
+fn tls_srv_sig_scheme(key_kind: int) -> int {
+  if key_kind == 2 { return SIG_RSA_PSS_PSS_SHA256; }
+  if key_kind == 1 { return SIG_RSA_PSS_SHA256; }
+  return SIG_ECDSA_P256_SHA256;
+}
+
+fn srv_cert_verify_wrap(scheme: int, sig: bytes) -> bytes {
   let b = buffer(2 + 2 + len(sig));
-  let at = w16(ref b, 0, SIG_ECDSA_P256_SHA256);
+  let at = w16(ref b, 0, scheme);
   at = w16(ref b, at, len(sig));
   wval(ref b, at, sig, len(sig));
   return b;
+}
+
+fn srv_cert_verify_body(th: bytes, secret: bytes, key_kind: int) -> bytes {
+  let none = buffer(0);
+  let digest = srv_signed_digest(th);
+  if len(secret) == TLS_RSA_KEY_LEN {
+    let mod516 = clone(secret[0 .. 516]);
+    let d516 = clone(secret[516 .. TLS_RSA_KEY_LEN]);
+    let salt = buffer(TLS_SHA256);
+    io_random(ref salt);
+    let sbuf = buffer(512);
+    let slen = 0;
+    let ok = rsa_sign_pss_sha256(mod516, d516, digest, salt, ref sbuf, ref slen);
+    mem_fill_at(ref mod516, 0, len(mod516), 0);
+    mem_fill_at(ref d516, 0, len(d516), 0);
+    mem_fill_at(ref salt, 0, len(salt), 0);
+    if !ok || slen <= 0 || slen > 512 { return none; }
+    let rsig = clone(sbuf[0 .. slen]);
+    return srv_cert_verify_wrap(tls_srv_sig_scheme(key_kind), rsig);
+  }
+  let r = buffer(32);
+  let ss = buffer(32);
+  if !ecdsa_sign(secret, digest, ref r, ref ss) {
+    return none;
+  }
+  let esig = der_sig(r, ss);
+  return srv_cert_verify_wrap(SIG_ECDSA_P256_SHA256, esig);
 }
 
 pub fn tls_server_handshake(ref s: bytes, fd: int, cert_der: bytes,
@@ -3558,7 +4084,21 @@ pub fn tls_server_handshake(ref s: bytes, fd: int, cert_der: bytes,
   si(ref s, S_FD, fd);
   io_set_nonblock(fd);
   let dl = deadline_for(ref s, timeout_ms);
-  return tls_srv_run(ref s, cert_der, secret, dl);
+  return tls_srv_run(ref s, cert_der, secret, dl, 1);
+}
+
+// Same server handshake but never selects h2; use for HTTP/1.1-only
+// listeners such as the seed-mail webmail.
+pub fn tls_server_handshake_http1(ref s: bytes, fd: int, cert_der: bytes,
+                                  secret: bytes, timeout_ms: int) -> int {
+  if is_net(ref s) {
+    return fail(ref s, "tls: this session moves its own bytes; the server drives a socket");
+  }
+  if gi(ref s, S_HSTEP) == 0 { tls_hs_reset(ref s); }
+  si(ref s, S_FD, fd);
+  io_set_nonblock(fd);
+  let dl = deadline_for(ref s, timeout_ms);
+  return tls_srv_run(ref s, cert_der, secret, dl, 0);
 }
 
 // The ALPN protocol this server session selected during the handshake
@@ -3572,17 +4112,487 @@ pub fn tls_server_alpn(ref s: bytes) -> string {
   return r;
 }
 
-fn tls_srv_run(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {
-  if len(secret) != 32 || len(cert_der) < 32 {
-    return fail(ref s, "tls: the server needs a 32-byte P-256 scalar and a certificate");
+// ------------------------------------------------------- TLS 1.2 server half
+// The server reuses the same client hello scanner for both versions: a hello
+// that offers TLS 1.3 (supported_versions contains 0x0304) takes the existing
+// 1.3 path; a TLS 1.2-only hello is answered with
+// ECDHE-ECDSA-AES-256-GCM-SHA384 (0xC02C) / ECDHE-RSA-AES-256-GCM-SHA384
+// (0xC030) when offered, falling back to ECDHE-ECDSA/RSA-AES-256-CBC-SHA384
+// (0xC024/0xC028) for legacy peers. Returns TLS_OK with choose13=false for the
+// 1.2 branch.
+fn srv_hello_scan(ref s: bytes, ch: bytes, allow_h2: int,
+                  rsa_key: int, ref choose13: bool) -> int {
+  choose13 = false;
+  if len(ch) < 2 + 32 + 1 {
+    return fail(ref s, "tls: ClientHello is too short");
+  }
+  if r16(ref ch, 0) != TLS_LEGACY {
+    return fail(ref s, "tls: ClientHello legacy version");
+  }
+  let crand = clone(ch[2 .. 34]);
+  mem_copy_at(ref s, A_K2 + K_CRAND, ref crand, 0, 32);
+  let pos = 34;
+  let sid_len = ch[pos];
+  pos = pos + 1;
+  if sid_len > 32 || pos + sid_len > len(ch) {
+    return fail(ref s, "tls: ClientHello session id is malformed");
+  }
+  pos = pos + sid_len;
+  if pos + 2 > len(ch) { return fail(ref s, "tls: ClientHello cipher list truncated"); }
+  let cs_len = r16(ref ch, pos);
+  pos = pos + 2;
+  if cs_len < 2 || (cs_len & 1) != 0 || pos + cs_len > len(ch) {
+    return fail(ref s, "tls: ClientHello cipher list is malformed");
+  }
+  let has_suite11 = false;
+  let has_suite12 = false;
+  let has_suite12_rsa = false;
+  let has_suite12_cbc = false;
+  let has_suite12_rsa_cbc = false;
+  let ci = 0;
+  while ci < cs_len {
+    let suite = r16(ref ch, pos + ci);
+    if suite == TLS_SUITE { has_suite11 = true; }
+    if suite == TLS_SUITE_ECDSA12 { has_suite12 = true; }
+    if suite == TLS_SUITE_RSA12 { has_suite12_rsa = true; }
+    if suite == TLS_SUITE_ECDSA12_CBC { has_suite12_cbc = true; }
+    if suite == TLS_SUITE_RSA12_CBC { has_suite12_rsa_cbc = true; }
+    ci = ci + 2;
+  }
+  pos = pos + cs_len;
+  if pos + 1 > len(ch) { return fail(ref s, "tls: ClientHello compression missing"); }
+  let comp_len = ch[pos];
+  pos = pos + 1;
+  if comp_len < 1 || pos + comp_len > len(ch) {
+    return fail(ref s, "tls: ClientHello compression malformed");
+  }
+  let has_null = false;
+  let coi = 0;
+  while coi < comp_len {
+    if ch[pos + coi] == 0 { has_null = true; }
+    coi = coi + 1;
+  }
+  if !has_null { return fail(ref s, "tls: ClientHello does not offer null compression"); }
+  pos = pos + comp_len;
+  let offers13 = false;
+  let offers12 = false;
+  let has_sig = false;
+  let has_rsa_sig = false;
+  let has_rsa_pss = false;
+  let has_rsa_pss_pss = false;
+  let has_x25519 = false;
+  let has_p256 = false;
+  let saw_groups = false;
+  let want_reneg = false;
+  let alpn_chosen = "";
+  if pos + 2 <= len(ch) {
+    let ext_len = r16(ref ch, pos);
+    pos = pos + 2;
+    if pos + ext_len > len(ch) {
+      return fail(ref s, "tls: ClientHello extensions run past the message");
+    }
+    let end = pos + ext_len;
+    while pos + 4 <= end {
+      let etype = r16(ref ch, pos);
+      let elen = r16(ref ch, pos + 2);
+      pos = pos + 4;
+      if pos + elen > end {
+        return fail(ref s, "tls: ClientHello extension runs past the list");
+      }
+      if etype == EXT_SUPPORTED_VERSIONS && elen >= 1 {
+        let n = ch[pos];
+        if 1 + n <= elen {
+          let q = pos + 1;
+          while q + 2 <= pos + 1 + n {
+            let v = r16(ref ch, q);
+            if v == TLS_VERSION { offers13 = true; }
+            if v == TLS_12_VERSION { offers12 = true; }
+            q = q + 2;
+          }
+        }
+      }
+      if etype == EXT_SIG_ALGS && elen >= 2 {
+        let q = pos + 2;
+        let send = pos + elen;
+        while q + 2 <= send {
+          let sa = r16(ref ch, q);
+          if sa == SIG_ECDSA_P256_SHA256 { has_sig = true; }
+          if sa == SIG_RSA_SHA256 { has_rsa_sig = true; }
+          if sa == SIG_RSA_PSS_SHA256 { has_rsa_pss = true; }
+          if sa == SIG_RSA_PSS_PSS_SHA256 { has_rsa_pss_pss = true; }
+          q = q + 2;
+        }
+      }
+      if etype == EXT_SUPPORTED_GROUPS && elen >= 2 {
+        saw_groups = true;
+        let q = pos + 2;
+        let send = pos + elen;
+        while q + 2 <= send {
+          let grp = r16(ref ch, q);
+          if grp == TLS_GROUP { has_x25519 = true; }
+          if grp == TLS_GROUP_P256 { has_p256 = true; }
+          q = q + 2;
+        }
+      }
+      if etype == EXT_RENEGOTIATION { want_reneg = true; }
+      if etype == 16 && elen >= 2 {
+        let q = pos + 2;
+        let aend = pos + elen;
+        let got_h2 = false;
+        let got_h11 = false;
+        while q + 1 <= aend {
+          let plen = ch[q];
+          q = q + 1;
+          if q + plen > aend { q = aend; }
+          else {
+            if plen == 2 && const_eq(ch[q .. q + plen], bytes("h2")) { got_h2 = true; }
+            if plen == 8 && const_eq(ch[q .. q + plen], bytes("http/1.1")) { got_h11 = true; }
+            q = q + plen;
+          }
+        }
+        if got_h2 && allow_h2 != 0 { alpn_chosen = "h2"; }
+        else if got_h11 { alpn_chosen = "http/1.1"; }
+      }
+      pos = pos + elen;
+    }
+  }
+  if offers13 && rsa_key == 0 {
+    choose13 = true;
+    return TLS_OK;
+  }
+  if offers13 && rsa_key == 1 && has_rsa_pss {
+    choose13 = true;
+    return TLS_OK;
+  }
+  if offers13 && rsa_key == 2 && has_rsa_pss_pss {
+    choose13 = true;
+    return TLS_OK;
+  }
+  if rsa_key != 0 && offers13 && !offers12 {
+    if rsa_key == 2 {
+      return fail(ref s, "tls: the client offers TLS 1.3 without rsa_pss_pss_sha256");
+    }
+    return fail(ref s, "tls: the client offers TLS 1.3 without rsa_pss_rsae_sha256");
+  }
+  // TLS 1.2: ECDSA needs 0xC02C and ecdsa_secp256r1_sha256; RSA needs
+  // 0xC030 and rsa_pkcs1_sha256 (rsaEncryption key) or rsa_pss_pss_sha256
+  // (id-RSASSA-PSS key). Both need an ECDHE group we can compute.
+  let chosen_suite = TLS_SUITE_ECDSA12;
+  if rsa_key == 0 {
+    if !has_suite12 && !has_suite12_cbc {
+      return fail(ref s, "tls: client offers neither TLS 1.3 nor a supported ECDSA TLS 1.2 suite");
+    }
+    if !has_sig {
+      return fail(ref s, "tls: client does not offer ecdsa_secp256r1_sha256");
+    }
+    if !has_suite12 { chosen_suite = TLS_SUITE_ECDSA12_CBC; }
+  } else {
+    if !has_suite12_rsa && !has_suite12_rsa_cbc {
+      return fail(ref s, "tls: client does not offer a supported RSA TLS 1.2 suite");
+    }
+    if rsa_key == 2 && !has_rsa_pss_pss {
+      return fail(ref s, "tls: client does not offer rsa_pss_pss_sha256");
+    }
+    if rsa_key == 1 && !has_rsa_sig {
+      return fail(ref s, "tls: client does not offer rsa_pkcs1_sha256");
+    }
+    chosen_suite = TLS_SUITE_RSA12;
+    if !has_suite12_rsa { chosen_suite = TLS_SUITE_RSA12_CBC; }
+  }
+  w16(ref s, A_K2 + K_SUITE, chosen_suite);
+  let group = 0;
+  if has_x25519 { group = TLS_GROUP; }
+  else if has_p256 { group = TLS_GROUP_P256; }
+  else if !saw_groups { group = TLS_GROUP; }
+  else { return fail(ref s, "tls: client offers no supported ECDHE group"); }
+  si(ref s, S_CURVE, group);
+  si(ref s, S_SENT, 0);
+  if want_reneg { si(ref s, S_SENT, 1); }
+  if alpn_chosen != "" {
+    let ab = bytes(alpn_chosen);
+    si(ref s, S_KEXLEN, len(ab));
+    let ai = 0;
+    while ai < len(ab) { s[A_NAME + ai] = ab[ai]; ai = ai + 1; }
+  }
+  si(ref s, S_VERSION, TLS_12_VERSION);
+  return TLS_OK;
+}
+
+fn srv_server_hello_body12(srand: bytes, alpn: bytes, reneg: int,
+                           suite: int) -> bytes {
+  let b = buffer(160);
+  let at = 0;
+  at = w16(ref b, at, TLS_LEGACY);
+  at = wval(ref b, at, srand, 32);
+  at = w8(ref b, at, 0);          // no session id / no resumption
+  at = w16(ref b, at, suite);
+  at = w8(ref b, at, 0);          // null compression
+  let ext_at = at;
+  at = at + 2;
+  if reneg != 0 {
+    at = w16(ref b, at, EXT_RENEGOTIATION);
+    at = w16(ref b, at, 1);
+    at = w8(ref b, at, 0);
+  }
+  if len(alpn) > 0 {
+    at = w16(ref b, at, 16);
+    at = w16(ref b, at, 3 + len(alpn));
+    at = w16(ref b, at, 1 + len(alpn));
+    at = w8(ref b, at, len(alpn));
+    at = wval(ref b, at, alpn, len(alpn));
+  }
+  w16(ref b, ext_at, at - ext_at - 2);
+  let out = b[0 .. at];
+  return out;
+}
+
+fn srv_certificate_body12(cert: bytes) -> bytes {
+  let list_len = 3 + len(cert);
+  let b = buffer(6 + len(cert));
+  w24(ref b, 0, list_len);
+  w24(ref b, 3, len(cert));
+  let at = wval(ref b, 6, cert, len(cert));
+  let out = b[0 .. at];
+  return out;
+}
+
+fn srv12_fail(ref s: bytes, msg: string, dl: int) -> int {
+  let ign = alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+  return fail(ref s, msg);
+}
+
+fn tls_srv_run12(ref s: bytes, cert_der: bytes, secret: bytes,
+                 dl: int, pss_key: int) -> int {
+  si(ref s, S_VERSION, TLS_12_VERSION);
+  let rsa_key = len(secret) == TLS_RSA_KEY_LEN;
+  let suite = r16(ref s, A_K2 + K_SUITE);
+  if suite == 0 {
+    suite = TLS_SUITE_ECDSA12;
+    if rsa_key { suite = TLS_SUITE_RSA12; }
+  }
+  let group = gi(ref s, S_CURVE);
+  let crand = clone(s[A_K2 + K_CRAND .. A_K2 + K_CRAND + 32]);
+  let srand = buffer(32);
+  io_random(ref srand);
+  mem_copy_at(ref s, A_K2 + K_SRAND, ref srand, 0, 32);
+  let reneg = gi(ref s, S_SENT);
+  let alen = gi(ref s, S_KEXLEN);
+  let alpn = clone(s[A_NAME .. A_NAME + alen]);
+  let hello_body = srv_server_hello_body12(srand, alpn, reneg, suite);
+  let c = srv_send(ref s, HS_REPLY, hello_body, dl);
+  if c != TLS_OK { return c; }
+  let cert_body = srv_certificate_body12(cert_der);
+  c = srv_send(ref s, HS_CERTIFICATE, cert_body, dl);
+  if c != TLS_OK { return c; }
+
+  // Ephemeral ECDHE key for x25519 (29) or P-256 (23).
+  let draw = buffer(32);
+  io_random(ref draw);
+  let pub = buffer(0);
+  if group == TLS_GROUP {
+    pub = x25519_public(draw);
+  } else if group == TLS_GROUP_P256 {
+    pub = ecdh_public(EC_P256, draw);
+  } else {
+    return srv12_fail(ref s, "tls: server has no key exchange group", dl);
+  }
+  if len(pub) == 0 || len(pub) > 133 {
+    return srv12_fail(ref s, "tls: ephemeral public key generation failed", dl);
+  }
+  let params = buffer(4 + len(pub));
+  params[0] = 3;                 // named_curve
+  params[1] = (group >> 8) & 255;
+  params[2] = group & 255;
+  params[3] = len(pub);
+  let pi = 0;
+  while pi < len(pub) { params[4 + pi] = pub[pi]; pi = pi + 1; }
+  let content = concat(concat(crand, srand), params);
+  let digest = sha256(content);
+  let sig = buffer(0);
+  let sig_hash = HASH_SHA256;
+  let sig_alg = SIGN_ECDSA;
+  if rsa_key {
+    let mod516 = clone(secret[0 .. 516]);
+    let d516 = clone(secret[516 .. 1032]);
+    let sbuf = buffer(512);
+    let slen = 0;
+    let signed = false;
+    if pss_key != 0 {
+      let salt = buffer(TLS_SHA256);
+      io_random(ref salt);
+      signed = rsa_sign_pss_sha256(mod516, d516, digest, salt, ref sbuf, ref slen);
+      mem_fill_at(ref salt, 0, len(salt), 0);
+    } else {
+      signed = rsa_sign_sha256(mod516, d516, digest, ref sbuf, ref slen);
+    }
+    mem_fill_at(ref mod516, 0, len(mod516), 0);
+    mem_fill_at(ref d516, 0, len(d516), 0);
+    if !signed {
+      return srv12_fail(ref s, "tls: RSA ServerKeyExchange signing failed", dl);
+    }
+    if slen <= 0 || slen > 512 {
+      return srv12_fail(ref s, "tls: RSA signature size is invalid", dl);
+    }
+    let rsig = clone(sbuf[0 .. slen]);
+    sig = rsig;
+    if pss_key != 0 {
+      sig_hash = 8;
+      sig_alg = 9;
+    } else {
+      sig_alg = SIGN_RSA;
+    }
+  } else {
+    let rr = buffer(32);
+    let ss = buffer(32);
+    if !ecdsa_sign(secret, digest, ref rr, ref ss) {
+      return srv12_fail(ref s, "tls: ServerKeyExchange signing failed", dl);
+    }
+    sig = der_sig(rr, ss);
+  }
+  let skeb = buffer(4 + len(pub) + 2 + 2 + len(sig));
+  let si0 = 0;
+  while si0 < len(params) { skeb[si0] = params[si0]; si0 = si0 + 1; }
+  let at = si0;
+  at = w8(ref skeb, at, sig_hash);
+  at = w8(ref skeb, at, sig_alg);
+  at = w16(ref skeb, at, len(sig));
+  at = wval(ref skeb, at, sig, len(sig));
+  c = srv_send(ref s, HS_KEY_EXCHANGE, skeb[0 .. at], dl);
+  if c != TLS_OK { return c; }
+  let empty = buffer(0);
+  c = srv_send(ref s, HS_DONE, empty, dl);
+  if c != TLS_OK { return c; }
+
+  // The next client handshake message starts after the server flight.
+  si(ref s, S_MSGPOS, gi(ref s, S_TRLEN));
+  si(ref s, S_MSGEND, gi(ref s, S_TRLEN));
+  let cke = tls_next_message(ref s, dl);
+  if len(cke) == 0 { return last_or(ref s, "tls: no ClientKeyExchange"); }
+  if tls_message_type(ref s, cke) != HS_CLIENT_KEX {
+    return srv12_fail(ref s, "tls: expected ClientKeyExchange", dl);
+  }
+  if len(cke) < 2 || cke[0] == 0 || 1 + cke[0] != len(cke) {
+    return srv12_fail(ref s, "tls: ClientKeyExchange point is malformed", dl);
+  }
+  let peer_pub = clone(cke[1 .. 1 + cke[0]]);
+  let shared = buffer(0);
+  if group == TLS_GROUP {
+    if len(peer_pub) != 32 {
+      return srv12_fail(ref s, "tls: client x25519 share is not 32 octets", dl);
+    }
+    shared = x25519(draw, peer_pub);
+    if len(shared) != 32 || tls_all_zero(shared) {
+      return srv12_fail(ref s, "tls: x25519 agreement failed", dl);
+    }
+  } else {
+    if len(peer_pub) != 65 || peer_pub[0] != 4 {
+      return srv12_fail(ref s, "tls: client P-256 point is not uncompressed", dl);
+    }
+    shared = ecdh(EC_P256, draw, peer_pub);
+    if len(shared) == 0 || tls_all_zero(shared) {
+      return srv12_fail(ref s, "tls: P-256 agreement failed", dl);
+    }
+  }
+  let seed = concat(crand, srand);
+  let ms = prf_sha384(shared, bytes("master secret"), seed, TLS_HASH);
+  mem_fill_at(ref shared, 0, len(shared), 0);
+  wval(ref s, A_K2 + K_MASTER, ms, TLS_HASH);
+  let use_cbc = suite == TLS_SUITE_RSA12_CBC ||
+                suite == TLS_SUITE_ECDSA12_CBC;
+  let block = buffer(0);
+  if use_cbc {
+    block = prf_sha384(ms, bytes("key expansion"), concat(srand, crand),
+                       2 * TLS_CBC_MAC + 2 * TLS_KEY + 2 * TLS_CBC_EXPL);
+    let cli_mac = clone(block[0 .. TLS_CBC_MAC]);
+    let srv_mac = clone(block[TLS_CBC_MAC .. 2 * TLS_CBC_MAC]);
+    let koff = 2 * TLS_CBC_MAC;
+    let cli_key = clone(block[koff .. koff + TLS_KEY]);
+    let srv_key = clone(block[koff + TLS_KEY .. koff + 2 * TLS_KEY]);
+    install_raw_cbc(ref s, A_RXC, cli_mac, cli_key);
+    install_raw_cbc(ref s, A_TXC, srv_mac, srv_key);
+    mem_fill_at(ref cli_mac, 0, len(cli_mac), 0);
+    mem_fill_at(ref srv_mac, 0, len(srv_mac), 0);
+    mem_fill_at(ref cli_key, 0, len(cli_key), 0);
+    mem_fill_at(ref srv_key, 0, len(srv_key), 0);
+  } else {
+    block = prf_sha384(ms, bytes("key expansion"), concat(srand, crand),
+                       2 * TLS_KEY + 2 * TLS_SALT);
+    let cli_key = clone(block[0 .. TLS_KEY]);
+    let srv_key = clone(block[TLS_KEY .. 2 * TLS_KEY]);
+    let cli_salt = clone(block[2 * TLS_KEY .. 2 * TLS_KEY + TLS_SALT]);
+    let srv_salt = clone(block[2 * TLS_KEY + TLS_SALT .. 2 * TLS_KEY + 2 * TLS_SALT]);
+    install_raw(ref s, A_RXC, A_IV, cli_key, iv12(cli_salt));
+    install_raw(ref s, A_TXC, A_IV + TLS_IV, srv_key, iv12(srv_salt));
+    mem_fill_at(ref cli_key, 0, len(cli_key), 0);
+    mem_fill_at(ref srv_key, 0, len(srv_key), 0);
+    mem_fill_at(ref cli_salt, 0, len(cli_salt), 0);
+    mem_fill_at(ref srv_salt, 0, len(srv_salt), 0);
+  }
+  mem_fill_at(ref block, 0, len(block), 0);
+
+  // Client ChangeCipherSpec is consumed by tls_next_message; the Finished that
+  // follows is decrypted with cli_key and verified over the transcript.
+  let cfin = tls_next_message(ref s, dl);
+  if len(cfin) == 0 { return last_or(ref s, "tls: no client Finished"); }
+  if tls_message_type(ref s, cfin) != HS_FINISHED {
+    return srv12_fail(ref s, "tls: expected client Finished", dl);
+  }
+  if len(cfin) != TLS_VERIFY12 {
+    return srv12_fail(ref s, "tls: client Finished has the wrong size", dl);
+  }
+  let th_client = tr_hash_at(ref s, gi(ref s, S_MSGEND) - len(cfin) - 4);
+  let want_c = prf_sha384(ms, bytes("client finished"), th_client, TLS_VERIFY12);
+  if !const_eq(want_c, cfin) {
+    return srv12_fail(ref s, "tls: client Finished does not match the transcript", dl);
+  }
+
+  // Server CCS is plain; the Finished after it is the first record under TX key.
+  si(ref s, S_TXPROT, 1);
+  si(ref s, S_TXSEQ, 0);
+  let cc = tls_ccs12(ref s, dl);
+  if cc != TLS_OK { return cc; }
+  let verify = prf_sha384(ms, bytes("server finished"), tr_hash(ref s), TLS_VERIFY12);
+  c = srv_send(ref s, HS_FINISHED, verify, dl);
+  if c != TLS_OK { return c; }
+  mem_fill_at(ref ms, 0, len(ms), 0);
+  si(ref s, S_KEYS, KS_APP);
+  si(ref s, S_STATE, ST_OPEN);
+  si(ref s, S_ERRLEN, 0);
+  si(ref s, S_HSTEP, STEP_DONE);
+  let ep = gi(ref s, S_EP);
+  if ep >= 0 {
+    io_close(ep);
+    si(ref s, S_EP, 0 - 1);
+  }
+  return TLS_OK;
+}
+
+fn tls_srv_run(ref s: bytes, cert_der: bytes, secret: bytes, dl: int, allow_h2: int) -> int {
+  if (len(secret) != 32 && len(secret) != TLS_RSA_KEY_LEN) || len(cert_der) < 32 {
+    return fail(ref s, "tls: the server needs a 32-byte P-256 scalar or an RSA P-256+ key and a certificate");
   }
   let ch = tls_next_message(ref s, dl);
   if len(ch) == 0 { return last_or(ref s, "tls: no ClientHello"); }
   if tls_message_type(ref s, ch) != HS_REQUEST {
     return fail(ref s, "tls: expected ClientHello");
   }
+  let choose13 = false;
+  let rsa_key = 0;
+  if len(secret) == TLS_RSA_KEY_LEN {
+    if tls_cert_rsa_kind(cert_der) == 2 { rsa_key = 2; } else { rsa_key = 1; }
+  }
+  let scan = srv_hello_scan(ref s, ch, allow_h2, rsa_key, ref choose13);
+  if scan != TLS_OK {
+    let ign = alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
+    return scan;
+  }
+  if !choose13 {
+    let pss_key = 0;
+    if rsa_key == 2 { pss_key = 1; }
+    return tls_srv_run12(ref s, cert_der, secret, dl, pss_key);
+  }
   si(ref s, S_VERSION, TLS_VERSION);
-  let bad = srv_hello_parse(ref s, ch);
+  let bad = srv_hello_parse(ref s, ch, allow_h2, rsa_key);
   if bad != TLS_OK {
     alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
     return bad;
@@ -3667,7 +4677,7 @@ fn tls_srv_run(ref s: bytes, cert_der: bytes, secret: bytes, dl: int) -> int {
   c = srv_send(ref s, HS_CERTIFICATE, cert_body, dl);
   if c != TLS_OK { return c; }
   let th_cert = tr_hash(ref s);
-  let cv_body = srv_cert_verify_body(th_cert, secret);
+  let cv_body = srv_cert_verify_body(th_cert, secret, rsa_key);
   if len(cv_body) == 0 {
     alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
     return fail(ref s, "tls: the certificate key could not sign");
@@ -3734,6 +4744,10 @@ fn srvq_append(ref s: bytes, mtype: int, body: bytes) -> int {
 
 fn srvq_hello(ref s: bytes, cert_der: bytes, secret: bytes, tp: bytes,
               dl: int) -> int {
+  let rsa_key = 0;
+  if len(secret) == TLS_RSA_KEY_LEN {
+    if tls_cert_rsa_kind(cert_der) == 2 { rsa_key = 2; } else { rsa_key = 1; }
+  }
   if gi(ref s, S_CURVE) == 0 {
     let ch = tls_next_message(ref s, dl);
     if len(ch) == 0 { return last_or(ref s, "tls: no ClientHello"); }
@@ -3741,7 +4755,7 @@ fn srvq_hello(ref s: bytes, cert_der: bytes, secret: bytes, tp: bytes,
       return fail(ref s, "tls: expected ClientHello");
     }
     si(ref s, S_VERSION, TLS_VERSION);
-    let bad = srv_hello_parse(ref s, ch);
+    let bad = srv_hello_parse(ref s, ch, 1, rsa_key);
     if bad != TLS_OK {
       alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
       return bad;
@@ -3855,7 +4869,7 @@ fn srvq_hello(ref s: bytes, cert_der: bytes, secret: bytes, tp: bytes,
   }
   if gi(ref s, S_CURVE) == 6 {
     let th_cert = tr_hash_at(ref s, gi(ref s, S_THCERT));
-    let cv_body = srv_cert_verify_body(th_cert, secret);
+    let cv_body = srv_cert_verify_body(th_cert, secret, rsa_key);
     if len(cv_body) == 0 {
       alert_send(ref s, 2, AL_HANDSHAKE_FAILURE, dl);
       return fail(ref s, "tls: the certificate key could not sign");
@@ -3939,8 +4953,8 @@ pub fn tls_quic_server_handshake(ref s: bytes, cert_der: bytes,
   if !is_quic(ref s) {
     return fail(ref s, "tls: this session was not made for QUIC");
   }
-  if len(secret) != 32 || len(cert_der) < 32 {
-    return fail(ref s, "tls: the server needs a 32-byte P-256 scalar and a certificate");
+  if (len(secret) != 32 && len(secret) != TLS_RSA_KEY_LEN) || len(cert_der) < 32 {
+    return fail(ref s, "tls: the server needs a 32-byte P-256 scalar or an RSA key and a certificate");
   }
   if gi(ref s, S_HSTEP) == 0 {
     tls_reset_preserve_plain(ref s);

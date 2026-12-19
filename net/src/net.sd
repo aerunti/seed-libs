@@ -1260,6 +1260,64 @@ pub fn net_resolve6(name: string) -> bytes {
   }
 }
 
+
+const NET_LINUX_SYS_POLL = 7;
+
+fn net_poll_fd_set(ref pollfds: bytes, offset: int, fd: int) {
+  pollfds[offset] = fd & 255;
+  pollfds[offset + 1] = (fd >> 8) & 255;
+  pollfds[offset + 2] = (fd >> 16) & 255;
+  pollfds[offset + 3] = (fd >> 24) & 255;
+  pollfds[offset + 4] = 1; // POLLIN
+  pollfds[offset + 5] = 0;
+  pollfds[offset + 6] = 0;
+  pollfds[offset + 7] = 0;
+}
+
+/// Polls two listeners plus a shutdown listener and an optional signalfd.
+/// Returns a bitmask: 1 = first listener readable, 2 = second listener
+/// readable, 4 = shutdown listener readable, 8 = signal_fd readable.
+pub fn net_wait_dual_readable(ref first: file, ref second: file,
+    ref shutdown: file, signal_fd: int) -> Result[int, string] {
+  let first_fd = -1;
+  let second_fd = -1;
+  let shutdown_fd = -1;
+  unsafe {
+    first_fd = file_fd(first);
+    second_fd = file_fd(second);
+    shutdown_fd = file_fd(shutdown);
+  }
+  if first_fd < 0 || second_fd < 0 || shutdown_fd < 0 {
+    return Result.Err("invalid socket handle");
+  }
+  let pollfds = buffer(32);
+  net_poll_fd_set(ref pollfds, 0, first_fd);
+  net_poll_fd_set(ref pollfds, 8, second_fd);
+  net_poll_fd_set(ref pollfds, 16, shutdown_fd);
+  if signal_fd >= 0 {
+    net_poll_fd_set(ref pollfds, 24, signal_fd);
+  } else {
+    net_poll_fd_set(ref pollfds, 24, 0 - 1);
+  }
+  while true {
+    let rc = -1;
+    unsafe {
+      rc = syscall(NET_LINUX_SYS_POLL, bytes_ptr(pollfds), 4, 0 - 1, 0, 0, 0);
+    }
+    if rc == 0 - 4 { continue; } // EINTR
+    if rc < 0 { return Result.Err("poll failed"); }
+    if rc == 0 { continue; }
+    let mask = 0;
+    if pollfds[6] != 0 || pollfds[7] != 0 { mask = mask + 1; }
+    if pollfds[14] != 0 || pollfds[15] != 0 { mask = mask + 2; }
+    if pollfds[22] != 0 || pollfds[23] != 0 { mask = mask + 4; }
+    if signal_fd >= 0 &&
+       (pollfds[30] != 0 || pollfds[31] != 0) { mask = mask + 8; }
+    if mask != 0 { return Result.Ok(mask); }
+  }
+  return Result.Ok(0);
+}
+
 // Linux x86-64 socket peer helpers (formerly the net_linux package).
 const NET_LINUX_SYS_GETPEERNAME = 52;
 const NET_LINUX_AF_INET = 2;
@@ -1284,6 +1342,34 @@ pub fn net_linux_peer_ipv4(ref socket: file) -> Result[int, string] {
   let packed = address[4] * 16777216 + address[5] * 65536 +
       address[6] * 256 + address[7];
   return Result.Ok(packed);
+}
+
+const NET_LINUX_AF_INET6 = 10;
+
+/// Returns the canonical IPv6 peer address text for an accepted IPv6 socket.
+pub fn net_linux_peer_ipv6(ref socket: file) -> Result[string, string] {
+  let fd = -1;
+  unsafe { fd = file_fd(socket); }
+  if fd < 0 { return Result.Err("invalid socket handle"); }
+  let address = buffer(28);
+  let address_length = buffer(4);
+  address_length[0] = 28;
+  let rc = -1;
+  unsafe {
+    rc = syscall(NET_LINUX_SYS_GETPEERNAME, fd, bytes_ptr(address),
+        bytes_ptr(address_length), 0, 0, 0);
+  }
+  if rc < 0 { return Result.Err("getpeername failed"); }
+  if address[0] + address[1] * 256 != NET_LINUX_AF_INET6 {
+    return Result.Err("socket peer is not IPv6");
+  }
+  let groups = List[int]();
+  let i = 0;
+  while i < 8 {
+    push(ref groups, address[8 + i * 2] * 256 + address[9 + i * 2]);
+    i = i + 1;
+  }
+  return Result.Ok(net_ipv6_format(ref groups));
 }
 
 /// Formats a packed network-order IPv4 address as canonical dotted decimal.

@@ -1,0 +1,72 @@
+import "../src/spam.sd";
+fn check(ok: bool, msg: string) { if !ok { die("spam test failed: " + msg); } }
+fn main() {
+  let t = spam_tokenize("Buy CHEAP pills now! cheap cheap");
+  check(len(t) == 4, "tokens dedup len=" + str(len(t)));
+  let bad = spam_tokenize("cheap pills cheap");
+  let ham = List[int]();
+  let spam = List[int]();
+  let i = 0;
+  while i < len(bad) {
+    push(ref ham, 0);
+    push(ref spam, 100);
+    i = i + 1;
+  }
+  let score = spam_bayes_score(bad, ham, spam, 1);
+  check(score > 900, "spam leaning score got " + str(score));
+  check(spam_rule_score("URGENT winner", "x@y", "click here") >= 300, "rule score");
+  check(spam_rule_score("hello", "alice@example.com", "normal body") == 0, "clean rule score");
+
+  // URL extraction and scoring.
+  let urls = spam_extract_urls("Visit http://example.com/a, and https://bit.ly/x?z=1. Plus http://example.com/a");
+  check(len(urls) == 2, "extract urls len=" + str(len(urls)));
+  check(get(ref urls, 0) == "http://example.com/a", "extract trailing punctuation");
+  check(get(ref urls, 1) == "https://bit.ly/x?z=1", "extract query");
+  let clean_urls = List[string]();
+  push(ref clean_urls, "https://example.com/path/page.html");
+  check(spam_url_score(clean_urls) == 0, "clean url score");
+  let bad_urls = List[string]();
+  push(ref bad_urls, "http://user:pass@192.0.2.1/payload.exe");
+  check(spam_url_score(bad_urls) == 1000, "bad url score cap: " + str(spam_url_score(bad_urls)));
+  let usyms = spam_url_symbols(bad_urls);
+  let usjoin = text_join(usyms, " ");
+  check(text_contains(usjoin, "URL_USERINFO") && text_contains(usjoin, "URL_IP") && text_contains(usjoin, "URL_EXEC"), "url symbols: " + usjoin);
+  let short_urls = List[string]();
+  push(ref short_urls, "https://bit.ly/abc");
+  check(spam_url_score(short_urls) >= 600, "shortener score");
+  let bad_tld_urls = List[string]();
+  push(ref bad_tld_urls, "http://offer.zip/file");
+  check(spam_url_score(bad_tld_urls) >= 600, "bad tld score");
+  let pxy_urls = List[string]();
+  push(ref pxy_urls, "http://xn--paypal-xyz.example/login");
+  check(spam_url_score(pxy_urls) >= 500, "punycode score");
+
+  // HTML markup scoring/symbols.
+  let clean_html = "<p>Hello <b>world</b></p>";
+  check(spam_html_score(clean_html) == 0, "clean html score");
+  let bad_html = "<html><body><script>alert(1)</script><iframe src='x'></iframe><a onclick='evil()' href='javascript:alert(1)'>x</a><form action='http://bad'></form></body></html>";
+  check(spam_html_score(bad_html) == 1000, "bad html score: " + str(spam_html_score(bad_html)));
+  let hsyms = spam_html_symbols(bad_html);
+  let hsjoin = text_join(hsyms, " ");
+  check(text_contains(hsjoin, "HTML_SCRIPT") && text_contains(hsjoin, "HTML_FRAME") &&
+        text_contains(hsjoin, "HTML_FORM") && text_contains(hsjoin, "HTML_EVENT") &&
+        text_contains(hsjoin, "HTML_JS_URI"), "html symbols: " + hsjoin);
+  let hidden_html = "<div style='display:none'><meta http-equiv='refresh' content='0;url=http://x'></div>";
+  check(spam_html_score(hidden_html) > 0, "hidden/refresh html score");
+  let obf_html = "please open hxxps://example.com";
+  check(spam_html_score(obf_html) >= 400, "obfuscated URL html score");
+
+  // Attachment name/content-type scoring/symbols.
+  check(spam_attachment_name_score("photo.jpg") == 0, "clean attachment");
+  check(spam_attachment_name_score("invoice.pdf.exe") == 1000, "double extension attachment: " + str(spam_attachment_name_score("invoice.pdf.exe")));
+  check(spam_attachment_name_score("malware.exe") >= 700, "exe attachment");
+  check(spam_attachment_name_score("report.docm") >= 600, "macro attachment");
+  check(spam_attachment_name_score("archive.zip") >= 300, "archive attachment");
+  check(spam_attachment_score("page.html", "text/html") >= 600, "active attachment");
+  check(spam_attachment_score("x.bin", "application/x-msdownload") >= 700, "mime attachment");
+  let asym = spam_attachment_symbols("invoice.pdf.exe", "application/octet-stream");
+  let asjoin = text_join(asym, " ");
+  check(text_contains(asjoin, "ATTACH_EXEC") && text_contains(asjoin, "ATTACH_DOUBLE_EXT"),
+        "attachment symbols: " + asjoin);
+  print("ok");
+}

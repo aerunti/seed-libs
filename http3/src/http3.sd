@@ -196,7 +196,9 @@ pub struct H3Endpoint {
   pend_trailers: List[string];
   pend_ready: bool;
   pend_body: string;
+  pend_body_raw: List[int];
   resp_body: string;
+  resp_body_raw: List[int];
   resp_sid: int;
   resp_status: int;
   resp_names: List[string];
@@ -239,7 +241,8 @@ pub fn h3_endpoint_new(is_server: bool, max_table_capacity: int,
     out_used: 0, pend_sid: 0 - 1, pend_method: "", pend_scheme: "",
     pend_authority: "", pend_path: "", pend_names: List[string](32),
     pend_values: List[string](32), pend_trailers: List[string](32),
-    pend_ready: false, pend_body: "", resp_body: "",
+    pend_ready: false, pend_body: "", pend_body_raw: List[int](64),
+    resp_body: "", resp_body_raw: List[int](64),
     resp_sid: 0 - 1, resp_status: 0,
     resp_names: List[string](), resp_values: List[string](),
     resp_ready: false, err: "" };
@@ -797,10 +800,18 @@ fn h3_process(ref ep: H3Endpoint, ref qdec: QpackState,
           ep.err = "h3: data after trailers";
           return false;
         }
-        if ep.is_server {
-          ep.pend_body = ep.pend_body + str(pool[poff..poff + flen]);
-        } else {
-          ep.resp_body = ep.resp_body + str(pool[poff..poff + flen]);
+        let bi = 0;
+        while bi < flen {
+          if ep.is_server { push(ref ep.pend_body_raw, int(pool[poff + bi])); }
+          else { push(ref ep.resp_body_raw, int(pool[poff + bi])); }
+          bi = bi + 1;
+        }
+        if h3_valid_utf8(pool, poff, flen) {
+          if ep.is_server {
+            ep.pend_body = ep.pend_body + str(pool[poff..poff + flen]);
+          } else {
+            ep.resp_body = ep.resp_body + str(pool[poff..poff + flen]);
+          }
         }
       } else if ftype == H3_FRAME_SETTINGS ||
                 ftype == H3_FRAME_GOAWAY ||
@@ -891,6 +902,35 @@ fn h3_on_control_frame(ref ep: H3Endpoint, ref qenc: QpackState,
 
 // Feeds arrived stream bytes (in order, as the QUIC layer delivers
 // them) for one stream. Returns false on a protocol error (ep.err).
+fn h3_valid_utf8(data: bytes, off: int, len: int) -> bool {
+  let i = off;
+  let end = off + len;
+  while i < end {
+    let b = data[i];
+    if b < 128 { i = i + 1; continue; }
+    let need = 0;
+    let cp = 0;
+    if b >= 194 && b <= 223 { need = 1; cp = b & 31; }
+    else if b >= 224 && b <= 239 { need = 2; cp = b & 15; }
+    else if b >= 240 && b <= 244 { need = 3; cp = b & 7; }
+    else { return false; }
+    if i + need >= end { return false; }
+    let j = 1;
+    while j <= need {
+      let c = data[i + j];
+      if (c & 192) != 128 { return false; }
+      cp = (cp << 6) | (c & 63);
+      j = j + 1;
+    }
+    if need == 2 && cp < 2048 { return false; }
+    if need == 3 && cp < 65536 { return false; }
+    if cp >= 55296 && cp <= 57343 { return false; }
+    if cp > 1114111 { return false; }
+    i = i + need + 1;
+  }
+  return true;
+}
+
 pub fn h3_feed(ref ep: H3Endpoint, ref qdec: QpackState,
                ref qenc: QpackState, ref in_pool: bytes,
                ref out_pool: bytes, sid: int, ref data: bytes,
@@ -1039,4 +1079,5 @@ pub fn h3_request_clear(ref ep: H3Endpoint) {
   while len(ep.pend_trailers) > 0 { pop(ref ep.pend_trailers); }
   ep.pend_ready = false;
   ep.pend_body = "";
+  while len(ep.pend_body_raw) > 0 { pop(ref ep.pend_body_raw); }
 }

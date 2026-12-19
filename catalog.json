@@ -113,7 +113,18 @@
                 "macos-x86-64",
                 "windows-x86_64"
             ],
-            "notes": "Portable table AES is not constant-time (hardware AES-NI used when present; the TLS session layer refuses to run without it) and rsa/ecdsa have no blinding or constant-time path: interop, demos and offline verification only \u2014 do not protect secrets on shared hardware. Signatures are verified by rsa/ecdsa."
+            "notes": "Portable table AES is not constant-time (hardware AES-NI used when present; the TLS session layer refuses to run without it) and rsa/ecdsa have no blinding or constant-time path: interop, demos and offline verification only — do not protect secrets on shared hardware. Signatures are verified by rsa/ecdsa."
+        },
+        "csv": {
+            "summary": "RFC 4180-shaped CSV parsing and row formatting: quoted cells, doubled quotes, embedded newlines and recoverable errors.",
+            "status": "starter",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "csv_parse_into reports malformed input as Result.Err; csv_parse is the fatal wrapper. The nested List[List[string]] result cannot be carried by Result in the current compiler, hence the out-parameter form."
         },
         "datetime": {
             "summary": "UTC civil dates and times over Unix seconds: convert, validate, format, parse and add.",
@@ -136,6 +147,14 @@
                 "windows-x86_64"
             ],
             "notes": "Rows are flat; an f64 cell exposes its exact text because the language has no f64 conversion; a blob is lowercase hex."
+        },
+        "dns": {
+            "summary": "DNS wire codec, master-zone parser and authoritative lookup: names, A/AAAA/NS/CNAME/SOA/PTR/MX/TXT/SRV/CAA rdata, query/response messages.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "Pure data, no sockets or files. Wire payloads are bytes; rdata is presentation text. No DNSSEC, TSIG or EDNS0 options yet."
         },
         "ecdsa": {
             "summary": "ECDSA over NIST P-256/P-384 with SHA-256/SHA-384, SPKI and certificate point reading, DER and raw verification.",
@@ -180,7 +199,7 @@
             "notes": "Finite f64 only; format_f64_finite_ok() reports whether the backend digit loop works (true on Linux x86-64, Windows x86-64 and macOS arm64)."
         },
         "fs": {
-            "summary": "Recoverable text I/O, lines, scope-owned output files, kind/list/mkdir/remove/rename and lexical path helpers.",
+            "summary": "Recoverable text I/O, lines, scope-owned output files, globbing (including **), temporary paths, kind/list/mkdir/remove/rename and lexical path helpers.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
@@ -200,6 +219,37 @@
                 "windows-x86_64"
             ],
             "notes": "O(n log n) through sort; the output is parallel key/count lists in deterministic order."
+        },
+        "gui_core": {
+            "summary": "Portable GUI model: window/widget identity, all nine Sprout widget kinds, list items and selection, event values, region assignments, a binary layout tree, semantic roles/actions/focus order, bounded IME pre-edit and deterministic headless snapshots.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64"
+            ],
+            "notes": "UI1 plus UI5A semantic/IME core of the adaptive UI framework. No FFI, window or renderer; backends consume this state. Golden/semantic snapshots are stable strings; tests executed on Linux x86-64 and macOS arm64/x86-64. Public semantic/IME wrappers are exposed; native Linux AT-SPI (including Text/EditableText with real clipboard and multi-selection/Cache/attributes/events), macOS NSAccessibility role/value/action, and UI5C native IME composition (Linux IBus and macOS NSTextInputClient gates) are delivered; full production IME/accessibility and shaping remain open."
+        },
+        "gui_platform": {
+            "summary": "Portable window/surface/text/focus/DPI/pixel/event contract over per-target backends: X11/Xft and Wayland on Linux, AppKit on macOS and a GDI Win32 shim.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "Needs a live display; integration evidence is tests/gui_platform_smoke.sd, tests/windows_smoke.sd (neutral GDI Windows shim), Sprout's gui_gates.sd runner (gui, recovery, editor, terminal, wayland, accessibility, ime, dialog and multiwindow modes), not a unit test in tests/units.txt. Wayland is runtime-dispatched from the Linux target and validated under a minimal headless compositor with a real wl_seat pointer/keyboard, xkb keymap, virtual-input control FIFO, wl_data_device_manager clipboard, xdg resize and modal dialogs/folder picker (no shim test hooks; production compositor packaging still open). X11/AppKit/Wayland widget clipboard shortcuts, the shared editor recovery journal, the bounded shared editor surface core and the bounded shared terminal surface core (including mouse drag selection and Ctrl+Shift+C/V clipboard copy/paste) are covered by the Sprout GUI/recovery/editor/terminal/Wayland gates; public UI5 semantic/IME wrappers plus native Linux AT-SPI (external libatspi action, Text/EditableText/Cache, multi-selection, widget attributes, real clipboard copy/cut/paste and text/caret/selection events) and macOS NSAccessibility role/value/action mapping are covered by the accessibility gates. Windows also encapsulates the legacy Win32 adapter in gui_platform/windows.sd; IME and accessibility remain open."
+        },
+        "gui_native_bridge": {
+            "summary": "Bounded native-service bridge: clipboard (4096 valid UTF-8 bytes), modal dialogs and folder picker over the target gui_platform backend.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64"
+            ],
+            "notes": "UI6 slices: clipboard, bounded dialogs and folder picker. Needs a live display; evidence is Sprout's gui_gates.sd clipboard and dialog modes, not a unit test in tests/units.txt. Platform views and permissions remain open; the editor crash-recovery journal is delivered in the shared Sprout backend on Linux/macOS and native on Windows."
         },
         "guard": {
             "summary": "host:port dial-target splitting and a publicly-routable policy over IPv4/IPv6.",
@@ -282,15 +332,15 @@
             "notes": "macOS uses poll(2) and EVFILT_SIGNAL; no Windows implementation."
         },
         "json": {
-            "summary": "Flat JSON DOM and serializer.",
-            "status": "experimental",
+            "summary": "Flat JSON DOM, bounded safe parser and canonical serializer with schema checks.",
+            "status": "starter",
             "platforms": [
                 "linux-x86_64",
                 "macos-arm64",
                 "macos-x86-64",
                 "windows-x86_64"
             ],
-            "notes": "json_parse_into reports malformed input as Result.Err (safe default); json_try_parse adds explicit byte/depth limits; json_parse_into_fatal keeps the die contract for trusted repo-local files."
+            "notes": "json_parse_into reports malformed input as Result.Err (safe default); json_try_parse adds explicit byte/depth limits; json_parse_into_fatal keeps the die contract for trusted repo-local files. The DOM is flat and schema/field/domain validation stays with the caller."
         },
         "jwt": {
             "summary": "Compact JWS verification for OIDC resource servers: HS256/RS256, base64url, RSA PEM/JWK conversion.",
@@ -352,7 +402,7 @@
                 "macos-x86-64",
                 "windows-x86_64"
             ],
-            "notes": "IPv4 literals only; no TLS, DNS, LOCAL INFILE or binary prepared statements."
+            "notes": "IPv4 literals only; no TLS, DNS or LOCAL INFILE. Server-side prepared statements (COM_STMT_PREPARE/EXECUTE/CLOSE, binary parameters) are available through mysql_run_prepared for writes, falling back to the text protocol for result sets."
         },
         "net": {
             "summary": "IPv4/IPv6 parsing, TCP/UDP sockets and bounded DNS A/AAAA lookup.",
@@ -373,6 +423,16 @@
                 "macos-arm64"
             ],
             "notes": "Requires libsodium.so.23 (seed.toml system_requires)."
+        },
+        "persist": {
+            "summary": "Neutral persistence contract over the sqlite, mysql and postgres drivers: one handle, exec/query/run dispatch, ? placeholders rewritten to $1..$n on PostgreSQL, transactions, bounded connection leases, statement deadlines, row/pagination helpers, and SHA-256 fingerprinted migration ledger.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "windows-x86_64"
+            ],
+            "notes": "PostgreSQL remains the primary production target; backend-specific features stay outside the contract and fail closed. SQLite is single-writer embedded (WAL + busy_timeout set on open). MySQL DDL implicit-commits, so migration rollback cannot undo DDL there. The pool bounds and accounts leases over caller-owned sockets (the language cannot move a file out of a resource or list, so idle connections are not cached); statement deadlines are a socket timeout plus PostgreSQL statement_timeout. Contract suite (persist_test) runs against SQLite always and MySQL/PostgreSQL when reachable on loopback standard ports."
         },
         "pool": {
             "summary": "Fixed-capacity slab of fixed-size objects with a freelist and byte/word accessors.",
@@ -395,14 +455,14 @@
             "notes": "No TLS or MD5 in the native client yet; IPv4/IPv6 literals; one result set per query. The libpq module covers sslmode and old servers; requires libpq.so.5, libpq.dll on PATH, or Homebrew libpq."
         },
         "process": {
-            "summary": "Structured argv process execution: run/capture with separate stdout/stderr, cwd, bounded output, timeout and PATH lookup; explicit shell escape hatch.",
+            "summary": "Structured argv process execution: run/capture with separate stdout/stderr, cwd, bounded output, timeout, PATH lookup, env helpers, background spawn with env/cwd/stdio files, wait/kill signals and caller-held child stdio.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
                 "macos-arm64",
                 "macos-x86-64"
             ],
-            "notes": "Bare program names resolve through PATH (proc_which; executable bit not checked, stat exposes kinds only). Shell forms assume /bin/sh. Pre-0.2 shell-default helpers removed with no shim."
+            "notes": "Bare program names resolve through PATH (proc_which; executable bit not checked, stat exposes kinds only). Linux/macOS proc_spawn/proc_wait/proc_try_wait/proc_kill use libc/libSystem FFI over target-resolved process_spawn/<target>.sd plus shared process_spawn_posix.sd; targets without a spawn backend (including Windows) compile safe fail-closed declarations and return Result.Err. Shell escape-hatch forms assume /bin/sh. proc_spawn_io/proc_pipeline use Linux /dev/fd to name caller-held descriptors in the child and return Result.Err on targets without it. Pre-0.2 shell-default helpers removed with no shim."
         },
         "project": {
             "summary": "Project discovery and seed.toml manifest access for Seed projects.",
@@ -435,14 +495,25 @@
             ],
             "notes": "Deterministic per seed; not cryptographic."
         },
+        "pty": {
+            "summary": "Full-screen terminal session: raw mode, original termios/console snapshot, size, bounded readiness and raw descriptor I/O through one per-target backend.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "The compiler target-import override picks pty_backend/linux.sd, macos.sd or windows.sd. Restore is explicit and idempotent. Linux and macOS catch SIGHUP/SIGINT/SIGABRT/SIGTERM through signalfd/kqueue and restore before exiting; both have executed PTY gates. Windows has a native ConPTY pipe-mode smoke. Synchronous SIGSEGV still needs a native handler outside the current subset."
+        },
         "quic": {
-            "summary": "QUIC packet protection, packet-number spaces, streams, congestion control and QPACK (RFC 9001 \u00a75, RFC 9000 \u00a716/\u00a717/\u00a719, RFC 9002, RFC 9204): secret derivation, AEAD + header protection, pn decoding, Initial/Handshake/1-RTT framing, CRYPTO/STREAM/ACK/MAX_* frame codecs, per-space ACK/RTT/loss/PTO state, NewReno congestion control with persistent-congestion collapse, stream flow-control accounting with out-of-order reassembly, QPACK encoder/decoder with dynamic table and blocked-stream accounting, and the tls QUIC message pump driven over UDP, plus a full connection driver (conn.sd: packet<->stream glue, ACK/loss/PTO, FIN-aware stream queueing) validated end-to-end against curl --http3 (ngtcp2), with burst-window pacing (RFC 9002 \u00a77.7 lite). Foundation of the Phase 8 stack.",
+            "summary": "QUIC packet protection, packet-number spaces, streams, congestion control and QPACK (RFC 9001 §5, RFC 9000 §16/§17/§19, RFC 9002, RFC 9204): secret derivation, AEAD + header protection, pn decoding, Initial/Handshake/1-RTT framing, CRYPTO/STREAM/ACK/MAX_* frame codecs, per-space ACK/RTT/loss/PTO state, NewReno congestion control with persistent-congestion collapse, stream flow-control accounting with out-of-order reassembly, QPACK encoder/decoder with dynamic table and blocked-stream accounting, and the tls QUIC message pump driven over UDP, plus a full connection driver (conn.sd: packet<->stream glue, ACK/loss/PTO, FIN-aware stream queueing) validated end-to-end against curl --http3 (ngtcp2), with burst-window pacing (RFC 9002 §7.7 lite). Foundation of the Phase 8 stack.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
                 "macos-arm64"
             ],
-            "notes": "Validated byte-exact against RFC 9001 Appendix A.1/A.2/A.3 (keys and full protected Initials, both directions) and the RFC 9204 Appendix B exchange sequence B.1-B.5 (encoder stream and header-block bytes, section acks, duplicate, cancellation, eviction; blocked-stream registration/clearing and the \u00a74.5.1.1 wrap example). Suite-tested on linux-x86_64: header parsing, pn trial decode, ACK codec, RTT estimation (RFC 9002 \u00a75.3 integer form), packet+time threshold loss, PTO with backoff, NewReno congestion control (slow start/avoidance/recovery arithmetic, minimum window, persistent-congestion collapse), stream flow-control accounting with out-of-order reassembly (gap buffering into a caller pool capped at 256 KiB, overlap merge, retransmit trim, FIN tracking), QPACK Huffman decoding, and a full UDP loopback \u2014 handshake, then a 1-RTT STREAM frame ACKed and answered on the same stream. Vectors + unit sections green on macos-arm64 (UDP parts skip there: net_udp_send_to errors on that target today, and live handshakes hit the no-AES-NI fail-closed gate). Openers assume one packet per datagram; RTT state is per-space in this foundation (RFC 9002 shares it per path); QPACK encoder emits raw (never Huffman) string literals and a 64 KiB scratch caps encoded sections; no pacing yet."
+            "notes": "Validated byte-exact against RFC 9001 Appendix A.1/A.2/A.3 (keys and full protected Initials, both directions) and the RFC 9204 Appendix B exchange sequence B.1-B.5 (encoder stream and header-block bytes, section acks, duplicate, cancellation, eviction; blocked-stream registration/clearing and the §4.5.1.1 wrap example). Suite-tested on linux-x86_64: header parsing, pn trial decode, ACK codec, RTT estimation (RFC 9002 §5.3 integer form), packet+time threshold loss, PTO with backoff, NewReno congestion control (slow start/avoidance/recovery arithmetic, minimum window, persistent-congestion collapse), stream flow-control accounting with out-of-order reassembly (gap buffering into a caller pool capped at 256 KiB, overlap merge, retransmit trim, FIN tracking), QPACK Huffman decoding, and a full UDP loopback — handshake, then a 1-RTT STREAM frame ACKed and answered on the same stream. Vectors + unit sections green on macos-arm64 (UDP parts skip there: net_udp_send_to errors on that target today, and live handshakes hit the no-AES-NI fail-closed gate). Openers assume one packet per datagram; RTT state is per-space in this foundation (RFC 9002 shares it per path); QPACK encoder emits raw (never Huffman) string literals and a 64 KiB scratch caps encoded sections; no pacing yet."
         },
         "ratelimit": {
             "summary": "Token-bucket rate limiter with injectable clock and a bounded key table with eviction.",
@@ -475,14 +546,14 @@
             "notes": ""
         },
         "smtp": {
-            "summary": "SMTP submission over implicit TLS: AUTH LOGIN, one recipient and base64 MIME messages.",
+            "summary": "SMTP submission client and extensions: implicit TLS, STARTTLS, AUTH PLAIN/LOGIN, multiple recipients, DATA dot-stuffing.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
                 "macos-arm64",
                 "macos-x86-64"
             ],
-            "notes": "Implicit TLS only (no STARTTLS). The caller supplies the root anchor. Validated against mail.aerun.ai on evolua."
+            "notes": "Pure command codec helpers and client delivery (smtp_deliver); server state machine lives in seed-apps/seed-mail mail-mta."
         },
         "sort": {
             "summary": "Stable in-place sorts for List[int] and List[string], plus count/key row ordering.",
@@ -571,7 +642,7 @@
             "notes": "A failed assertion goes through die (stderr, exit 1); success is silent."
         },
         "text": {
-            "summary": "Byte-based search, trimming, splitting, lines, integer parsing, base64 in both directions and hex.",
+            "summary": "Byte-based search, trimming, splitting, lines, integer parsing, base64 in both directions, hex and shell-style glob matching.",
             "status": "starter",
             "platforms": [
                 "linux-x86_64",
@@ -589,7 +660,7 @@
                 "macos-arm64",
                 "macos-x86-64"
             ],
-            "notes": "TLS 1.3 client and server (plus 1.2 client), X25519MLKEM768 hybrid offered. Also a caller-owned message pump for both roles (tls_net_*, tls_quic_new/tls_quic_feed/tls_quic_secrets + tls_quic_server_handshake) that QUIC drives over CRYPTO frames. Built on crypto; secret session keys fail closed without AES-NI (crypto_aesni_available), so pure-Seed TLS is an x86-64 path today \u2014 production TLS to arbitrary peers goes through http_tls (OpenSSL 3)."
+            "notes": "TLS 1.3 client and server (plus 1.2 client), X25519MLKEM768 hybrid offered. Also a caller-owned message pump for both roles (tls_net_*, tls_quic_new/tls_quic_feed/tls_quic_secrets + tls_quic_server_handshake) that QUIC drives over CRYPTO frames. Built on crypto; secret session keys fail closed without AES-NI (crypto_aesni_available), so pure-Seed TLS is an x86-64 path today — production TLS to arbitrary peers goes through http_tls (OpenSSL 3)."
         },
         "toml": {
             "summary": "Minimal TOML subset reader for Seed manifests: sections, string keys, comments.",
@@ -602,6 +673,72 @@
             ],
             "notes": "Writer subset only; see package README."
         },
+        "tui_core": {
+            "summary": "Full-screen session lifecycle, bounded event source and ANSI frame sink for Seed TUI apps.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "Owns alt screen, cursor visibility, 25 ms Esc resolution and dirty-frame writes. Update/render stay in the app because function values cannot carry structs."
+        },
+        "tui_input": {
+            "summary": "Incremental terminal input parser: keys, arrows, Home/End/Delete, Ctrl bytes, UTF-8 and timeout-resolved standalone Esc.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "Partial UTF-8 and escape sequences stay in explicit parser state; SGR mouse and bracketed paste are parsed into typed events. Full grapheme/CJK width remains future work."
+        },
+        "tui_layout": {
+            "summary": "Allocation-free rectangles, fixed/percent/fill constraints, padding, viewport clamping and focus chains for full-screen apps.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "Returns only scalar structs; constraint results are written through ref out lists because computed List returns are outside the current subset."
+        },
+        "tui_surface": {
+            "summary": "Cell grid with styles, clipping, dirty tracking and ANSI diff rendering for full-screen terminal apps.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "Measures CJK, emoji and ZWJ clusters by display columns; combining marks are zero-width. Color follows term policy codes with 8/256-color SGR and per-cell RGB truecolor via surface_set_rgb."
+        },
+        "tui_test": {
+            "summary": "Synthetic TUI events and a vtbuf-backed ANSI oracle for deterministic editor/app tests.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "No real terminal is needed for the deterministic suite."
+        },
+        "tui_widgets": {
+            "summary": "Status bar, scrollable list and help overlay widgets that render into tui_surface and consume tui_layout rectangles.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "Widgets never read stdin and never emit ANSI strings; selection and visibility are explicit state owned by the app."
+        },
         "varint": {
             "summary": "LEB128 varints: unsigned 64-bit and zigzag i64, streaming append and exact-size encoders.",
             "status": "starter",
@@ -612,6 +749,17 @@
                 "windows-x86_64"
             ],
             "notes": "Malformed input is Result.Err; use varint_next_* when the cursor is both position and destination."
+        },
+        "vtbuf": {
+            "summary": "Deterministic ANSI consumer used as the oracle for TUI frames: cursor moves, erase, SGR skipping and UTF-8 cells.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64",
+                "windows-x86_64"
+            ],
+            "notes": "Models CSI H/f/J/m and printable UTF-8; it is a test oracle, not a terminal emulator."
         },
         "web": {
             "summary": "Bounded breadth-first crawl over hostname and local links.",
@@ -625,7 +773,7 @@
             "notes": "Max 64 pages; no TLS or JavaScript."
         },
         "web_auth": {
-            "summary": "Local authentication helpers: Argon2id via password, session tokens, CSRF digests, RBAC; includes the PostgreSQL persistence adapters (native and libpq).",
+            "summary": "Local authentication helpers: Argon2id via password, session tokens, CSRF digests, RBAC; includes the PostgreSQL persistence adapters (native and libpq) and a neutral persist adapter for users, sessions/CSRF (including rotation and sliding expiry), RBAC, OIDC state, and JWKS cache.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64"
@@ -633,7 +781,7 @@
             "notes": "Requires libsodium.so.23 and, for the libpq adapter, libpq.so.5 (seed.toml system_requires)."
         },
         "web_auth_oidc": {
-            "summary": "OpenID Connect primitives over HTTPS: discovery, PKCE exchange, ID-token verification; includes the PostgreSQL-backed JWKS cache module.",
+            "summary": "OpenID Connect primitives over HTTPS: discovery, PKCE exchange, ID-token verification; includes the PostgreSQL-backed and neutral persist JWKS cache orchestration and end-to-end tests over SQLite/MySQL/PostgreSQL.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64"
@@ -650,7 +798,7 @@
             "notes": "In tests/units.txt since 2026-12-10, after the compiler fix for its earlier load-time failure. Requires libsodium.so.23 and libssl.so.3 (seed.toml system_requires)."
         },
         "web_framework": {
-            "summary": "Composable web routing with named path parameters, request context, middleware, module permissions, navigation and i18n.",
+            "summary": "Composable web routing with named path parameters, request context, middleware, module permissions, navigation and i18n; neutral persist-based module migration lifecycle alongside the PostgreSQL adapters.",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64"
@@ -696,6 +844,70 @@
                 "macos-arm64"
             ],
             "notes": "Decoder rejects dictionary frames; content checksum skipped, not verified. Encoder emits Huffman-literals-only frames (no match search yet)."
+        },
+        "mime": {
+            "summary": "Bounded RFC 5322/MIME parser and builder: headers, addresses, multipart, base64/QP, RFC 2047 words, flat part tree.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "Pure data; depth/part/header caps; lenient real-world parsing."
+        },
+        "mailauth": {
+            "summary": "SPF (RFC 7208), DKIM sign/verify (RSA-SHA256, Ed25519-SHA256), DMARC policy/evaluation.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "DNS comes from seed-libs/resolver; cached/server-list variants (SPF/DKIM/DMARC) accept a caller-owned ResCache + explicit servers; RSA signing has no blinding yet."
+        },
+        "mailstore": {
+            "summary": "Mailbox metadata in SQLite WAL plus content-addressed immutable message blobs on filesystem or S3-compatible object storage.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "Per-account index.db and backend.conf; local cache with size eviction; S3 path uses s3 lib; range reads for IMAP partial fetch not optimized yet."
+        },
+        "sasl": {
+            "summary": "SASL PLAIN/LOGIN helpers and SCRAM-SHA-256 (RFC 5802/7677) client/server states.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "PLAIN/LOGIN and SCRAM-SHA-256 state helpers verified against the RFC 7677 vector; no channel-binding -PLUS variant."
+        },
+        "resolver": {
+            "summary": "UDP DNS client for A/AAAA/MX/TXT/PTR; endpoint from SEED_MAIL_RESOLVER or /etc/resolv.conf.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "UDP with DNS-over-TCP fallback on TC; ordered multi-server fallback (transport/timeout/malformed/SERVFAIL/REFUSED -> next server); caller-owned TTL cache (ResCache/resolver_lookup_cached[_servers]) with positive/negative TTL and bounded capacity, SQLite-backed shared cache (resolver_cache_new_db) and round-robin rotation helpers; includes DNSBL reverse/ipv4-ipv6 helper and explicit-endpoint lookup; no DNSSEC validation locally."
+        },
+        "htmlsan": {
+            "summary": "Allowlist HTML sanitizer for webmail rendering.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "Drops scripts/styles/frames/forms/SVG/event handlers/unsafe URLs; tiny CSS-free fragment output."
+        },
+        "spam": {
+            "summary": "Text tokenizer, integer Bayesian score and small rule score helpers.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "Counts persisted by mail-filter; pure data."
+        },
+        "s3": {
+            "summary": "AWS SigV4 S3-compatible client (PUT/GET/HEAD/DELETE/Range GET/ListObjectsV2) over pure Seed TLS or loopback HTTP.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64"
+            ],
+            "notes": "Canonical query signing for ListObjectsV2 pages; retries/multipart/live AWS-MinIO interop not yet verified."
         }
     }
 }

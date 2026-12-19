@@ -1,0 +1,18 @@
+import "../src/htmlsan.sd";
+fn check(ok: bool, msg: string) { if !ok { print("FAIL: " + msg); die("htmlsan test failed: " + msg); } }
+fn main() {
+  let clean = htmlsan_clean("<p onclick='x()'>Hi <a href='javascript:alert(1)'>bad</a> <a href='https://example.com' target='_self'>good</a></p><script>alert(1)</script><style>body{display:none}</style>");
+  check(!text_contains(clean, "onclick"), "event stripped");
+  check(!text_contains(clean, "javascript:"), "js url stripped");
+  check(text_contains(clean, "https://example.com"), "https kept");
+  check(text_contains(clean, "rel=\"noopener noreferrer\""), "noopener added");
+  check(!text_contains(clean, "script"), "script removed");
+  check(!text_contains(clean, "display:none"), "style removed");
+  check(text_contains(clean, "<p>Hi"), "allowed tag remains");
+  let att = htmlsan_clean("<img src='data:image/svg+xml,<svg onload=alert(1)>' alt='x'>");
+  check(!text_contains(att, "data:") && !text_contains(att, "onload"), "img data blocked");
+  let quote = htmlsan_clean("<a href=\"https://x\">\" onmouseover=alert(1) x=\"</a>");
+  check(text_contains(quote, "<a href=\"https://x\" rel=\"noopener noreferrer\">"), "only real attributes kept");
+  check(!text_contains(quote, " href=\"https://x\" onmouseover"), "attr injection blocked");
+  print("ok");
+}

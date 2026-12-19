@@ -1,0 +1,403 @@
+import "../src/gui_mobile.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("gui mobile test failed");
+  }
+}
+
+fn must_bool(r: Result[bool, string]) -> bool {
+  match r {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(e); }
+  }
+  return false;
+}
+
+fn must(r: Result[int, string]) -> int {
+  match r {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(e); }
+  }
+  return 0;
+}
+
+fn main() {
+  let lc = gui_lifecycle_new();
+  check(gui_mobile_lifecycle(ref lc, GUI_MOBILE_CREATE), "create");
+  check(!gui_mobile_lifecycle(ref lc, GUI_MOBILE_RESUME),
+    "resume before start is refused");
+  check(gui_mobile_lifecycle(ref lc, GUI_MOBILE_START), "start");
+  check(gui_mobile_lifecycle(ref lc, GUI_MOBILE_RESUME), "resume");
+  check(gui_lifecycle_visible(ref lc), "resumed is visible");
+  check(gui_mobile_lifecycle(ref lc, GUI_MOBILE_PAUSE), "pause");
+  check(!gui_lifecycle_visible(ref lc), "paused is hidden");
+  check(gui_mobile_lifecycle(ref lc, GUI_MOBILE_RESUME), "resume again");
+  check(gui_mobile_lifecycle(ref lc, GUI_MOBILE_PAUSE), "pause again");
+  check(gui_mobile_lifecycle(ref lc, GUI_MOBILE_STOP), "stop");
+  check(gui_mobile_lifecycle(ref lc, GUI_MOBILE_DESTROY), "destroy");
+  check(!gui_mobile_lifecycle(ref lc, GUI_MOBILE_START),
+    "destroyed is terminal");
+
+  let t = gui_touch_new();
+  check(gui_mobile_touch(ref t, GUI_MOBILE_TOUCH_DOWN, 1, 10, 10,
+      100, 100, 4) == 1, "touch down");
+  check(gui_mobile_touch(ref t, GUI_MOBILE_TOUCH_MOVE, 1, 12, 11,
+      100, 100, 4) == 1, "touch move");
+  check(gui_mobile_touch(ref t, GUI_MOBILE_TOUCH_UP, 1, 13, 12,
+      100, 100, 4) == GUI_TOUCH_TAP, "small motion is a tap");
+  check(gui_mobile_touch(ref t, GUI_MOBILE_TOUCH_DOWN, 2, 10, 10,
+      100, 100, 4) == 1, "second down");
+  check(gui_mobile_touch(ref t, GUI_MOBILE_TOUCH_MOVE, 2, 80, 80,
+      100, 100, 4) == 1, "second move");
+  check(gui_mobile_touch(ref t, GUI_MOBILE_TOUCH_UP, 2, 90, 90,
+      100, 100, 4) == GUI_TOUCH_DRAG, "large motion is a drag");
+  check(gui_mobile_touch(ref t, GUI_MOBILE_TOUCH_DOWN, 3, 5, 5,
+      100, 100, 4) == 1, "third down");
+  check(gui_mobile_touch(ref t, GUI_MOBILE_TOUCH_CANCEL, 3, 5, 5,
+      100, 100, 4) == 1, "cancel");
+  check(gui_touch_pointer_count(ref t) == 0, "cancel removed the pointer");
+  check(gui_mobile_touch(ref t, 99, 1, 0, 0, 100, 100, 4) == 0 - 1,
+    "unknown action refused");
+  check(gui_mobile_touch(ref t, GUI_MOBILE_TOUCH_DOWN, 4, 500, 500,
+      100, 100, 4) == 0 - 1, "out of bounds refused");
+
+  let lc2 = gui_lifecycle_new();
+  let t2 = gui_touch_new();
+  check(gui_mobile_touch(ref t2, GUI_MOBILE_TOUCH_DOWN, 1, 10, 10,
+      100, 100, 4) == 1, "down before surface");
+  check(gui_mobile_surface(ref lc2, ref t2, 200, 200, 320),
+    "surface change");
+  check(gui_touch_pointer_count(ref t2) == 0,
+    "surface change cancels pointers");
+  check(!gui_mobile_surface(ref lc2, ref t2, 0, 200, 320),
+    "zero width surface refused");
+  // Bounded input queue drained by the UI loop.
+  let q = gui_mobile_queue_new(2);
+  let lc3 = gui_lifecycle_new();
+  check(gui_mobile_dispatch_lifecycle(ref lc3, ref q, GUI_MOBILE_START),
+    "lifecycle event queued");
+  check(!gui_mobile_dispatch_lifecycle(ref lc3, ref q, GUI_MOBILE_PAUSE),
+    "invalid transition not queued");
+  check(gui_mobile_queue_len(ref q) == 1, "only the accepted event is queued");
+  let kind = 0;
+  let code = 0;
+  let id = 0;
+  let qx = 0;
+  let qy = 0;
+  let qtext = "";
+  check(gui_mobile_queue_pop(ref q, ref kind, ref code, ref id, ref qx, ref qy, ref qtext),
+    "pop lifecycle");
+  check(kind == GUI_MOBILE_EVENT_LIFECYCLE && code == GUI_MOBILE_START,
+    "lifecycle payload");
+  check(!gui_mobile_queue_pop(ref q, ref kind, ref code, ref id, ref qx, ref qy, ref qtext),
+    "pop from empty queue");
+  let t3 = gui_touch_new();
+  check(gui_mobile_dispatch_touch(ref t3, ref q, GUI_MOBILE_TOUCH_DOWN, 7,
+      10, 10, 100, 100, 4) == 1, "touch down dispatched");
+  check(gui_mobile_dispatch_touch(ref t3, ref q, GUI_MOBILE_TOUCH_UP, 7,
+      12, 12, 100, 100, 4) == GUI_TOUCH_TAP, "tap dispatched");
+  check(gui_mobile_queue_len(ref q) == 2, "two touch events queued");
+  check(gui_mobile_dispatch_touch(ref t3, ref q, GUI_MOBILE_TOUCH_DOWN, 8,
+      1, 1, 100, 100, 4) == 0 - 1, "full queue refused");
+  check(!gui_touch_has(ref t3, 8), "refused event left no pointer state");
+  check(gui_mobile_queue_clear(ref q) == 2, "clear queue");
+  check(gui_mobile_queue_len(ref q) == 0, "queue empty after clear");
+  // Gesture state kept between frames.
+  let g = gui_gesture_new();
+  check(gui_gesture_feed(ref g, 1, 100, 100, 0, 500, 8) == GUI_GESTURE_MOVED,
+    "gesture press");
+  check(gui_gesture_feed(ref g, 1, 100, 140, 100, 500, 8) == GUI_GESTURE_MOVED,
+    "scroll move");
+  check(gui_gesture_scroll_y(ref g) == 40, "scroll accumulates");
+  check(gui_gesture_feed(ref g, 1, 100, 160, 200, 500, 8) == GUI_GESTURE_MOVED,
+    "scroll again");
+  check(gui_gesture_scroll_y(ref g) == 60, "scroll keeps accumulating");
+  check(gui_gesture_feed(ref g, 1, 100, 160, 600, 500, 8) == GUI_GESTURE_MOVED,
+    "a moved press is not a long press");
+  check(!gui_gesture_long_pressed(ref g), "long press did not fire after movement");
+  let g2 = gui_gesture_new();
+  check(gui_gesture_feed(ref g2, 2, 10, 10, 1000, 500, 8) == GUI_GESTURE_MOVED,
+    "hold starts");
+  check(gui_gesture_feed(ref g2, 2, 12, 11, 1600, 500, 8) ==
+    GUI_GESTURE_LONG_PRESS, "long press fires once");
+  check(gui_gesture_feed(ref g2, 2, 12, 11, 1800, 500, 8) == GUI_GESTURE_MOVED,
+    "long press does not refire");
+  let g3 = gui_gesture_new();
+  let tp = gui_touch_new();
+  check(gui_touch_down(ref tp, 1, 100, 100, 400, 300) &&
+        gui_touch_down(ref tp, 2, 200, 100, 400, 300), "pinch pointers");
+  check(gui_gesture_pinch_begin(ref g3, ref tp, 1, 2), "pinch baseline");
+  check(gui_touch_move(ref tp, 2, 300, 100, 400, 300), "pinch spread");
+  check(gui_gesture_pinch_update(ref g3, ref tp) == 2000,
+    "pinch scale doubles against the baseline");
+  check(gui_touch_cancel(ref tp, 2), "lift one pinch finger");
+  check(gui_gesture_pinch_update(ref g3, ref tp) == 1000,
+    "pinch resets when a finger lifts");
+  // Per-frame consumer: drain queue -> route touch -> feed gestures.
+  let fs = gui_core_new();
+  let fw = must(gui_core_window_create(ref fs, "Frame", 400, 300));
+  let fp = must(gui_core_widget_create(ref fs, fw, "panel", ""));
+  let pset = must(gui_core_widget_set_bounds(ref fs, fp, 0, 0, 400, 300));
+  let fb = must(gui_core_widget_create(ref fs, fp, "button", "B"));
+  let bset = must(gui_core_widget_set_bounds(ref fs, fb, 10, 20, 100, 40));
+  let flc = gui_lifecycle_new();
+  let ft = gui_touch_new();
+  let fq = gui_mobile_queue_new(8);
+  let fg = gui_gesture_new();
+  check(gui_mobile_dispatch_lifecycle(ref flc, ref fq, GUI_MOBILE_START),
+    "frame start queued");
+  check(gui_mobile_dispatch_lifecycle(ref flc, ref fq, GUI_MOBILE_RESUME),
+    "frame resume queued");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_DOWN, 1,
+    15, 25, 400, 300, 4) == 1, "frame down queued");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_MOVE, 1,
+    15, 45, 400, 300, 4) == 1, "frame move queued");
+  let frame = gui_mobile_frame(ref fs, ref flc, ref ft, ref fq, ref fg, fw,
+    160, 1000, 500, 4);
+  check(frame.lifecycle == 2, "frame drained the lifecycle events");
+  check(frame.touches == 2, "frame drained the touch events");
+  check(frame.target == fb, "touch delivered to the button");
+  check(frame.local_x == 5 && frame.local_y == 25,
+    "local coordinates are relative to the target");
+  check(gui_gesture_scroll_y(ref fg) == 20, "frame fed the gesture tracker");
+  check(gui_mobile_queue_len(ref fq) == 0, "frame drained the queue");
+  check(frame.kind == GUI_BUTTON && frame.text_input == 0,
+    "a button is not a text input");
+  let fe = must(gui_core_widget_create(ref fs, fp, "text", "e"));
+  let eset = must(gui_core_widget_set_bounds(ref fs, fe, 10, 100, 100, 40));
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_DOWN, 3,
+    15, 105, 400, 300, 4) == 1, "text touch queued");
+  let frame3 = gui_mobile_frame(ref fs, ref flc, ref ft, ref fq, ref fg, fw,
+    160, 1000, 500, 4);
+  check(frame3.target == fe && frame3.kind == GUI_TEXT &&
+        frame3.text_input == 1, "text input is reported for the IME");
+  let pvset = must(gui_core_widget_set_platform_view(ref fs, fe, true));
+  let pv_scroll = gui_gesture_scroll_y(ref fg);
+  check(must_bool(gui_core_widget_is_platform_view(ref fs, fe)),
+    "widget is a platform view");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_DOWN, 4,
+    15, 105, 400, 300, 4) == 1, "platform view touch queued");
+  let frame4 = gui_mobile_frame(ref fs, ref flc, ref ft, ref fq, ref fg, fw,
+    160, 1000, 500, 4);
+  check(frame4.target == fe && frame4.platform_view == 1,
+    "frame reports the platform view");
+  check(frame4.forwarded == 1 && frame4.action == GUI_MOBILE_TOUCH_DOWN &&
+        frame4.pointer == 4, "platform view event is forwarded");
+  check(frame4.local_x == 5 && frame4.local_y == 5,
+    "forwarded event carries local coordinates");
+  check(gui_gesture_scroll_y(ref fg) == pv_scroll,
+    "platform view input does not feed Seed gestures");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_DOWN, 5,
+    15, 25, 400, 300, 4) == 1, "tap down queued");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_UP, 5,
+    17, 27, 400, 300, 4) == GUI_TOUCH_TAP, "tap up classified");
+  let frame5 = gui_mobile_frame(ref fs, ref flc, ref ft, ref fq, ref fg, fw,
+    160, 1000, 500, 4);
+  check(frame5.gesture == GUI_TOUCH_TAP, "frame reports the tap");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_DOWN, 6,
+    15, 25, 400, 300, 4) == 1, "drag down queued");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_UP, 6,
+    80, 25, 400, 300, 4) == GUI_TOUCH_DRAG, "drag up classified");
+  let frame6 = gui_mobile_frame(ref fs, ref flc, ref ft, ref fq, ref fg, fw,
+    160, 1000, 500, 4);
+  check(frame6.gesture == GUI_TOUCH_DRAG, "frame reports the drag");
+  // Two-finger pinch is begun by the caller and kept updated by the frame.
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_DOWN, 7,
+    100, 100, 400, 300, 4) == 1, "pinch first finger");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_DOWN, 8,
+    200, 100, 400, 300, 4) == 1, "pinch second finger");
+  check(gui_gesture_pinch_begin(ref fg, ref ft, 7, 8), "pinch baseline");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_MOVE, 8,
+    300, 100, 400, 300, 4) == 1, "pinch spread");
+  let frame7 = gui_mobile_frame(ref fs, ref flc, ref ft, ref fq, ref fg, fw,
+    160, 1000, 500, 4);
+  check(frame7.pinch == 2000, "frame reports the pinch scale");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_CANCEL, 8,
+    300, 100, 400, 300, 4) == 1, "lift the second pinch finger");
+  let frame8 = gui_mobile_frame(ref fs, ref flc, ref ft, ref fq, ref fg, fw,
+    160, 1000, 500, 4);
+  check(frame8.pinch == 1000, "pinch ends when a finger lifts");
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_CANCEL, 7,
+    100, 100, 400, 300, 4) == 1, "lift the first pinch finger");
+  let frame9 = gui_mobile_frame(ref fs, ref flc, ref ft, ref fq, ref fg, fw,
+    160, 1000, 500, 4);
+  check(gui_mobile_dispatch_touch(ref ft, ref fq, GUI_MOBILE_TOUCH_DOWN, 2,
+    5, 5, 400, 300, 4) == 1, "frame pointer queued");
+  check(gui_mobile_dispatch_lifecycle(ref flc, ref fq, GUI_MOBILE_PAUSE),
+    "frame pause queued");
+  let frame2 = gui_mobile_frame(ref fs, ref flc, ref ft, ref fq, ref fg, fw,
+    160, 1000, 500, 4);
+  check(frame2.lifecycle == 1, "pause drained");
+  check(gui_touch_pointer_count(ref ft) == 0,
+    "pause dropped pointers inside the frame");
+  // Axis lock, fling velocity and momentum between frames.
+  let g4 = gui_gesture_new();
+  check(gui_gesture_feed(ref g4, 1, 10, 10, 0, 500, 8) == GUI_GESTURE_MOVED,
+    "axis press");
+  check(gui_gesture_axis(ref g4) == 0, "no axis before the threshold");
+  check(gui_gesture_feed(ref g4, 1, 12, 40, 50, 500, 8) == GUI_GESTURE_MOVED,
+    "vertical move");
+  check(gui_gesture_axis(ref g4) == 2, "vertical axis locked");
+  check(gui_gesture_feed(ref g4, 1, 40, 42, 100, 500, 8) == GUI_GESTURE_MOVED,
+    "horizontal move");
+  check(gui_gesture_axis(ref g4) == 2, "axis lock persists");
+  check(gui_gesture_fling_x(ref g4) == 28 && gui_gesture_fling_y(ref g4) == 2,
+    "fling velocity is the last delta");
+  check(gui_gesture_momentum_step(ref g4, 500) == 30, "momentum speed");
+  check(gui_gesture_fling_x(ref g4) == 14 && gui_gesture_fling_y(ref g4) == 1,
+    "momentum decays");
+  check(gui_gesture_momentum_step(ref g4, 500) == 15, "second momentum step");
+  check(gui_gesture_fling_x(ref g4) == 7 && gui_gesture_fling_y(ref g4) == 0,
+    "momentum keeps decaying");
+  gui_gesture_release(ref g4);
+  check(gui_gesture_axis(ref g4) == 0, "release clears the axis lock");
+
+  // Consecutive moves of one pointer coalesce at enqueue time.
+  let cq = gui_mobile_queue_new(8);
+  let ct = gui_touch_new();
+  check(gui_mobile_dispatch_touch(ref ct, ref cq, GUI_MOBILE_TOUCH_DOWN, 1,
+    10, 10, 100, 100, 4) == 1, "coalesce down");
+  check(gui_mobile_dispatch_touch(ref ct, ref cq, GUI_MOBILE_TOUCH_MOVE, 1,
+    20, 20, 100, 100, 4) == 1, "coalesce first move");
+  check(gui_mobile_dispatch_touch(ref ct, ref cq, GUI_MOBILE_TOUCH_MOVE, 1,
+    30, 30, 100, 100, 4) == 1, "coalesce second move");
+  check(gui_mobile_queue_len(ref cq) == 2, "consecutive moves coalesce");
+  let ck = 0;
+  let cc = 0;
+  let ci = 0;
+  let cx = 0;
+  let cy = 0;
+  check(gui_mobile_queue_pop(ref cq, ref ck, ref cc, ref ci, ref cx, ref cy, ref qtext),
+    "pop coalesced down");
+  check(gui_mobile_queue_pop(ref cq, ref ck, ref cc, ref ci, ref cx, ref cy, ref qtext),
+    "pop coalesced move");
+  check(cc == GUI_MOBILE_TOUCH_MOVE && cx == 30 && cy == 30,
+    "coalesced event keeps the last position");
+  // Keyboard/IME events drained by the frame.
+  let kq = gui_mobile_queue_new(4);
+  let klc = gui_lifecycle_new();
+  let kt = gui_touch_new();
+  let kg = gui_gesture_new();
+  check(gui_mobile_dispatch_key(ref kq, 29, 97), "key a queued");
+  check(gui_mobile_dispatch_key(ref kq, 67, 8), "backspace queued");
+  check(!gui_mobile_dispatch_key(ref kq, 0 - 1, 0),
+    "negative keycode refused");
+  let kframe = gui_mobile_frame(ref fs, ref klc, ref kt, ref kq, ref kg, fw,
+    160, 1000, 500, 4);
+  check(kframe.keys == 2, "frame drained the key events");
+  check(kframe.key == 67 && kframe.char == 8,
+    "frame reports the last key and codepoint");
+  // IME composition/preedit events, bounded and drained by the frame.
+  let iq = gui_mobile_queue_new(4);
+  check(gui_mobile_dispatch_ime(ref iq, 0, ""), "ime cancel queued");
+  check(gui_mobile_dispatch_ime(ref iq, 3, "にほ"), "ime preedit queued");
+  check(!gui_mobile_dispatch_ime(ref iq, 0 - 1, "x"),
+    "negative ime cursor refused");
+  let iframe = gui_mobile_frame(ref fs, ref klc, ref kt, ref iq, ref kg, fw,
+    160, 1000, 500, 4);
+  check(iframe.imes == 2, "frame drained the ime events");
+  check(iframe.ime_cursor == 3 && iframe.ime_text == "にほ",
+    "frame reports the last preedit");
+  // Platform view capture: local coords, capture across moves, and cancel on
+  // resize/pause. The frame still reports the target widget kind when later
+  // events (keys/lifecycle) are drained in the same frame.
+  let ps = gui_core_new();
+  let pw = must(gui_core_window_create(ref ps, "PV", 200, 200));
+  let pp = must(gui_core_widget_create(ref ps, pw, "panel", ""));
+  let pps = must(gui_core_widget_set_bounds(ref ps, pp, 0, 0, 200, 200));
+  let pv = must(gui_core_widget_create(ref ps, pp, "button", "V"));
+  let pvs = must(gui_core_widget_set_bounds(ref ps, pv, 20, 30, 100, 50));
+  let pvset = must(gui_core_widget_set_platform_view(ref ps, pv, true));
+  let pq = gui_mobile_queue_new(8);
+  let plc = gui_lifecycle_new();
+  let pt = gui_touch_new();
+  let pg = gui_gesture_new();
+  check(gui_mobile_dispatch_lifecycle(ref plc, ref pq, GUI_MOBILE_START),
+    "pv start");
+  check(gui_mobile_dispatch_lifecycle(ref plc, ref pq, GUI_MOBILE_RESUME),
+    "pv resume");
+  let pf0 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(gui_touch_platform_widget(ref pt) == 0, "no platform capture");
+  check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_DOWN, 1,
+    25, 35, 200, 200, 4) == 1, "pv down queued");
+  let pf1 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(pf1.forwarded == 1 && pf1.target == pv && pf1.local_x == 5 &&
+        pf1.local_y == 5, "platform view receives local coordinates");
+  check(gui_touch_platform_widget(ref pt) == pv,
+    "platform view captured the pointer");
+  check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_MOVE, 1,
+    150, 180, 200, 200, 4) == 1, "pv move outside bounds still captured");
+  let pf2 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(pf2.forwarded == 1 && pf2.target == pv && pf2.local_x == 130 &&
+        pf2.local_y == 150, "captured move keeps local coordinates");
+  check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_UP, 1,
+    30, 40, 200, 200, 8) == GUI_TOUCH_TAP, "pv up in bounds");
+  let pf3 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(pf3.forwarded == 1 && pf3.action == GUI_MOBILE_TOUCH_UP &&
+        gui_touch_platform_widget(ref pt) == 0, "up clears capture");
+  // An out-of-bounds up is refused and keeps the capture; cancel clears it.
+  check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_DOWN, 2,
+    25, 35, 200, 200, 4) == 1, "capture pointer 2");
+  let pf3b = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(gui_touch_platform_widget(ref pt) == pv, "pointer 2 captured");
+  check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_UP, 2,
+    500, 500, 200, 200, 4) == 0 - 1, "out-of-bounds up refused");
+  check(gui_touch_platform_widget(ref pt) == pv,
+    "refused up keeps the capture");
+  check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_CANCEL, 2,
+    25, 35, 200, 200, 4) == 1, "cancel captured pointer");
+  let pf3c = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(pf3c.forwarded == 1 && pf3c.action == GUI_MOBILE_TOUCH_CANCEL &&
+        gui_touch_platform_widget(ref pt) == 0, "cancel clears capture");
+  // Resize cancels an active platform-view capture.
+  check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_DOWN, 3,
+    25, 35, 200, 200, 4) == 1, "capture before resize");
+  let pf5 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(gui_touch_platform_widget(ref pt) == pv, "captured for resize");
+  check(gui_mobile_surface(ref plc, ref pt, 300, 300, 160),
+    "surface resize");
+  let pf6 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(pf6.cancelled == 1 && pf6.cancel_widget == pv &&
+        pf6.cancel_pointer == 3 && pf6.cancel_local_x == 5 &&
+        pf6.cancel_local_y == 5, "resize reports platform-view cancel");
+  check(gui_touch_platform_widget(ref pt) == 0, "resize cleared capture");
+  // Pause cancels an active platform-view capture.
+  check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_DOWN, 4,
+    25, 35, 300, 300, 4) == 1, "capture before pause");
+  let pf7 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(gui_touch_platform_widget(ref pt) == pv, "captured for pause");
+  check(gui_mobile_dispatch_lifecycle(ref plc, ref pq, GUI_MOBILE_PAUSE),
+    "pause queued");
+  let pf8 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(pf8.cancelled == 1 && pf8.cancel_widget == pv &&
+        pf8.cancel_pointer == 4 && pf8.lifecycle == 1,
+    "pause reports platform-view cancel");
+  check(gui_touch_platform_widget(ref pt) == 0, "pause cleared capture");
+
+  // Widget kind survives later key events in the same frame.
+  let pvset2 = must(gui_core_widget_set_platform_view(ref ps, pv, false));
+  check(gui_mobile_dispatch_lifecycle(ref plc, ref pq, GUI_MOBILE_RESUME),
+    "resume for kind test");
+  let kf0 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_DOWN, 5,
+    25, 35, 300, 300, 4) == 1, "kind test down");
+  check(gui_mobile_dispatch_key(ref pq, 29, 97), "kind test key");
+  let kf1 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  check(kf1.target == pv && kf1.kind == GUI_BUTTON && kf1.keys == 1,
+    "frame kind is the widget kind, not the last event kind");
+  print("ok");
+}

@@ -1,0 +1,74 @@
+// android_platform_test.sd — exercises the Seed wrapper over the NDK shim
+// (src/gui_platform/android.sd): open, lifecycle, surface/insets, touch and
+// event draining through the public Result-returning API.
+import "../src/gui_platform/android.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("android platform test failed");
+  }
+}
+
+fn must(r: Result[int, string]) -> int {
+  match r {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(e); }
+  }
+  return 0;
+}
+
+fn main() {
+  let p = must(gui_platform_open());
+  check(p == 1, "platform handle");
+  check(must(gui_platform_dpi(p)) == 160, "default dpi");
+  check(must(gui_platform_android_visible(p)) == 0, "hidden at created");
+  must(gui_platform_android_lifecycle(p, GUI_ANDROID_LIFECYCLE_STARTED));
+  must(gui_platform_android_lifecycle(p, GUI_ANDROID_LIFECYCLE_RESUMED));
+  check(must(gui_platform_android_visible(p)) == 1, "visible when resumed");
+  check(must(gui_platform_android_surface(p, 1080, 2400, 420)) == 1,
+    "surface changed");
+  check(must(gui_platform_android_width(p)) == 1080 &&
+        must(gui_platform_android_height(p)) == 2400, "surface size");
+  must(gui_platform_android_insets(p, 128, 48, 10, 10));
+  check(must(gui_platform_android_safe_width(p)) == 1060 &&
+        must(gui_platform_android_safe_height(p)) == 2224, "safe area");
+  must(gui_platform_android_touch(p, GUI_ANDROID_TOUCH_DOWN, 1, 100, 100));
+  must(gui_platform_android_touch(p, GUI_ANDROID_TOUCH_UP, 1, 102, 101));
+  must(gui_platform_android_key(p, 29, 97));
+  must(gui_platform_android_ime(p, 2, "にほ"));
+  must(gui_platform_clipboard_set(p, "olá"));
+  match gui_platform_clipboard_get(p) {
+    Result.Ok(v) => { check(v == "olá", "clipboard roundtrip"); }
+    Result.Err(e) => { die(e); }
+  }
+  match gui_platform_android_touch(p, GUI_ANDROID_TOUCH_MOVE, 9, 0, 0) {
+    Result.Ok(_) => { die("unknown pointer accepted"); }
+    Result.Err(_) => { }
+  }
+  let kinds = 0;
+  while must(gui_platform_next_event(p)) == 1 {
+    let kind = must(gui_platform_event_android_kind(p));
+    if kind == GUI_ANDROID_EVENT_TOUCH {
+      let code = must(gui_platform_event_android_code(p));
+      if code == GUI_ANDROID_TOUCH_UP {
+        check(must(gui_platform_event_android_result(p)) == 0,
+          "small motion reported as tap");
+      }
+    }
+    if kind == GUI_ANDROID_EVENT_IME {
+      match gui_platform_event_ime_text(p) {
+        Result.Ok(v) => { check(v == "にほ", "ime preedit text"); }
+        Result.Err(e) => { die(e); }
+      }
+    }
+    kinds = kinds + 1;
+  }
+  check(kinds >= 5, "events drained");
+  must(gui_platform_close(p));
+  match gui_platform_dialog_input(p, "t", "p", "a") {
+    Result.Ok(_) => { die("unimplemented dialog claimed success"); }
+    Result.Err(_) => { }
+  }
+  print("ok");
+}

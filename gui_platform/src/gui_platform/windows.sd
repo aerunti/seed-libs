@@ -1,0 +1,1290 @@
+// gui_platform/windows.sd — Win32 target override for the GUI platform package.
+//
+// The legacy Win32 adapter (`sprout_win32.c`, built as sprout_win32.dll by the
+// Sprout gate) supplies the full native workbench controls (RichEdit, list,
+// terminal surface, DPI, clipboard, accessibility, dialogs). This file is the
+// only place that declares those Win32 FFI symbols; seed_gui_backend/windows.sd
+// and other consumers call the `gui_platform_*` wrappers instead.
+//
+// Neutral contract functions keep the same signatures as the Linux/macOS
+// overrides so target-independent code type-checks. The legacy adapter still
+// exposes the surface/input operations through the Win32-specific extension
+// wrappers below; replacing those rich controls with the shared gui_core model
+// is tracked in roadmap-gui-native UI2b follow-up.
+
+
+let G_WIN32_DIALOG_OWNER = 0;
+
+extern fn win32_window_create(title: ptr u8, title_length: int,
+                              width: int, height: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_window_create_hidden(title: ptr u8, title_length: int,
+                                     width: int, height: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_window_show(window: int) -> int from "sprout_win32.dll";
+extern fn win32_window_run(window: int) -> int from "sprout_win32.dll";
+extern fn win32_window_next_event(window: int) -> int from "sprout_win32.dll";
+extern fn win32_window_event_target(window: int) -> int from "sprout_win32.dll";
+extern fn win32_window_region_size(window: int, region: int, axis: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_window_panel_visible(panel: int, fallback: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_window_set_panel_visible(panel: int, visible: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_user_session_read(output: ptr u8, capacity: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_user_session_write(input: ptr u8, length: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_user_recovery_load() -> int from "sprout_win32.dll";
+extern fn win32_user_recovery_status() -> int from "sprout_win32.dll";
+extern fn win32_user_recovery_contains(key: ptr u8, key_length: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_window_close(window: int) -> int from "sprout_win32.dll";
+extern fn win32_window_confirm_close(window: int) -> int from "sprout_win32.dll";
+extern fn win32_menu_set_enabled(command: int, enabled: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_pick_folder(window: int, output: ptr u8, capacity: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_test_dialog_action(action: int, value: ptr u8) -> int
+  from "sprout_win32.dll";
+extern fn win32_test_accessibility_snapshot(window: int, output: ptr u8,
+    capacity: int) -> int from "sprout_win32.dll";
+extern fn win32_test_accessibility_press(widget: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_test_run_uia_probe(exe_utf8: ptr u8, widget: int,
+    set_utf8: ptr u8) -> int from "sprout_win32.dll";
+extern fn win32_test_ime_begin(widget: int, text_utf8: ptr u8) -> int
+  from "sprout_win32.dll";
+extern fn win32_test_ime_commit(widget: int, text_utf8: ptr u8) -> int
+  from "sprout_win32.dll";
+extern fn win32_test_ime_cancel(widget: int) -> int from "sprout_win32.dll";
+extern fn win32_dialog_input(window: int, title: ptr u8, prompt: ptr u8,
+                             action: ptr u8, output: ptr u8, capacity: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_dialog_password(window: int, title: ptr u8, prompt: ptr u8,
+                                output: ptr u8, capacity: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_dialog_select(window: int, title: ptr u8, prompt: ptr u8,
+                              items: ptr u8, output: ptr u8, capacity: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_dialog_quick_open(window: int, title: ptr u8,
+  prompt: ptr u8, items: ptr u8, output: ptr u8, capacity: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_create_workspace_entry(path: ptr u8, path_length: int,
+                                       is_directory: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_move_workspace_entry(source: ptr u8, source_length: int,
+                                     target: ptr u8, target_length: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_workspace_parent_in_root(root: ptr u8, root_length: int,
+  parent: ptr u8, parent_length: int) -> int from "sprout_win32.dll";
+extern fn win32_delete_workspace_entry(path: ptr u8, path_length: int,
+                                       is_directory: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_window_set_region(window: int, region: int, widget: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_create(parent: int, kind: int, text: ptr u8,
+                              text_length: int, bounds: ptr u8)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_layout(widget: int, anchor: int, bounds: ptr u8)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_text(widget: int, text: ptr u8,
+                                text_length: int) -> int from "sprout_win32.dll";
+extern fn win32_widget_set_tooltip(widget: int, text: ptr u8,
+                                   text_length: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_glyph(widget: int, text: ptr u8,
+                                 text_length: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_symbol_font(widget: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_document_set_key(widget: int, key: ptr u8,
+  key_length: int) -> int from "sprout_win32.dll";
+extern fn win32_widget_document_set_dirty(widget: int, dirty: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_document_get_dirty(widget: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_document_discard(widget: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_append_terminal_output(widget: int, text: ptr u8,
+                                              text_length: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_terminal_readback(widget: int, output: ptr u8,
+                                          capacity: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_terminal_scrollback_count(widget: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_terminal_scroll(widget: int, lines: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_terminal_cell_style(widget: int, row: int,
+                                            column: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_terminal_cell_rgb(widget: int, row: int,
+                                         column: int, background_color: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_terminal_feed(widget: int, text: ptr u8,
+                                     text_length: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_terminal_key_read(widget: int, output: ptr u8,
+                                         capacity: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_set_terminal_input(widget: int, enabled: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_terminal_surface(widget: int, enabled: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_readonly(widget: int, readonly: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_code_surface(widget: int, enabled: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_link_editors(primary: int, secondary: int,
+                                    enabled: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_language(widget: int, language: ptr u8,
+                                    language_length: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_diagnostics(widget: int, ranges: ptr u8,
+                                       ranges_length: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_cursor_position(widget: int, part: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_editor_action(widget: int, action: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_zoom(widget: int, delta: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_editor_toggle_word_wrap() -> int
+  from "sprout_win32.dll";
+extern fn win32_editor_set_indentation(tab_size: int, insert_spaces: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_hover_position(widget: int, part: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_show_hover(widget: int, text: ptr u8,
+  text_length: int, keyboard: int) -> int from "sprout_win32.dll";
+extern fn win32_widget_hide_hover() -> int from "sprout_win32.dll";
+extern fn win32_widget_show_completion(widget: int, labels: ptr u8,
+  labels_length: int) -> int from "sprout_win32.dll";
+extern fn win32_widget_completion_selection() -> int from "sprout_win32.dll";
+extern fn win32_widget_hide_completion() -> int from "sprout_win32.dll";
+extern fn win32_widget_goto_line(widget: int, line: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_goto_position(widget: int, line: int, column: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_replace_range(widget: int, range: ptr u8,
+    replacement: ptr u8, replacement_length: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_find_text(widget: int, query: ptr u8,
+                                query_length: int, flags: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_count_text(widget: int, query: ptr u8,
+                                 query_length: int, flags: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_find_again(widget: int, reverse: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_replace_all(widget: int, query: ptr u8,
+                                   query_length: int, replacement: ptr u8,
+                                   replacement_length: int, flags: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_replace_one(widget: int, query: ptr u8,
+                                   query_length: int, replacement: ptr u8,
+                                   replacement_length: int, flags: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_set_password(widget: int, enabled: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_rtf(widget: int, rtf: ptr u8, length: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_background(widget: int, color: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_set_image(widget: int, path: ptr u8, path_length: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_focus(widget: int) -> int from "sprout_win32.dll";
+extern fn win32_widget_set_visible(widget: int, visible: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_widget_text_length(widget: int) -> int from "sprout_win32.dll";
+extern fn win32_widget_size(widget: int, axis: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_widget_get_text(widget: int, output: ptr u8, capacity: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_list_clear(widget: int) -> int from "sprout_win32.dll";
+extern fn win32_list_count(widget: int) -> int from "sprout_win32.dll";
+extern fn win32_list_add(widget: int, text: ptr u8, text_length: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_list_set_item_text(widget: int, item_index: int,
+                                   text: ptr u8, text_length: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_list_get_selected(widget: int, output: ptr u8, capacity: int)
+  -> int from "sprout_win32.dll";
+extern fn win32_list_set_selected(widget: int, item_index: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_list_get_selected_index(widget: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_list_remove(widget: int, item_index: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_splitter_create(window: int, orientation: int, edge: int, position: int,
+                                minimum: int, maximum: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_splitter_set_auto_collapse(window: int, splitter: int,
+                                           threshold: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_splitter_set_collapsed(window: int, splitter: int,
+                                       collapsed: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_splitter_toggle(window: int, splitter: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_splitter_resize(window: int, splitter: int, delta: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_layout_leaf(widget: int) -> int from "sprout_win32.dll";
+extern fn win32_layout_split(window: int, orientation: int, splitter: int,
+                             first: int, second: int) -> int
+  from "sprout_win32.dll";
+extern fn win32_layout_set_root(window: int, node: int) -> int
+  from "sprout_win32.dll";
+
+// --- Win32 legacy adapter wrappers -------------------------------------
+
+pub fn gui_platform_win32_window_create(title: ptr u8, title_length: int, width: int, height: int) -> int {
+  let window = 0;
+  unsafe { window = win32_window_create(title, title_length, width, height); }
+  if window > 0 { G_WIN32_DIALOG_OWNER = window; }
+  return window;
+}
+
+pub fn gui_platform_win32_window_create_hidden(title: ptr u8, title_length: int, width: int, height: int) -> int {
+  let window = 0;
+  unsafe { window = win32_window_create_hidden(title, title_length, width, height); }
+  if window > 0 { G_WIN32_DIALOG_OWNER = window; }
+  return window;
+}
+
+pub fn gui_platform_win32_window_show(window: int) -> int {
+  unsafe { return win32_window_show(window); }
+}
+
+pub fn gui_platform_win32_window_run(window: int) -> int {
+  unsafe { return win32_window_run(window); }
+}
+
+pub fn gui_platform_win32_window_next_event(window: int) -> int {
+  unsafe { return win32_window_next_event(window); }
+}
+
+pub fn gui_platform_win32_window_event_target(window: int) -> int {
+  unsafe { return win32_window_event_target(window); }
+}
+
+pub fn gui_platform_win32_window_region_size(window: int, region: int, axis: int) -> int {
+  unsafe { return win32_window_region_size(window, region, axis); }
+}
+
+pub fn gui_platform_win32_window_panel_visible(panel: int, fallback: int) -> int {
+  unsafe { return win32_window_panel_visible(panel, fallback); }
+}
+
+pub fn gui_platform_win32_window_set_panel_visible(panel: int, visible: int) -> int {
+  unsafe { return win32_window_set_panel_visible(panel, visible); }
+}
+
+pub fn gui_platform_win32_user_session_read(output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_user_session_read(output, capacity); }
+}
+
+pub fn gui_platform_win32_user_session_write(input: ptr u8, length: int) -> int {
+  unsafe { return win32_user_session_write(input, length); }
+}
+
+pub fn gui_platform_win32_user_recovery_load() -> int {
+  unsafe { return win32_user_recovery_load(); }
+}
+
+pub fn gui_platform_win32_user_recovery_status() -> int {
+  unsafe { return win32_user_recovery_status(); }
+}
+
+pub fn gui_platform_win32_user_recovery_contains(key: ptr u8, key_length: int) -> int {
+  unsafe { return win32_user_recovery_contains(key, key_length); }
+}
+
+pub fn gui_platform_win32_window_close(window: int) -> int {
+  unsafe { return win32_window_close(window); }
+}
+
+pub fn gui_platform_win32_window_confirm_close(window: int) -> int {
+  unsafe { return win32_window_confirm_close(window); }
+}
+
+pub fn gui_platform_win32_menu_set_enabled(command: int, enabled: int) -> int {
+  unsafe { return win32_menu_set_enabled(command, enabled); }
+}
+
+pub fn gui_platform_win32_pick_folder(window: int, output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_pick_folder(window, output, capacity); }
+}
+
+pub fn gui_platform_win32_dialog_input(window: int, title: ptr u8, prompt: ptr u8, action: ptr u8, output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_dialog_input(window, title, prompt, action, output, capacity); }
+}
+
+pub fn gui_platform_win32_dialog_password(window: int, title: ptr u8, prompt: ptr u8, output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_dialog_password(window, title, prompt, output, capacity); }
+}
+
+pub fn gui_platform_win32_dialog_select(window: int, title: ptr u8, prompt: ptr u8, items: ptr u8, output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_dialog_select(window, title, prompt, items, output, capacity); }
+}
+
+pub fn gui_platform_win32_dialog_quick_open(window: int, title: ptr u8, prompt: ptr u8, items: ptr u8, output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_dialog_quick_open(window, title, prompt, items, output, capacity); }
+}
+
+pub fn gui_platform_win32_create_workspace_entry(path: ptr u8, path_length: int, is_directory: int) -> int {
+  unsafe { return win32_create_workspace_entry(path, path_length, is_directory); }
+}
+
+pub fn gui_platform_win32_move_workspace_entry(source: ptr u8, source_length: int, target: ptr u8, target_length: int) -> int {
+  unsafe { return win32_move_workspace_entry(source, source_length, target, target_length); }
+}
+
+pub fn gui_platform_win32_workspace_parent_in_root(root: ptr u8, root_length: int, parent: ptr u8, parent_length: int) -> int {
+  unsafe { return win32_workspace_parent_in_root(root, root_length, parent, parent_length); }
+}
+
+pub fn gui_platform_win32_delete_workspace_entry(path: ptr u8, path_length: int, is_directory: int) -> int {
+  unsafe { return win32_delete_workspace_entry(path, path_length, is_directory); }
+}
+
+pub fn gui_platform_win32_window_set_region(window: int, region: int, widget: int) -> int {
+  unsafe { return win32_window_set_region(window, region, widget); }
+}
+
+pub fn gui_platform_win32_widget_create(parent: int, kind: int, text: ptr u8, text_length: int, bounds: ptr u8) -> int {
+  unsafe { return win32_widget_create(parent, kind, text, text_length, bounds); }
+}
+
+pub fn gui_platform_win32_widget_set_layout(widget: int, anchor: int, bounds: ptr u8) -> int {
+  unsafe { return win32_widget_set_layout(widget, anchor, bounds); }
+}
+
+pub fn gui_platform_win32_widget_set_text(widget: int, text: ptr u8, text_length: int) -> int {
+  unsafe { return win32_widget_set_text(widget, text, text_length); }
+}
+
+pub fn gui_platform_win32_widget_set_tooltip(widget: int, text: ptr u8, text_length: int) -> int {
+  unsafe { return win32_widget_set_tooltip(widget, text, text_length); }
+}
+
+pub fn gui_platform_win32_widget_set_glyph(widget: int, text: ptr u8, text_length: int) -> int {
+  unsafe { return win32_widget_set_glyph(widget, text, text_length); }
+}
+
+pub fn gui_platform_win32_widget_set_symbol_font(widget: int) -> int {
+  unsafe { return win32_widget_set_symbol_font(widget); }
+}
+
+pub fn gui_platform_win32_widget_document_set_key(widget: int, key: ptr u8, key_length: int) -> int {
+  unsafe { return win32_widget_document_set_key(widget, key, key_length); }
+}
+
+pub fn gui_platform_win32_widget_document_set_dirty(widget: int, dirty: int) -> int {
+  unsafe { return win32_widget_document_set_dirty(widget, dirty); }
+}
+
+pub fn gui_platform_win32_widget_document_get_dirty(widget: int) -> int {
+  unsafe { return win32_widget_document_get_dirty(widget); }
+}
+
+pub fn gui_platform_win32_widget_document_discard(widget: int) -> int {
+  unsafe { return win32_widget_document_discard(widget); }
+}
+
+pub fn gui_platform_win32_widget_append_terminal_output(widget: int, text: ptr u8, text_length: int) -> int {
+  unsafe { return win32_widget_append_terminal_output(widget, text, text_length); }
+}
+
+pub fn gui_platform_win32_widget_terminal_readback(widget: int, output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_widget_terminal_readback(widget, output, capacity); }
+}
+
+pub fn gui_platform_win32_widget_terminal_scrollback_count(widget: int) -> int {
+  unsafe { return win32_widget_terminal_scrollback_count(widget); }
+}
+
+pub fn gui_platform_win32_widget_terminal_scroll(widget: int, lines: int) -> int {
+  unsafe { return win32_widget_terminal_scroll(widget, lines); }
+}
+
+pub fn gui_platform_win32_widget_terminal_cell_style(widget: int, row: int, column: int) -> int {
+  unsafe { return win32_widget_terminal_cell_style(widget, row, column); }
+}
+
+pub fn gui_platform_win32_widget_terminal_cell_rgb(widget: int, row: int, column: int, background_color: int) -> int {
+  unsafe { return win32_widget_terminal_cell_rgb(widget, row, column, background_color); }
+}
+
+pub fn gui_platform_win32_widget_terminal_feed(widget: int, text: ptr u8, text_length: int) -> int {
+  unsafe { return win32_widget_terminal_feed(widget, text, text_length); }
+}
+
+pub fn gui_platform_win32_widget_terminal_key_read(widget: int, output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_widget_terminal_key_read(widget, output, capacity); }
+}
+
+pub fn gui_platform_win32_widget_set_terminal_input(widget: int, enabled: int) -> int {
+  unsafe { return win32_widget_set_terminal_input(widget, enabled); }
+}
+
+pub fn gui_platform_win32_widget_set_terminal_surface(widget: int, enabled: int) -> int {
+  unsafe { return win32_widget_set_terminal_surface(widget, enabled); }
+}
+
+pub fn gui_platform_win32_widget_set_readonly(widget: int, readonly: int) -> int {
+  unsafe { return win32_widget_set_readonly(widget, readonly); }
+}
+
+pub fn gui_platform_win32_widget_set_code_surface(widget: int, enabled: int) -> int {
+  unsafe { return win32_widget_set_code_surface(widget, enabled); }
+}
+
+pub fn gui_platform_win32_widget_link_editors(primary: int, secondary: int, enabled: int) -> int {
+  unsafe { return win32_widget_link_editors(primary, secondary, enabled); }
+}
+
+pub fn gui_platform_win32_widget_set_language(widget: int, language: ptr u8, language_length: int) -> int {
+  unsafe { return win32_widget_set_language(widget, language, language_length); }
+}
+
+pub fn gui_platform_win32_widget_set_diagnostics(widget: int, ranges: ptr u8, ranges_length: int) -> int {
+  unsafe { return win32_widget_set_diagnostics(widget, ranges, ranges_length); }
+}
+
+pub fn gui_platform_win32_widget_cursor_position(widget: int, part: int) -> int {
+  unsafe { return win32_widget_cursor_position(widget, part); }
+}
+
+pub fn gui_platform_win32_widget_editor_action(widget: int, action: int) -> int {
+  unsafe { return win32_widget_editor_action(widget, action); }
+}
+
+pub fn gui_platform_win32_widget_zoom(widget: int, delta: int) -> int {
+  unsafe { return win32_widget_zoom(widget, delta); }
+}
+
+pub fn gui_platform_win32_editor_toggle_word_wrap() -> int {
+  unsafe { return win32_editor_toggle_word_wrap(); }
+}
+
+pub fn gui_platform_win32_editor_set_indentation(tab_size: int, insert_spaces: int) -> int {
+  unsafe { return win32_editor_set_indentation(tab_size, insert_spaces); }
+}
+
+pub fn gui_platform_win32_widget_hover_position(widget: int, part: int) -> int {
+  unsafe { return win32_widget_hover_position(widget, part); }
+}
+
+pub fn gui_platform_win32_widget_show_hover(widget: int, text: ptr u8, text_length: int, keyboard: int) -> int {
+  unsafe { return win32_widget_show_hover(widget, text, text_length, keyboard); }
+}
+
+pub fn gui_platform_win32_widget_hide_hover() -> int {
+  unsafe { return win32_widget_hide_hover(); }
+}
+
+pub fn gui_platform_win32_widget_show_completion(widget: int, labels: ptr u8, labels_length: int) -> int {
+  unsafe { return win32_widget_show_completion(widget, labels, labels_length); }
+}
+
+pub fn gui_platform_win32_widget_completion_selection() -> int {
+  unsafe { return win32_widget_completion_selection(); }
+}
+
+pub fn gui_platform_win32_widget_hide_completion() -> int {
+  unsafe { return win32_widget_hide_completion(); }
+}
+
+pub fn gui_platform_win32_widget_goto_line(widget: int, line: int) -> int {
+  unsafe { return win32_widget_goto_line(widget, line); }
+}
+
+pub fn gui_platform_win32_widget_goto_position(widget: int, line: int, column: int) -> int {
+  unsafe { return win32_widget_goto_position(widget, line, column); }
+}
+
+pub fn gui_platform_win32_widget_replace_range(widget: int, range: ptr u8, replacement: ptr u8, replacement_length: int) -> int {
+  unsafe { return win32_widget_replace_range(widget, range, replacement, replacement_length); }
+}
+
+pub fn gui_platform_win32_widget_find_text(widget: int, query: ptr u8, query_length: int, flags: int) -> int {
+  unsafe { return win32_widget_find_text(widget, query, query_length, flags); }
+}
+
+pub fn gui_platform_win32_widget_count_text(widget: int, query: ptr u8, query_length: int, flags: int) -> int {
+  unsafe { return win32_widget_count_text(widget, query, query_length, flags); }
+}
+
+pub fn gui_platform_win32_widget_find_again(widget: int, reverse: int) -> int {
+  unsafe { return win32_widget_find_again(widget, reverse); }
+}
+
+pub fn gui_platform_win32_widget_replace_all(widget: int, query: ptr u8, query_length: int, replacement: ptr u8, replacement_length: int, flags: int) -> int {
+  unsafe { return win32_widget_replace_all(widget, query, query_length, replacement, replacement_length, flags); }
+}
+
+pub fn gui_platform_win32_widget_replace_one(widget: int, query: ptr u8, query_length: int, replacement: ptr u8, replacement_length: int, flags: int) -> int {
+  unsafe { return win32_widget_replace_one(widget, query, query_length, replacement, replacement_length, flags); }
+}
+
+pub fn gui_platform_win32_widget_set_password(widget: int, enabled: int) -> int {
+  unsafe { return win32_widget_set_password(widget, enabled); }
+}
+
+pub fn gui_platform_win32_widget_set_rtf(widget: int, rtf: ptr u8, length: int) -> int {
+  unsafe { return win32_widget_set_rtf(widget, rtf, length); }
+}
+
+pub fn gui_platform_win32_widget_set_background(widget: int, color: int) -> int {
+  unsafe { return win32_widget_set_background(widget, color); }
+}
+
+pub fn gui_platform_win32_widget_set_image(widget: int, path: ptr u8, path_length: int) -> int {
+  unsafe { return win32_widget_set_image(widget, path, path_length); }
+}
+
+pub fn gui_platform_win32_widget_focus(widget: int) -> int {
+  unsafe { return win32_widget_focus(widget); }
+}
+
+pub fn gui_platform_win32_widget_set_visible(widget: int, visible: int) -> int {
+  unsafe { return win32_widget_set_visible(widget, visible); }
+}
+
+pub fn gui_platform_win32_widget_text_length(widget: int) -> int {
+  unsafe { return win32_widget_text_length(widget); }
+}
+
+pub fn gui_platform_win32_widget_size(widget: int, axis: int) -> int {
+  unsafe { return win32_widget_size(widget, axis); }
+}
+
+pub fn gui_platform_win32_widget_get_text(widget: int, output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_widget_get_text(widget, output, capacity); }
+}
+
+pub fn gui_platform_win32_list_clear(widget: int) -> int {
+  unsafe { return win32_list_clear(widget); }
+}
+
+pub fn gui_platform_win32_list_count(widget: int) -> int {
+  unsafe { return win32_list_count(widget); }
+}
+
+pub fn gui_platform_win32_list_add(widget: int, text: ptr u8, text_length: int) -> int {
+  unsafe { return win32_list_add(widget, text, text_length); }
+}
+
+pub fn gui_platform_win32_list_set_item_text(widget: int, item_index: int, text: ptr u8, text_length: int) -> int {
+  unsafe { return win32_list_set_item_text(widget, item_index, text, text_length); }
+}
+
+pub fn gui_platform_win32_list_get_selected(widget: int, output: ptr u8, capacity: int) -> int {
+  unsafe { return win32_list_get_selected(widget, output, capacity); }
+}
+
+pub fn gui_platform_win32_list_set_selected(widget: int, item_index: int) -> int {
+  unsafe { return win32_list_set_selected(widget, item_index); }
+}
+
+pub fn gui_platform_win32_list_get_selected_index(widget: int) -> int {
+  unsafe { return win32_list_get_selected_index(widget); }
+}
+
+pub fn gui_platform_win32_list_remove(widget: int, item_index: int) -> int {
+  unsafe { return win32_list_remove(widget, item_index); }
+}
+
+pub fn gui_platform_win32_splitter_create(window: int, orientation: int, edge: int, position: int, minimum: int, maximum: int) -> int {
+  unsafe { return win32_splitter_create(window, orientation, edge, position, minimum, maximum); }
+}
+
+pub fn gui_platform_win32_splitter_set_auto_collapse(window: int, splitter: int, threshold: int) -> int {
+  unsafe { return win32_splitter_set_auto_collapse(window, splitter, threshold); }
+}
+
+pub fn gui_platform_win32_splitter_set_collapsed(window: int, splitter: int, collapsed: int) -> int {
+  unsafe { return win32_splitter_set_collapsed(window, splitter, collapsed); }
+}
+
+pub fn gui_platform_win32_splitter_toggle(window: int, splitter: int) -> int {
+  unsafe { return win32_splitter_toggle(window, splitter); }
+}
+
+pub fn gui_platform_win32_splitter_resize(window: int, splitter: int, delta: int) -> int {
+  unsafe { return win32_splitter_resize(window, splitter, delta); }
+}
+
+pub fn gui_platform_win32_layout_leaf(widget: int) -> int {
+  unsafe { return win32_layout_leaf(widget); }
+}
+
+pub fn gui_platform_win32_layout_split(window: int, orientation: int, splitter: int, first: int, second: int) -> int {
+  unsafe { return win32_layout_split(window, orientation, splitter, first, second); }
+}
+
+pub fn gui_platform_win32_layout_set_root(window: int, node: int) -> int {
+  unsafe { return win32_layout_set_root(window, node); }
+}
+
+// --- Portable contract surface (neutral Win32 GDI shim, native/windows.c) ---
+// The neutral surface is a self-contained GDI shim built as
+// libseed_gui_windows.dll. Rich Sprout workbench controls still use the legacy
+// Win32 extension wrappers above (gui_platform_win32_*).
+
+extern fn sgp_open() -> int from "libseed_gui_windows.dll";
+extern fn sgp_close(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_flush(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_dpi(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_create(platform: int, parent: int, x: int, y: int,
+                            width: int, height: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_destroy(platform: int, window: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_show(platform: int, window: int, visible: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_move(platform: int, window: int, x: int, y: int,
+                          width: int, height: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_fill(platform: int, window: int, rgb: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_text(platform: int, window: int, x: int, y: int,
+                          text: ptr u8, length: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_title(platform: int, window: int, title: ptr u8,
+                           length: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_focus(platform: int, window: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_close_protocol(platform: int, window: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_pixel(platform: int, window: int, x: int, y: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_fill_rect(platform: int, window: int, packed: ptr u8,
+    packed_len: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_text_rgb(platform: int, window: int, packed: ptr u8,
+    packed_len: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_clipboard_set(platform: int, text: ptr u8, length: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_clipboard_get(platform: int, out: ptr u8, capacity: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_next_event(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_event_window(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_event_x(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_event_y(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_event_key(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_event_char(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_path_lstat_kind(path: ptr u8) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_path_delete_allowed(path: ptr u8) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_terminal_start(program: ptr u8, arguments: ptr u8,
+    directory: ptr u8, columns: int, rows: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_terminal_start_confined(program: ptr u8, arguments: ptr u8,
+    directory: ptr u8, columns: int, rows: int, policy: ptr u8) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_terminal_resize(session: int, columns: int, rows: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_terminal_write(session: int, data: ptr u8, length: int)
+  -> int from "libseed_gui_windows.dll";
+extern fn sgp_terminal_read(session: int, output: ptr u8, capacity: int,
+    timeout_ms: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_terminal_status(session: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_terminal_close(session: int, terminate: int) -> int
+  from "libseed_gui_windows.dll";
+
+fn gui_platform_win_bytes(text: string) -> bytes {
+  let result = buffer(len(text) + 1);
+  let index = 0;
+  while index < len(text) {
+    result[index] = byte_at(text, index);
+    index = index + 1;
+  }
+  return result;
+}
+
+pub fn gui_platform_open() -> Result[int, string] {
+  let handle = 0;
+  unsafe { handle = sgp_open(); }
+  if handle == 0 { return Result.Err("Windows GUI surface could not start"); }
+  return Result.Ok(handle);
+}
+
+pub fn gui_platform_close(platform: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_close(platform); }
+  if status != 0 { return Result.Err("Windows GUI surface close failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_flush(platform: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_flush(platform); }
+  if status != 0 { return Result.Err("Windows GUI surface flush failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_dpi(platform: int) -> Result[int, string] {
+  let dpi = 0;
+  unsafe { dpi = sgp_dpi(platform); }
+  if dpi <= 0 { return Result.Err("Windows DPI could not be measured"); }
+  return Result.Ok(dpi);
+}
+
+pub fn gui_platform_window_create(platform: int, parent: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  let window = 0;
+  unsafe { window = sgp_window_create(platform, parent, x, y, width, height); }
+  if window == 0 { return Result.Err("Windows GUI window creation failed"); }
+  return Result.Ok(window);
+}
+
+pub fn gui_platform_window_destroy(platform: int, window: int)
+  -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_destroy(platform, window); }
+  if status != 0 { return Result.Err("Windows GUI window destroy failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_show(platform: int, window: int, visible: bool)
+  -> Result[int, string] {
+  let shown = 0;
+  if visible { shown = 1; }
+  let status = 0;
+  unsafe { status = sgp_window_show(platform, window, shown); }
+  if status != 0 { return Result.Err("Windows GUI visibility change failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_move(platform: int, window: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_move(platform, window, x, y, width, height); }
+  if status != 0 { return Result.Err("Windows GUI window move failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_fill(platform: int, window: int, rgb: int)
+  -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_fill(platform, window, rgb); }
+  if status != 0 { return Result.Err("Windows GUI window fill failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_text(platform: int, window: int, x: int, y: int,
+                                text: string) -> Result[int, string] {
+  let raw = bytes(text);
+  let status = 0;
+  unsafe {
+    status = sgp_window_text(platform, window, x, y, bytes_ptr(raw), len(raw));
+  }
+  if status != 0 { return Result.Err("Windows GUI text drawing failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_title(platform: int, window: int, title: string)
+  -> Result[int, string] {
+  let raw = bytes(title);
+  let status = 0;
+  unsafe {
+    status = sgp_window_title(platform, window, bytes_ptr(raw), len(raw));
+  }
+  if status != 0 { return Result.Err("Windows GUI window title failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_focus(platform: int, window: int)
+  -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_focus(platform, window); }
+  if status != 0 { return Result.Err("Windows GUI window focus failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_close_protocol(platform: int, window: int)
+  -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_close_protocol(platform, window); }
+  if status != 0 { return Result.Err("Windows GUI close protocol failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_pixel(platform: int, window: int, x: int, y: int)
+  -> Result[int, string] {
+  let rgb = 0;
+  unsafe { rgb = sgp_window_pixel(platform, window, x, y); }
+  if rgb < 0 { return Result.Err("Windows GUI pixel readback failed"); }
+  return Result.Ok(rgb);
+}
+
+pub fn gui_platform_next_event(platform: int) -> Result[int, string] {
+  let kind = 0;
+  unsafe { kind = sgp_next_event(platform); }
+  if kind <= 0 { return Result.Err("Windows GUI event read failed"); }
+  return Result.Ok(kind);
+}
+
+pub fn gui_platform_event_window(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_window(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_event_x(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_x(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_event_y(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_y(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_event_key(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_key(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_event_char(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_char(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_clipboard_get(platform: int) -> Result[string, string] {
+  let output = buffer(65536);
+  let length = 0;
+  unsafe { length = sgp_clipboard_get(platform, bytes_ptr(output), 65536); }
+  if length == -2 { return Result.Err("Windows clipboard text exceeds 65536 bytes"); }
+  if length < 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_clipboard_set(platform: int, text: string)
+  -> Result[int, string] {
+  if len(text) > 65536 { return Result.Err("clipboard text exceeds 65536 bytes"); }
+  let raw = bytes(text);
+  let status = 0;
+  unsafe { status = sgp_clipboard_set(platform, bytes_ptr(raw), len(raw)); }
+  if status != 0 { return Result.Err("Windows clipboard write failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_pick_folder(platform: int, title: string)
+  -> Result[string, string] {
+  if len(title) > 256 {
+    return Result.Err("Folder picker title exceeds 256 bytes");
+  }
+  let output = buffer(131072);
+  let length = 0;
+  unsafe {
+    length = gui_platform_win32_pick_folder(G_WIN32_DIALOG_OWNER, bytes_ptr(output), len(output));
+  }
+  if length == -1 { return Result.Ok(""); }
+  if length < 0 { return Result.Err("Windows folder picker failed"); }
+  if length > len(output) { return Result.Err("Folder picker result exceeded its read buffer"); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_dialog_input(platform: int, title: string, prompt: string,
+                                 action: string) -> Result[string, string] {
+  let title_bytes = gui_platform_win_bytes(title);
+  let prompt_bytes = gui_platform_win_bytes(prompt);
+  let action_bytes = gui_platform_win_bytes(action);
+  let output = buffer(131072);
+  let length = 0;
+  unsafe {
+    length = gui_platform_win32_dialog_input(G_WIN32_DIALOG_OWNER, bytes_ptr(title_bytes),
+      bytes_ptr(prompt_bytes), bytes_ptr(action_bytes), bytes_ptr(output),
+      len(output));
+  }
+  if length == -1 { return Result.Ok(""); }
+  if length < 0 { return Result.Err("Windows name dialog failed"); }
+  if length > len(output) { return Result.Err("Name dialog result exceeded its read buffer"); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_dialog_password(platform: int, title: string, prompt: string)
+  -> Result[string, string] {
+  let title_bytes = gui_platform_win_bytes(title);
+  let prompt_bytes = gui_platform_win_bytes(prompt);
+  let output = buffer(4096);
+  let length = 0;
+  unsafe {
+    length = gui_platform_win32_dialog_password(G_WIN32_DIALOG_OWNER, bytes_ptr(title_bytes),
+      bytes_ptr(prompt_bytes), bytes_ptr(output), len(output));
+  }
+  if length == -1 { return Result.Ok(""); }
+  if length < 0 { return Result.Err("Windows password dialog failed"); }
+  if length > len(output) { return Result.Err("Password dialog result exceeded its read buffer"); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_dialog_select(platform: int, title: string, prompt: string,
+                                  items: string) -> Result[string, string] {
+  if len(items) == 0 || len(items) > 524288 {
+    return Result.Err("Selection list is empty or exceeds 512 KiB");
+  }
+  let title_bytes = gui_platform_win_bytes(title);
+  let prompt_bytes = gui_platform_win_bytes(prompt);
+  let item_bytes = gui_platform_win_bytes(items);
+  let output = buffer(4096);
+  let length = 0;
+  unsafe {
+    length = gui_platform_win32_dialog_select(G_WIN32_DIALOG_OWNER, bytes_ptr(title_bytes),
+      bytes_ptr(prompt_bytes), bytes_ptr(item_bytes), bytes_ptr(output),
+      len(output));
+  }
+  if length == -1 { return Result.Ok(""); }
+  if length < 0 { return Result.Err("Windows selection dialog failed"); }
+  if length > len(output) { return Result.Err("Selection result exceeded its read buffer"); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_dialog_quick_open(platform: int, title: string, prompt: string,
+    items: string) -> Result[string, string] {
+  if len(items) == 0 || len(items) > 524288 {
+    return Result.Err("Quick Open file list is empty or exceeds 512 KiB");
+  }
+  let title_bytes = gui_platform_win_bytes(title);
+  let prompt_bytes = gui_platform_win_bytes(prompt);
+  let item_bytes = gui_platform_win_bytes(items);
+  let output = buffer(131072);
+  let length = 0;
+  unsafe {
+    length = gui_platform_win32_dialog_quick_open(G_WIN32_DIALOG_OWNER, bytes_ptr(title_bytes),
+      bytes_ptr(prompt_bytes), bytes_ptr(item_bytes), bytes_ptr(output),
+      len(output));
+  }
+  if length == -1 { return Result.Ok(""); }
+  if length < 0 { return Result.Err("Windows Quick Open dialog failed"); }
+  if length > len(output) { return Result.Err("Quick Open result exceeded its read buffer"); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+// UI5 accessibility metadata hooks: Win32's legacy controls expose MSAA
+// directly, so the neutral platform shim accepts the sync calls as no-ops.
+pub fn gui_platform_window_accessible(platform: int, window: int,
+    role: string, label: string, description: string, language: string)
+  -> Result[int, string] {
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_accessible_state(platform: int, window: int,
+    flags: int, actions: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn gui_platform_window_accessible_text(platform: int, window: int,
+    text: string, caret: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_event_ime_text(platform: int) -> Result[string, string] {
+  return Result.Ok("");
+}
+
+pub fn gui_platform_event_ime_cursor(platform: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_ime_mark(platform: int, window: int, text: string,
+    cursor: int) -> Result[int, string] {
+  return Result.Err("IME mark test hook is macOS-only");
+}
+
+pub fn gui_platform_test_accessibility_snapshot(platform: int, window: int)
+  -> Result[string, string] {
+  return Result.Ok("");
+}
+
+pub fn gui_platform_test_accessibility_press(platform: int, window: int,
+    label: string) -> Result[int, string] {
+  return Result.Err("Windows accessibility press probe is not implemented");
+}
+
+pub fn gui_platform_win32_test_dialog_action(action: int, value: string)
+  -> Result[int, string] {
+  let value_bytes = gui_platform_win_bytes(value);
+  let status = 0;
+  unsafe { status = win32_test_dialog_action(action, bytes_ptr(value_bytes)); }
+  if status != 0 { return Result.Err("Windows dialog test hook rejected the action"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_win_has_nul(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 0 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn gui_platform_terminal_start(program: string, arguments: string,
+    directory: string, columns: int, rows: int) -> Result[int, string] {
+  if len(program) == 0 || len(program) > 32768 ||
+     len(arguments) > 32768 || len(directory) > 32768 ||
+     gui_platform_win_has_nul(program) ||
+     gui_platform_win_has_nul(arguments) ||
+     gui_platform_win_has_nul(directory) {
+    return Result.Err("terminal start arguments are invalid");
+  }
+  if columns < 2 || columns > 500 || rows < 1 || rows > 200 {
+    return Result.Err("terminal dimensions are out of range");
+  }
+  let program_bytes = gui_platform_win_bytes(program);
+  let argument_bytes = gui_platform_win_bytes(arguments);
+  let directory_bytes = gui_platform_win_bytes(directory);
+  let handle = 0;
+  unsafe {
+    handle = sgp_terminal_start(bytes_ptr(program_bytes),
+      bytes_ptr(argument_bytes), bytes_ptr(directory_bytes), columns, rows);
+  }
+  if handle == -1 { return Result.Err("terminal start arguments are invalid"); }
+  if handle == -2 { return Result.Err("terminal session limit reached"); }
+  if handle == -3 { return Result.Err("terminal start arguments are invalid UTF-8"); }
+  if handle == -4 { return Result.Err("terminal process allocation failed"); }
+  if handle == -5 { return Result.Err("terminal pipes could not be created"); }
+  if handle == -7 { return Result.Err("terminal pseudo-console attributes failed"); }
+  if handle == -8 { return Result.Err("Windows pseudo-console is unavailable"); }
+  if handle == -9 { return Result.Err("terminal pseudo-console could not be created"); }
+  if handle <= -1000 {
+    return Result.Err("terminal process creation failed with error " +
+      str(-handle - 1000));
+  }
+  if handle <= 0 { return Result.Err("terminal session could not be started"); }
+  return Result.Ok(handle);
+}
+
+pub fn gui_platform_terminal_resize(session: int, columns: int, rows: int)
+  -> Result[int, string] {
+  if columns < 2 || columns > 500 || rows < 1 || rows > 200 {
+    return Result.Err("terminal dimensions are out of range");
+  }
+  let status = 0;
+  unsafe { status = sgp_terminal_resize(session, columns, rows); }
+  if status == -1 { return Result.Err("terminal session or dimensions are invalid"); }
+  if status != 0 { return Result.Err("terminal pseudo-console resize failed"); }
+  return Result.Ok(status);
+}
+
+pub fn gui_platform_terminal_write(session: int, text: string)
+  -> Result[int, string] {
+  if gui_platform_win_has_nul(text) {
+    return Result.Err("terminal input contains NUL");
+  }
+  let data = gui_platform_win_bytes(text);
+  let count = 0;
+  unsafe { count = sgp_terminal_write(session, bytes_ptr(data), len(text)); }
+  if count == -1 { return Result.Err("terminal input arguments are invalid"); }
+  if count < 0 { return Result.Err("terminal input pipe is closed"); }
+  return Result.Ok(count);
+}
+
+pub fn gui_platform_terminal_read(session: int, capacity: int,
+    timeout_ms: int) -> Result[string, string] {
+  if capacity < 8 || capacity > 65536 || timeout_ms < 0 ||
+     timeout_ms > 600000 {
+    return Result.Err("terminal read capacity or timeout is outside its limits");
+  }
+  let output = buffer(capacity);
+  let count = 0;
+  unsafe {
+    count = sgp_terminal_read(session, bytes_ptr(output), capacity, timeout_ms);
+  }
+  if count == -1 { return Result.Err("terminal read arguments are invalid"); }
+  if count == -2 { return Result.Err("terminal output pipe failed"); }
+  if count == -3 { return Result.Err("terminal session ended inside a UTF-8 character"); }
+  if count == -4 { return Result.Err("terminal output is not valid UTF-8"); }
+  if count < 0 { return Result.Err("terminal output read failed"); }
+  if count == 0 { return Result.Ok(""); }
+  return Result.Ok(string_from_bytes(output, count));
+}
+
+pub fn gui_platform_terminal_status(session: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_terminal_status(session); }
+  if status == -2 { return Result.Err("terminal session handle is invalid"); }
+  return Result.Ok(status);
+}
+
+pub fn gui_platform_terminal_close(session: int, terminate: bool)
+  -> Result[int, string] {
+  let force = 0;
+  if terminate { force = 1; }
+  let status = 0;
+  unsafe { status = sgp_terminal_close(session, force); }
+  if status != 0 { return Result.Err("terminal session handle is invalid"); }
+  return Result.Ok(status);
+}
+
+fn gui_platform_win_pack_i32(ref data: bytes, offset: int, value: int) {
+  let v = value;
+  if v < 0 { v = v + 4294967296; }
+  data[offset] = u8(v & 255);
+  data[offset + 1] = u8((v >> 8) & 255);
+  data[offset + 2] = u8((v >> 16) & 255);
+  data[offset + 3] = u8((v >> 24) & 255);
+}
+
+pub fn gui_platform_window_fill_rect(platform: int, window: int, x: int,
+    y: int, width: int, height: int, rgb: int) -> Result[int, string] {
+  if width < 1 || height < 1 || width > 32768 || height > 32768 ||
+     x < 0 - 32768 || x > 32767 || y < 0 - 32768 || y > 32767 ||
+     rgb < 0 || rgb > 16777215 {
+    return Result.Err("window rect bounds are out of range");
+  }
+  let packed = buffer(20);
+  gui_platform_win_pack_i32(ref packed, 0, x);
+  gui_platform_win_pack_i32(ref packed, 4, y);
+  gui_platform_win_pack_i32(ref packed, 8, width);
+  gui_platform_win_pack_i32(ref packed, 12, height);
+  gui_platform_win_pack_i32(ref packed, 16, rgb);
+  let status = 0;
+  unsafe {
+    status = sgp_window_fill_rect(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("window rect fill failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_text_rgb(platform: int, window: int, x: int,
+    y: int, rgb: int, text: string) -> Result[int, string] {
+  if len(text) > 65536 || x < 0 - 32768 || x > 32767 ||
+     y < 0 - 32768 || y > 32767 || rgb < 0 || rgb > 16777215 {
+    return Result.Err("window text color arguments are out of range");
+  }
+  if len(text) == 0 { return Result.Ok(0); }
+  let packed = buffer(12 + len(text));
+  gui_platform_win_pack_i32(ref packed, 0, x);
+  gui_platform_win_pack_i32(ref packed, 4, y);
+  gui_platform_win_pack_i32(ref packed, 8, rgb);
+  let i = 0;
+  while i < len(text) {
+    packed[12 + i] = byte_at(text, i);
+    i = i + 1;
+  }
+  let status = 0;
+  unsafe {
+    status = sgp_window_text_rgb(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("window text color draw failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_sandbox_confine(root: string, control: string,
+    program: string, capabilities: int) -> Result[int, string] {
+  return Result.Err("in-process confinement unavailable on Windows (use gui_platform_terminal_start_confined spawner)");
+}
+
+pub fn gui_platform_terminal_start_confined(program: string, arguments: string,
+    directory: string, columns: int, rows: int, control: string,
+    capabilities: int) -> Result[int, string] {
+  if capabilities < 0 || capabilities > 3 {
+    return Result.Err("sandbox capabilities exceed the known mask");
+  }
+  if len(program) == 0 || len(program) > 1024 ||
+     len(arguments) > 4096 || len(directory) == 0 ||
+     len(control) == 0 {
+    return Result.Err("confined terminal start arguments are invalid");
+  }
+  let program_bytes = gui_platform_win_bytes(program);
+  let argument_bytes = gui_platform_win_bytes(arguments);
+  let directory_bytes = gui_platform_win_bytes(directory);
+  let policy_text = control + "\n" + str(capabilities);
+  let policy_bytes = gui_platform_win_bytes(policy_text);
+  let handle = 0;
+  unsafe {
+    handle = sgp_terminal_start_confined(bytes_ptr(program_bytes),
+      bytes_ptr(argument_bytes), bytes_ptr(directory_bytes), columns, rows,
+      bytes_ptr(policy_bytes));
+  }
+  if handle == -1 { return Result.Err("terminal start arguments are invalid"); }
+  if handle == -2 { return Result.Err("terminal session limit reached"); }
+  if handle == -3 { return Result.Err("terminal start arguments are invalid UTF-8"); }
+  if handle == -4 { return Result.Err("terminal process allocation failed"); }
+  if handle == -5 { return Result.Err("terminal pipes could not be created"); }
+  if handle == -7 { return Result.Err("terminal pseudo-console attributes failed"); }
+  if handle == -8 { return Result.Err("Windows pseudo-console is unavailable"); }
+  if handle == -9 { return Result.Err("terminal pseudo-console could not be created"); }
+  if handle == -10 { return Result.Err("kernel confinement setup failed on Windows (AppContainer/ACL setup failed)"); }
+  if handle <= -1100 {
+    return Result.Err("kernel confinement job assignment failed with error " +
+      str(-handle - 1100));
+  }
+  if handle <= -1000 {
+    return Result.Err("confined terminal process creation failed with error " +
+      str(-handle - 1000));
+  }
+  if handle <= 0 { return Result.Err("terminal session could not be started"); }
+  return Result.Ok(handle);
+}
+
+pub fn gui_platform_path_lstat_kind(path: string) -> Result[int, string] {
+  if len(path) == 0 || len(path) > 4096 {
+    return Result.Err("path lstat arguments are invalid");
+  }
+  let raw = gui_platform_win_bytes(path);
+  let kind = 0;
+  unsafe { kind = sgp_path_lstat_kind(bytes_ptr(raw)); }
+  if kind < 0 - 1 { return Result.Err("path lstat failed"); }
+  return Result.Ok(kind);
+}
+
+pub fn gui_platform_path_delete_allowed(path: string) -> Result[int, string] {
+  if len(path) == 0 || len(path) > 4096 {
+    return Result.Err("path delete check arguments are invalid");
+  }
+  let raw = gui_platform_win_bytes(path);
+  let allowed = 0;
+  unsafe { allowed = sgp_path_delete_allowed(bytes_ptr(raw)); }
+  if allowed < 0 { return Result.Err("path delete check failed"); }
+  return Result.Ok(allowed);
+}
+
+pub fn gui_platform_win32_test_accessibility_snapshot(window: int, output: ptr u8,
+    capacity: int) -> int {
+  unsafe { return win32_test_accessibility_snapshot(window, output, capacity); }
+}
+
+pub fn gui_platform_win32_test_accessibility_press(widget: int) -> int {
+  unsafe { return win32_test_accessibility_press(widget); }
+}
+
+pub fn gui_platform_win32_test_run_uia_probe(exe_utf8: ptr u8, widget: int,
+    set_utf8: ptr u8) -> int {
+  unsafe { return win32_test_run_uia_probe(exe_utf8, widget, set_utf8); }
+}
+
+pub fn gui_platform_win32_test_ime_begin(widget: int, text_utf8: ptr u8) -> int {
+  unsafe { return win32_test_ime_begin(widget, text_utf8); }
+}
+pub fn gui_platform_win32_test_ime_commit(widget: int, text_utf8: ptr u8) -> int {
+  unsafe { return win32_test_ime_commit(widget, text_utf8); }
+}
+pub fn gui_platform_win32_test_ime_cancel(widget: int) -> int {
+  unsafe { return win32_test_ime_cancel(widget); }
+}
+
+pub fn gui_platform_test_accessibility_notifications(platform: int,
+    window: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_run_external_ax_probe(probe_path: string,
+    label: string, timeout_ms: int) -> Result[int, string] {
+  return Result.Err("external AXObserver probe is macOS-only");
+}

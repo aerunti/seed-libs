@@ -1,0 +1,381 @@
+import "../src/resolver.sd";
+import "../../dns/src/dns.sd";
+import "../../net/src/net.sd";
+import "../../text/src/text.sd";
+import "../../fs/src/fs.sd";
+import "../../sqlite/src/sqlite.sd";
+import "../../db/src/db.sd";
+const TEST_PORT = 15354;
+const PRIMARY_PORT = 15355;
+fn check(ok: bool, msg: string) { if !ok { print("FAIL: " + msg); die("resolver test failed: " + msg); } }
+fn fake_dns(port: int, log_path: string) -> int {
+  let addr = buffer(4); addr[0] = 127; addr[3] = 1;
+  let cache_q = 0;
+  match net_udp_bind(addr, port) {
+    Result.Ok(udp) => {
+      let ign = net_set_timeout(udp, 20);
+      let t0 = clock_monotonic_ms();
+      while clock_monotonic_ms() - t0 < 1000 {
+        match net_udp_recv_from(udp, 4096) {
+          Result.Ok(packet) => {
+            let peer = buffer(4);
+            peer[0] = byte_at(packet, 0); peer[1] = byte_at(packet, 1); peer[2] = byte_at(packet, 2); peer[3] = byte_at(packet, 3);
+            let pport = int(byte_at(packet, 4)) * 256 + int(byte_at(packet, 5));
+            let qb = buffer(len(packet) - 6);
+            let k = 6; while k < len(packet) { qb[k - 6] = byte_at(packet, k); k = k + 1; }
+            let qm = dns_message_new();
+            match dns_message_parse(qb, ref qm) {
+              Result.Ok(off) => {
+                let ans = List[DnsRecord]();
+                let rcode = 3;
+                let ign_log = fs_append_text(log_path, qm.qname + ":" + str(qm.qtype) + "\n");
+                if qm.qtype == 1 && qm.qname == "host.example.com" {
+                  push(ref ans, DnsRecord { name: qm.qname, rtype: 1, rclass: 1, ttl: 60, rdata: "203.0.113.9" });
+                  rcode = 0;
+                } else if qm.qtype == 16 && qm.qname == "example.com" {
+                  push(ref ans, DnsRecord { name: qm.qname, rtype: 16, rclass: 1, ttl: 60, rdata: "\"v=spf1 -all\"" });
+                  rcode = 0;
+                } else if qm.qtype == 15 && qm.qname == "example.com" {
+                  push(ref ans, DnsRecord { name: qm.qname, rtype: 15, rclass: 1, ttl: 60, rdata: "10 mail.example.com" });
+                  rcode = 0;
+                } else if qm.qtype == 1 && qm.qname == "5.113.0.203.bl.test" {
+                  push(ref ans, DnsRecord { name: qm.qname, rtype: 1, rclass: 1, ttl: 60, rdata: "127.0.0.2" });
+                  rcode = 0;
+                } else if qm.qtype == 16 && qm.qname == "5.113.0.203.bl.test" {
+                  push(ref ans, DnsRecord { name: qm.qname, rtype: 16, rclass: 1, ttl: 60, rdata: "\"listed in bl.test\"" });
+                  rcode = 0;
+                } else if qm.qtype == 1 && qm.qname == "cache.example.com" {
+                  cache_q = cache_q + 1;
+                  let ip = "203.0.113.1";
+                  if cache_q == 2 { ip = "203.0.113.2"; }
+                  else if cache_q >= 3 { ip = "203.0.113.3"; }
+                  push(ref ans, DnsRecord { name: qm.qname, rtype: 1, rclass: 1, ttl: 60, rdata: ip });
+                  rcode = 0;
+                } else if qm.qtype == 1 && qm.qname == "tcp.example.com" {
+                  // truncated UDP response: client must retry over TCP
+                  rcode = 0;
+                } else if qm.qtype == 1 && qm.qname == "fallback.example.com" {
+                  push(ref ans, DnsRecord { name: qm.qname, rtype: 1, rclass: 1, ttl: 60, rdata: "203.0.113.20" });
+                  rcode = 0;
+                } else if qm.qtype == 1 && qm.qname == "nx.example.com" {
+                  push(ref ans, DnsRecord { name: qm.qname, rtype: 1, rclass: 1, ttl: 60, rdata: "203.0.113.21" });
+                  rcode = 0;
+                }
+                let e1 = List[DnsRecord]();
+                let e2 = List[DnsRecord]();
+                let out = Buf();
+                let rflags = 0;
+                if qm.qtype == 1 && qm.qname == "tcp.example.com" { rflags = 512; }
+                match dns_build_response(ref out, qm.id, rflags, rcode, qm.qname, qm.qtype, 1, ref ans, ref e1, ref e2) {
+                  Result.Ok(n) => { let resp = bytes(out); let ign2 = net_udp_send_to(udp, resp, peer, pport); }
+                  Result.Err(e) => { }
+                }
+              }
+              Result.Err(e) => { }
+            }
+          }
+          Result.Err(e) => { }
+        }
+      }
+      return 0;
+    }
+    Result.Err(e) => { return 0; }
+  }
+}
+fn tcp_send_all(ref f: file, data: bytes) -> bool {
+  let off = 0;
+  let guard = 0;
+  while off < len(data) && guard < 2000 {
+    guard = guard + 1;
+    match net_try_write(f, data[off .. len(data)]) {
+      Result.Ok(n) => { if n <= 0 { return false; } off = off + n; }
+      Result.Err(e) => { let ign = sleep_ms(2); }
+    }
+  }
+  return off == len(data);
+}
+
+fn tcp_read_exact(ref f: file, need: int) -> string {
+  let out = "";
+  let guard = 0;
+  while len(out) < need && guard < 2000 {
+    guard = guard + 1;
+    match net_try_read(f, need - len(out)) {
+      Result.Ok(part) => { if len(part) == 0 { return ""; } out = out + part; }
+      Result.Err(e) => { let ign = sleep_ms(2); }
+    }
+  }
+  if len(out) < need { return ""; }
+  return out;
+}
+
+fn fake_tcp_dns(port: int) -> int {
+  let addr = buffer(4); addr[0] = 127; addr[3] = 1;
+  match net_listen(addr, port) {
+    Result.Ok(listener) => {
+      let t0 = clock_monotonic_ms();
+      while clock_monotonic_ms() - t0 < 1000 {
+        match net_wait_readable(listener, listener, 50) {
+          Result.Ok(bits) => {
+            if bits != 0 {
+              match net_accept(listener) {
+                Result.Ok(f) => {
+                  let ign = net_set_timeout(f, 500);
+                  let h = tcp_read_exact(ref f, 2);
+                  if len(h) == 2 {
+                    let n = int(byte_at(h, 0)) * 256 + int(byte_at(h, 1));
+                    if n >= 12 && n <= 4096 {
+                      let qs = tcp_read_exact(ref f, n);
+                      if len(qs) == n {
+                        let qm = dns_message_new();
+                        match dns_message_parse(bytes(qs), ref qm) {
+                          Result.Ok(off) => {
+                            let ans = List[DnsRecord]();
+                            let rcode = 3;
+                            if qm.qtype == 1 && qm.qname == "tcp.example.com" {
+                              push(ref ans, DnsRecord { name: qm.qname, rtype: 1, rclass: 1, ttl: 30, rdata: "198.51.100.7" });
+                              rcode = 0;
+                            }
+                            let e1 = List[DnsRecord]();
+                            let e2 = List[DnsRecord]();
+                            let out = Buf();
+                            match dns_build_response(ref out, qm.id, 0, rcode, qm.qname, qm.qtype, 1, ref ans, ref e1, ref e2) {
+                              Result.Ok(rn) => {
+                                let resp = bytes(out);
+                                let framed = Buf();
+                                append_u8(ref framed, (len(resp) >> 8) & 255);
+                                append_u8(ref framed, len(resp) & 255);
+                                let k = 0;
+                                while k < len(resp) { append_u8(ref framed, int(resp[k])); k = k + 1; }
+                                let ign2 = tcp_send_all(ref f, bytes(framed));
+                              }
+                              Result.Err(e) => { }
+                            }
+                          }
+                          Result.Err(e) => { }
+                        }
+                      }
+                    }
+                  }
+                  close(f);
+                }
+                Result.Err(e) => { }
+              }
+            }
+          }
+          Result.Err(e) => { }
+        }
+      }
+      close(listener);
+      return 0;
+    }
+    Result.Err(e) => { return 0; }
+  }
+  return 0;
+}
+
+// Primary server for multi-server tests: answers host.example.com, returns
+// SERVFAIL for fallback.example.com and NXDOMAIN for nx.example.com.
+fn fake_dns_primary(port: int, log_path: string) -> int {
+  let addr = buffer(4); addr[0] = 127; addr[3] = 1;
+  match net_udp_bind(addr, port) {
+    Result.Ok(udp) => {
+      let ign = net_set_timeout(udp, 20);
+      let t0 = clock_monotonic_ms();
+      while clock_monotonic_ms() - t0 < 1200 {
+        match net_udp_recv_from(udp, 4096) {
+          Result.Ok(packet) => {
+            let peer = buffer(4);
+            peer[0] = byte_at(packet, 0); peer[1] = byte_at(packet, 1);
+            peer[2] = byte_at(packet, 2); peer[3] = byte_at(packet, 3);
+            let pport = int(byte_at(packet, 4)) * 256 + int(byte_at(packet, 5));
+            let qb = buffer(len(packet) - 6);
+            let k = 6; while k < len(packet) { qb[k - 6] = byte_at(packet, k); k = k + 1; }
+            let qm = dns_message_new();
+            match dns_message_parse(qb, ref qm) {
+              Result.Ok(off) => {
+                let ign_log = fs_append_text(log_path, qm.qname + ":" + str(qm.qtype) + "\n");
+                let ans = List[DnsRecord]();
+                let rcode = 2;
+                if qm.qtype == 1 && qm.qname == "host.example.com" {
+                  push(ref ans, DnsRecord { name: qm.qname, rtype: 1, rclass: 1, ttl: 60, rdata: "203.0.113.50" });
+                  rcode = 0;
+                } else if qm.qtype == 1 && qm.qname == "nx.example.com" {
+                  rcode = 3;
+                }
+                let e1 = List[DnsRecord]();
+                let e2 = List[DnsRecord]();
+                let out = Buf();
+                match dns_build_response(ref out, qm.id, 0, rcode, qm.qname, qm.qtype, 1, ref ans, ref e1, ref e2) {
+                  Result.Ok(n) => { let resp = bytes(out); let ign2 = net_udp_send_to(udp, resp, peer, pport); }
+                  Result.Err(e) => { }
+                }
+              }
+              Result.Err(e) => { }
+            }
+          }
+          Result.Err(e) => { }
+        }
+      }
+      return 0;
+    }
+    Result.Err(e) => { return 0; }
+  }
+}
+
+fn count_occ(hay: string, needle: string) -> int {
+  let n = 0;
+  let i = 0;
+  while i < len(hay) {
+    let p = text_find(hay[i .. len(hay)], needle);
+    if p < 0 { break; }
+    n = n + 1;
+    i = i + p + len(needle);
+  }
+  return n;
+}
+
+fn main() {
+  let log_path = "";
+  match fs_temp_file("resolver_q_") {
+    Result.Ok(p) => { log_path = p; }
+    Result.Err(e) => { check(false, "temp log: " + e); }
+  }
+  let ignw = fs_write_text(log_path, "");
+  spawn fake_dns(TEST_PORT, log_path);
+  spawn fake_dns_primary(PRIMARY_PORT, log_path);
+  spawn fake_tcp_dns(TEST_PORT);
+  sleep_ms(80);
+  let ep = "127.0.0.1:" + str(TEST_PORT);
+  check(resolver_lookup_at(ep, "host.example.com", "A") == "203.0.113.9", "A lookup");
+  let txt = resolver_lookup_at(ep, "example.com", "TXT");
+  check(text_contains(txt, "v=spf1 -all"), "TXT lookup: " + txt);
+  check(resolver_lookup_at(ep, "example.com", "MX") == "10 mail.example.com", "MX lookup");
+  check(resolver_lookup_at(ep, "nope.example.com", "A") == "", "NXDOMAIN empty");
+  // DNSBL reverse + lookup with A 127.0.0.x and TXT reason.
+  check(resolver_dnsbl_reverse("203.0.113.5") == "5.113.0.203", "ipv4 reverse");
+  check(text_starts_with(resolver_dnsbl_reverse("2001:db8::1"), "1.0.0.0.") &&
+        text_ends_with(resolver_dnsbl_reverse("2001:db8::1"), ".1.0.0.2"),
+        "ipv6 reverse: " + resolver_dnsbl_reverse("2001:db8::1"));
+  check(resolver_dnsbl_reverse("not-an-ip") == "", "bad ip reverse");
+  let reason = "";
+  check(resolver_dnsbl_lookup_at(ep, "203.0.113.5", "bl.test", ref reason), "dnsbl listed");
+  check(text_contains(reason, "listed in bl.test"), "dnsbl txt reason: " + reason);
+  let reason2 = "";
+  check(!resolver_dnsbl_lookup_at(ep, "203.0.113.6", "bl.test", ref reason2), "dnsbl not listed");
+  check(reason2 == "", "not listed empty reason");
+  check(!resolver_dnsbl_lookup_at(ep, "bad", "bl.test", ref reason2), "bad ip not listed");
+  // TC bit fallback to DNS-over-TCP.
+  check(resolver_lookup_at(ep, "tcp.example.com", "A") == "198.51.100.7",
+        "TCP fallback answer: " + resolver_lookup_at(ep, "tcp.example.com", "A"));
+  // TTL cache with caller-supplied monotonic clock.
+  let cache = resolver_cache_new_capacity(2);
+  let c1 = resolver_lookup_cached(ref cache, ep, "cache.example.com", "A", 1000);
+  check(c1 == "203.0.113.1", "cache first query: " + c1);
+  let c2 = resolver_lookup_cached(ref cache, ep, "cache.example.com", "A", 60000);
+  check(c2 == "203.0.113.1", "cache hit before ttl: " + c2);
+  let c3 = resolver_lookup_cached(ref cache, ep, "cache.example.com", "A", 61001);
+  check(c3 == "203.0.113.2", "cache expired after ttl: " + c3);
+  check(resolver_cache_len(ref cache) == 1, "cache len 1 got " + str(resolver_cache_len(ref cache)));
+  // Negative NXDOMAIN answer is cached too (30s fallback) without crashing.
+  let n1 = resolver_lookup_cached(ref cache, ep, "nope.example.com", "A", 1000);
+  check(n1 == "", "negative cached empty");
+  check(resolver_cache_len(ref cache) == 2, "negative cache inserted: " + str(resolver_cache_len(ref cache)));
+  // Capacity bound: inserting a third key evicts oldest and stays <= capacity.
+  let c4 = resolver_lookup_cached(ref cache, ep, "host.example.com", "A", 1000);
+  check(c4 == "203.0.113.9", "capacity new key answer");
+  check(resolver_cache_len(ref cache) <= 2, "cache capacity bound: " + str(resolver_cache_len(ref cache)));
+
+  // Multiple configured servers with ordered fallback.
+  let ep_primary = "127.0.0.1:" + str(PRIMARY_PORT);
+  let ep_secondary = "127.0.0.1:" + str(TEST_PORT);
+  let servers = ep_primary + "," + ep_secondary;
+  check(len(resolver_parse_servers("127.0.0.1:1, 127.0.0.1:2; 127.0.0.1:3")) == 3, "parse server list");
+  let ign_tr = fs_write_text(log_path, "");
+  check(resolver_lookup_servers(servers, "host.example.com", "A") == "203.0.113.50",
+        "primary server preferred");
+  check(resolver_lookup_servers(servers, "fallback.example.com", "A") == "203.0.113.20",
+        "SERVFAIL falls back to next server");
+  check(resolver_lookup_servers(servers, "nx.example.com", "A") == "",
+        "NXDOMAIN is final (no fallback)");
+  let qlog = "";
+  match try_read_file(log_path) { Result.Ok(t) => { qlog = t; } Result.Err(e) => { } }
+  check(count_occ(qlog, "host.example.com:1") == 1, "primary answered host once: " + qlog);
+  check(count_occ(qlog, "fallback.example.com:1") == 2, "primary failed then secondary answered: " + qlog);
+  check(count_occ(qlog, "nx.example.com:1") == 1, "NXDOMAIN stopped at primary: " + qlog);
+  // Cached multi-server lookup: primary SERVFAIL -> secondary cached; TTL hit
+  // avoids further queries; expiry requeries both servers.
+  let mcache = resolver_cache_new_capacity(8);
+  let ign_tr2 = fs_write_text(log_path, "");
+  let m1 = resolver_lookup_cached_servers(ref mcache, servers, "host.example.com", "A", 1000);
+  check(m1 == "203.0.113.50", "cached multi primary: " + m1);
+  let m2 = resolver_lookup_cached_servers(ref mcache, servers, "fallback.example.com", "A", 1000);
+  check(m2 == "203.0.113.20", "cached multi fallback: " + m2);
+  let qlog1 = "";
+  match try_read_file(log_path) { Result.Ok(t) => { qlog1 = t; } Result.Err(e) => { } }
+  check(count_occ(qlog1, "fallback.example.com:1") == 2, "multi first lookup queried both: " + qlog1);
+  let m3 = resolver_lookup_cached_servers(ref mcache, servers, "fallback.example.com", "A", 2000);
+  check(m3 == "203.0.113.20", "cached multi hit: " + m3);
+  let qlog2 = "";
+  match try_read_file(log_path) { Result.Ok(t) => { qlog2 = t; } Result.Err(e) => { } }
+  check(count_occ(qlog2, "fallback.example.com:1") == 2, "cache hit avoided DNS: " + qlog2);
+  let m4 = resolver_lookup_cached_servers(ref mcache, servers, "fallback.example.com", "A", 62000);
+  check(m4 == "203.0.113.20", "cached multi expired requery: " + m4);
+  let qlog3 = "";
+  match try_read_file(log_path) { Result.Ok(t) => { qlog3 = t; } Result.Err(e) => { } }
+  check(count_occ(qlog3, "fallback.example.com:1") == 4, "expired cache requered both: " + qlog3);
+  // Round-robin / rotation ordering helper.
+  let rl = resolver_parse_servers("127.0.0.1:1,127.0.0.1:2,127.0.0.1:3");
+  check(resolver_rotate_list(rl, 0) == "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3", "rotate 0");
+  check(resolver_rotate_list(rl, 1) == "127.0.0.1:2,127.0.0.1:3,127.0.0.1:1", "rotate 1");
+  check(resolver_rotate_list(rl, 4) == "127.0.0.1:2,127.0.0.1:3,127.0.0.1:1", "rotate wraps");
+  check(resolver_rotate_servers("127.0.0.1:2, 127.0.0.1:1", 1) == "127.0.0.1:1,127.0.0.1:2",
+        "rotate servers string");
+  // Shared SQLite-backed TTL cache: a second ResCache on the same DB hits the
+  // entry even with the server list rotated; expiry requeries; capacity evicts.
+  let dbpath = "";
+  match fs_temp_file("resolver_db_") {
+    Result.Ok(p) => { dbpath = p; }
+    Result.Err(e) => { check(false, "temp db: " + e); }
+  }
+  match sqlite_open_task(dbpath) {
+    Result.Ok(db) => {
+      let dr = sqlite_exec(db, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS resolver_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL, last INTEGER NOT NULL);");
+      check(db_result_ok(ref dr), "shared cache schema");
+      let dc1 = resolver_cache_new_db(db, 2);
+      let ign_tr3 = fs_write_text(log_path, "");
+      let d1 = resolver_lookup_cached_servers(ref dc1, servers, "fallback.example.com", "A", 1000);
+      check(d1 == "203.0.113.20", "db cache first: " + d1);
+      let dlog1 = "";
+      match try_read_file(log_path) { Result.Ok(t) => { dlog1 = t; } Result.Err(e) => { } }
+      check(count_occ(dlog1, "fallback.example.com:1") == 2, "db cache first queried both: " + dlog1);
+      let dc2 = resolver_cache_new_db(db, 2);
+      let rev_servers = ep_secondary + "," + ep_primary;
+      let d2 = resolver_lookup_cached_servers(ref dc2, rev_servers, "fallback.example.com", "A", 2000);
+      check(d2 == "203.0.113.20", "db cache hit across instances/rotated list: " + d2);
+      let dlog2 = "";
+      match try_read_file(log_path) { Result.Ok(t) => { dlog2 = t; } Result.Err(e) => { } }
+      check(count_occ(dlog2, "fallback.example.com:1") == 2,
+            "shared cache hit avoided DNS: " + dlog2);
+      let d3 = resolver_lookup_cached_servers(ref dc2, rev_servers, "fallback.example.com", "A", 62000);
+      check(d3 == "203.0.113.20", "db cache expired requery: " + d3);
+      let dlog3 = "";
+      match try_read_file(log_path) { Result.Ok(t) => { dlog3 = t; } Result.Err(e) => { } }
+      check(count_occ(dlog3, "fallback.example.com:1") > 2, "db cache expiry queried DNS: " + dlog3);
+      let d4 = resolver_lookup_cached_servers(ref dc2, rev_servers, "host.example.com", "A", 63000);
+      check(d4 == "203.0.113.9", "db cache second key: " + d4);
+      let d5 = resolver_lookup_cached_servers(ref dc2, rev_servers, "nope.example.com", "A", 64000);
+      check(d5 == "", "db cache negative NXDOMAIN");
+      check(resolver_cache_len(ref dc2) == 2, "db cache capacity 2: " + str(resolver_cache_len(ref dc2)));
+      let cr = sqlite_query(db, "SELECT COUNT(*) FROM resolver_cache");
+      check(db_result_ok(ref cr) && db_as_int(db_result_value(ref cr, 0, 0)) == 2, "db cache count 2");
+      let c = sqlite_close(db);
+    }
+    Result.Err(e) => { check(false, "open db: " + e); }
+  }
+  let ign_rm = fs_remove(log_path);
+  let ign_db1 = fs_remove(dbpath);
+  let ign_db2 = fs_remove(dbpath + "-wal");
+  let ign_db3 = fs_remove(dbpath + "-shm");
+  print("ok");
+}

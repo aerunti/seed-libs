@@ -1,0 +1,639 @@
+import "../src/web_auth_persist.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("web_auth_persist test failed: " + message); }
+}
+
+fn fresh_token() -> string {
+  let token = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { token = value; }
+    Result.Err(error) => { die("token: " + error); }
+  }
+  return token;
+}
+
+fn scenario(ref handle: DbHandle, ref socket: file) {
+  // Migration is versioned and idempotent.
+  match web_auth_persist_migrate(ref handle, ref socket, 1000) {
+    Result.Ok(applied) => { check(applied, "migration applies"); }
+    Result.Err(error) => { die("migration failed: " + error); }
+  }
+  match web_auth_persist_migrate(ref handle, ref socket, 1000) {
+    Result.Ok(applied) => { check(!applied, "migration is idempotent"); }
+    Result.Err(error) => { die("migration reapply failed: " + error); }
+  }
+
+  // Account creation and authentication.
+  let user_id = 0;
+  match web_auth_persist_user_create(ref handle, ref socket,
+      "Admin@Example.test", "Admin", "correct horse battery", 1000,
+      ref user_id) {
+    Result.Ok(created) => { check(created && user_id > 0, "user created"); }
+    Result.Err(error) => { die("user create failed: " + error); }
+  }
+  let duplicate_id = 0;
+  match web_auth_persist_user_create(ref handle, ref socket,
+      "admin@example.test", "Admin Two", "other password", 1001,
+      ref duplicate_id) {
+    Result.Ok(created) => { die("duplicate email accepted"); }
+    Result.Err(error) => { check(len(error) > 0, "duplicate email rejected"); }
+  }
+  let authenticated_id = 0;
+  let display_name = "";
+  match web_auth_persist_authenticate(ref handle, ref socket,
+      "ADMIN@example.test", "correct horse battery", ref authenticated_id,
+      ref display_name) {
+    Result.Ok(valid) => {
+      check(valid && authenticated_id == user_id && display_name == "Admin",
+          "case-insensitive login resolves the account");
+    }
+    Result.Err(error) => { die("authenticate failed: " + error); }
+  }
+  let wrong_id = 0;
+  let wrong_name = "";
+  match web_auth_persist_authenticate(ref handle, ref socket,
+      "admin@example.test", "wrong password", ref wrong_id, ref wrong_name) {
+    Result.Ok(valid) => { die("wrong password accepted"); }
+    Result.Err(error) => { check(error == "invalid credentials", "wrong password rejected"); }
+  }
+
+  // Session lifecycle: create, lookup, CSRF, revoke, cleanup.
+  let session_token = "";
+  let csrf_token = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { session_token = value; }
+    Result.Err(error) => { die("token: " + error); }
+  }
+  match web_auth_token_new() {
+    Result.Ok(value) => { csrf_token = value; }
+    Result.Err(error) => { die("csrf token: " + error); }
+  }
+  let expiry = 0;
+  match web_auth_persist_session_create(ref handle, ref socket, user_id,
+      session_token, csrf_token, 2000, 600) {
+    Result.Ok(value) => { expiry = value; }
+    Result.Err(error) => { die("session create failed: " + error); }
+  }
+  check(expiry == 2600, "session expiry is now plus ttl");
+  let session_user = 0;
+  let session_csrf = "";
+  let session_expiry = 0;
+  match web_auth_persist_session_lookup(ref handle, ref socket,
+      session_token, 2001, ref session_user, ref session_csrf,
+      ref session_expiry) {
+    Result.Ok(found) => {
+      check(found && session_user == user_id && session_expiry == 2600,
+          "session lookup resolves the user");
+    }
+    Result.Err(error) => { die("session lookup failed: " + error); }
+  }
+  check(web_auth_persist_csrf_valid(session_csrf, csrf_token),
+      "csrf token matches the session digest");
+  check(!web_auth_persist_csrf_valid(session_csrf, csrf_token + "x"),
+      "wrong csrf token is rejected");
+  let expired_user = 0;
+  let expired_csrf = "";
+  let expired_at = 0;
+  match web_auth_persist_session_lookup(ref handle, ref socket,
+      session_token, 2601, ref expired_user, ref expired_csrf,
+      ref expired_at) {
+    Result.Ok(found) => { die("expired session accepted"); }
+    Result.Err(error) => { check(error == "invalid session", "expired session rejected"); }
+  }
+  match web_auth_persist_session_revoke(ref handle, ref socket,
+      session_token, 2002) {
+    Result.Ok(revoked) => { check(revoked, "session revoked"); }
+    Result.Err(error) => { die("session revoke failed: " + error); }
+  }
+  match web_auth_persist_session_revoke(ref handle, ref socket,
+      session_token, 2003) {
+    Result.Ok(revoked) => { check(!revoked, "second revoke changes nothing"); }
+    Result.Err(error) => { die("session re-revoke failed: " + error); }
+  }
+  let revoked_user = 0;
+  let revoked_csrf = "";
+  let revoked_at = 0;
+  match web_auth_persist_session_lookup(ref handle, ref socket,
+      session_token, 2004, ref revoked_user, ref revoked_csrf,
+      ref revoked_at) {
+    Result.Ok(found) => { die("revoked session accepted"); }
+    Result.Err(error) => { check(error == "invalid session", "revoked session rejected"); }
+  }
+
+  // Inactive accounts cannot log in or start sessions.
+  let deactivate_params = one_int(user_id);
+  let deactivated = db_run(ref handle, ref socket,
+      "update seedweb_users set is_active = 0 where id = ?", deactivate_params);
+  check(db_result_ok(ref deactivated), "deactivate user");
+  let inactive_id = 0;
+  let inactive_name = "";
+  match web_auth_persist_authenticate(ref handle, ref socket,
+      "admin@example.test", "correct horse battery", ref inactive_id,
+      ref inactive_name) {
+    Result.Ok(valid) => { die("inactive account authenticated"); }
+    Result.Err(error) => { check(error == "invalid credentials", "inactive rejected"); }
+  }
+  let inactive_session = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { inactive_session = value; }
+    Result.Err(error) => { die("token: " + error); }
+  }
+  let inactive_csrf = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { inactive_csrf = value; }
+    Result.Err(error) => { die("token: " + error); }
+  }
+  match web_auth_persist_session_create(ref handle, ref socket, user_id,
+      inactive_session, inactive_csrf, 3000, 600) {
+    Result.Ok(value) => { die("session created for inactive user"); }
+    Result.Err(error) => { check(error == "session user is missing or inactive", "inactive session rejected"); }
+  }
+
+  // Expired sessions are removed by cleanup.
+  let old_session = "";
+  let old_csrf = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { old_session = value; }
+    Result.Err(error) => { die("token: " + error); }
+  }
+  match web_auth_token_new() {
+    Result.Ok(value) => { old_csrf = value; }
+    Result.Err(error) => { die("token: " + error); }
+  }
+  let reactivate_params = one_int(user_id);
+  let reactivated = db_run(ref handle, ref socket,
+      "update seedweb_users set is_active = 1 where id = ?", reactivate_params);
+  check(db_result_ok(ref reactivated), "reactivate user");
+  match web_auth_persist_session_create(ref handle, ref socket, user_id,
+      old_session, old_csrf, 4000, 10) {
+    Result.Ok(value) => { }
+    Result.Err(error) => { die("short session failed: " + error); }
+  }
+  match web_auth_persist_sessions_cleanup(ref handle, ref socket, 5000) {
+    Result.Ok(removed) => { check(removed >= 1, "cleanup removed expired"); }
+    Result.Err(error) => { die("cleanup failed: " + error); }
+  }
+
+  // Session rotation and sliding expiry.
+  let rotate_old = fresh_token();
+  let rotate_old_csrf = fresh_token();
+  match web_auth_persist_session_create(ref handle, ref socket, user_id,
+      rotate_old, rotate_old_csrf, 5000, 600) {
+    Result.Ok(value) => { check(value == 5600, "pre-rotation session created"); }
+    Result.Err(error) => { die("pre-rotation session failed: " + error); }
+  }
+  let slid = 0;
+  match web_auth_persist_session_slide(ref handle, ref socket, rotate_old,
+      5100, 600, ref slid) {
+    Result.Ok(extended) => {
+      check(extended && slid == 5700, "slide extends expiry to now plus ttl");
+    }
+    Result.Err(error) => { die("slide failed: " + error); }
+  }
+  let unchanged = 0;
+  match web_auth_persist_session_slide(ref handle, ref socket, rotate_old,
+      5100, 10, ref unchanged) {
+    Result.Ok(extended) => {
+      check(extended && unchanged == 5700, "slide never shortens expiry");
+    }
+    Result.Err(error) => { die("short slide failed: " + error); }
+  }
+  let rotated_token = fresh_token();
+  let rotated_csrf = fresh_token();
+  let rotated_user = 0;
+  let rotated_expiry = 0;
+  match web_auth_persist_session_rotate(ref handle, ref socket, rotate_old,
+      rotated_token, rotated_csrf, 5200, 600, ref rotated_user,
+      ref rotated_expiry) {
+    Result.Ok(rotated) => {
+      check(rotated && rotated_user == user_id && rotated_expiry == 5800,
+          "rotation issues a new session for the same user");
+    }
+    Result.Err(error) => { die("rotation failed: " + error); }
+  }
+  let old_user = 0;
+  let old_csrf = "";
+  let old_expiry = 0;
+  match web_auth_persist_session_lookup(ref handle, ref socket, rotate_old,
+      5201, ref old_user, ref old_csrf, ref old_expiry) {
+    Result.Ok(found) => { die("old token still valid after rotation"); }
+    Result.Err(error) => { check(error == "invalid session", "old token rejected after rotation"); }
+  }
+  let new_user = 0;
+  let new_csrf = "";
+  let new_expiry = 0;
+  match web_auth_persist_session_lookup(ref handle, ref socket,
+      rotated_token, 5201, ref new_user, ref new_csrf, ref new_expiry) {
+    Result.Ok(found) => {
+      check(found && new_user == user_id && new_expiry == 5800,
+          "rotated token resolves the session");
+    }
+    Result.Err(error) => { die("rotated lookup failed: " + error); }
+  }
+  check(web_auth_persist_csrf_valid(new_csrf, rotated_csrf),
+      "rotated CSRF token matches the new session");
+  check(!web_auth_persist_csrf_valid(new_csrf, rotate_old_csrf),
+      "old CSRF token no longer matches");
+  let replay_user = 0;
+  let replay_expiry2 = 0;
+  let replay_token = fresh_token();
+  let replay_csrf2 = fresh_token();
+  match web_auth_persist_session_rotate(ref handle, ref socket, rotate_old,
+      replay_token, replay_csrf2, 5202, 600, ref replay_user,
+      ref replay_expiry2) {
+    Result.Ok(rotated) => { check(!rotated, "old token cannot rotate twice"); }
+    Result.Err(error) => { die("replay rotation failed: " + error); }
+  }
+  let after_slide = 0;
+  match web_auth_persist_session_slide(ref handle, ref socket, rotated_token,
+      5300, 600, ref after_slide) {
+    Result.Ok(extended) => {
+      check(extended && after_slide == 5900, "rotated session can slide");
+    }
+    Result.Err(error) => { die("rotated slide failed: " + error); }
+  }
+  match web_auth_persist_session_revoke(ref handle, ref socket,
+      rotated_token, 5301) {
+    Result.Ok(revoked) => { check(revoked, "rotated session revoked"); }
+    Result.Err(error) => { die("rotated revoke failed: " + error); }
+  }
+  let revoked_slide = 0;
+  match web_auth_persist_session_slide(ref handle, ref socket, rotated_token,
+      5302, 600, ref revoked_slide) {
+    Result.Ok(extended) => { check(!extended, "revoked session does not slide"); }
+    Result.Err(error) => { die("revoked slide failed: " + error); }
+  }
+  let expired_slide = 0;
+  match web_auth_persist_session_slide(ref handle, ref socket, rotate_old,
+      99999, 600, ref expired_slide) {
+    Result.Ok(extended) => { check(!extended, "invalid session does not slide"); }
+    Result.Err(error) => { die("expired slide failed: " + error); }
+  }
+
+  // RBAC: roles, grants, assignments, and permission resolution.
+  match web_auth_persist_rbac_migrate(ref handle, ref socket, 6000) {
+    Result.Ok(applied) => { check(applied, "RBAC migration applies"); }
+    Result.Err(error) => { die("RBAC migration failed: " + error); }
+  }
+  match web_auth_persist_rbac_migrate(ref handle, ref socket, 6000) {
+    Result.Ok(applied) => { check(!applied, "RBAC migration is idempotent"); }
+    Result.Err(error) => { die("RBAC reapply failed: " + error); }
+  }
+  match web_auth_persist_role_create(ref handle, ref socket, "admin",
+      "Administrator") {
+    Result.Ok(created) => { check(created, "role created"); }
+    Result.Err(error) => { die("role create failed: " + error); }
+  }
+  match web_auth_persist_role_create(ref handle, ref socket, "admin",
+      "Administrator") {
+    Result.Ok(created) => { check(created, "role creation idempotent"); }
+    Result.Err(error) => { die("role recreate failed: " + error); }
+  }
+  match web_auth_persist_role_create(ref handle, ref socket, "",
+      "Broken") {
+    Result.Ok(created) => { die("empty role key accepted"); }
+    Result.Err(error) => { check(len(error) > 0, "empty role rejected"); }
+  }
+  match web_auth_persist_role_grant(ref handle, ref socket, "admin",
+      "demand.read", 6000) {
+    Result.Ok(granted) => { check(granted, "permission granted"); }
+    Result.Err(error) => { die("grant failed: " + error); }
+  }
+  match web_auth_persist_role_grant(ref handle, ref socket, "admin",
+      "demand.read", 6000) {
+    Result.Ok(granted) => { check(granted, "grant idempotent"); }
+    Result.Err(error) => { die("regrant failed: " + error); }
+  }
+  match web_auth_persist_role_grant(ref handle, ref socket, "admin",
+      "demand.create", 6000) {
+    Result.Ok(granted) => { check(granted, "second permission granted"); }
+    Result.Err(error) => { die("second grant failed: " + error); }
+  }
+  match web_auth_persist_user_assign_role(ref handle, ref socket, user_id,
+      "admin", 6000) {
+    Result.Ok(assigned) => { check(assigned, "role assigned"); }
+    Result.Err(error) => { die("role assign failed: " + error); }
+  }
+  match web_auth_persist_user_assign_role(ref handle, ref socket, user_id,
+      "admin", 6000) {
+    Result.Ok(assigned) => { check(assigned, "assignment idempotent"); }
+    Result.Err(error) => { die("reassign failed: " + error); }
+  }
+  let grants = List[string]();
+  match web_auth_persist_user_permissions(ref handle, ref socket, user_id,
+      ref grants) {
+    Result.Ok(loaded) => {
+      check(loaded && len(grants) == 2 && get(ref grants, 0) == "demand.create" &&
+          get(ref grants, 1) == "demand.read", "permissions resolve sorted");
+    }
+    Result.Err(error) => { die("permission lookup failed: " + error); }
+  }
+  match web_auth_persist_role_revoke(ref handle, ref socket, "admin",
+      "demand.read") {
+    Result.Ok(revoked) => { check(revoked, "permission revoked"); }
+    Result.Err(error) => { die("revoke failed: " + error); }
+  }
+  match web_auth_persist_role_revoke(ref handle, ref socket, "admin",
+      "demand.read") {
+    Result.Ok(revoked) => { check(!revoked, "second revoke changes nothing"); }
+    Result.Err(error) => { die("re-revoke failed: " + error); }
+  }
+  let grants_after = List[string]();
+  match web_auth_persist_user_permissions(ref handle, ref socket, user_id,
+      ref grants_after) {
+    Result.Ok(loaded) => {
+      check(loaded && len(grants_after) == 1 &&
+          get(ref grants_after, 0) == "demand.create",
+          "revoked permission is gone");
+    }
+    Result.Err(error) => { die("permission lookup after revoke failed: " + error); }
+  }
+
+  // OIDC login state: stored, consumed exactly once, cleaned up.
+  match web_auth_persist_oidc_migrate(ref handle, ref socket, 7000) {
+    Result.Ok(applied) => { check(applied, "OIDC migration applies"); }
+    Result.Err(error) => { die("OIDC migration failed: " + error); }
+  }
+  let state_token = "";
+  let nonce = "";
+  let verifier = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { state_token = value; }
+    Result.Err(error) => { die("state token: " + error); }
+  }
+  match web_auth_token_new() {
+    Result.Ok(value) => { nonce = value; }
+    Result.Err(error) => { die("nonce: " + error); }
+  }
+  match web_auth_token_new() {
+    Result.Ok(value) => { verifier = value; }
+    Result.Err(error) => { die("verifier: " + error); }
+  }
+  let state_hash = "";
+  match web_auth_token_hash(state_token) {
+    Result.Ok(value) => { state_hash = value; }
+    Result.Err(error) => { die("state hash: " + error); }
+  }
+  match web_auth_persist_oidc_transaction_store(ref handle, ref socket,
+      state_hash, nonce, verifier, "https://app.example.test/callback",
+      7300, 7000) {
+    Result.Ok(stored) => { check(stored, "OIDC transaction stored"); }
+    Result.Err(error) => { die("OIDC store failed: " + error); }
+  }
+  match web_auth_persist_oidc_transaction_store(ref handle, ref socket,
+      state_hash, nonce, verifier, "https://app.example.test/callback",
+      7300, 7000) {
+    Result.Ok(stored) => { die("OIDC state collision accepted"); }
+    Result.Err(error) => { check(error == "OIDC state collision", "OIDC state collision rejected"); }
+  }
+  let consumed_hash = "";
+  let consumed_nonce = "";
+  let consumed_verifier = "";
+  let consumed_redirect = "";
+  let consumed_expiry = 0;
+  match web_auth_persist_oidc_transaction_consume(ref handle, ref socket,
+      state_token, 7001, ref consumed_hash, ref consumed_nonce,
+      ref consumed_verifier, ref consumed_redirect, ref consumed_expiry) {
+    Result.Ok(consumed) => {
+      check(consumed && consumed_hash == state_hash &&
+          consumed_nonce == nonce && consumed_verifier == verifier &&
+          consumed_redirect == "https://app.example.test/callback" &&
+          consumed_expiry == 7300, "OIDC state consumes with its values");
+    }
+    Result.Err(error) => { die("OIDC consume failed: " + error); }
+  }
+  let replay_hash = "";
+  let replay_nonce = "";
+  let replay_verifier = "";
+  let replay_redirect = "";
+  let replay_expiry = 0;
+  match web_auth_persist_oidc_transaction_consume(ref handle, ref socket,
+      state_token, 7002, ref replay_hash, ref replay_nonce,
+      ref replay_verifier, ref replay_redirect, ref replay_expiry) {
+    Result.Ok(consumed) => { check(!consumed, "OIDC state cannot be replayed"); }
+    Result.Err(error) => { die("OIDC replay check failed: " + error); }
+  }
+  let stale_state = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { stale_state = value; }
+    Result.Err(error) => { die("stale state: " + error); }
+  }
+  let stale_hash = "";
+  match web_auth_token_hash(stale_state) {
+    Result.Ok(value) => { stale_hash = value; }
+    Result.Err(error) => { die("stale hash: " + error); }
+  }
+  match web_auth_persist_oidc_transaction_store(ref handle, ref socket,
+      stale_hash, nonce, verifier, "https://app.example.test/callback",
+      7500, 7003) {
+    Result.Ok(stored) => { check(stored, "stale OIDC transaction stored"); }
+    Result.Err(error) => { die("stale OIDC store failed: " + error); }
+  }
+  match web_auth_persist_oidc_transactions_cleanup(ref handle, ref socket,
+      8000, 10) {
+    Result.Ok(removed) => { check(removed >= 1, "OIDC cleanup removed rows"); }
+    Result.Err(error) => { die("OIDC cleanup failed: " + error); }
+  }
+
+  // JWKS cache: shared refresh claim, store, fresh read, expiry.
+  match web_auth_persist_jwks_migrate(ref handle, ref socket, 9000) {
+    Result.Ok(applied) => { check(applied, "JWKS migration applies"); }
+    Result.Err(error) => { die("JWKS migration failed: " + error); }
+  }
+  let issuer = "https://issuer.example.test";
+  let jwks_uri = "https://issuer.example.test/jwks.json";
+  match web_auth_persist_oidc_jwks_refresh_claim(ref handle, ref socket,
+      issuer, jwks_uri, 9000, 60) {
+    Result.Ok(claimed) => { check(claimed, "first JWKS claim wins"); }
+    Result.Err(error) => { die("JWKS claim failed: " + error); }
+  }
+  match web_auth_persist_oidc_jwks_refresh_claim(ref handle, ref socket,
+      issuer, jwks_uri, 9001, 60) {
+    Result.Ok(claimed) => { check(!claimed, "JWKS claim respects cooldown"); }
+    Result.Err(error) => { die("second JWKS claim failed: " + error); }
+  }
+  let jwks_document = "{\"keys\":[]}";
+  match web_auth_persist_oidc_jwks_store(ref handle, ref socket, issuer,
+      jwks_uri, jwks_document, 9000, 9000, 300) {
+    Result.Ok(stored) => { check(stored, "JWKS stored under its claim"); }
+    Result.Err(error) => { die("JWKS store failed: " + error); }
+  }
+  let cached = "";
+  match web_auth_persist_oidc_jwks_get(ref handle, ref socket, issuer,
+      jwks_uri, 9100, ref cached) {
+    Result.Ok(fresh) => {
+      check(fresh && cached == jwks_document, "fresh JWKS cache hit");
+    }
+    Result.Err(error) => { die("JWKS get failed: " + error); }
+  }
+  let stale_cached = "";
+  match web_auth_persist_oidc_jwks_get(ref handle, ref socket, issuer,
+      jwks_uri, 9400, ref stale_cached) {
+    Result.Ok(fresh) => { check(!fresh, "expired JWKS cache miss"); }
+    Result.Err(error) => { die("JWKS expiry check failed: " + error); }
+  }
+  match web_auth_persist_oidc_jwks_store(ref handle, ref socket, issuer,
+      jwks_uri, jwks_document, 9001, 9001, 300) {
+    Result.Ok(stored) => { die("superseded JWKS claim accepted"); }
+    Result.Err(error) => {
+      check(error == "OIDC JWKS refresh claim was superseded",
+          "superseded JWKS claim rejected");
+    }
+  }
+
+  // Rate-limit client keys accept canonical IPv6 colons but reject punctuation.
+  check(web_auth_pgcore_client_key_valid("::1", 80), "client key accepts IPv6 loopback");
+  check(web_auth_pgcore_client_key_valid("2001:db8::1", 80), "client key accepts IPv6");
+  check(!web_auth_pgcore_client_key_valid("127.0.0.1;drop", 80), "client key rejects punctuation");
+  check(!web_auth_pgcore_client_key_valid("", 80), "client key rejects empty");
+
+  // Account status changes revoke sessions transactionally.
+  let status_token = fresh_token();
+  let status_csrf = fresh_token();
+  match web_auth_persist_session_create(ref handle, ref socket, user_id,
+      status_token, status_csrf, 10000, 600) {
+    Result.Ok(value) => { check(value == 10600, "session before deactivation"); }
+    Result.Err(error) => { die("status session create failed: " + error); }
+  }
+  match web_auth_persist_user_set_active(ref handle, ref socket, user_id,
+      false, 10001) {
+    Result.Ok(changed) => { check(changed, "deactivation reports a change"); }
+    Result.Err(error) => { die("deactivation failed: " + error); }
+  }
+  let status_user = 0;
+  let status_hash = "";
+  let status_expiry = 0;
+  match web_auth_persist_session_lookup(ref handle, ref socket, status_token,
+      10002, ref status_user, ref status_hash, ref status_expiry) {
+    Result.Ok(found) => { die("session survived deactivation"); }
+    Result.Err(error) => {
+      check(error == "invalid session", "deactivated account session rejected");
+    }
+  }
+  let status_auth_id = 0;
+  let status_auth_name = "";
+  match web_auth_persist_authenticate(ref handle, ref socket,
+      "admin@example.test", "correct horse battery", ref status_auth_id,
+      ref status_auth_name) {
+    Result.Ok(valid) => { die("deactivated account authenticated"); }
+    Result.Err(error) => {
+      check(error == "invalid credentials", "deactivated account login rejected");
+    }
+  }
+  match web_auth_persist_user_set_active(ref handle, ref socket, user_id,
+      false, 10003) {
+    Result.Ok(changed) => {
+      check(!changed, "repeated deactivation with no sessions changes nothing");
+    }
+    Result.Err(error) => { die("repeated deactivation failed: " + error); }
+  }
+  match web_auth_persist_user_set_active(ref handle, ref socket, user_id,
+      true, 10004) {
+    Result.Ok(changed) => { check(changed, "reactivation reports a change"); }
+    Result.Err(error) => { die("reactivation failed: " + error); }
+  }
+  let reactivated_user = 0;
+  let reactivated_hash = "";
+  let reactivated_expiry = 0;
+  match web_auth_persist_session_lookup(ref handle, ref socket, status_token,
+      10005, ref reactivated_user, ref reactivated_hash,
+      ref reactivated_expiry) {
+    Result.Ok(found) => { die("revoked session revived after reactivation"); }
+    Result.Err(error) => {
+      check(error == "invalid session", "reactivation does not restore sessions");
+    }
+  }
+  let missing_status = db_run(ref handle, ref socket,
+      "select id from seedweb_users where id = ?", one_int(99999999));
+  check(db_result_ok(ref missing_status) &&
+      db_result_row_count(ref missing_status) == 0,
+      "missing user probe is stable");
+  match web_auth_persist_user_set_active(ref handle, ref socket, 99999999,
+      true, 10006) {
+    Result.Ok(changed) => { die("missing account status change accepted"); }
+    Result.Err(error) => {
+      check(error == "user not found", "missing account status rejected");
+    }
+  }
+}
+
+fn one_int(value: int) -> List[DbValue] {
+  let params = List[DbValue]();
+  push(ref params, db_int(value));
+  return params;
+}
+
+fn sqlite_live() {
+  let error = "";
+  let handle = db_open_sqlite(":memory:", ref error);
+  check(db_backend_name(handle.backend) == "sqlite", "open sqlite: " + error);
+  let socket = db_dummy_socket();
+  scenario(ref handle, ref socket);
+  let closed = db_close(ref handle, socket);
+  check(closed, "close sqlite");
+}
+
+fn mysql_live() {
+  let socket = db_dummy_socket();
+  match db_socket_open_mysql("127.0.0.1", 3306, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_MYSQL);
+      let reset_seedweb_sessions = db_exec(ref handle, ref socket, "drop table if exists seedweb_sessions");
+      let _reset_seedweb_sessions_ok = db_result_ok(ref reset_seedweb_sessions);
+      let reset_seedweb_user_roles = db_exec(ref handle, ref socket, "drop table if exists seedweb_user_roles");
+      let _reset_seedweb_user_roles_ok = db_result_ok(ref reset_seedweb_user_roles);
+      let reset_seedweb_role_permissions = db_exec(ref handle, ref socket, "drop table if exists seedweb_role_permissions");
+      let _reset_seedweb_role_permissions_ok = db_result_ok(ref reset_seedweb_role_permissions);
+      let reset_seedweb_roles = db_exec(ref handle, ref socket, "drop table if exists seedweb_roles");
+      let _reset_seedweb_roles_ok = db_result_ok(ref reset_seedweb_roles);
+      let reset_seedweb_oidc_transactions = db_exec(ref handle, ref socket, "drop table if exists seedweb_oidc_transactions");
+      let _reset_seedweb_oidc_transactions_ok = db_result_ok(ref reset_seedweb_oidc_transactions);
+      let reset_seedweb_oidc_jwks_cache = db_exec(ref handle, ref socket, "drop table if exists seedweb_oidc_jwks_cache");
+      let _reset_seedweb_oidc_jwks_cache_ok = db_result_ok(ref reset_seedweb_oidc_jwks_cache);
+      let reset_seedweb_users = db_exec(ref handle, ref socket, "drop table if exists seedweb_users");
+      let _reset_seedweb_users_ok = db_result_ok(ref reset_seedweb_users);
+      let reset_seedweb_migrations = db_exec(ref handle, ref socket, "drop table if exists seedweb_migrations");
+      let _reset_seedweb_migrations_ok = db_result_ok(ref reset_seedweb_migrations);
+      scenario(ref handle, ref socket);
+      let closed = db_close(ref handle, socket);
+      check(closed, "close mysql");
+    }
+    Result.Err(error) => { print("skip mysql web_auth contract (no server): " + error); }
+  }
+}
+
+fn postgres_live() {
+  match db_socket_open_postgres("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_POSTGRES);
+      let reset_seedweb_sessions = db_exec(ref handle, ref socket, "drop table if exists seedweb_sessions cascade");
+      let _reset_seedweb_sessions_ok = db_result_ok(ref reset_seedweb_sessions);
+      let reset_seedweb_user_roles = db_exec(ref handle, ref socket, "drop table if exists seedweb_user_roles cascade");
+      let _reset_seedweb_user_roles_ok = db_result_ok(ref reset_seedweb_user_roles);
+      let reset_seedweb_role_permissions = db_exec(ref handle, ref socket, "drop table if exists seedweb_role_permissions cascade");
+      let _reset_seedweb_role_permissions_ok = db_result_ok(ref reset_seedweb_role_permissions);
+      let reset_seedweb_roles = db_exec(ref handle, ref socket, "drop table if exists seedweb_roles cascade");
+      let _reset_seedweb_roles_ok = db_result_ok(ref reset_seedweb_roles);
+      let reset_seedweb_oidc_transactions = db_exec(ref handle, ref socket, "drop table if exists seedweb_oidc_transactions cascade");
+      let _reset_seedweb_oidc_transactions_ok = db_result_ok(ref reset_seedweb_oidc_transactions);
+      let reset_seedweb_oidc_jwks_cache = db_exec(ref handle, ref socket, "drop table if exists seedweb_oidc_jwks_cache cascade");
+      let _reset_seedweb_oidc_jwks_cache_ok = db_result_ok(ref reset_seedweb_oidc_jwks_cache);
+      let reset_seedweb_users = db_exec(ref handle, ref socket, "drop table if exists seedweb_users cascade");
+      let _reset_seedweb_users_ok = db_result_ok(ref reset_seedweb_users);
+      let reset_seedweb_migrations = db_exec(ref handle, ref socket, "drop table if exists seedweb_migrations cascade");
+      let _reset_seedweb_migrations_ok = db_result_ok(ref reset_seedweb_migrations);
+      scenario(ref handle, ref socket);
+      let closed = db_close(ref handle, socket);
+      check(closed, "close postgres");
+    }
+    Result.Err(error) => { print("skip postgres web_auth contract (no server): " + error); }
+  }
+}
+
+fn main() {
+  sqlite_live();
+  mysql_live();
+  postgres_live();
+  print("ok");
+}

@@ -1,0 +1,42 @@
+import "../src/gui_platform.sd";
+
+fn val(result: Result[int, string], msg: string) -> int {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(msg + ": " + error); }
+  }
+  return 0;
+}
+
+fn txt(result: Result[string, string], msg: string) -> string {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(msg + ": " + error); }
+  }
+  return "";
+}
+
+fn main() {
+  let platform = val(gui_platform_open(), "open");
+  let dpi = val(gui_platform_dpi(platform), "dpi");
+  if dpi < 48 || dpi > 300 { die("unexpected dpi " + str(dpi)); }
+  let window = val(gui_platform_window_create(platform, 0, 10, 10, 400, 300),
+    "window");
+  val(gui_platform_window_title(platform, window, "Seed Neutral"), "title");
+  val(gui_platform_window_show(platform, window, true), "show");
+  let child = val(gui_platform_window_create(platform, window, 10, 10, 120, 40),
+    "child");
+  val(gui_platform_window_show(platform, child, true), "show child");
+  val(gui_platform_window_fill(platform, child, 0x336699), "fill");
+  val(gui_platform_window_text(platform, child, 4, 18, "Seed"), "text");
+  val(gui_platform_flush(platform), "flush");
+  let pixel = val(gui_platform_window_pixel(platform, child, 2, 2), "pixel");
+  if pixel != 0x336699 { die("pixel mismatch: got " + str(pixel)); }
+  val(gui_platform_clipboard_set(platform, "neutral-ç"), "clipboard set");
+  let clip = txt(gui_platform_clipboard_get(platform), "clipboard get");
+  if clip != "neutral-ç" { die("clipboard mismatch: [" + clip + "]"); }
+  val(gui_platform_window_destroy(platform, child), "destroy child");
+  val(gui_platform_window_destroy(platform, window), "destroy window");
+  val(gui_platform_close(platform), "close");
+  print("ok");
+}

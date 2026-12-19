@@ -1,5 +1,6 @@
 #!/usr/bin/env seed
 import "std.os";
+import "fs/src/fs.sd";
 // run-tests-windows.sd — Windows test runner for seed-libs (port of
 // run-tests.ps1). It compiles the portable package tests from
 // tests/units.txt with the native seedc, runs each one and checks that it
@@ -13,11 +14,19 @@ import "std.os";
 //
 //   run-tests-windows.exe [--seedc PATH] [--lang DIR] [--root DIR]
 //       [--package NAME[,NAME...]] [--include-linux-only]
-//       [--skip-sortfield] [--timeout N] [--keep-temp]
+//       [--skip-sortfield] [--timeout N] [--keep-temp] [--install-deps]
 //
 // Env: SEED_ROOT (libs root, default "."), SEED_LANG (compiler root,
 // default <root>/../seed-lang), SEEDC (seedc.exe, default
 // <lang>/build/seedc.exe), KEEP_SEEDLIB_TMP=1.
+//       SEED_INSTALL_DEPS=yes|no|ask (or --install-deps): when a declared
+//       Windows DLL is missing, authorize (or decline/prompt for) the
+//       MSYS2 UCRT64 package download/install and PATH update.
+
+extern fn SetEnvironmentVariableA(name: ptr u8, value: ptr u8) -> int
+  from "kernel32.dll";
+extern fn CopyFileA(src: ptr u8, dst: ptr u8, fail_if_exists: int) -> int
+  from "kernel32.dll";
 
 let G_ROOT = ".";
 let G_LANG = "";
@@ -27,6 +36,7 @@ let G_PASS = 0;
 let G_FAIL = 0;
 let G_SKIP = 0;
 let G_KEEP = 0;
+let G_INSTALL_DEPS = 0;
 let G_SKIP_SORTFIELD = 0;
 let G_INCLUDE_LINUX = 0;
 let G_TIMEOUT = 60;
@@ -267,6 +277,213 @@ fn sysreq_missing(pkg: string) -> string {
   return "";
 }
 
+fn sysreq_collect_missing(pkg: string, ref missing: List[string]) {
+  let path = G_ROOT + "\\" + pkg + "\\seed.toml";
+  if !file_exists(path) { return; }
+  let raw = lines_of(read_file(path));
+  let li = 0;
+  while li < len(raw) {
+    let line = trim(get(ref raw, li));
+    li = li + 1;
+    if !starts(line, "system_requires") { continue; }
+    let item = "";
+    let inq = 0;
+    let m = 0;
+    while m < len(line) {
+      let c = byte_at(line, m);
+      if c == 34 {
+        if inq == 1 && len(item) > 0 {
+          let dll = win_dll_for(item);
+          if len(dll) > 0 && len(find_in_path(dll)) == 0 &&
+             !file_exists(G_ROOT + "\\..\\seed-lang\\" + dll) &&
+             !file_exists("C:\\Windows\\System32\\" + dll) &&
+             !has_item(ref missing, dll) {
+            push(ref missing, dll);
+          }
+        }
+        item = "";
+        inq = 1 - inq;
+      } else if inq == 1 {
+        item = item + line[m .. m + 1];
+      }
+      m = m + 1;
+    }
+  }
+}
+
+fn env_bytes_utf8(text: string) -> bytes {
+  let output = buffer(len(text) + 1);
+  let index = 0;
+  while index < len(text) {
+    output[index] = byte_at(text, index);
+    index = index + 1;
+  }
+  return output;
+}
+
+fn set_process_env(name: string, value: string) -> bool {
+  let nb = env_bytes_utf8(name);
+  let vb = env_bytes_utf8(value);
+  let rc = 0;
+  unsafe {
+    rc = SetEnvironmentVariableA(bytes_ptr(nb), bytes_ptr(vb));
+  }
+  return rc != 0;
+}
+
+fn add_process_path(dir: string) {
+  let old = env("PATH");
+  if len(old) == 0 {
+    let ignored = set_process_env("PATH", dir);
+    return;
+  }
+  let ignored = set_process_env("PATH", dir + ";" + old);
+}
+
+fn win_pkg_for_dll(dll: string) -> string {
+  if dll == "libsodium.dll" { return "mingw-w64-ucrt-x86_64-libsodium"; }
+  if dll == "libssl-3-x64.dll" || dll == "libcrypto-3-x64.dll" {
+    return "mingw-w64-ucrt-x86_64-openssl";
+  }
+  if dll == "libpq.dll" { return "mingw-w64-ucrt-x86_64-postgresql"; }
+  return "";
+}
+
+fn join_dlls(ref names: List[string]) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(names) {
+    if i > 0 { out = out + ", "; }
+    out = out + get(ref names, i);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn authorize_install_deps(ref missing: List[string]) -> bool {
+  let mode = env("SEED_INSTALL_DEPS");
+  if G_INSTALL_DEPS == 1 || mode == "yes" { return true; }
+  if mode == "no" { return false; }
+  if mode == "ask" || (isatty(0) == 1 && isatty(1) == 1) {
+    print("seed-libs: missing Windows DLLs: " + join_dlls(ref missing));
+    print("seed-libs: proposed action: install MSYS2 UCRT64 via winget if absent, then");
+    print("  pacman -S --needed --noconfirm mingw-w64-ucrt-x86_64-openssl|libsodium|postgresql");
+    print("  and prepend C:\\msys64\\ucrt64\\bin to this process PATH.");
+    print("Install/download these dependencies now? [y/N] ");
+    let answer = trim(read_line());
+    return answer == "y" || answer == "Y" || answer == "yes" || answer == "YES";
+  }
+  return false;
+}
+
+fn copy_file_a(src: string, dst: string) -> bool {
+  let sb = env_bytes_utf8(src);
+  let db = env_bytes_utf8(dst);
+  let ok = 0;
+  unsafe {
+    ok = CopyFileA(bytes_ptr(sb), bytes_ptr(db), 0);
+  }
+  return ok != 0;
+}
+
+fn ensure_dll_alias(dir: string, expected: string, prefix: string) -> bool {
+  let target = dir + "\\" + expected;
+  if file_exists(target) { return true; }
+  match fs_list(dir) {
+    Result.Ok(names) => {
+      let i = 0;
+      while i < len(names) {
+        let nm = get(ref names, i);
+        if len(nm) > len(prefix) + 4 && nm[0 .. len(prefix)] == prefix &&
+           nm[len(nm) - 4 .. len(nm)] == ".dll" {
+          if copy_file_a(dir + "\\" + nm, target) { return true; }
+        }
+        i = i + 1;
+      }
+    }
+    Result.Err(_) => { }
+  }
+  return file_exists(target);
+}
+
+fn ensure_installed_dll_names(dir: string) -> bool {
+  let ok = true;
+  if !ensure_dll_alias(dir, "libsodium.dll", "libsodium-") { ok = false; }
+  if !ensure_dll_alias(dir, "libssl-3-x64.dll", "libssl-") { ok = false; }
+  if !ensure_dll_alias(dir, "libcrypto-3-x64.dll", "libcrypto-") { ok = false; }
+  return ok && file_exists(dir + "\\libpq.dll");
+}
+
+fn install_missing_dlls(ref missing: List[string]) -> bool {
+  let root = env("MSYS2_ROOT");
+  if len(root) == 0 { root = "C:\\msys64"; }
+  let pacman = root + "\\usr\\bin\\pacman.exe";
+  if !file_exists(pacman) {
+    let wg = List[string]();
+    push(ref wg, "winget");
+    push(ref wg, "install");
+    push(ref wg, "--id");
+    push(ref wg, "MSYS2.MSYS2");
+    push(ref wg, "--exact");
+    push(ref wg, "--accept-package-agreements");
+    push(ref wg, "--accept-source-agreements");
+    print("seed-libs: installing MSYS2 UCRT64 via winget (authorization/UAC may be requested)...");
+    let wrc = process_run(wg);
+    if wrc != 0 {
+      print("seed-libs: winget MSYS2 install failed (exit " + str(wrc) + ")");
+      return false;
+    }
+  }
+  if !file_exists(pacman) {
+    print("seed-libs: pacman.exe not found at " + pacman);
+    return false;
+  }
+  let pkgs = List[string]();
+  let i = 0;
+  while i < len(missing) {
+    let pkg = win_pkg_for_dll(get(ref missing, i));
+    if len(pkg) > 0 && !has_item(ref pkgs, pkg) { push(ref pkgs, pkg); }
+    i = i + 1;
+  }
+  if len(pkgs) == 0 { return false; }
+  let refresh = List[string]();
+  push(ref refresh, pacman);
+  push(ref refresh, "-Sy");
+  push(ref refresh, "--noconfirm");
+  let rrc = process_run(refresh);
+  if rrc != 0 {
+    print("seed-libs: pacman -Sy failed (exit " + str(rrc) + ")");
+    return false;
+  }
+  let cmd = List[string]();
+  push(ref cmd, pacman);
+  push(ref cmd, "-S");
+  push(ref cmd, "--needed");
+  push(ref cmd, "--noconfirm");
+  let pi = 0;
+  while pi < len(pkgs) {
+    push(ref cmd, get(ref pkgs, pi));
+    pi = pi + 1;
+  }
+  print("seed-libs: downloading/installing packages via pacman: " + join_dlls(ref pkgs));
+  let irc = process_run(cmd);
+  if irc != 0 {
+    print("seed-libs: pacman install failed (exit " + str(irc) + ")");
+    return false;
+  }
+  let ucrt_bin = root + "\\ucrt64\\bin";
+  if !file_exists(ucrt_bin) {
+    print("seed-libs: MSYS2 UCRT64 bin directory not found at " + ucrt_bin);
+    return false;
+  }
+  if !ensure_installed_dll_names(ucrt_bin) {
+    print("seed-libs: expected DLL names were not produced under " + ucrt_bin);
+    return false;
+  }
+  add_process_path(ucrt_bin);
+  return true;
+}
+
 fn has_item(ref xs: List[string], v: string) -> bool {
   let i = 0;
   while i < len(xs) {
@@ -398,6 +615,8 @@ fn parse_args() {
     let a = get(ref all, i);
     if a == "--include-linux-only" {
       G_INCLUDE_LINUX = 1;
+    } else if a == "--install-deps" {
+      G_INSTALL_DEPS = 1;
     } else if a == "--skip-sortfield" {
       G_SKIP_SORTFIELD = 1;
     } else if a == "--keep-temp" {
@@ -455,6 +674,10 @@ fn main() {
         " (build the toolchain first or pass --seedc)");
   }
   if env("KEEP_SEEDLIB_TMP") == "1" { G_KEEP = 1; }
+  let msys_root = env("MSYS2_ROOT");
+  if len(msys_root) == 0 { msys_root = "C:\\msys64"; }
+  let msys_bin = msys_root + "\\ucrt64\\bin";
+  if file_exists(msys_bin) { add_process_path(msys_bin); }
 
   let base = env("TEMP");
   if len(base) == 0 { base = env("TMP"); }
@@ -488,6 +711,18 @@ fn main() {
       }
       if take == 1 { push(ref selected, name); }
       i = i + 1;
+    }
+  }
+
+  let missing_dlls = List[string]();
+  let md = 0;
+  while md < len(selected) {
+    sysreq_collect_missing(get(ref selected, md), ref missing_dlls);
+    md = md + 1;
+  }
+  if len(missing_dlls) > 0 && authorize_install_deps(ref missing_dlls) {
+    if !install_missing_dlls(ref missing_dlls) {
+      print("seed-libs: dependency installation did not complete; missing declarations stay skipped");
     }
   }
 

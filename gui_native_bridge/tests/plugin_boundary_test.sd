@@ -1,0 +1,2576 @@
+import "std.os";
+import "../src/gui_native_bridge.sd";
+import "../../gui_platform/src/gui_platform.sd";
+import "../../zstd/src/zstd.sd";
+import "../../ed25519/src/ed25519.sd";
+
+fn txt_ok(result: Result[string, string], label: string) -> string {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(label + " failed: " + error); }
+  }
+  return "";
+}
+
+fn int_ok(result: Result[int, string], label: string) -> int {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(label + " failed: " + error); }
+  }
+  return 0;
+}
+
+fn expect_int_err(result: Result[int, string], error: string, label: string) {
+  match result {
+    Result.Ok(_) => { die(label + " was accepted"); }
+    Result.Err(why) => {
+      if why != error {
+        die(label + " returned [" + why + "], expected [" + error + "]");
+      }
+    }
+  }
+}
+
+fn expect_str_err(result: Result[string, string], error: string,
+                   label: string) {
+  match result {
+    Result.Ok(value) => { die(label + " was accepted: [" + value + "]"); }
+    Result.Err(why) => {
+      if why != error {
+        die(label + " returned [" + why + "], expected [" + error + "]");
+      }
+    }
+  }
+}
+
+fn slash_text(text: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 92 { out = out + "/"; }
+    else { out = out + text[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ensure_dir(path: string) {
+  let status = mkdir(path);
+  if stat(path) != 1 {
+    die("cannot create directory [" + path + "] status=" + str(status));
+  }
+}
+
+fn make_plugin_package(root: string, name: string, manifest: string) {
+  let dir = root + "/" + name;
+  ensure_dir(dir);
+  write_file(dir + "/plugin.manifest", manifest);
+}
+
+fn temp_root(label: string) -> string {
+  let base = env("TMPDIR");
+  if len(base) == 0 { base = env("TEMP"); }
+  if len(base) == 0 { base = env("TMP"); }
+  if len(base) == 0 { base = "/tmp"; }
+  base = slash_text(base);
+  let root = base + "/seed-" + label + "-" + str(clock_epoch_ms());
+  ensure_dir(root);
+  return root;
+}
+
+fn contains_subtext(text: string, needle: string) -> bool {
+  if len(needle) == 0 { return true; }
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn expect_subtext(text: string, needle: string, label: string) {
+  if !contains_subtext(text, needle) {
+    die(label + " missing [" + needle + "] in [" + text + "]");
+  }
+}
+
+fn expected_attr(flags: int, fg_mode: int, fg_value: int, bg_mode: int,
+    bg_value: int) -> int {
+  return flags | (fg_mode << 8) | (fg_value << 10) |
+    (bg_mode << 34) | (bg_value << 36);
+}
+
+fn archive_put_octal(ref header: bytes, offset: int, width: int, value: int) {
+  let i = width - 2;
+  while i >= 0 {
+    header[offset + i] = u8(48 + (value % 8));
+    value = value / 8;
+    i = i - 1;
+  }
+  header[offset + width - 1] = 0;
+}
+
+fn archive_put_name(ref header: bytes, name: string) {
+  let i = 0;
+  while i < len(name) && i < 100 {
+    header[i] = u8(byte_at(name, i));
+    i = i + 1;
+  }
+}
+
+fn archive_append_file(ref out: Buf, name: string, content: string,
+    typeflag: int) {
+  let header = buffer(512);
+  let i = 0;
+  while i < 512 {
+    header[i] = 0;
+    i = i + 1;
+  }
+  archive_put_name(ref header, name);
+  archive_put_octal(ref header, 100, 8, 420);
+  archive_put_octal(ref header, 124, 12, len(content));
+  archive_put_octal(ref header, 136, 12, 0);
+  let ci = 0;
+  while ci < 8 {
+    header[148 + ci] = 32;
+    ci = ci + 1;
+  }
+  header[156] = u8(typeflag);
+  let checksum = 0;
+  i = 0;
+  while i < 512 {
+    checksum = checksum + int(header[i]);
+    i = i + 1;
+  }
+  archive_put_octal(ref header, 148, 8, checksum);
+  i = 0;
+  while i < 512 {
+    append_u8(ref out, u8(int(header[i])));
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(content) {
+    append_u8(ref out, u8(byte_at(content, i)));
+    i = i + 1;
+  }
+  let pad = (512 - (len(content) % 512)) % 512;
+  i = 0;
+  while i < pad {
+    append_u8(ref out, 0);
+    i = i + 1;
+  }
+}
+
+fn tar_make_archive(ref names: List[string], ref contents: List[string],
+    ref types: List[int]) -> bytes {
+  let out = Buf();
+  let i = 0;
+  while i < len(names) {
+    archive_append_file(ref out, get(ref names, i), get(ref contents, i),
+      get(ref types, i));
+    i = i + 1;
+  }
+  let z = 0;
+  while z < 1024 {
+    append_u8(ref out, 0);
+    z = z + 1;
+  }
+  let result = bytes(out);
+  return result;
+}
+
+fn test_hex_text(data: bytes) -> string {
+  let digits = "0123456789abcdef";
+  let out = "";
+  let i = 0;
+  while i < len(data) {
+    let value = int(data[i]);
+    out = out + digits[value >> 4 .. (value >> 4) + 1] +
+      digits[value & 15 .. (value & 15) + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn test_nibble(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  if c >= 65 && c <= 70 { return c - 55; }
+  return 0;
+}
+
+fn test_from_hex(text: string) -> bytes {
+  let out = buffer(len(text) / 2);
+  let i = 0;
+  let j = 0;
+  while i + 1 < len(text) {
+    out[j] = u8(test_nibble(byte_at(text, i)) * 16 +
+      test_nibble(byte_at(text, i + 1)));
+    i = i + 2;
+    j = j + 1;
+  }
+  return out;
+}
+
+fn test_worker_payload(path: string) -> bytes {
+  let prefix = "seed-plugin-worker-v1\n";
+  let body = bytes(read_file(path));
+  let out = buffer(len(prefix) + len(body));
+  let i = 0;
+  while i < len(prefix) {
+    out[i] = u8(byte_at(prefix, i));
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(body) {
+    out[len(prefix) + i] = body[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn test_prefixed_payload(prefix: string, text: string) -> bytes {
+  let body = bytes(text);
+  let out = buffer(len(prefix) + len(body));
+  let i = 0;
+  while i < len(prefix) {
+    out[i] = u8(byte_at(prefix, i));
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(body) {
+    out[len(prefix) + i] = body[i];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn test_keyring_payload(text: string) -> bytes {
+  return test_prefixed_payload("seed-plugin-keyring-v1\n", text);
+}
+
+fn test_backslashes(text: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 47 { out = out + "\\"; }
+    else { out = out + text[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn make_test_symlink(target: string, link: string) -> bool {
+  let args = List[string]();
+  if env("OS") == "Windows_NT" {
+    push(ref args, "cmd");
+    push(ref args, "/c");
+    push(ref args, "mklink");
+    push(ref args, "/J");
+    push(ref args, test_backslashes(link));
+    push(ref args, test_backslashes(target));
+  } else {
+    push(ref args, "/bin/ln");
+    push(ref args, "-s");
+    push(ref args, target);
+    push(ref args, link);
+  }
+  return process_run(args) == 0;
+}
+
+fn set_test_readonly(dir: string, locked: int) {
+  let args = List[string]();
+  if env("OS") == "Windows_NT" {
+    push(ref args, "cmd");
+    push(ref args, "/c");
+    push(ref args, "attrib");
+    if locked != 0 { push(ref args, "+R"); } else { push(ref args, "-R"); }
+    push(ref args, test_backslashes(dir + "/child.txt"));
+  } else {
+    push(ref args, "/bin/chmod");
+    if locked != 0 { push(ref args, "555"); } else { push(ref args, "755"); }
+    push(ref args, dir);
+  }
+  if process_run(args) != 0 {
+    die("could not toggle readonly lock on [" + dir + "]");
+  }
+}
+
+// Certificate-backed plugin key fixtures: an RSA CA, an Ed25519 plugin key
+// certificate issued by it, a CRL revoking that certificate and an OCSP
+// response for it (openssl, 2026-12-19).
+fn pki_ca_hex() -> string {
+  return "30820313308201fba0030201020214078f43c79f11f35b9da50a526f23f70b65eb0dec300d06" +
+    "092a864886f70d01010b050030193117301506035504030c0e5365656420506c7567696e2043" +
+    "41301e170d3236313231393133353535305a170d3239303630363133353535305a3019311730" +
+    "1506035504030c0e5365656420506c7567696e20434130820122300d06092a864886f70d0101" +
+    "0105000382010f003082010a0282010100ecaa739b20ade2a6a4eb0082e1cbc429e6c4d8503d" +
+    "1ec993a20fb2376cd5d33476d6b2efcdae471b56b2a469bf775701662fe3ecb3b2737c567f52" +
+    "cdc1dcf1ec5f5826e98bd7541dd7574d547b02d347d6d61928acf5e03a4bc9c3118af47656c8" +
+    "9ce0b1c11189943589e54a750a113f82da5908ab4c0b3dd139c5c5445bf2bc0bf25657910d91" +
+    "5b0795a7073e1320abb3dfdb30446535e46a745b041ff22b83d8d0cf37d76ca19281542eaa01" +
+    "317be283bf637538e92daf57b071a76799e0e1c65776cbf218f7089cd388fd3d3f875a3d1101" +
+    "f4f6d26ea9ab6960a990b26534b745eff3aadb5b376aa124aa9c6e53b0c2a028ce91a647698a" +
+    "a0cebea86343050203010001a3533051301d0603551d0e04160414a15856f2a36ab98faa1da7" +
+    "05716ca3b4c3151fe6301f0603551d23041830168014a15856f2a36ab98faa1da705716ca3b4" +
+    "c3151fe6300f0603551d130101ff040530030101ff300d06092a864886f70d01010b05000382" +
+    "01010079132bd94fd94c09dfbc4dde0b07a209a880910c4103a753a32676314988244999c830" +
+    "bcfd5a1350ccd1bc075c3f61402a39ddecbaebfbbc9c57297013e0da373cb1cf8e7ceaf2d646" +
+    "a781224ab6aad697e9ae31f1eec18dc6fca77ac5be235eb31538ab64d9729a18304cb12bf8ce" +
+    "19279a8864554e1f9d5e4996486d86abd77b262314862764e2de291d2d17251aa5da81215cf7" +
+    "c69a88f64ea36c7c87ed879385f922405c1aaacde3a318b7267d0beb3402e58630cff6d665bc" +
+    "8ab76a0bdb9a7a25b59f1d578ad89c803807347f480df116610a7732265e74a4336090847986" +
+    "090f9e4ef81605c3f3a0fd267aa841f50e612a58c214cc3bb7b449cd8f5747";
+}
+
+fn pki_cert_hex() -> string {
+  return "308201f63081dfa00302010202021000300d06092a864886f70d01010b050030193117301506" +
+    "035504030c0e5365656420506c7567696e204341301e170d3236313231393133353535305a17" +
+    "0d3237313031353133353535305a301a3118301606035504030c0f5365656420506c7567696e" +
+    "204b6579302a300506032b65700321004fdb7934142f2a5b6927aa92aaa07b2836974f9fd566" +
+    "fbc309423f13ccbb6577a3423040301d0603551d0e041604146f5d1935c301b62bce29cc984b" +
+    "af9fdcb1a671a3301f0603551d23041830168014a15856f2a36ab98faa1da705716ca3b4c315" +
+    "1fe6300d06092a864886f70d01010b050003820101002ab47d6a1bb5c4bac0b8438ee45228fa" +
+    "cc9d84dc12550c94c37e24ff46199203a5dca58757bcb78e43d4c574e848c3bdd61f67591c96" +
+    "0bfd0858c6c47d63b40c3787776fa98483fe40c842ba22e5dd442ebc9334bc55edc33a6a8452" +
+    "98059e849daf8b28314b89ae8aec4bda1a10fa07c457e8724c6812e774ca11aed146a25a1f08" +
+    "fea6bc8c367268726786165593d3f9c612ef73e3b4dae1309f9d52eb8cb1d9daf53724c76124" +
+    "0dc3c7bc22bcd91826321dab9b2f08b1e3947c9acc5b17fbe1379e27ce6c685219ee7b1f4361" +
+    "c15ef39836c1418ef6d8a806d633d80b6dab4ba5f24c1c6665b2601966114dcebf7afea5e367" +
+    "dd94a2bda4a8b3b23d810dfc";
+}
+
+fn pki_crl_hex() -> string {
+  return "308201893073020101300d06092a864886f70d01010b050030193117301506035504030c0e53" +
+    "65656420506c7567696e204341170d3236313231393133353535305a170d3237303131383133" +
+    "353535305a3015301302021000170d3236313231393133353535305aa00f300d300b0603551d" +
+    "14040402021000300d06092a864886f70d01010b05000382010100beb35a8dd3825c45518b5e" +
+    "70a608358aa3bb18dfe576ed703b4d9bef917bf95d6898cf6c4eb59e745300ba14209f1c87b0" +
+    "77c2b0921c5be33842ce58757cef218f1220697aa43fd4b2a574f73158a091e11338d89cdf37" +
+    "fe572a557ad63bb36532474405b19a487f62fe0fb2b2fe52ff93600387fa6b4d5f92390b4eab" +
+    "37c026485937c5884f86fab35a972a6bfb4a4231385b1143675f4d32f9179df8210eff18838c" +
+    "dcbc4849d556fe2cff6667f7e690e388a5cddca4730155c13f137678e4636699a05aef1fce71" +
+    "dcd5b047ecd1fd58cceb435124809d0d4d7f08dadd05a5e40a7b28fed0c077c45520a15409c9" +
+    "7e8f24263393e6b9c319b7b199b9ba57f4";
+}
+
+fn pki_ocsp_hex() -> string {
+  return "3082051f0a0100a08205183082051406092b060105050730010104820505308205013081cba1" +
+    "1b30193117301506035504030c0e5365656420506c7567696e204341180f3230323631323139" +
+    "3133353535305a30763074303b300906052b0e03021a05000414ff58cbc51abdbeaf49a9af2f" +
+    "18055d6582ee78690414a15856f2a36ab98faa1da705716ca3b4c3151fe602021000a111180f" +
+    "32303236313231393133353535305a180f32303236313231393133353535305aa011180f3230" +
+    "3236313232363133353535305aa1233021301f06092b06010505073001020412041062080a91" +
+    "ca8deb4f62d48c98f5e2354d300d06092a864886f70d01010b05000382010100601f02e2ee84" +
+    "606e3b570728a8942ad1190bd86eed9b2ae08a35531b16d23119e3db6503f41b4a22523d968d" +
+    "b6b243c1142a331e4889e68d9df68bc09e26cf4b8b1d5612a55937dfb081495ee0fab8df8e28" +
+    "a804a36e7fe9ca9cf78b4d555445da93028480d8edb0504e491e3dc19534a3c3a98bf4628323" +
+    "bb4806d5894f16dc4260d4f5ef17c069bf03d219db94da4092a08bd825f252462f18817999af" +
+    "a96970a81100691d41714161ceeb7a0601e9e79bbb1da051830367aabe60dc36064ac21a6d0d" +
+    "bbc9325a7f938811ea40ffb55c9f77ca6c700fff2a3892d34cba5d33121d670a83a9d19d7954" +
+    "6a6245eb22226e7c958efd7b280699a82f24e7440b72a082031b3082031730820313308201fb" +
+    "a0030201020214078f43c79f11f35b9da50a526f23f70b65eb0dec300d06092a864886f70d01" +
+    "010b050030193117301506035504030c0e5365656420506c7567696e204341301e170d323631" +
+    "3231393133353535305a170d3239303630363133353535305a30193117301506035504030c0e" +
+    "5365656420506c7567696e20434130820122300d06092a864886f70d01010105000382010f00" +
+    "3082010a0282010100ecaa739b20ade2a6a4eb0082e1cbc429e6c4d8503d1ec993a20fb2376c" +
+    "d5d33476d6b2efcdae471b56b2a469bf775701662fe3ecb3b2737c567f52cdc1dcf1ec5f5826" +
+    "e98bd7541dd7574d547b02d347d6d61928acf5e03a4bc9c3118af47656c89ce0b1c111899435" +
+    "89e54a750a113f82da5908ab4c0b3dd139c5c5445bf2bc0bf25657910d915b0795a7073e1320" +
+    "abb3dfdb30446535e46a745b041ff22b83d8d0cf37d76ca19281542eaa01317be283bf637538" +
+    "e92daf57b071a76799e0e1c65776cbf218f7089cd388fd3d3f875a3d1101f4f6d26ea9ab6960" +
+    "a990b26534b745eff3aadb5b376aa124aa9c6e53b0c2a028ce91a647698aa0cebea863430502" +
+    "03010001a3533051301d0603551d0e04160414a15856f2a36ab98faa1da705716ca3b4c3151f" +
+    "e6301f0603551d23041830168014a15856f2a36ab98faa1da705716ca3b4c3151fe6300f0603" +
+    "551d130101ff040530030101ff300d06092a864886f70d01010b0500038201010079132bd94f" +
+    "d94c09dfbc4dde0b07a209a880910c4103a753a32676314988244999c830bcfd5a1350ccd1bc" +
+    "075c3f61402a39ddecbaebfbbc9c57297013e0da373cb1cf8e7ceaf2d646a781224ab6aad697" +
+    "e9ae31f1eec18dc6fca77ac5be235eb31538ab64d9729a18304cb12bf8ce19279a8864554e1f" +
+    "9d5e4996486d86abd77b262314862764e2de291d2d17251aa5da81215cf7c69a88f64ea36c7c" +
+    "87ed879385f922405c1aaacde3a318b7267d0beb3402e58630cff6d665bc8ab76a0bdb9a7a25" +
+    "b59f1d578ad89c803807347f480df116610a7732265e74a4336090847986090f9e4ef81605c3" +
+    "f3a0fd267aa841f50e612a58c214cc3bb7b449cd8f5747";
+}
+
+fn pki_slice(root: string) {
+  let ca = test_from_hex(pki_ca_hex());
+  let cert = test_from_hex(pki_cert_hex());
+  let crl = test_from_hex(pki_crl_hex());
+  let ocsp = test_from_hex(pki_ocsp_hex());
+  let ca_path = root + "/pki_ca.der";
+  let cert_path = root + "/pki_plugin.der";
+  let crl_path = root + "/pki_crl.der";
+  let ocsp_path = root + "/pki_ocsp.der";
+  write_file(ca_path, ca);
+  write_file(cert_path, cert);
+  write_file(crl_path, crl);
+  write_file(ocsp_path, ocsp);
+  let plugin_key = "4fdb7934142f2a5b6927aa92aaa07b2836974f9fd566fbc309423f13ccbb6577";
+  int_ok(native_bridge_plugin_policy_add_public_key(plugin_key),
+    "trust pki plugin key");
+  expect_int_err(native_bridge_plugin_policy_bind_certificate(cert_path,
+      ca_path), "plugin CA certificate is not a CA",
+    "certificate binding needs a CA");
+  if int_ok(native_bridge_plugin_policy_bind_certificate(ca_path, cert_path),
+      "bind pki certificate") != 1 {
+    die("certificate binding failed");
+  }
+  int_ok(native_bridge_plugin_policy_pin_ca(
+    "0000000000000000000000000000000000000000000000000000000000000000"),
+    "pin a wrong CA");
+  expect_int_err(native_bridge_plugin_policy_apply_crl(ca_path, crl_path),
+    "plugin CA certificate does not match the pinned anchor",
+    "wrong pinned anchor refused");
+  int_ok(native_bridge_plugin_policy_pin_ca(
+    "28b72c34acd6d4e817fd6641b81a90bba102ca2fd7f7baa2346b25098c5cd6b5"),
+    "pin the real CA");
+  if int_ok(native_bridge_plugin_policy_apply_crl(ca_path, crl_path),
+      "apply pki crl") != 1 {
+    die("CRL revocation count mismatch");
+  }
+  expect_int_err(native_bridge_plugin_policy_remove_public_key(plugin_key),
+    "plugin public key is not trusted", "CRL revoked the plugin key");
+  int_ok(native_bridge_plugin_policy_add_public_key(plugin_key),
+    "re-trust pki plugin key");
+  int_ok(native_bridge_plugin_policy_bind_certificate(ca_path, cert_path),
+    "rebind pki certificate");
+  if int_ok(native_bridge_plugin_policy_apply_ocsp(ca_path, ocsp_path),
+      "apply pki ocsp") != 1 {
+    die("OCSP revocation count mismatch");
+  }
+  expect_int_err(native_bridge_plugin_policy_remove_public_key(plugin_key),
+    "plugin public key is not trusted", "OCSP revoked the plugin key");
+  // Serial bindings survive the keyring file round-trip.
+  int_ok(native_bridge_plugin_policy_add_public_key(plugin_key),
+    "re-trust for persistence");
+  int_ok(native_bridge_plugin_policy_bind_certificate(ca_path, cert_path),
+    "rebind for persistence");
+  let ring = root + "/pki.keyring";
+  let empty_ring = root + "/pki_empty.keyring";
+  int_ok(native_bridge_plugin_policy_save_keyring(ring),
+    "save pki keyring");
+  write_file(empty_ring, "seed-keyring-v1\n");
+  int_ok(native_bridge_plugin_policy_load_keyring(empty_ring),
+    "clear trust before reload");
+  int_ok(native_bridge_plugin_policy_load_keyring(ring),
+    "reload pki keyring");
+  if int_ok(native_bridge_plugin_policy_apply_crl(ca_path, crl_path),
+      "apply crl after reload") != 1 {
+    die("serial binding did not survive the keyring round-trip");
+  }
+  int_ok(native_bridge_plugin_policy_pin_ca(""), "clear the CA pin");
+  let ignored_e = remove(ring);
+  let ignored_f = remove(empty_ring);
+  let ignored_a = remove(ca_path);
+  let ignored_b = remove(cert_path);
+  let ignored_c = remove(crl_path);
+  let ignored_d = remove(ocsp_path);
+  print("PASS: plugin certificate binding and CRL/OCSP revocation");
+}
+
+fn pki2_ca_hex() -> string {
+  return "30820311308201f9a00302010202142c551fd484f6561ae81f162e53664e6bfee932ac300d06" +
+    "092a864886f70d01010b050030183116301406035504030c0d536565642044656c6567204341" +
+    "301e170d3236313231393134313231345a170d3239303630363134313231345a301831163014" +
+    "06035504030c0d536565642044656c656720434130820122300d06092a864886f70d01010105" +
+    "000382010f003082010a0282010100dd35f60f397d37c2fd63d19b2cdbe654d349e05108b8ca" +
+    "e7bcc65252c7879e2c785741514b9eed65e74d18495e6264d54d5641152bb5c3a59be9d9de72" +
+    "da6ba83537495233f32ccb1db49510ba31343426c7575e3d48ec7f9092d224c073abff55ab16" +
+    "a9bcab15c31484f94870e40327f680e34ca8a459aa7229d1d28118f883dd8f013ddf80239034" +
+    "d57a52d7ccea06088b5689171f60313cd8b42e7705a476e1173269882a23e182874adceae41f" +
+    "449b422c59ec51620dd774a1a2da7a365337db3c0b61f93ee88e2a1a3fde075c39926556f21d" +
+    "d937397467b482fe39da9aa37b2b19b83297f31a780f83b71b0c0df3bec43ac7e5a31803a73d" +
+    "e99642ce610203010001a3533051301d0603551d0e041604140520c025ceb825dc184785e3c9" +
+    "5ae061558218c7301f0603551d230418301680140520c025ceb825dc184785e3c95ae0615582" +
+    "18c7300f0603551d130101ff040530030101ff300d06092a864886f70d01010b050003820101" +
+    "00d7fd2f941a6005635efce7a2b4fd92b888cbbecfef168e69967c8ffdfa2217b42186d57b8f" +
+    "dc9694f871f525d5c19f10d961b823704974ea676916e4d0ee5272a9488a0dce79b656c17bde" +
+    "63574c69b9faeb4961259280252b0b06cf28713d9ef3e2b812eb51ede9d8caa9a87d53afe1ab" +
+    "76f77f65cb02845b91475ea4a3c14a7af726da343a2ef0638320b7a51c83a74735a5cf1f7f93" +
+    "5b137ad8adbbbf572fd239c39e6399d9a0abf0f9be416afadf76e4abb2d6868a1b0bb20277eb" +
+    "51846203d40ee8d10a4386aaaff2965844e9f69bca97cfee153f2affc771a4f5d9b4cb73dad4" +
+    "928001828d0746b297087ac5ec1018c86d7f1662870a3ec622e3cb75ef";
+}
+
+fn pki2_plugin_hex() -> string {
+  return "308201f73081e0a00302010202023000300d06092a864886f70d01010b050030183116301406" +
+    "035504030c0d536565642044656c6567204341301e170d3236313231393134313231345a170d" +
+    "3237313031353134313231345a301c311a301806035504030c11536565642044656c65672050" +
+    "6c7567696e302a300506032b6570032100c1f41cf9f747954772a0c60c94036a6ce956e4d0c6" +
+    "4f7fa679e363c97d839e2fa3423040301d0603551d0e041604141e79d6de5559495c0250bf93" +
+    "9c652856074f6aff301f0603551d230418301680140520c025ceb825dc184785e3c95ae06155" +
+    "8218c7300d06092a864886f70d01010b0500038201010027ade03ea1ea64a7b14bc935b1a07a" +
+    "66b911964c7cdc05303040e30873258d2593777e03efbde48f0c99b9b54c4d0c8d7f48129dd9" +
+    "7e19efb2a4dd82313e2cc39661d002b66b79c56985526bb89fc31d113e77f933d6459aa1805c" +
+    "cdafbb7ee9f7c62c79184f9fc89b5872e472db6538fb6a202a635885c410215d111776522f84" +
+    "131c06496d55565c99a93395b1da2d74af8cb33c81f67eacca92be229bca139e0675c0661289" +
+    "b033453da4d3c4d64e023c215e7257fdfd15b66e753df3c09b39197f6a2d050eb0a740f673d8" +
+    "1d8aadb0b31e8c31032bcac99abf5fbcf4fdd3fd52b6e417b5794a3f1c2bbb78cff2331a2f22" +
+    "0fdee2951a5cb160544ca009e5";
+}
+
+fn pki2_resp_hex() -> string {
+  return "3082032a30820212a00302010202147d8ed6bbc4d4b9ded9743036e60d3c9e6704219a300d06" +
+    "092a864886f70d01010b050030183116301406035504030c0d536565642044656c6567204341" +
+    "301e170d3236313231393134313231345a170d3237303131383134313231345a301f311d301b" +
+    "06035504030c14536565642044656c656720526573706f6e64657230820122300d06092a8648" +
+    "86f70d01010105000382010f003082010a028201010096263c4a3a568cf27072d02191c251c5" +
+    "039e4461b682d96eaaa3fe573e5102ea88273a1f7bc6c349cbcee4a844d878f3763a97d6554a" +
+    "ad7748728fcfc5a4936c44c3549a578d68a229565fe50ed5b76fa2d7144a88c12785d203c9e5" +
+    "3ee2eb33f4186311c96f690a441a160d85d1ab462d4114d5055d09fef887f60b8388f4ae3d21" +
+    "505ec9c8db14e30b9aa52f558ded27d02a86ced340f2b6edd2b8c1b3361c304b1d333ca98c8e" +
+    "81deb076f6fe69a3d0a1cf643049c7659654f0cf050339a2bfb85e44a236daeb42f0af2482d4" +
+    "b3fd4df8eb8d85f24fcfe9cc0266af9e3b3507563cdff756a2bdbb9c0d780e4fc8c92e418e12" +
+    "7abd79a5b690e5246fa25bdf0203010001a3653063300c0603551d130101ff04023000301306" +
+    "03551d25040c300a06082b06010505070309301d0603551d0e04160414559fcf0229afc011ad" +
+    "a5d22ab1fe43690f6c37bb301f0603551d230418301680140520c025ceb825dc184785e3c95a" +
+    "e061558218c7300d06092a864886f70d01010b05000382010100d3f7b7b3e76252cd748ba268" +
+    "a5097e9fa6399c669b582e664a48bb88858f6808e93f2890f4e95828937f4fc90623f374f0ae" +
+    "9a4e02846ddbcecb4d44dfea9175c22ae9c03df30b570755916627d716d6d9357b21bc9f840e" +
+    "10c907d88666887d17440d67a76134d18995c188aec4ad55b5aefa78ce1590edc884b912963d" +
+    "2d3990defa6fb16759d02c23b6a992ca9c3cebd6884774bef8d19353aab2b9e5d16eb929383c" +
+    "ba12fca6448f7758eb254d5c8bd7c4c768d94db39f202c8c3fd72ac29cd4399b864cc29962ce" +
+    "c19d1ae79c3e19a736033bbcf942805fa2eb3ef597006e8b31d422d167606294b49dc18ac2de" +
+    "10195a172dd25437dc04964074946f43";
+}
+
+fn pki2_ocsp_hex() -> string {
+  return "3082053c0a0100a08205353082053106092b0601050507300101048205223082051e3081d1a1" +
+    "21301f311d301b06035504030c14536565642044656c656720526573706f6e646572180f3230" +
+    "3236313231393134313231345a30763074303b300906052b0e03021a05000414ff6c16b8b708" +
+    "d904f7e7c1664a7ec7ff67a01a0f04140520c025ceb825dc184785e3c95ae061558218c70202" +
+    "3000a111180f32303236313231393134313231345a180f32303236313231393134313231345a" +
+    "a011180f32303236313232363134313231345aa1233021301f06092b06010505073001020412" +
+    "0410d9eb5ea5511850a034b002a58a5f49a0300d06092a864886f70d01010b05000382010100" +
+    "778e678cdddc0c57f2a30eefa9ba07baac4287bb0ad637c0698f2542d36d9f3058f4e9712385" +
+    "f49ef3c92cc396fbb5da34691815f1a670888c072156314d931f5ee23eb88c9975d21037c7f4" +
+    "6af7169189aa2914fc9b36d964d9fd8c37916e82a0c41e69dbcdc11418ba8f8d13e0f5429d81" +
+    "22f6d0f3fe03ef25ff2a6964621b03426cc6dbeea73de4b481f4b3c5f302eb2ae7c0d7c0f2f0" +
+    "2f82403d479f33490e63ac8306a02f2f0739374797e62cf0c016c1743af292e6d16c448bd93f" +
+    "2e05d2602c1af3d5723d5a8402619b9cd5d92b3c2fd5c8d402b23c868576f0051a715c937a27" +
+    "1025273df593aa44332f1b740294ac9e1d761924e5beb7db174f3e19a08203323082032e3082" +
+    "032a30820212a00302010202147d8ed6bbc4d4b9ded9743036e60d3c9e6704219a300d06092a" +
+    "864886f70d01010b050030183116301406035504030c0d536565642044656c6567204341301e" +
+    "170d3236313231393134313231345a170d3237303131383134313231345a301f311d301b0603" +
+    "5504030c14536565642044656c656720526573706f6e64657230820122300d06092a864886f7" +
+    "0d01010105000382010f003082010a028201010096263c4a3a568cf27072d02191c251c5039e" +
+    "4461b682d96eaaa3fe573e5102ea88273a1f7bc6c349cbcee4a844d878f3763a97d6554aad77" +
+    "48728fcfc5a4936c44c3549a578d68a229565fe50ed5b76fa2d7144a88c12785d203c9e53ee2" +
+    "eb33f4186311c96f690a441a160d85d1ab462d4114d5055d09fef887f60b8388f4ae3d21505e" +
+    "c9c8db14e30b9aa52f558ded27d02a86ced340f2b6edd2b8c1b3361c304b1d333ca98c8e81de" +
+    "b076f6fe69a3d0a1cf643049c7659654f0cf050339a2bfb85e44a236daeb42f0af2482d4b3fd" +
+    "4df8eb8d85f24fcfe9cc0266af9e3b3507563cdff756a2bdbb9c0d780e4fc8c92e418e127abd" +
+    "79a5b690e5246fa25bdf0203010001a3653063300c0603551d130101ff040230003013060355" +
+    "1d25040c300a06082b06010505070309301d0603551d0e04160414559fcf0229afc011ada5d2" +
+    "2ab1fe43690f6c37bb301f0603551d230418301680140520c025ceb825dc184785e3c95ae061" +
+    "558218c7300d06092a864886f70d01010b05000382010100d3f7b7b3e76252cd748ba268a509" +
+    "7e9fa6399c669b582e664a48bb88858f6808e93f2890f4e95828937f4fc90623f374f0ae9a4e" +
+    "02846ddbcecb4d44dfea9175c22ae9c03df30b570755916627d716d6d9357b21bc9f840e10c9" +
+    "07d88666887d17440d67a76134d18995c188aec4ad55b5aefa78ce1590edc884b912963d2d39" +
+    "90defa6fb16759d02c23b6a992ca9c3cebd6884774bef8d19353aab2b9e5d16eb929383cba12" +
+    "fca6448f7758eb254d5c8bd7c4c768d94db39f202c8c3fd72ac29cd4399b864cc29962cec19d" +
+    "1ae79c3e19a736033bbcf942805fa2eb3ef597006e8b31d422d167606294b49dc18ac2de1019" +
+    "5a172dd25437dc04964074946f43";
+}
+
+fn pki_deleg_slice(root: string) {
+  let ca_path = root + "/pki2_ca.der";
+  let plugin_path = root + "/pki2_plugin.der";
+  let resp_path = root + "/pki2_resp.der";
+  let ocsp_path = root + "/pki2_ocsp.der";
+  write_file(ca_path, test_from_hex(pki2_ca_hex()));
+  write_file(plugin_path, test_from_hex(pki2_plugin_hex()));
+  write_file(resp_path, test_from_hex(pki2_resp_hex()));
+  write_file(ocsp_path, test_from_hex(pki2_ocsp_hex()));
+  let plugin_key = "c1f41cf9f747954772a0c60c94036a6ce956e4d0c64f7fa679e363c97d839e2f";
+  int_ok(native_bridge_plugin_policy_add_public_key(plugin_key),
+    "trust delegated plugin key");
+  int_ok(native_bridge_plugin_policy_bind_certificate(ca_path, plugin_path),
+    "bind delegated plugin certificate");
+  expect_int_err(native_bridge_plugin_policy_apply_ocsp_delegated(ca_path,
+      plugin_path, ocsp_path), "plugin OCSP responder is not authorized",
+    "plain certificate cannot act as an OCSP responder");
+  if int_ok(native_bridge_plugin_policy_apply_ocsp_delegated(ca_path,
+      resp_path, ocsp_path), "apply delegated ocsp") != 1 {
+    die("delegated OCSP revocation count mismatch");
+  }
+  expect_int_err(native_bridge_plugin_policy_remove_public_key(plugin_key),
+    "plugin public key is not trusted", "delegated OCSP revoked the plugin key");
+  let ignored_a = remove(ca_path);
+  let ignored_b = remove(plugin_path);
+  let ignored_c = remove(resp_path);
+  let ignored_d = remove(ocsp_path);
+}
+
+fn pki3_chain_hex() -> string {
+  return "30820314308201fca003020102021414b14d92639d9f689b8d60ae338093860b5fc99f300d06" +
+    "092a864886f70d01010b050030183116301406035504030c0d5365656420496e7420526f6f74" +
+    "301e170d3236313231393134313934315a170d3239303630363134313934315a301831163014" +
+    "06035504030c0d5365656420496e7420526f6f7430820122300d06092a864886f70d01010105" +
+    "000382010f003082010a028201010094902f138b228880222b1b0d561d1dd90d39ddece77008" +
+    "e9a236234643f38c8f7a719b7281f0c6ecaea8cd30da387245e276f2e3a4ae46b4e9b4d3f1ee" +
+    "607bd4257821f2c41b435bdec0eed76f9fecbb6e2d42b5fcbe765f317f087876050559188a65" +
+    "6bfbb56be793b470f2a26c08d0f88fc9d2ebfd7e93f1649436d4667c12a625c2756078feae5c" +
+    "f8969d30344fac01dd965e63121ab77d401852904ff9bffafd4290352e6b79da11305faa30d4" +
+    "b111913bd5f4c223475ae568d9abb518183103e654057003d673ef00773f71d788e7b15bd7e5" +
+    "2df0a1ee773d325c13bd7d26dcec3d653bd583ee3bcaf73f664c0e14d2fc49fed1ae636371a2" +
+    "a6802ecd690203010001a3563054301d0603551d0e041604144ba6821b17e5f8d93642667f4a" +
+    "5d1dddd2809f3f301f0603551d230418301680144ba6821b17e5f8d93642667f4a5d1dddd280" +
+    "9f3f30120603551d130101ff040830060101ff020101300d06092a864886f70d01010b050003" +
+    "820101006ce2fc8cbadde30cf56365ed78174f481020d9e6195b57ac6ea5c6bf83997982219a" +
+    "6231dc12703934d33d89c7484aa4a38e75ccb24056293132ea9cededb5e6005830566f457298" +
+    "f6cfa0891be4dca8c4894e2b992e9c871f1180a118b15564fd047e089621278154da5474600d" +
+    "751f8a4cfcac90f466acc48efe473cc4a8c70bc8dd6ea82b2cbad73c1f34a0242652ce0bb637" +
+    "fa059b644ca729803b666f10fef8471d62946714b9601ec3c2a91e9a570682d4b968f71af3a0" +
+    "11f961423d8eb495ecc64d6c964c122b1e0119ead774a93f35b7d4e3247e4301223993bfc4e4" +
+    "6c325b1de8241def753b477e920c8ab77b51ab031dd87496d15822f8447436b7308203223082" +
+    "020aa0030201020214059384295c88ee2a31bb8775b7fe6b81619e4a07300d06092a864886f7" +
+    "0d01010b050030183116301406035504030c0d5365656420496e7420526f6f74301e170d3236" +
+    "313231393134313934315a170d3238303831303134313934315a30163114301206035504030c" +
+    "0b5365656420496e7420434130820122300d06092a864886f70d01010105000382010f003082" +
+    "010a0282010100aa8f7d934db2a94d428fb318291a08f32d12b5680c455bda8c7f12496989be" +
+    "7f0b7ec32fab1d153c5d4723a12282600e23560e754ffad7e5da8d88375d9ce1144d6a2d533c" +
+    "3dcb10a9e1d6408e47a466ad21aa33994d2481aaf53fdfae09e35618f3175d47e252ddd5784f" +
+    "986a52eb476be1d093330a9450e2c392edd9d24c1fd2b0afcd446e84798a892d745f31eea319" +
+    "8d3a784ee9f8997e2ae6f1ba5f4ee3924763258370aba7c656f1e4e16d5b121463ab41469c58" +
+    "af8235a6fc318969cde5a6f7ba8101213f987219674fa30630866b812a96a28935830d50547e" +
+    "9b4c05f4835251a4d03e62d9e3791e32392781f2ec5248827df8025dd749a52cd25c83020301" +
+    "0001a366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff0404" +
+    "03020204301d0603551d0e04160414112bf505ec48bf47202c09087dadf4198888fd63301f06" +
+    "03551d230418301680144ba6821b17e5f8d93642667f4a5d1dddd2809f3f300d06092a864886" +
+    "f70d01010b0500038201010083cb0096f076ef624884ed8fc964bf676cec0a349e234a9e5b68" +
+    "f919064057bb61619f3cab68524313013b21f04f3194f3a8aa1f6a49616c71e71777d4c79b1d" +
+    "72c44262692112d3ccb1cc8d06366c43b50c1ed047d45d2ba8cbc08970069b1ef7e3084c4e58" +
+    "10d32e9cf186341fe7bb0df313d702246dbaafc8b6bb4f30f471d181333e149ad4f198e55688" +
+    "3a41d2b96030e42e2ac0cabd43675e619f91c87dd90284eaf94a5e81659db84075253e59e455" +
+    "84131318951702ab5497e3faa4849641b0afb177cfa9b0ea9e32aef81d894e8aac7edd94dedd" +
+    "1ca6499061d069b4adbf0381964899662574e4827aefd22a7ac5b9bdf59fb7f988d7df0ff22b" +
+    "8a4b";
+}
+
+fn pki3_plugin_hex() -> string {
+  return "308201f33081dca00302010202025000300d06092a864886f70d01010b050030163114301206" +
+    "035504030c0b5365656420496e74204341301e170d3236313231393134313934315a170d3237" +
+    "313031353134313934315a301a3118301606035504030c0f5365656420496e7420506c756769" +
+    "6e302a300506032b6570032100fe4685ba9259a9f56268d89d87698f85d3c572f0df761cd550" +
+    "71784e6be072afa3423040301d0603551d0e041604145bc652da00494c206890903a4aa61b3b" +
+    "7dc4c8d8301f0603551d23041830168014112bf505ec48bf47202c09087dadf4198888fd6330" +
+    "0d06092a864886f70d01010b050003820101006a0aa269a2879ec39751402ea03a5d02422ea4" +
+    "a5b6bc815293e315746ed0e2a980f512eebfe59f0f44cebc3ed29bd0ee57038abddb9d3c9565" +
+    "c9e06e2263f5e7a756be9fb9e044f7b30c40809df9c3567fdec049eb59b5e08ae5ff333caee3" +
+    "8950c7130de9b1b4f6b3b8a0479b04bfe24ed50b35f1439f794943f5b73fcd1ff69c258a8fb4" +
+    "2719e0abf7e96d78291df182df82e3bd0e9720fd8e34b605416b15d98d0bdf633fcea5c2d09c" +
+    "d58fc5d9e2eee7ee8174bf4ed1493c6c6d4dc4f30193ff842b27e05f1058ce2ca2954b75d5a1" +
+    "a18066037593b893384d388fe4fa67a98650309f661fb66f693a3dcc2e2e947dcda620cfea3a" +
+    "7e1b7022200de3f304";
+}
+
+fn pki3_crl_hex() -> string {
+  return "308201863070020101300d06092a864886f70d01010b050030163114301206035504030c0b53" +
+    "65656420496e74204341170d3236313231393134313934315a170d3237303131383134313934" +
+    "315a3015301302025000170d3236313231393134313934315aa00f300d300b0603551d140404" +
+    "02025000300d06092a864886f70d01010b05000382010100310159fa52bf62f1efdcc88dc82e" +
+    "a8023ceca10d858b63e82aaa605bdfb6acca72bcf9235b63097d205d490e59bebe7f285aed67" +
+    "b3a2af861ce82072af651896f56c86351b0663ce5623c85c5873c940025fc50d990068b74f2f" +
+    "94481bc916f471f6ca759d6f6a6d50f66b5c38d172f6f21fb077e8a7352bbdf132a1b84a4ce3" +
+    "020348d43c2c568ec9e57b07823af5cf9d87b08fe435619adbad0e15137672e3e65646cd13b0" +
+    "d964a5cff0444585fd2ac7a4b0051829e8fa43537d4229b40cdbd942458a9aea4041d0b2f1b7" +
+    "f46b3eb2c9d8171b0902108dc513f09ab3b2ac31664770f9262d2acc225481238228aaac1fd9" +
+    "d4edd7eb7cf9d88ce902bac685b8";
+}
+
+fn pki_intermediate_slice(root: string) {
+  let chain_path = root + "/pki3_chain.der";
+  let plugin_path = root + "/pki3_plugin.der";
+  let crl_path = root + "/pki3_crl.der";
+  write_file(chain_path, test_from_hex(pki3_chain_hex()));
+  write_file(plugin_path, test_from_hex(pki3_plugin_hex()));
+  write_file(crl_path, test_from_hex(pki3_crl_hex()));
+  let plugin_key = "fe4685ba9259a9f56268d89d87698f85d3c572f0df761cd55071784e6be072af";
+  int_ok(native_bridge_plugin_policy_add_public_key(plugin_key),
+    "trust intermediate plugin key");
+  int_ok(native_bridge_plugin_policy_pin_ca(
+    "0000000000000000000000000000000000000000000000000000000000000000"),
+    "pin a wrong intermediate anchor");
+  expect_int_err(native_bridge_plugin_policy_bind_certificate(chain_path,
+      plugin_path), "plugin CA certificate does not match the pinned anchor",
+    "wrong anchor refused before the intermediate is used");
+  int_ok(native_bridge_plugin_policy_pin_ca(
+    "3737848c8ac2840f283b075155f24f6d8a49e03459a85bea863eca00a5c5aa25"),
+    "pin the root anchor");
+  int_ok(native_bridge_plugin_policy_bind_certificate(chain_path, plugin_path),
+    "bind through the intermediate");
+  if int_ok(native_bridge_plugin_policy_apply_crl(chain_path, crl_path),
+      "apply intermediate crl") != 1 {
+    die("intermediate CRL revocation count mismatch");
+  }
+  expect_int_err(native_bridge_plugin_policy_remove_public_key(plugin_key),
+    "plugin public key is not trusted", "intermediate CRL revoked the key");
+  int_ok(native_bridge_plugin_policy_pin_ca(""), "clear the intermediate pin");
+  let ignored_a = remove(chain_path);
+  let ignored_b = remove(plugin_path);
+  let ignored_c = remove(crl_path);
+}
+
+fn main() {
+  let platform = int_ok(native_bridge_open(), "open platform");
+  let parent = int_ok(
+    gui_platform_window_create(platform, 0, 100, 100, 400, 300),
+    "create platform view parent");
+  int_ok(gui_platform_window_show(platform, parent, true),
+    "show platform view parent");
+
+  let long_name = "";
+  while len(long_name) < 129 { long_name = long_name + "n"; }
+  expect_int_err(native_bridge_plugin_register("", 0),
+    "plugin name must be 1..128 valid UTF-8 bytes", "empty plugin name");
+  expect_int_err(native_bridge_plugin_register(long_name, 0),
+    "plugin name must be 1..128 valid UTF-8 bytes", "long plugin name");
+  expect_int_err(native_bridge_plugin_register("badcaps", 64),
+    "plugin capabilities exceed the known mask", "unknown capability bit");
+  expect_int_err(native_bridge_plugin_register("badcaps", 0 - 1),
+    "plugin capabilities exceed the known mask", "negative capability mask");
+  expect_int_err(native_bridge_plugin_capabilities(0),
+    "unknown or revoked plugin handle", "zero plugin handle");
+
+  let reader = int_ok(
+    native_bridge_plugin_register("reader",
+      NATIVE_BRIDGE_CAP_CLIPBOARD_READ), "register reader");
+  let reader_caps = int_ok(native_bridge_plugin_capabilities(reader),
+    "reader capabilities");
+  if reader_caps != NATIVE_BRIDGE_CAP_CLIPBOARD_READ {
+    die("reader capability mask changed: " + str(reader_caps));
+  }
+  expect_int_err(native_bridge_plugin_register("reader", 0),
+    "plugin name already registered", "duplicate active plugin name");
+
+  let not_registered = 999;
+  expect_str_err(
+    native_bridge_plugin_clipboard_get(not_registered, platform),
+    "unknown or revoked plugin handle", "unregistered clipboard read");
+  expect_int_err(
+    native_bridge_plugin_clipboard_set(reader, platform, "x"),
+    "plugin capability denied: clipboard write", "reader clipboard write");
+  expect_str_err(
+    native_bridge_plugin_dialog_input(reader, platform, "t", "p", "ok"),
+    "plugin capability denied: dialogs", "reader dialog input");
+  expect_str_err(
+    native_bridge_plugin_dialog_password(reader, platform, "t", "p"),
+    "plugin capability denied: dialogs", "reader dialog password");
+  expect_str_err(
+    native_bridge_plugin_dialog_select(reader, platform, "t", "p", "a\nb"),
+    "plugin capability denied: dialogs", "reader dialog select");
+  expect_str_err(
+    native_bridge_plugin_dialog_quick_open(reader, platform, "t", "p", "a\nb"),
+    "plugin capability denied: dialogs", "reader dialog quick_open");
+  expect_str_err(
+    native_bridge_plugin_pick_folder(reader, platform, "Open"),
+    "plugin capability denied: folder picker", "reader picker");
+  expect_int_err(
+    native_bridge_plugin_platform_view_create(reader, platform, parent,
+      0, 0, 100, 100),
+    "plugin capability denied: platform view", "reader platform view");
+
+  let no_caps = int_ok(native_bridge_plugin_register("no_caps", 0),
+    "register no_caps");
+  let no_caps_mask = int_ok(native_bridge_plugin_capabilities(no_caps),
+    "no_caps capabilities");
+  if no_caps_mask != 0 { die("no_caps plugin did not keep an empty mask"); }
+  expect_str_err(
+    native_bridge_plugin_clipboard_get(no_caps, platform),
+    "plugin capability denied: clipboard read", "no_caps clipboard read");
+
+  let view_only = int_ok(
+    native_bridge_plugin_register("view_only",
+      NATIVE_BRIDGE_CAP_PLATFORM_VIEW), "register view_only");
+  let terminal_only = int_ok(
+    native_bridge_plugin_register("terminal_only",
+      NATIVE_BRIDGE_CAP_TERMINAL), "register terminal_only");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_create(view_only, platform, parent,
+      0, 0, 120, 80, 80, 24),
+    "plugin capability denied: terminal", "view_only terminal create");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_create(terminal_only, platform, parent,
+      0, 0, 120, 80, 80, 24),
+    "plugin capability denied: platform view",
+    "terminal_only missing platform view");
+
+  let full = int_ok(
+    native_bridge_plugin_register("full", NATIVE_BRIDGE_CAP_ALL),
+    "register full");
+  let full_caps = int_ok(native_bridge_plugin_capabilities(full),
+    "full capabilities");
+  if full_caps != NATIVE_BRIDGE_CAP_ALL {
+    die("full capability mask changed: " + str(full_caps));
+  }
+
+  let sample = "plugin bridge çao 中 🌱";
+  int_ok(native_bridge_plugin_clipboard_set(full, platform, sample),
+    "authorized clipboard write");
+  let got = txt_ok(native_bridge_plugin_clipboard_get(full, platform),
+    "authorized clipboard read");
+  if got != sample { die("authorized clipboard round-trip lost UTF-8"); }
+  let limit = "";
+  while len(limit) < 4096 { limit = limit + "a"; }
+  expect_int_err(
+    native_bridge_plugin_clipboard_set(full, platform, limit + "b"),
+    "clipboard text exceeds the 4096-byte bridge limit",
+    "authorized clipboard over limit");
+  int_ok(native_bridge_plugin_clipboard_set(full, platform, ""),
+    "clear clipboard");
+
+  let long_title = "";
+  while len(long_title) < 257 { long_title = long_title + "t"; }
+  expect_str_err(
+    native_bridge_plugin_dialog_input(full, platform, long_title, "p", "OK"),
+    "dialog text exceeds its bridge bound", "authorized dialog input bounds");
+  expect_str_err(
+    native_bridge_plugin_dialog_password(full, platform, long_title, "p"),
+    "dialog text exceeds its bridge bound",
+    "authorized dialog password bounds");
+  expect_str_err(
+    native_bridge_plugin_dialog_select(full, platform, long_title, "p", "a\nb"),
+    "selection list is empty or exceeds 512 KiB",
+    "authorized dialog select bounds");
+  expect_str_err(
+    native_bridge_plugin_dialog_quick_open(full, platform, long_title, "p",
+      "a\nb"),
+    "Quick Open file list is empty or exceeds 512 KiB",
+    "authorized dialog quick_open bounds");
+  expect_str_err(
+    native_bridge_plugin_pick_folder(full, platform, long_title),
+    "folder picker title exceeds 256 bytes", "authorized picker bounds");
+
+  expect_int_err(
+    native_bridge_plugin_platform_view_create(full, platform, 0, 0, 0, 10, 10),
+    "platform view requires a parent window", "view without parent");
+  expect_int_err(
+    native_bridge_plugin_platform_view_create(full, platform, parent,
+      0 - 40000, 0, 100, 100),
+    "platform view bounds are out of range", "view x out of range");
+  expect_int_err(
+    native_bridge_plugin_platform_view_create(full, platform, parent,
+      0, 0, 0, 100),
+    "platform view size is out of range", "view zero width");
+  expect_int_err(
+    native_bridge_plugin_platform_view_create(full, platform, parent,
+      0, 0, 100, 16385),
+    "platform view size is out of range", "view height over max");
+
+  let view = int_ok(
+    native_bridge_plugin_platform_view_create(full, platform, parent,
+      4, 6, 200, 120), "authorized platform view create");
+  int_ok(native_bridge_plugin_platform_view_move(full, platform, view,
+    8, 10, 240, 160), "authorized platform view move");
+  expect_int_err(
+    native_bridge_plugin_platform_view_move(full, 0, view, 8, 10, 240, 160),
+    "unknown or foreign platform view", "view moved on wrong platform");
+
+  let viewer2 = int_ok(
+    native_bridge_plugin_register("viewer2",
+      NATIVE_BRIDGE_CAP_PLATFORM_VIEW), "register viewer2");
+  expect_int_err(
+    native_bridge_plugin_platform_view_move(viewer2, platform, view,
+      8, 10, 240, 160),
+    "unknown or foreign platform view", "foreign plugin view move");
+  expect_int_err(
+    native_bridge_plugin_platform_view_destroy(viewer2, platform, view),
+    "unknown or foreign platform view", "foreign plugin view destroy");
+  expect_int_err(
+    native_bridge_plugin_platform_view_move(reader, platform, view,
+      8, 10, 240, 160),
+    "plugin capability denied: platform view",
+    "unauthorized plugin view move");
+
+  int_ok(native_bridge_plugin_platform_view_destroy(full, platform, view),
+    "authorized platform view destroy");
+  expect_int_err(
+    native_bridge_plugin_platform_view_destroy(full, platform, view),
+    "unknown or foreign platform view", "double view destroy");
+
+  let plain_view = int_ok(
+    native_bridge_plugin_platform_view_create(full, platform, parent,
+      12, 14, 160, 90), "second platform view create");
+  expect_str_err(
+    native_bridge_plugin_terminal_view_readback(full, platform, plain_view),
+    "platform view is not a terminal surface", "plain view is not terminal");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_create(full, platform, parent,
+      0, 0, 200, 120, 0, 24),
+    "terminal view grid is out of range", "terminal view zero columns");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_create(full, platform, parent,
+      0, 0, 200, 120, 80, 201),
+    "terminal view grid is out of range", "terminal view rows over max");
+
+  let terminal_view = int_ok(
+    native_bridge_plugin_terminal_view_create(full, platform, parent,
+      20, 20, 240, 160, 80, 24), "terminal platform view create");
+  int_ok(native_bridge_plugin_platform_view_move(full, platform,
+    terminal_view, 24, 28, 260, 180), "terminal platform view move");
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, "hello\n"), "terminal feed first line");
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, "world ção 🌱"), "terminal feed UTF-8");
+  let terminal_out = txt_ok(
+    native_bridge_plugin_terminal_view_readback(full, platform,
+      terminal_view), "terminal readback");
+  if terminal_out != "hello\nworld ção 🌱" {
+    die("terminal readback mismatch: [" + terminal_out + "]");
+  }
+  let huge = "";
+  while len(huge) < 4097 { huge = huge + "a"; }
+  expect_int_err(
+    native_bridge_plugin_terminal_view_feed(full, platform, terminal_view,
+      huge),
+    "terminal feed must be 1..4096 valid UTF-8 bytes",
+    "terminal feed over per-call limit");
+  int_ok(native_bridge_plugin_terminal_view_input(full, platform,
+    terminal_view, "ls\n"), "terminal input first");
+  int_ok(native_bridge_plugin_terminal_view_input(full, platform,
+    terminal_view, "pwd\n"), "terminal input second");
+  let pending = txt_ok(native_bridge_plugin_terminal_view_take_input(full,
+    platform, terminal_view), "terminal take input");
+  if pending != "ls\npwd\n" { die("terminal input queue mismatch: [" +
+    pending + "]"); }
+  pending = txt_ok(native_bridge_plugin_terminal_view_take_input(full,
+    platform, terminal_view), "terminal take input empty");
+  if len(pending) != 0 { die("terminal input queue did not clear"); }
+
+  // VT screen state from synthetic feed: text, erase display and cursor.
+  let vt_screen = txt_ok(
+    native_bridge_plugin_terminal_view_screen(full, platform, terminal_view),
+    "terminal synthetic screen");
+  expect_subtext(vt_screen, "hello", "synthetic VT screen row 0");
+  expect_subtext(vt_screen, "world ção 🌱", "synthetic VT screen row 1");
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, str(rune(27)) + "[2J" + str(rune(27)) + "[3;4HVT_OK"),
+    "terminal feed erase and cursor position");
+  vt_screen = txt_ok(
+    native_bridge_plugin_terminal_view_screen(full, platform, terminal_view),
+    "terminal screen after erase");
+  expect_subtext(vt_screen, "VT_OK", "VT cursor position output");
+  if contains_subtext(vt_screen, "hello") {
+    die("erase display left the previous screen content: [" + vt_screen + "]");
+  }
+  if int_ok(native_bridge_plugin_terminal_view_cursor(full, platform,
+      terminal_view), "terminal cursor") != ((2 << 16) | 8) {
+    die("terminal cursor did not follow CSI H and text output");
+  }
+
+  let esc = str(rune(27));
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[HA中B🌱C"),
+    "terminal feed wide cells");
+  expect_subtext(txt_ok(native_bridge_plugin_terminal_view_screen(full,
+    platform, terminal_view), "wide screen"), "A中B🌱C", "wide screen row");
+  if int_ok(native_bridge_plugin_terminal_view_cell_width(full, platform,
+      terminal_view, 0, 0), "wide cell width 0") != 1 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_width(full, platform,
+       terminal_view, 0, 1), "wide cell width 1") != 2 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_width(full, platform,
+       terminal_view, 0, 2), "wide cell width 2") != 0 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_width(full, platform,
+       terminal_view, 0, 4), "wide cell width 4") != 2 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_width(full, platform,
+       terminal_view, 0, 5), "wide cell width 5") != 0 {
+    die("wide cells did not occupy two columns with a continuation cell");
+  }
+  if txt_ok(native_bridge_plugin_terminal_view_cell_text(full, platform,
+      terminal_view, 0, 1), "wide cell text") != "中" ||
+     txt_ok(native_bridge_plugin_terminal_view_cell_text(full, platform,
+       terminal_view, 0, 2), "wide continuation text") != "" ||
+     int_ok(native_bridge_plugin_terminal_view_cursor(full, platform,
+       terminal_view), "wide cursor") != 7 {
+    die("wide/emoji cell text or cursor column mismatch");
+  }
+
+  let combining = "e" + str(rune(0x0301));
+  let family = "👩" + str(rune(0x200D)) + "👩" + str(rune(0x200D)) + "👧";
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[H" + combining + family),
+    "terminal feed combining and ZWJ family");
+  if txt_ok(native_bridge_plugin_terminal_view_cell_text(full, platform,
+      terminal_view, 0, 0), "combining cell") != combining ||
+     txt_ok(native_bridge_plugin_terminal_view_cell_text(full, platform,
+       terminal_view, 0, 1), "ZWJ family cell") != family ||
+     int_ok(native_bridge_plugin_terminal_view_cell_width(full, platform,
+       terminal_view, 0, 1), "ZWJ family width") != 2 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_width(full, platform,
+       terminal_view, 0, 2), "ZWJ continuation width") != 0 ||
+     int_ok(native_bridge_plugin_terminal_view_cursor(full, platform,
+       terminal_view), "ZWJ cursor") != 3 {
+    die("combining/ZWJ grapheme cluster did not stay in one wide cell");
+  }
+  let flag = "🇧🇷";
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[H" + flag),
+    "terminal feed flag pair");
+  if txt_ok(native_bridge_plugin_terminal_view_cell_text(full, platform,
+      terminal_view, 0, 0), "flag cell") != flag ||
+     int_ok(native_bridge_plugin_terminal_view_cell_width(full, platform,
+       terminal_view, 0, 0), "flag width") != 2 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_width(full, platform,
+       terminal_view, 0, 1), "flag continuation width") != 0 ||
+     int_ok(native_bridge_plugin_terminal_view_cursor(full, platform,
+       terminal_view), "flag cursor") != 2 {
+    die("regional indicator pair did not form one wide flag cell");
+  }
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[1;80H中"),
+    "terminal feed wide char at last column");
+  if int_ok(native_bridge_plugin_terminal_view_cursor(full, platform,
+      terminal_view), "wide wrap cursor") != ((1 << 16) | 2) ||
+     txt_ok(native_bridge_plugin_terminal_view_cell_text(full, platform,
+       terminal_view, 1, 0), "wide wrap cell") != "中" {
+    die("wide character at the last column did not wrap as a whole cell");
+  }
+
+  let attr_b = expected_attr(1 | 4 | 8 | 32 | 128, 1, 196, 2,
+    (10 << 16) | (20 << 8) | 30);
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[HA" + esc +
+      "[1;3;4;7;9;38;5;196;48;2;10;20;30mB" + esc + "[0;32mC" + esc +
+      "[39;49mD"), "terminal feed SGR attributes");
+  if int_ok(native_bridge_plugin_terminal_view_cell_attr(full, platform,
+      terminal_view, 0, 0), "SGR default attr") != 0 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_attr(full, platform,
+       terminal_view, 0, 1), "SGR composite attr") != attr_b ||
+     int_ok(native_bridge_plugin_terminal_view_cell_attr(full, platform,
+       terminal_view, 0, 2), "SGR indexed attr") !=
+       expected_attr(0, 1, 2, 0, 0) ||
+     int_ok(native_bridge_plugin_terminal_view_cell_attr(full, platform,
+       terminal_view, 0, 3), "SGR reset attr") != 0 {
+    die("SGR style/color attributes did not attach to cells");
+  }
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[H" + esc +
+      "[48;2;10;20;30m " + esc + "[0m"), "terminal feed SGR background cell");
+  let bg_pixel = int_ok(native_bridge_plugin_terminal_view_pixel(full,
+    platform, terminal_view, 6, 3), "SGR background pixel");
+  if bg_pixel != 0x0A141E {
+    die("SGR background cell was not painted with its color: " +
+      str(bg_pixel));
+  }
+
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[HHEADER" + esc + "[5;1HFOOTER" +
+      esc + "[2;4r" + esc + "[2;1HTOP1\nTOP2\nTOP3\nTOP4"),
+    "terminal feed scroll region");
+  vt_screen = txt_ok(native_bridge_plugin_terminal_view_screen(full,
+    platform, terminal_view), "scroll region screen");
+  expect_subtext(vt_screen, "HEADER", "scroll region header");
+  expect_subtext(vt_screen, "FOOTER", "scroll region footer");
+  expect_subtext(vt_screen, "TOP2", "scroll region shifted TOP2");
+  expect_subtext(vt_screen, "TOP3", "scroll region shifted TOP3");
+  expect_subtext(vt_screen, "TOP4", "scroll region shifted TOP4");
+  if contains_subtext(vt_screen, "TOP1") {
+    die("scroll region did not discard its top line: [" + vt_screen + "]");
+  }
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[1S"), "terminal scroll region up");
+  vt_screen = txt_ok(native_bridge_plugin_terminal_view_screen(full,
+    platform, terminal_view), "scroll region CSI S screen");
+  if contains_subtext(vt_screen, "TOP2") ||
+     !contains_subtext(vt_screen, "TOP3") ||
+     !contains_subtext(vt_screen, "TOP4") ||
+     !contains_subtext(vt_screen, "HEADER") ||
+     !contains_subtext(vt_screen, "FOOTER") {
+    die("CSI S did not scroll only the active region: [" + vt_screen + "]");
+  }
+
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[HHELLO"),
+    "terminal feed selection row");
+  int_ok(native_bridge_plugin_terminal_view_selection_set(full, platform,
+    terminal_view, 0, 0, 0, 4), "terminal selection set");
+  if txt_ok(native_bridge_plugin_terminal_view_selection_text(full,
+      platform, terminal_view), "selection text") != "HELLO" ||
+     int_ok(native_bridge_plugin_terminal_view_cell_selected(full, platform,
+       terminal_view, 0, 0), "selected first cell") != 1 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_selected(full, platform,
+       terminal_view, 0, 4), "selected last cell") != 1 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_selected(full, platform,
+       terminal_view, 0, 5), "unselected cell") != 0 {
+    die("terminal selection text or cell flags mismatch");
+  }
+  int_ok(native_bridge_plugin_terminal_view_selection_set(full, platform,
+    terminal_view, 0, 4, 0, 0), "terminal selection normalize reversed");
+  if txt_ok(native_bridge_plugin_terminal_view_selection_text(full,
+      platform, terminal_view), "normalized selection text") != "HELLO" {
+    die("reversed terminal selection was not normalized");
+  }
+  int_ok(native_bridge_plugin_terminal_view_selection_clear(full, platform,
+    terminal_view), "terminal selection clear");
+  if len(txt_ok(native_bridge_plugin_terminal_view_selection_text(full,
+      platform, terminal_view), "cleared selection text")) != 0 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_selected(full, platform,
+       terminal_view, 0, 0), "cleared selection cell") != 0 {
+    die("terminal selection clear did not clear selection state");
+  }
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[HA中B"),
+    "terminal feed wide selection row");
+  int_ok(native_bridge_plugin_terminal_view_selection_set(full, platform,
+    terminal_view, 0, 1, 0, 2), "wide selection set");
+  if txt_ok(native_bridge_plugin_terminal_view_selection_text(full,
+      platform, terminal_view), "wide selection text") != "中" ||
+     int_ok(native_bridge_plugin_terminal_view_cell_selected(full, platform,
+       terminal_view, 0, 1), "wide selected left") != 1 ||
+     int_ok(native_bridge_plugin_terminal_view_cell_selected(full, platform,
+       terminal_view, 0, 2), "wide selected continuation") != 1 {
+    die("wide cell selection did not include the cluster once");
+  }
+  expect_int_err(native_bridge_plugin_terminal_view_selection_set(full,
+    platform, terminal_view, 0 - 1, 0, 0, 0),
+    "terminal selection coordinates are out of range", "selection negative row");
+  expect_int_err(native_bridge_plugin_terminal_view_selection_set(full,
+    platform, terminal_view, 0, 0, 24, 0),
+    "terminal selection coordinates are out of range", "selection row out of range");
+  expect_int_err(native_bridge_plugin_terminal_view_cell_width(full,
+    platform, terminal_view, 24, 0),
+    "terminal cell coordinates are out of range", "cell row out of range");
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[HA "),
+    "terminal feed pixel selection row");
+  int_ok(native_bridge_plugin_terminal_view_selection_set(full, platform,
+    terminal_view, 0, 0, 0, 1), "pixel selection set");
+  let selected_pixel = int_ok(native_bridge_plugin_terminal_view_pixel(full,
+    platform, terminal_view, 14, 3), "selected cell pixel");
+  if selected_pixel != 0x264F78 {
+    die("selected cell background was not painted: " + str(selected_pixel));
+  }
+  int_ok(native_bridge_plugin_terminal_view_selection_clear(full, platform,
+    terminal_view), "terminal selection final clear");
+  let cleared_pixel = int_ok(native_bridge_plugin_terminal_view_pixel(full,
+    platform, terminal_view, 14, 3), "cleared selection pixel");
+  if cleared_pixel != 0xFFFFFF {
+    die("cleared selection background was not restored: " +
+      str(cleared_pixel));
+  }
+
+  // Dedicated pixel styles: underline, strike, dim blend and blink phase.
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[H" + esc +
+      "[0;38;2;255;0;0;4m " + esc + "[0;38;2;0;0;255;9m " + esc + "[0m"),
+    "terminal feed underline and strike");
+  let underline_pixel = int_ok(native_bridge_plugin_terminal_view_pixel(full,
+    platform, terminal_view, 6, 15), "underline pixel");
+  let strike_pixel = int_ok(native_bridge_plugin_terminal_view_pixel(full,
+    platform, terminal_view, 14, 8), "strike pixel");
+  if underline_pixel != 0xFF0000 || strike_pixel != 0x0000FF {
+    die("underline/strike pixels mismatch: " + str(underline_pixel) +
+      "/" + str(strike_pixel));
+  }
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[H" + esc +
+      "[0;2;4;38;2;255;0;0m " + esc + "[0m"),
+    "terminal feed dim underline");
+  let dim_pixel = int_ok(native_bridge_plugin_terminal_view_pixel(full,
+    platform, terminal_view, 6, 15), "dim underline pixel");
+  if dim_pixel != 0xFF7F7F {
+    die("dim foreground blend mismatch: " + str(dim_pixel));
+  }
+  int_ok(native_bridge_plugin_terminal_view_feed(full, platform,
+    terminal_view, esc + "[2J" + esc + "[H" + esc +
+      "[0;5;4;38;2;0;255;0m " + esc + "[0m"),
+    "terminal feed blink underline");
+  let blink_on = int_ok(native_bridge_plugin_terminal_view_pixel(full,
+    platform, terminal_view, 6, 15), "blink visible pixel");
+  if blink_on != 0x00FF00 {
+    die("blink visible phase did not paint underline: " + str(blink_on));
+  }
+  int_ok(native_bridge_plugin_terminal_view_set_blink_phase(full, platform,
+    terminal_view, 0), "blink phase off");
+  let blink_off = int_ok(native_bridge_plugin_terminal_view_pixel(full,
+    platform, terminal_view, 6, 15), "blink hidden pixel");
+  if blink_off != 0xFFFFFF {
+    die("blink hidden phase left underline pixels: " + str(blink_off));
+  }
+  int_ok(native_bridge_plugin_terminal_view_set_blink_phase(full, platform,
+    terminal_view, 1), "blink phase on");
+  let blink_back = int_ok(native_bridge_plugin_terminal_view_pixel(full,
+    platform, terminal_view, 6, 15), "blink restored pixel");
+  if blink_back != 0x00FF00 {
+    die("blink restored phase did not repaint underline: " + str(blink_back));
+  }
+  expect_int_err(native_bridge_plugin_terminal_view_set_blink_phase(full,
+    platform, terminal_view, 2), "terminal blink phase must be 0 or 1",
+    "blink invalid phase rejected");
+
+  // PTY session negative cases and lifecycle.
+  expect_int_err(
+    native_bridge_plugin_terminal_view_start(full, platform, terminal_view,
+      "", "", ""),
+    "terminal start arguments are out of bounds", "terminal start empty program");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_poll(full, platform, terminal_view, 0),
+    "terminal view has no running session", "poll before session start");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_resize(full, platform, terminal_view,
+      80, 24),
+    "terminal view has no running session", "resize before session start");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_status(full, platform, terminal_view),
+    "terminal view has no running session", "status before session start");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_stop(full, platform, terminal_view),
+    "terminal view has no running session", "stop before session start");
+
+  let is_windows = env("OS") == "Windows_NT";
+  let gate_args = args();
+  let program = "/bin/cat";
+  let session_args = "";
+  let session_dir = "";
+  let worker_program = "";
+  if is_windows {
+    if len(gate_args) < 2 {
+      die("Windows plugin boundary gate requires terminal child and sandbox worker paths");
+    }
+    program = get(ref gate_args, 0);
+    session_args = "--terminal";
+    worker_program = get(ref gate_args, 1);
+  } else {
+    if len(gate_args) < 1 {
+      die("plugin boundary gate requires a sandbox worker fixture path");
+    }
+    worker_program = get(ref gate_args, 0);
+  }
+  int_ok(native_bridge_plugin_terminal_view_start(full, platform,
+    terminal_view, program, session_args, session_dir),
+    "terminal PTY session start");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_start(full, platform, terminal_view,
+      program, session_args, session_dir),
+    "terminal view already has a running session", "duplicate terminal session");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_poll(full, platform, terminal_view,
+      1001),
+    "terminal poll timeout is outside 0..1000 ms", "terminal poll timeout bound");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_resize(full, platform, terminal_view,
+      1, 24),
+    "terminal view grid is out of range", "terminal resize grid bound");
+
+  if is_windows {
+    vt_screen = "";
+    let marker_attempts = 0;
+    while marker_attempts < 80 &&
+          !contains_subtext(vt_screen, "SPROUT_TERMINAL_GATE") {
+      let ignored = int_ok(native_bridge_plugin_terminal_view_poll(full,
+        platform, terminal_view, 100), "poll terminal PTY marker");
+      vt_screen = txt_ok(
+        native_bridge_plugin_terminal_view_screen(full, platform,
+          terminal_view), "screen while waiting for PTY marker");
+      marker_attempts = marker_attempts + 1;
+    }
+    expect_subtext(vt_screen, "SPROUT_TERMINAL_GATE",
+      "Windows ConPTY fixture output on terminal view");
+  } else {
+    int_ok(native_bridge_plugin_terminal_view_input(full, platform,
+      terminal_view, "HELLO_PTY\r"), "terminal PTY input");
+    vt_screen = "";
+    let echo_attempts = 0;
+    while echo_attempts < 30 && !contains_subtext(vt_screen, "HELLO_PTY") {
+      let ignored = int_ok(native_bridge_plugin_terminal_view_poll(full,
+        platform, terminal_view, 100), "poll terminal PTY echo");
+      vt_screen = txt_ok(
+        native_bridge_plugin_terminal_view_screen(full, platform,
+          terminal_view), "screen while waiting for PTY echo");
+      echo_attempts = echo_attempts + 1;
+    }
+    expect_subtext(vt_screen, "HELLO_PTY", "Linux PTY echo on terminal screen");
+    if int_ok(native_bridge_plugin_terminal_view_status(full, platform,
+        terminal_view), "running PTY status") != -1 {
+      die("Linux PTY session was not running before stop");
+    }
+    int_ok(native_bridge_plugin_terminal_view_input(full, platform,
+      terminal_view, str(rune(27)) + "[2J" + str(rune(27)) +
+      "[HPTY_VT\r"), "terminal PTY VT input");
+    vt_screen = "";
+    let vt_attempts = 0;
+    let vt_cleared = false;
+    while vt_attempts < 30 && !vt_cleared {
+      let ignored = int_ok(native_bridge_plugin_terminal_view_poll(full,
+        platform, terminal_view, 100), "poll terminal PTY VT output");
+      vt_screen = txt_ok(
+        native_bridge_plugin_terminal_view_screen(full, platform,
+          terminal_view), "screen while waiting for PTY VT output");
+      vt_cleared = contains_subtext(vt_screen, "PTY_VT") &&
+        !contains_subtext(vt_screen, "HELLO_PTY");
+      vt_attempts = vt_attempts + 1;
+    }
+    expect_subtext(vt_screen, "PTY_VT", "VT clear through real PTY output");
+    if contains_subtext(vt_screen, "HELLO_PTY") {
+      die("PTY-visible erase display kept earlier content: [" + vt_screen + "]");
+    }
+  }
+
+  int_ok(native_bridge_plugin_terminal_view_resize(full, platform,
+    terminal_view, 100, 30), "terminal PTY resize");
+  if is_windows {
+    int_ok(native_bridge_plugin_terminal_view_input(full, platform,
+      terminal_view, "hello\r"), "Windows ConPTY terminal input");
+    let exit_code = -1;
+    let exit_attempts = 0;
+    while exit_attempts < 60 && exit_code == -1 {
+      let ignored = int_ok(native_bridge_plugin_terminal_view_poll(full,
+        platform, terminal_view, 100), "poll Windows terminal exit");
+      exit_code = int_ok(native_bridge_plugin_terminal_view_status(full,
+        platform, terminal_view), "Windows terminal status");
+      exit_attempts = exit_attempts + 1;
+    }
+    if exit_code != 0 {
+      die("Windows ConPTY terminal child did not exit cleanly: " +
+        str(exit_code));
+    }
+  }
+  int_ok(native_bridge_plugin_terminal_view_stop(full, platform,
+    terminal_view), "terminal PTY stop");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_poll(full, platform, terminal_view, 0),
+    "terminal view has no running session", "poll after terminal stop");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_stop(full, platform, terminal_view),
+    "terminal view has no running session", "double terminal stop");
+
+  let terminal2 = int_ok(
+    native_bridge_plugin_register("terminal2",
+      NATIVE_BRIDGE_CAP_PLATFORM_VIEW | NATIVE_BRIDGE_CAP_TERMINAL),
+    "register terminal2");
+  expect_str_err(
+    native_bridge_plugin_terminal_view_readback(terminal2, platform,
+      terminal_view),
+    "unknown or foreign platform view", "foreign terminal readback");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_feed(terminal2, platform,
+      terminal_view, "x"),
+    "unknown or foreign platform view", "foreign terminal feed");
+  expect_str_err(
+    native_bridge_plugin_terminal_view_take_input(terminal2, platform,
+      terminal_view),
+    "unknown or foreign platform view", "foreign terminal take_input");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_start(terminal2, platform,
+      terminal_view, program, session_args, session_dir),
+    "unknown or foreign platform view", "foreign terminal start");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_poll(terminal2, platform,
+      terminal_view, 0),
+    "unknown or foreign platform view", "foreign terminal poll");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_feed(full, 0, terminal_view, "x"),
+    "unknown or foreign platform view", "terminal wrong platform");
+
+  int_ok(native_bridge_plugin_platform_view_destroy(full, platform,
+    terminal_view), "terminal platform view destroy");
+  expect_str_err(
+    native_bridge_plugin_terminal_view_readback(full, platform,
+      terminal_view),
+    "unknown or foreign platform view", "terminal readback after destroy");
+  int_ok(native_bridge_plugin_platform_view_destroy(full, platform,
+    plain_view), "plain view destroy");
+
+  let owned_view = int_ok(
+    native_bridge_plugin_terminal_view_create(full, platform, parent,
+      12, 14, 160, 90, 60, 18), "owned terminal view create");
+  int_ok(native_bridge_plugin_unregister(full), "unregister full");
+  expect_int_err(native_bridge_plugin_capabilities(full),
+    "unknown or revoked plugin handle", "capabilities after revoke");
+  expect_int_err(native_bridge_plugin_clipboard_set(full, platform, "x"),
+    "unknown or revoked plugin handle", "clipboard after revoke");
+  expect_int_err(
+    native_bridge_plugin_platform_view_destroy(full, platform, owned_view),
+    "unknown or revoked plugin handle", "view after revoke");
+  expect_int_err(
+    native_bridge_plugin_terminal_view_feed(full, platform, owned_view, "x"),
+    "unknown or revoked plugin handle", "terminal after revoke");
+  expect_int_err(native_bridge_plugin_unregister(full),
+    "unknown or revoked plugin handle", "double unregister");
+
+  int_ok(native_bridge_plugin_unregister(terminal2), "unregister terminal2");
+  int_ok(native_bridge_plugin_unregister(terminal_only),
+    "unregister terminal_only");
+  int_ok(native_bridge_plugin_unregister(view_only), "unregister view_only");
+  int_ok(native_bridge_plugin_unregister(viewer2), "unregister viewer2");
+  int_ok(native_bridge_plugin_unregister(no_caps), "unregister no_caps");
+  int_ok(native_bridge_plugin_unregister(reader), "unregister reader");
+
+  // Plugin discovery, manifest review/deny, allowlisted roots and load/unload.
+  let root = temp_root("plugin-root");
+  let bad_root = temp_root("plugin-bad-root");
+  make_plugin_package(root, "alpha_plugin",
+    "name = alpha_plugin\ncapabilities = clipboard_read, clipboard_write, platform_view, terminal\n");
+  make_plugin_package(root, "beta_plugin",
+    "name = beta_plugin\ncapabilities = terminal\n");
+  ensure_dir(root + "/not_a_package");
+  write_file(root + "/readme.txt", "not a plugin");
+  write_file(root + "/not_a_package/readme.txt", "still not a plugin");
+
+  expect_int_err(native_bridge_plugin_policy_add_root(""),
+    "plugin root must be 1..1024 valid UTF-8 bytes", "empty policy root");
+  expect_int_err(native_bridge_plugin_policy_add_root(root + "/missing"),
+    "plugin root must be an existing directory", "missing policy root");
+  let root_slot = int_ok(native_bridge_plugin_policy_add_root(root),
+    "allow plugin root");
+  if root_slot != 1 { die("plugin root slot changed: " + str(root_slot)); }
+  expect_int_err(native_bridge_plugin_policy_add_root(root),
+    "plugin root already allowed", "duplicate policy root");
+  if int_ok(native_bridge_plugin_policy_root_count(), "policy root count") != 1 {
+    die("policy root count mismatch");
+  }
+  expect_int_err(native_bridge_plugin_discover(0), "unknown plugin root",
+    "discover root zero");
+
+  let found = int_ok(native_bridge_plugin_discover(root_slot),
+    "discover allowed root");
+  if found != 2 { die("discover count mismatch: " + str(found)); }
+  let review1 = txt_ok(native_bridge_plugin_review(1), "review first plugin");
+  if review1 != "name=alpha_plugin; capabilities=clipboard_read,clipboard_write,platform_view,terminal; state=discovered" {
+    die("review first plugin mismatch: [" + review1 + "]");
+  }
+  let review2 = txt_ok(native_bridge_plugin_review(2), "review second plugin");
+  if review2 != "name=beta_plugin; capabilities=terminal; state=discovered" {
+    die("review second plugin mismatch: [" + review2 + "]");
+  }
+  expect_str_err(native_bridge_plugin_review(0),
+    "unknown discovered plugin", "review invalid index");
+  expect_int_err(native_bridge_plugin_load(1),
+    "plugin requires policy approval", "load before approve");
+  expect_int_err(native_bridge_plugin_approve(1, NATIVE_BRIDGE_CAP_PICKER),
+    "approved capabilities exceed the manifest", "approve over manifest");
+  expect_int_err(native_bridge_plugin_approve(1, 64),
+    "approved capabilities exceed the known mask", "approve over known mask");
+  int_ok(native_bridge_plugin_approve(1, NATIVE_BRIDGE_CAP_CLIPBOARD_READ),
+    "approve alpha subset");
+  let alpha = int_ok(native_bridge_plugin_load(1), "load alpha subset");
+  if int_ok(native_bridge_plugin_capabilities(alpha), "alpha loaded caps") !=
+     NATIVE_BRIDGE_CAP_CLIPBOARD_READ {
+    die("alpha loaded capabilities did not keep the approved subset");
+  }
+  expect_int_err(native_bridge_plugin_clipboard_set(alpha, platform, "x"),
+    "plugin capability denied: clipboard write", "alpha denied clipboard write");
+  expect_int_err(native_bridge_plugin_platform_view_create(alpha, platform,
+    parent, 0, 0, 100, 100),
+    "plugin capability denied: platform view", "alpha denied view");
+  expect_int_err(native_bridge_plugin_terminal_view_create(alpha, platform,
+    parent, 0, 0, 100, 100, 80, 24),
+    "plugin capability denied: platform view", "alpha denied terminal view");
+  expect_int_err(native_bridge_plugin_discover(root_slot),
+    "cannot rediscover while plugins are loaded", "rediscover with loaded plugin");
+  expect_int_err(native_bridge_plugin_deny(1),
+    "cannot deny a loaded plugin", "deny loaded plugin");
+  int_ok(native_bridge_plugin_unload(1), "unload alpha");
+  expect_int_err(native_bridge_plugin_capabilities(alpha),
+    "unknown or revoked plugin handle", "alpha handle revoked after unload");
+  let alpha2 = int_ok(native_bridge_plugin_load(1), "reload approved alpha");
+  if alpha2 <= 0 { die("reload alpha returned invalid handle"); }
+  int_ok(native_bridge_plugin_unload(1), "unload reloaded alpha");
+  expect_int_err(native_bridge_plugin_unload(1),
+    "plugin is not loaded", "double unload");
+  int_ok(native_bridge_plugin_deny(2), "deny beta");
+  expect_int_err(native_bridge_plugin_load(2),
+    "plugin was denied by policy", "load denied plugin");
+  expect_int_err(native_bridge_plugin_approve(2, NATIVE_BRIDGE_CAP_TERMINAL),
+    "plugin was denied by policy", "approve denied plugin");
+
+  // Tampering with the manifest after discovery must fail closed on load.
+  if int_ok(native_bridge_plugin_discover(root_slot), "rediscover for tamper") != 2 {
+    die("rediscover count mismatch");
+  }
+  int_ok(native_bridge_plugin_approve(1, NATIVE_BRIDGE_CAP_CLIPBOARD_READ),
+    "approve before manifest tamper");
+  write_file(root + "/alpha_plugin/plugin.manifest",
+    "name = alpha_plugin\ncapabilities = terminal\n");
+  expect_int_err(native_bridge_plugin_load(1),
+    "plugin manifest changed after discovery", "manifest tamper rejected");
+
+  // Malformed manifests fail discovery with readable diagnostics.
+  let bad_slot = int_ok(native_bridge_plugin_policy_add_root(bad_root),
+    "allow bad plugin root");
+  let bad_manifest = bad_root + "/bad_plugin/plugin.manifest";
+  make_plugin_package(bad_root, "bad_plugin", "name = bad_plugin\n");
+  expect_int_err(native_bridge_plugin_discover(bad_slot),
+    "plugin manifest requires name and capabilities", "manifest missing capabilities");
+  expect_str_err(native_bridge_plugin_review(1),
+    "unknown discovered plugin", "failed discovery cleared partial state");
+  write_file(bad_manifest, "name = bad_plugin\ncapabilities = root_admin\n");
+  expect_int_err(native_bridge_plugin_discover(bad_slot),
+    "plugin manifest has unknown capability: root_admin", "manifest unknown capability");
+  write_file(bad_manifest, "name = wrong_name\ncapabilities = terminal\n");
+  expect_int_err(native_bridge_plugin_discover(bad_slot),
+    "plugin manifest name does not match package directory", "manifest directory mismatch");
+  write_file(bad_manifest, "name = bad name\ncapabilities = terminal\n");
+  expect_int_err(native_bridge_plugin_discover(bad_slot),
+    "plugin manifest name is invalid", "manifest invalid name");
+  write_file(bad_manifest, "name = bad_plugin\npermissions = terminal\n");
+  expect_int_err(native_bridge_plugin_discover(bad_slot),
+    "plugin manifest has unknown key: permissions", "manifest unknown key");
+  write_file(bad_manifest, "name = bad_plugin\nname = bad_plugin\ncapabilities = terminal\n");
+  expect_int_err(native_bridge_plugin_discover(bad_slot),
+    "plugin manifest repeats name", "manifest repeated key");
+  write_file(bad_manifest, "name = bad_plugin\ncapabilities = terminal,,picker\n");
+  expect_int_err(native_bridge_plugin_discover(bad_slot),
+    "plugin manifest has an empty capability name", "manifest empty capability");
+  let huge = "name = bad_plugin\ncapabilities = terminal\n";
+  while len(huge) < 4097 { huge = huge + "#"; }
+  write_file(bad_manifest, huge);
+  expect_int_err(native_bridge_plugin_discover(bad_slot),
+    "plugin manifest exceeds 4 KiB", "manifest over size limit");
+
+  // Plugin package archive extraction into an allowlisted root.
+  let archive_root = temp_root("plugin-archive-root");
+  let archive_slot = int_ok(
+    native_bridge_plugin_policy_add_root(archive_root),
+    "allow plugin archive root");
+  let names = List[string]();
+  let contents = List[string]();
+  let types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = archive_plugin\ncapabilities = platform_view, terminal\n");
+  push(ref types, 48);
+  push(ref names, "data/hello.txt");
+  push(ref contents, "archive payload café\n");
+  push(ref types, 48);
+  push(ref names, "obsolete.txt");
+  push(ref contents, "old payload\n");
+  push(ref types, 48);
+  let package_archive = tar_make_archive(ref names, ref contents, ref types);
+  expect_int_err(native_bridge_plugin_install_archive(0, package_archive),
+    "unknown plugin root", "archive install unknown root");
+  let installed_files = int_ok(
+    native_bridge_plugin_install_archive(archive_slot, package_archive),
+    "install plugin archive");
+  if installed_files != 3 {
+    die("plugin archive installed file count mismatch: " +
+      str(installed_files));
+  }
+  if stat(archive_root + "/archive_plugin") != 1 ||
+     !file_exists(archive_root + "/archive_plugin/plugin.manifest") ||
+     read_file(archive_root + "/archive_plugin/data/hello.txt") !=
+       "archive payload café\n" {
+    die("plugin archive extraction did not preserve package files");
+  }
+  if int_ok(native_bridge_plugin_discover(archive_slot),
+      "discover extracted plugin") != 1 {
+    die("extracted plugin archive was not discovered");
+  }
+  let archive_review = txt_ok(native_bridge_plugin_review(1),
+    "review extracted plugin");
+  if archive_review != "name=archive_plugin; capabilities=platform_view,terminal; state=discovered" {
+    die("extracted plugin review mismatch: [" + archive_review + "]");
+  }
+  int_ok(native_bridge_plugin_approve(1,
+    NATIVE_BRIDGE_CAP_PLATFORM_VIEW | NATIVE_BRIDGE_CAP_TERMINAL),
+    "approve extracted plugin");
+  let archived_handle = int_ok(native_bridge_plugin_load(1),
+    "load extracted plugin");
+  if int_ok(native_bridge_plugin_capabilities(archived_handle),
+      "extracted plugin caps") !=
+     (NATIVE_BRIDGE_CAP_PLATFORM_VIEW | NATIVE_BRIDGE_CAP_TERMINAL) {
+    die("extracted plugin capabilities mismatch");
+  }
+  int_ok(native_bridge_plugin_unload(1), "unload extracted plugin");
+  expect_int_err(
+    native_bridge_plugin_install_archive(archive_slot, package_archive),
+    "plugin package already installed: archive_plugin",
+    "duplicate archive package install");
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      buffer(0)), "plugin archive must be 1..524288 bytes",
+    "empty archive rejected");
+
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "../escape.txt");
+  push(ref contents, "escape");
+  push(ref types, 48);
+  let traversal_archive = tar_make_archive(ref names, ref contents, ref types);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      traversal_archive), "plugin archive path is invalid",
+    "archive path traversal rejected");
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "/tmp/seed-escape.txt");
+  push(ref contents, "escape");
+  push(ref types, 48);
+  let absolute_archive = tar_make_archive(ref names, ref contents, ref types);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      absolute_archive), "plugin archive path is invalid",
+    "archive absolute path rejected");
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "dir\\escape.txt");
+  push(ref contents, "escape");
+  push(ref types, 48);
+  let backslash_archive = tar_make_archive(ref names, ref contents, ref types);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      backslash_archive), "plugin archive path is invalid",
+    "archive backslash path rejected");
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "link.txt");
+  push(ref contents, "");
+  push(ref types, 50);
+  let symlink_archive = tar_make_archive(ref names, ref contents, ref types);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      symlink_archive), "plugin archive entry type is unsupported",
+    "archive symlink rejected");
+
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "data.txt");
+  push(ref contents, "no manifest");
+  push(ref types, 48);
+  let no_manifest_archive = tar_make_archive(ref names, ref contents,
+    ref types);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      no_manifest_archive), "plugin archive is missing plugin.manifest",
+    "archive missing manifest rejected");
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = bad name\ncapabilities = terminal\n");
+  push(ref types, 48);
+  let bad_manifest_archive = tar_make_archive(ref names, ref contents,
+    ref types);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      bad_manifest_archive), "plugin manifest name is invalid",
+    "archive invalid manifest rejected");
+
+  let corrupt = buffer(len(package_archive));
+  let ci = 0;
+  while ci < len(package_archive) {
+    corrupt[ci] = package_archive[ci];
+    ci = ci + 1;
+  }
+  corrupt[0] = u8(int(corrupt[0]) + 1);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      corrupt), "plugin archive checksum mismatch",
+    "archive checksum mismatch rejected");
+
+  let many_names = List[string]();
+  let many_contents = List[string]();
+  let many_types = List[int]();
+  let mi = 0;
+  while mi < 33 {
+    push(ref many_names, "f" + str(mi));
+    push(ref many_contents, "");
+    push(ref many_types, 48);
+    mi = mi + 1;
+  }
+  let many_archive = tar_make_archive(ref many_names, ref many_contents,
+    ref many_types);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      many_archive), "plugin archive contains too many files",
+    "archive file-count limit rejected");
+
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = archive_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "plugin.manifest");
+  push(ref contents, "duplicate");
+  push(ref types, 48);
+  let duplicate_file_archive = tar_make_archive(ref names, ref contents,
+    ref types);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      duplicate_file_archive), "plugin archive contains a duplicate file",
+    "archive duplicate entry rejected");
+
+  // Atomic upgrade replaces the package tree and removes obsolete files.
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = archive_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data/hello.txt");
+  push(ref contents, "upgraded payload café\n");
+  push(ref types, 48);
+  push(ref names, "new.txt");
+  push(ref contents, "new payload\n");
+  push(ref types, 48);
+  let upgrade_archive = tar_make_archive(ref names, ref contents, ref types);
+  let upgraded_files = int_ok(native_bridge_plugin_upgrade_archive(
+    archive_slot, upgrade_archive), "upgrade plugin archive");
+  if upgraded_files != 3 ||
+     stat(archive_root + "/archive_plugin") != 1 ||
+     file_exists(archive_root + "/archive_plugin/obsolete.txt") ||
+     read_file(archive_root + "/archive_plugin/data/hello.txt") !=
+       "upgraded payload café\n" ||
+     read_file(archive_root + "/archive_plugin/new.txt") !=
+       "new payload\n" {
+    die("plugin archive upgrade did not replace package contents");
+  }
+  if int_ok(native_bridge_plugin_discover(archive_slot),
+      "discover upgraded plugin") != 1 {
+    die("upgraded plugin was not discovered");
+  }
+  let upgraded_review = txt_ok(native_bridge_plugin_review(1),
+    "review upgraded plugin");
+  if upgraded_review != "name=archive_plugin; capabilities=terminal; state=discovered" {
+    die("upgraded plugin review mismatch: [" + upgraded_review + "]");
+  }
+  int_ok(native_bridge_plugin_approve(1, NATIVE_BRIDGE_CAP_TERMINAL),
+    "approve upgraded plugin");
+  let upgraded_handle = int_ok(native_bridge_plugin_load(1),
+    "load upgraded plugin");
+  expect_int_err(native_bridge_plugin_remove(archive_slot, "archive_plugin"),
+    "plugin is loaded and cannot be removed", "remove loaded plugin rejected");
+  int_ok(native_bridge_plugin_unload(1), "unload upgraded plugin");
+  int_ok(native_bridge_plugin_remove(archive_slot, "archive_plugin"),
+    "remove installed plugin");
+  if stat(archive_root + "/archive_plugin") != 0 - 1 {
+    die("removed plugin package directory still exists");
+  }
+  expect_int_err(native_bridge_plugin_remove(archive_slot, "archive_plugin"),
+    "plugin package is not installed: archive_plugin", "double plugin remove");
+  expect_int_err(native_bridge_plugin_remove(0, "archive_plugin"),
+    "unknown plugin root", "remove unknown root");
+  expect_int_err(native_bridge_plugin_remove(archive_slot, "../escape"),
+    "plugin package name is invalid", "remove invalid package name");
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = missing_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  let missing_upgrade = tar_make_archive(ref names, ref contents, ref types);
+  expect_int_err(native_bridge_plugin_upgrade_archive(archive_slot,
+      missing_upgrade), "plugin package is not installed: missing_plugin",
+    "upgrade missing package rejected");
+
+  // Zstandard-compressed plugin archive and decompression failure.
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = zstd_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "packed/data.txt");
+  push(ref contents, "zstd archive payload\n");
+  push(ref types, 48);
+  let zstd_tar = tar_make_archive(ref names, ref contents, ref types);
+  let zstd_archive = zstd_compress(zstd_tar);
+  if int_ok(native_bridge_plugin_install_archive(archive_slot, zstd_archive),
+      "install zstd plugin archive") != 2 ||
+     read_file(archive_root + "/zstd_plugin/packed/data.txt") !=
+       "zstd archive payload\n" {
+    die("zstd plugin archive installation failed");
+  }
+  let bad_zstd = buffer(len(zstd_archive));
+  let zi = 0;
+  while zi < len(zstd_archive) {
+    bad_zstd[zi] = zstd_archive[zi];
+    zi = zi + 1;
+  }
+  bad_zstd[4] = u8(int(bad_zstd[4]) | 8);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot, bad_zstd),
+    "plugin archive could not be decompressed", "corrupt zstd archive rejected");
+  int_ok(native_bridge_plugin_remove(archive_slot, "zstd_plugin"),
+    "remove zstd plugin");
+  if stat(archive_root + "/zstd_plugin") != 0 - 1 {
+    die("removed zstd plugin package directory still exists");
+  }
+
+  // SHA-256 digest pinning for archive authenticity.
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = digest_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data.txt");
+  push(ref contents, "digest v1\n");
+  push(ref types, 48);
+  let digest_tar = tar_make_archive(ref names, ref contents, ref types);
+  let digest_hex = txt_ok(native_bridge_plugin_archive_digest(digest_tar),
+    "compute archive digest");
+  if len(digest_hex) != 64 {
+    die("archive digest length mismatch: " + str(len(digest_hex)));
+  }
+  expect_int_err(native_bridge_plugin_install_verified_archive(archive_slot,
+      digest_tar), "plugin archive digest is not trusted",
+    "untrusted archive digest rejected");
+  expect_int_err(native_bridge_plugin_policy_add_digest("not-a-digest"),
+    "plugin archive digest must be 64 hex characters", "invalid digest rejected");
+  int_ok(native_bridge_plugin_policy_add_digest(digest_hex),
+    "trust archive digest");
+  expect_int_err(native_bridge_plugin_policy_add_digest(digest_hex),
+    "plugin archive digest already trusted", "duplicate digest rejected");
+  if int_ok(native_bridge_plugin_install_verified_archive(archive_slot,
+      digest_tar), "install verified archive") != 2 ||
+     read_file(archive_root + "/digest_plugin/data.txt") != "digest v1\n" {
+    die("verified archive installation failed");
+  }
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = digest_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data.txt");
+  push(ref contents, "digest v2\n");
+  push(ref types, 48);
+  let digest_upgrade = tar_make_archive(ref names, ref contents, ref types);
+  let upgrade_hex = txt_ok(native_bridge_plugin_archive_digest(digest_upgrade),
+    "compute upgrade digest");
+  expect_int_err(native_bridge_plugin_upgrade_verified_archive(archive_slot,
+      digest_upgrade), "plugin archive digest is not trusted",
+    "untrusted upgrade digest rejected");
+  int_ok(native_bridge_plugin_policy_add_digest(upgrade_hex),
+    "trust upgrade digest");
+  if int_ok(native_bridge_plugin_upgrade_verified_archive(archive_slot,
+      digest_upgrade), "upgrade verified archive") != 2 ||
+     read_file(archive_root + "/digest_plugin/data.txt") != "digest v2\n" {
+    die("verified archive upgrade failed");
+  }
+  int_ok(native_bridge_plugin_remove(archive_slot, "digest_plugin"),
+    "remove verified plugin");
+
+  // Ed25519 archive signatures pinned by trusted public keys.
+  let sign_seed = test_from_hex(
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  let sign_pub = ed25519_public_key(sign_seed);
+  if len(sign_pub) != 32 { die("ed25519 public key derivation failed"); }
+  let sign_pub_hex = test_hex_text(sign_pub);
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = signed_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data.txt");
+  push(ref contents, "signed v1\n");
+  push(ref types, 48);
+  let signed_archive = tar_make_archive(ref names, ref contents, ref types);
+  let signed_sig = test_hex_text(ed25519_sign(sign_seed, signed_archive));
+  expect_int_err(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, "not-hex"),
+    "plugin archive signature must be 128 hex characters",
+    "malformed archive signature rejected");
+  expect_int_err(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, signed_sig), "plugin archive signature is not trusted",
+    "untrusted signature rejected without keys");
+  expect_int_err(native_bridge_plugin_policy_add_public_key("bad"),
+    "plugin public key must be 64 hex characters",
+    "invalid public key rejected");
+  if int_ok(native_bridge_plugin_policy_add_public_key(sign_pub_hex),
+      "trust archive public key") != 1 ||
+     int_ok(native_bridge_plugin_policy_public_key_count(),
+       "public key count") != 1 {
+    die("public key policy registration failed");
+  }
+  expect_int_err(native_bridge_plugin_policy_add_public_key(sign_pub_hex),
+    "plugin public key already trusted", "duplicate public key rejected");
+  let tampered_signed = buffer(len(signed_archive));
+  let tsi = 0;
+  while tsi < len(signed_archive) {
+    tampered_signed[tsi] = signed_archive[tsi];
+    tsi = tsi + 1;
+  }
+  tampered_signed[512] = u8(int(tampered_signed[512]) ^ 1);
+  expect_int_err(native_bridge_plugin_install_signed_archive(archive_slot,
+      tampered_signed, signed_sig), "plugin archive signature is not trusted",
+    "tampered signed archive rejected");
+  let other_seed = test_from_hex(
+    "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  let other_sig = test_hex_text(ed25519_sign(other_seed, signed_archive));
+  expect_int_err(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, other_sig), "plugin archive signature is not trusted",
+    "signature from untrusted key rejected");
+  if int_ok(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, signed_sig), "install signed archive") != 2 ||
+     read_file(archive_root + "/signed_plugin/data.txt") != "signed v1\n" {
+    die("signed archive installation failed");
+  }
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = signed_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data.txt");
+  push(ref contents, "signed v2\n");
+  push(ref types, 48);
+  let signed_upgrade = tar_make_archive(ref names, ref contents, ref types);
+  let signed_upgrade_sig = test_hex_text(
+    ed25519_sign(sign_seed, signed_upgrade));
+  let other_upgrade_sig = test_hex_text(
+    ed25519_sign(other_seed, signed_upgrade));
+  expect_int_err(native_bridge_plugin_upgrade_signed_archive(archive_slot,
+      signed_upgrade, other_upgrade_sig),
+    "plugin archive signature is not trusted",
+    "signed upgrade with untrusted key rejected");
+  if int_ok(native_bridge_plugin_upgrade_signed_archive(archive_slot,
+      signed_upgrade, signed_upgrade_sig), "upgrade signed archive") != 2 ||
+     read_file(archive_root + "/signed_plugin/data.txt") != "signed v2\n" {
+    die("signed archive upgrade failed");
+  }
+  int_ok(native_bridge_plugin_remove(archive_slot, "signed_plugin"),
+    "remove signed plugin");
+
+  // Transactional upgrade rollback when the old tree is unsafe to delete.
+  let symlink_outside = temp_root("plugin-symlink-outside");
+  write_file(symlink_outside + "/keep.txt", "outside keep\n");
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = rollback_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data.txt");
+  push(ref contents, "rollback v1\n");
+  push(ref types, 48);
+  let rollback_v1 = tar_make_archive(ref names, ref contents, ref types);
+  if int_ok(native_bridge_plugin_install_archive(archive_slot, rollback_v1),
+      "install rollback fixture") != 2 {
+    die("rollback fixture install failed");
+  }
+  let rollback_pkg = archive_root + "/rollback_plugin";
+  let rollback_tamper = rollback_pkg + "/tamper";
+  if !make_test_symlink(symlink_outside, rollback_tamper) {
+    die("could not create rollback symlink fixture");
+  }
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = rollback_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data.txt");
+  push(ref contents, "rollback v2\n");
+  push(ref types, 48);
+  push(ref names, "new.txt");
+  push(ref contents, "new payload\n");
+  push(ref types, 48);
+  let rollback_v2 = tar_make_archive(ref names, ref contents, ref types);
+  expect_int_err(native_bridge_plugin_upgrade_archive(archive_slot,
+      rollback_v2), "plugin package contains a symlink",
+    "upgrade rollback on unsafe backup tree");
+  if read_file(rollback_pkg + "/data.txt") != "rollback v1\n" ||
+     !file_exists(rollback_pkg + "/plugin.manifest") ||
+     int_ok(gui_platform_path_lstat_kind(rollback_tamper),
+       "lstat restored tamper link") != 2 ||
+     file_exists(rollback_pkg + "/new.txt") ||
+     read_file(symlink_outside + "/keep.txt") != "outside keep\n" {
+    die("upgrade rollback did not restore the previous package");
+  }
+  let rollback_listing = "";
+  match read_dir(archive_root) {
+    Result.Ok(text) => { rollback_listing = text; }
+    Result.Err(_) => { die("rollback root listing failed"); }
+  }
+  if contains_subtext(rollback_listing, ".seed-backup-") ||
+     contains_subtext(rollback_listing, ".seed-install-") {
+    die("rollback left a backup or temp directory behind");
+  }
+  int_ok(native_bridge_plugin_remove(archive_slot, "rollback_plugin"),
+    "remove rollback fixture");
+  if stat(rollback_pkg) != 0 - 1 ||
+     read_file(symlink_outside + "/keep.txt") != "outside keep\n" {
+    die("rollback fixture removal followed an internal symlink");
+  }
+
+  // Preflight rollback when the old tree cannot be removed.
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = rollback_ro_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data.txt");
+  push(ref contents, "ro v1\n");
+  push(ref types, 48);
+  push(ref names, "locked/child.txt");
+  push(ref contents, "locked child\n");
+  push(ref types, 48);
+  let ro_v1 = tar_make_archive(ref names, ref contents, ref types);
+  if int_ok(native_bridge_plugin_install_archive(archive_slot, ro_v1),
+      "install readonly rollback fixture") != 3 {
+    die("readonly rollback fixture install failed");
+  }
+  let ro_pkg = archive_root + "/rollback_ro_plugin";
+  set_test_readonly(ro_pkg + "/locked", 1);
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = rollback_ro_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data.txt");
+  push(ref contents, "ro v2\n");
+  push(ref types, 48);
+  push(ref names, "new.txt");
+  push(ref contents, "new payload\n");
+  push(ref types, 48);
+  let ro_v2 = tar_make_archive(ref names, ref contents, ref types);
+  expect_int_err(native_bridge_plugin_upgrade_archive(archive_slot, ro_v2),
+    "plugin package backup is not removable",
+    "upgrade rollback on non-removable backup");
+  if read_file(ro_pkg + "/data.txt") != "ro v1\n" ||
+     !file_exists(ro_pkg + "/locked/child.txt") ||
+     file_exists(ro_pkg + "/new.txt") {
+    die("non-removable backup rollback did not restore the previous package");
+  }
+  let ro_listing = "";
+  match read_dir(archive_root) {
+    Result.Ok(text) => { ro_listing = text; }
+    Result.Err(_) => { die("readonly rollback root listing failed"); }
+  }
+  if contains_subtext(ro_listing, ".seed-backup-") ||
+     contains_subtext(ro_listing, ".seed-install-") {
+    die("readonly rollback left a backup or temp directory behind");
+  }
+  set_test_readonly(ro_pkg + "/locked", 0);
+  int_ok(native_bridge_plugin_remove(archive_slot, "rollback_ro_plugin"),
+    "remove readonly rollback fixture");
+  if stat(ro_pkg) != 0 - 1 {
+    die("readonly rollback fixture was not removed");
+  }
+
+  // Backup cleanup recovery after unexpected I/O failure and interrupted swap.
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = recover_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "a.txt");
+  push(ref contents, "recover v1 a\n");
+  push(ref types, 48);
+  push(ref names, "b.txt");
+  push(ref contents, "recover v1 b\n");
+  push(ref types, 48);
+  let recover_v1 = tar_make_archive(ref names, ref contents, ref types);
+  if int_ok(native_bridge_plugin_install_archive(archive_slot, recover_v1),
+      "install recovery fixture") != 3 {
+    die("recovery fixture install failed");
+  }
+  let recover_pkg = archive_root + "/recover_plugin";
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = recover_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "a.txt");
+  push(ref contents, "recover v2 a\n");
+  push(ref types, 48);
+  push(ref names, "b.txt");
+  push(ref contents, "recover v2 b\n");
+  push(ref types, 48);
+  let recover_v2 = tar_make_archive(ref names, ref contents, ref types);
+  native_bridge_plugin_test_backup_delete_limit(1);
+  expect_int_err(native_bridge_plugin_upgrade_archive(archive_slot, recover_v2),
+    "plugin package upgrade backup cleanup failed",
+    "backup cleanup I/O failure reported");
+  native_bridge_plugin_test_backup_delete_limit(-1);
+  if read_file(recover_pkg + "/a.txt") != "recover v2 a\n" {
+    die("backup cleanup failure did not keep the new package installed");
+  }
+  let recover_listing = "";
+  match read_dir(archive_root) {
+    Result.Ok(text) => { recover_listing = text; }
+    Result.Err(_) => { die("recovery root listing failed"); }
+  }
+  if !contains_subtext(recover_listing, ".seed-backup-") {
+    die("backup cleanup failure did not leave a partial backup");
+  }
+  if int_ok(native_bridge_plugin_recover(archive_slot),
+      "recover partial backup") < 1 {
+    die("backup recovery removed nothing");
+  }
+  recover_listing = "";
+  match read_dir(archive_root) {
+    Result.Ok(text) => { recover_listing = text; }
+    Result.Err(_) => { die("recovery root relisting failed"); }
+  }
+  if contains_subtext(recover_listing, ".seed-backup-") ||
+     read_file(recover_pkg + "/a.txt") != "recover v2 a\n" {
+    die("backup recovery left debris or changed the installed package");
+  }
+  let crashed_backup = archive_root + "/.seed-backup-crash-1";
+  if rename(recover_pkg, crashed_backup) != 0 {
+    die("could not stage interrupted swap fixture");
+  }
+  if int_ok(native_bridge_plugin_recover(archive_slot),
+      "restore interrupted swap backup") != 1 ||
+     read_file(recover_pkg + "/a.txt") != "recover v2 a\n" ||
+     stat(crashed_backup) != 0 - 1 {
+    die("backup recovery did not restore the interrupted swap");
+  }
+  expect_int_err(native_bridge_plugin_recover(0), "unknown plugin root",
+    "backup recovery rejects invalid root");
+  int_ok(native_bridge_plugin_remove(archive_slot, "recover_plugin"),
+    "remove recovery fixture");
+  print("PASS: plugin backup cleanup failure recovery and interrupted swap restore");
+
+  // Symlink targets and ancestors are rejected; tree removal never escapes.
+  let symlink_pkg = archive_root + "/symlink_plugin";
+  if !make_test_symlink(symlink_outside, symlink_pkg) {
+    die("could not create package symlink fixture");
+  }
+  if int_ok(gui_platform_path_lstat_kind(symlink_pkg), "lstat package symlink") !=
+      2 {
+    die("lstat did not report the symlink package");
+  }
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = symlink_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  let symlink_target_archive = tar_make_archive(ref names, ref contents,
+    ref types);
+  expect_int_err(native_bridge_plugin_install_archive(archive_slot,
+      symlink_target_archive), "plugin package path contains a symlink",
+    "install through symlink package path rejected");
+  expect_int_err(native_bridge_plugin_remove(archive_slot, "symlink_plugin"),
+    "plugin package path contains a symlink", "remove symlink package rejected");
+  let ignored_symlink = remove(symlink_pkg);
+  if file_exists(symlink_pkg) ||
+     read_file(symlink_outside + "/keep.txt") != "outside keep\n" {
+    die("symlink cleanup followed or preserved the package link");
+  }
+  names = List[string]();
+  contents = List[string]();
+  types = List[int]();
+  push(ref names, "plugin.manifest");
+  push(ref contents, "name = symlink_remove_plugin\ncapabilities = terminal\n");
+  push(ref types, 48);
+  push(ref names, "data.txt");
+  push(ref contents, "symlink remove v1\n");
+  push(ref types, 48);
+  let symlink_remove_archive = tar_make_archive(ref names, ref contents,
+    ref types);
+  int_ok(native_bridge_plugin_install_archive(archive_slot,
+    symlink_remove_archive), "install symlink removal fixture");
+  let symlink_inside = archive_root + "/symlink_remove_plugin/escape";
+  if !make_test_symlink(symlink_outside, symlink_inside) {
+    die("could not create inner symlink fixture");
+  }
+  int_ok(native_bridge_plugin_remove(archive_slot, "symlink_remove_plugin"),
+    "remove package containing symlink");
+  if stat(archive_root + "/symlink_remove_plugin") != 0 - 1 ||
+     read_file(symlink_outside + "/keep.txt") != "outside keep\n" {
+    die("package removal followed an internal symlink outside the root");
+  }
+  let ignored_outside_file = remove(symlink_outside + "/keep.txt");
+  let ignored_outside_dir = remove(symlink_outside);
+
+  // Persistent keyring save/load and key rotation.
+  let keyring_path = archive_root + "/trusted.keyring";
+  let keyring_bad = archive_root + "/bad.keyring";
+  let keyring_empty = archive_root + "/empty.keyring";
+  let other_pub = ed25519_public_key(other_seed);
+  let other_pub_hex = test_hex_text(other_pub);
+  if int_ok(native_bridge_plugin_policy_save_keyring(keyring_path),
+      "save trusted keyring") < 1 {
+    die("keyring save count mismatch");
+  }
+  int_ok(native_bridge_plugin_policy_remove_public_key(sign_pub_hex),
+    "remove key before keyring load");
+  if int_ok(native_bridge_plugin_policy_load_keyring(keyring_path),
+      "load trusted keyring") < 1 ||
+     int_ok(native_bridge_plugin_policy_public_key_count(),
+       "key count after keyring load") != 1 {
+    die("keyring load did not restore the trusted key");
+  }
+  if int_ok(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, signed_sig), "install signed after keyring load") != 2 {
+    die("keyring-restored key did not verify signed archive");
+  }
+  int_ok(native_bridge_plugin_remove(archive_slot, "signed_plugin"),
+    "remove signed plugin after keyring load");
+  let keyring_replay = archive_root + "/replay.keyring";
+  let keyring_floor = archive_root + "/floor.txt";
+  let keyring_floor_old = archive_root + "/floor-old.txt";
+  write_file(keyring_floor, "1\n");
+  if int_ok(native_bridge_plugin_policy_load_keyring_floor(keyring_floor),
+      "load keyring generation floor") != 1 ||
+     int_ok(native_bridge_plugin_policy_keyring_generation(),
+       "keyring generation after floor load") != 1 {
+    die("keyring generation floor did not apply");
+  }
+  let replay_content = "seed-keyring-v1\ngeneration=1\nkey=" +
+    sign_pub_hex + "\n";
+  write_file(keyring_replay, replay_content);
+  let replay_sig = test_hex_text(
+    ed25519_sign(sign_seed, test_keyring_payload(replay_content)));
+  expect_int_err(native_bridge_plugin_policy_load_signed_keyring(keyring_replay,
+      replay_sig), "plugin keyring generation is stale",
+    "keyring at persisted generation floor rejected");
+  expect_int_err(native_bridge_plugin_policy_load_keyring_floor(""),
+    "plugin keyring floor path is invalid", "empty keyring floor path rejected");
+  let keyring_rotated = archive_root + "/rotated.keyring";
+  let keyring_roundtrip = archive_root + "/roundtrip.keyring";
+  let rotated_content = "seed-keyring-v1\ngeneration=2\nkey=" +
+    other_pub_hex + "\n";
+  write_file(keyring_rotated, rotated_content);
+  let rotated_sig = test_hex_text(
+    ed25519_sign(sign_seed, test_keyring_payload(rotated_content)));
+  let wrong_ring_sig = test_hex_text(
+    ed25519_sign(other_seed, test_keyring_payload(rotated_content)));
+  expect_int_err(native_bridge_plugin_policy_load_signed_keyring(
+      keyring_rotated, "bad"), "plugin keyring signature must be 128 hex characters",
+    "malformed keyring signature rejected");
+  expect_int_err(native_bridge_plugin_policy_load_signed_keyring(
+      keyring_rotated, wrong_ring_sig), "plugin keyring signature is not trusted",
+    "untrusted keyring signature rejected");
+  if int_ok(native_bridge_plugin_policy_load_signed_keyring(
+      keyring_rotated, rotated_sig), "load signed rotated keyring") < 1 ||
+     int_ok(native_bridge_plugin_policy_public_key_count(),
+       "key count after rotated keyring") != 1 ||
+     int_ok(native_bridge_plugin_policy_keyring_generation(),
+       "keyring generation after rotation") != 2 {
+    die("rotated keyring load count mismatch");
+  }
+  print("PASS: plugin signed keyring distribution and rotation");
+  if int_ok(native_bridge_plugin_policy_save_keyring_floor(keyring_floor),
+      "save keyring generation floor") != 2 ||
+     read_file(keyring_floor) != "2\n" {
+    die("keyring generation floor was not persisted");
+  }
+  write_file(keyring_floor_old, "1\n");
+  if int_ok(native_bridge_plugin_policy_load_keyring_floor(keyring_floor_old),
+      "load older keyring generation floor") != 2 {
+    die("keyring generation floor moved backwards");
+  }
+  if int_ok(native_bridge_plugin_policy_save_keyring(keyring_roundtrip),
+      "save rotated keyring") < 1 ||
+     int_ok(native_bridge_plugin_policy_load_keyring(keyring_roundtrip),
+       "load rotated keyring roundtrip") < 1 ||
+     int_ok(native_bridge_plugin_policy_public_key_count(),
+       "key count after roundtrip") != 1 {
+    die("rotated keyring save/load roundtrip failed");
+  }
+  expect_int_err(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, signed_sig), "plugin archive signature is not trusted",
+    "retired key rejected after keyring rotation");
+  if int_ok(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, other_sig), "install signed with rotated key") != 2 {
+    die("rotated key did not verify signed archive");
+  }
+  int_ok(native_bridge_plugin_remove(archive_slot, "signed_plugin"),
+    "remove signed plugin after rotation");
+  write_file(keyring_empty, "seed-keyring-v1\n");
+  int_ok(native_bridge_plugin_policy_load_keyring(keyring_empty),
+    "clear trusted keys via empty keyring");
+  if int_ok(native_bridge_plugin_policy_public_key_count(),
+      "key count after empty keyring") != 0 {
+    die("empty keyring did not clear trusted keys");
+  }
+  int_ok(native_bridge_plugin_policy_load_keyring(keyring_path),
+    "restore initial keyring after rotation");
+
+  // Pinned-key trust bootstrap and transport-agnostic signed keyring receive.
+  int_ok(native_bridge_plugin_policy_load_keyring(keyring_empty),
+    "clear trust for bootstrap");
+  let bootstrap_content = "seed-keyring-v1\ngeneration=3\nkey=" +
+    other_pub_hex + "\n";
+  let bootstrap_sig = test_hex_text(ed25519_sign(sign_seed,
+    test_prefixed_payload("seed-plugin-bootstrap-v1\n", bootstrap_content)));
+  expect_int_err(native_bridge_plugin_policy_bootstrap_keyring("bad",
+      bootstrap_content, bootstrap_sig),
+    "plugin bootstrap pinned key must be 64 hex characters",
+    "malformed bootstrap pinned key rejected");
+  expect_int_err(native_bridge_plugin_policy_bootstrap_keyring(other_pub_hex,
+      bootstrap_content, bootstrap_sig),
+    "plugin bootstrap signature is not trusted",
+    "bootstrap signed by wrong pinned key rejected");
+  if int_ok(native_bridge_plugin_policy_bootstrap_keyring(sign_pub_hex,
+      bootstrap_content, bootstrap_sig), "bootstrap trust from pinned key") != 1 ||
+     int_ok(native_bridge_plugin_policy_public_key_count(),
+       "key count after bootstrap") != 1 ||
+     int_ok(native_bridge_plugin_policy_keyring_generation(),
+       "generation after bootstrap") != 3 {
+    die("pinned-key bootstrap did not install the delegated key");
+  }
+  expect_int_err(native_bridge_plugin_policy_bootstrap_keyring(sign_pub_hex,
+      bootstrap_content, bootstrap_sig), "plugin trust is already bootstrapped",
+    "second bootstrap rejected");
+  if int_ok(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, other_sig), "install signed after bootstrap") != 2 {
+    die("bootstrapped key did not verify signed archive");
+  }
+  int_ok(native_bridge_plugin_remove(archive_slot, "signed_plugin"),
+    "remove signed plugin after bootstrap");
+  let receive_content = "seed-keyring-v1\ngeneration=4\nkey=" +
+    sign_pub_hex + "\n";
+  let receive_sig = test_hex_text(ed25519_sign(other_seed,
+    test_keyring_payload(receive_content)));
+  let wrong_receive_sig = test_hex_text(ed25519_sign(sign_seed,
+    test_keyring_payload(receive_content)));
+  expect_int_err(native_bridge_plugin_policy_receive_signed_keyring(
+      receive_content, wrong_receive_sig),
+    "plugin keyring signature is not trusted",
+    "receive signed keyring with untrusted signer rejected");
+  if int_ok(native_bridge_plugin_policy_receive_signed_keyring(receive_content,
+      receive_sig), "receive signed keyring content") != 1 ||
+     int_ok(native_bridge_plugin_policy_public_key_count(),
+       "key count after receive") != 1 ||
+     int_ok(native_bridge_plugin_policy_keyring_generation(),
+       "generation after receive") != 4 {
+    die("received signed keyring did not rotate trust");
+  }
+  expect_int_err(native_bridge_plugin_policy_receive_signed_keyring(
+      receive_content, receive_sig), "plugin keyring signature is not trusted",
+    "retired signer keyring rejected after receive");
+  expect_int_err(native_bridge_plugin_policy_receive_signed_keyring(
+      receive_content, wrong_receive_sig), "plugin keyring generation is stale",
+    "replayed received keyring rejected");
+  if int_ok(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, signed_sig), "install signed after received rotation") != 2 {
+    die("received keyring key did not verify signed archive");
+  }
+  int_ok(native_bridge_plugin_remove(archive_slot, "signed_plugin"),
+    "remove signed plugin after received rotation");
+  print("PASS: plugin keyring pinned bootstrap and signed transport");
+  write_file(keyring_bad, "seed-keyring-v9\n");
+  expect_int_err(native_bridge_plugin_policy_load_keyring(keyring_bad),
+    "plugin keyring version is unsupported", "unsupported keyring version rejected");
+  write_file(keyring_bad, "seed-keyring-v1\nkey=bad\n");
+  expect_int_err(native_bridge_plugin_policy_load_keyring(keyring_bad),
+    "plugin keyring contains an invalid key", "invalid keyring key rejected");
+  let ignored_keyring_a = remove(keyring_path);
+  let ignored_keyring_b = remove(keyring_bad);
+  let ignored_keyring_c = remove(keyring_empty);
+  let ignored_keyring_d = remove(keyring_rotated);
+  let ignored_keyring_e = remove(keyring_roundtrip);
+  let ignored_keyring_f = remove(keyring_replay);
+  let ignored_keyring_g = remove(keyring_floor);
+  let ignored_keyring_h = remove(keyring_floor_old);
+
+  pki_slice(archive_root);
+  pki_deleg_slice(archive_root);
+  pki_intermediate_slice(archive_root);
+
+  // Process-isolated sandbox worker: allowlisted root and capability broker.
+  let sandbox_root = temp_root("plugin-sandbox-root");
+  write_file(sandbox_root + "/data.txt", "sandbox payload café\n");
+  let sandbox_read = txt_ok(native_bridge_plugin_sandbox_run(worker_program,
+    "", sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+    "op=read\npath=data.txt\n", 5000), "sandbox read");
+  if sandbox_read != "sandbox payload café\n" {
+    die("sandbox read payload mismatch: [" + sandbox_read + "]");
+  }
+  let worker_payload = test_worker_payload(worker_program);
+  let worker_sig = test_hex_text(ed25519_sign(sign_seed, worker_payload));
+  let wrong_worker_sig = test_hex_text(
+    ed25519_sign(sign_seed, bytes("not the worker")));
+  let other_worker_sig = test_hex_text(
+    ed25519_sign(other_seed, worker_payload));
+  expect_str_err(native_bridge_plugin_sandbox_run_signed(worker_program, "",
+    sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+    "op=read\npath=data.txt\n", 5000, "bad"),
+    "plugin worker signature must be 128 hex characters",
+    "malformed worker signature rejected");
+  expect_str_err(native_bridge_plugin_sandbox_run_signed(worker_program, "",
+    sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+    "op=read\npath=data.txt\n", 5000, wrong_worker_sig),
+    "plugin worker signature is not trusted", "wrong worker signature rejected");
+  expect_str_err(native_bridge_plugin_sandbox_run_signed(worker_program, "",
+    sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+    "op=read\npath=data.txt\n", 5000, other_worker_sig),
+    "plugin worker signature is not trusted", "untrusted worker key rejected");
+  if txt_ok(native_bridge_plugin_sandbox_run_signed(worker_program, "",
+      sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+      "op=read\npath=data.txt\n", 5000, worker_sig),
+      "signed sandbox read") != "sandbox payload café\n" {
+    die("signed worker sandbox read payload mismatch");
+  }
+  if int_ok(native_bridge_plugin_policy_remove_public_key(sign_pub_hex),
+      "revoke public key") != 0 ||
+     int_ok(native_bridge_plugin_policy_public_key_count(),
+       "public key count after revoke") != 0 {
+    die("public key revocation failed");
+  }
+  expect_int_err(native_bridge_plugin_policy_remove_public_key(sign_pub_hex),
+    "plugin public key is not trusted", "double public key revocation rejected");
+  expect_int_err(native_bridge_plugin_install_signed_archive(archive_slot,
+      signed_archive, signed_sig), "plugin archive signature is not trusted",
+    "revoked key blocks archive installation");
+  expect_str_err(native_bridge_plugin_sandbox_run_signed(worker_program, "",
+    sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+    "op=read\npath=data.txt\n", 5000, worker_sig),
+    "plugin worker signature is not trusted", "revoked key blocks worker");
+  if int_ok(native_bridge_plugin_policy_add_public_key(sign_pub_hex),
+      "re-trust public key") != 1 ||
+     txt_ok(native_bridge_plugin_sandbox_run_signed(worker_program, "",
+       sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+       "op=read\npath=data.txt\n", 5000, worker_sig),
+       "re-trusted signed sandbox read") != "sandbox payload café\n" {
+    die("public key re-trust failed");
+  }
+  let sandbox_write = txt_ok(native_bridge_plugin_sandbox_run(worker_program,
+    "", sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_WRITE,
+    "op=write\npath=written.txt\ncontent=written by worker\n", 5000),
+    "sandbox write");
+  if sandbox_write != "written" ||
+     read_file(sandbox_root + "/written.txt") != "written by worker" {
+    die("sandbox write did not reach the allowlisted root");
+  }
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, 0, "op=read\npath=data.txt\n", 5000),
+    "capability denied: fs read", "sandbox read capability denied");
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+    "op=write\npath=denied.txt\ncontent=x\n", 5000),
+    "capability denied: fs write", "sandbox write capability denied");
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+    "op=read\npath=../escape.txt\n", 5000),
+    "path outside allowed root", "sandbox traversal rejected");
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+    "op=read\npath=/tmp/seed-escape.txt\n", 5000),
+    "path outside allowed root", "sandbox absolute path rejected");
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+    "op=read\npath=dir\\escape.txt\n", 5000),
+    "path outside allowed root", "sandbox backslash path rejected");
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, 0, "op=unknown\n", 5000),
+    "unsupported operation", "sandbox unsupported operation rejected");
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, 0, "op=sleep\nms=500\n", 80),
+    "plugin sandbox worker timed out", "sandbox timeout kills worker");
+  expect_str_err(native_bridge_plugin_sandbox_run("", "", sandbox_root, 0,
+    "op=sleep\n", 100), "plugin sandbox arguments are out of bounds",
+    "sandbox empty program rejected");
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root + "/missing", 0, "op=sleep\n", 100),
+    "plugin sandbox root must be an existing directory",
+    "sandbox missing root rejected");
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, 4, "op=sleep\n", 100),
+    "plugin sandbox capabilities exceed the known mask",
+    "sandbox capability mask rejected");
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, 0, "op=sleep\n", 0),
+    "plugin sandbox timeout is out of range", "sandbox timeout bound rejected");
+  let outside_root = temp_root("plugin-sandbox-outside");
+  let outside_file = outside_root + "/secret.txt";
+  write_file(outside_file, "outside secret\n");
+  let raw_outside = "op=raw_read\nescape=" + outside_file + "\n";
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ, raw_outside, 5000),
+    "kernel denied", "kernel confinement escaped read denied");
+  let raw_inside = "op=raw_read\nescape=" + sandbox_root + "/data.txt\n";
+  expect_str_err(native_bridge_plugin_sandbox_run(worker_program, "",
+    sandbox_root, 0, raw_inside, 5000), "kernel denied",
+    "kernel confinement denied capability read");
+  if txt_ok(native_bridge_plugin_sandbox_run(worker_program, "",
+      sandbox_root, NATIVE_BRIDGE_SANDBOX_FS_READ, raw_inside, 5000),
+      "kernel allowed root read") != "sandbox payload café\n" {
+    die("kernel confinement broke allowed root read");
+  }
+  let ignored_outside_a = remove(outside_file);
+  let ignored_outside_b = remove(outside_root);
+  match read_dir(sandbox_root) {
+    Result.Ok(listing) => {
+      if contains_subtext(listing, ".seed-sandbox-") {
+        die("sandbox temporary directories were not cleaned up");
+      }
+    }
+    Result.Err(_) => { die("sandbox root listing failed"); }
+  }
+  let ignored_sandbox_a = remove(sandbox_root + "/data.txt");
+  let ignored_sandbox_b = remove(sandbox_root + "/written.txt");
+  let ignored_sandbox_c = remove(sandbox_root);
+
+  if env("OS") == "Windows_NT" {
+    let acl_parent = temp_root("plugin-acl-parent");
+    let acl_root = acl_parent + "/root";
+    ensure_dir(acl_root);
+    write_file(acl_root + "/data.txt", "acl payload\n");
+    let icacls = test_backslashes("C:/Windows/System32/icacls.exe");
+    let ic_root = List[string]();
+    push(ref ic_root, icacls);
+    push(ref ic_root, test_backslashes(acl_root));
+    let acl_root_before = process_capture(ic_root);
+    let ic_parent = List[string]();
+    push(ref ic_parent, icacls);
+    push(ref ic_parent, test_backslashes(acl_parent));
+    let acl_parent_before = process_capture(ic_parent);
+    if txt_ok(native_bridge_plugin_sandbox_run(worker_program, "",
+        acl_root, NATIVE_BRIDGE_SANDBOX_FS_READ,
+        "op=read\npath=data.txt\n", 5000), "acl sandbox read") != "acl payload\n" {
+      die("ACL sandbox read payload mismatch");
+    }
+    let ic_root_after_args = List[string]();
+    push(ref ic_root_after_args, icacls);
+    push(ref ic_root_after_args, test_backslashes(acl_root));
+    let acl_root_after = process_capture(ic_root_after_args);
+    let ic_parent_after_args = List[string]();
+    push(ref ic_parent_after_args, icacls);
+    push(ref ic_parent_after_args, test_backslashes(acl_parent));
+    let acl_parent_after = process_capture(ic_parent_after_args);
+    if acl_root_after != acl_root_before ||
+       acl_parent_after != acl_parent_before {
+      die("AppContainer ACL residues remain after release");
+    }
+    let ignored_acl_a = remove(acl_root + "/data.txt");
+    let ignored_acl_b = remove(acl_root);
+    let ignored_acl_c = remove(acl_parent);
+    print("PASS: plugin sandbox AppContainer ACLs restored on release");
+  }
+
+  let ignored_archive_a = remove(archive_root +
+    "/archive_plugin/data/hello.txt");
+  let ignored_archive_b = remove(archive_root + "/archive_plugin/data");
+  let ignored_archive_c = remove(archive_root +
+    "/archive_plugin/plugin.manifest");
+  let ignored_archive_d = remove(archive_root + "/archive_plugin");
+  let ignored_archive_e = remove(archive_root);
+
+  let ignored_a = remove(root + "/alpha_plugin/plugin.manifest");
+  let ignored_b = remove(bad_manifest);
+  let ignored_c = remove(root + "/beta_plugin/plugin.manifest");
+  let ignored_d = remove(root + "/not_a_package/readme.txt");
+  let ignored_e = remove(root + "/readme.txt");
+  let ignored_f = remove(root + "/alpha_plugin");
+  let ignored_g = remove(root + "/beta_plugin");
+  let ignored_h = remove(root + "/not_a_package");
+  let ignored_i = remove(bad_root + "/bad_plugin");
+  let ignored_j = remove(root);
+  let ignored_k = remove(bad_root);
+
+  match gui_platform_window_destroy(platform, parent) {
+    Result.Ok(_) => { }
+    Result.Err(error) => { die("parent destroy failed: " + error); }
+  }
+  int_ok(native_bridge_close(platform), "close platform");
+  print("PASS: plugin capability boundary, permissions and platform views");
+  print("PASS: plugin terminal platform-view embedding, input/output bounds");
+  print("PASS: plugin terminal platform-view PTY/VT session, screen state and lifecycle");
+  print("PASS: plugin terminal platform-view VT wide/emoji, SGR, scroll-region and selection parity");
+  print("PASS: plugin archive extraction, traversal/type/checksum/size/install policy");
+  print("PASS: plugin terminal platform-view native SGR/selection pixel rendering");
+  print("PASS: plugin archive zstd compression, atomic upgrade and safe removal");
+  print("PASS: plugin process-isolated sandbox worker allowlisted file/capability broker");
+  print("PASS: plugin terminal platform-view underline/strike/blink/dim pixel styles");
+  print("PASS: plugin archive SHA-256 digest pinning and verified install/upgrade");
+  print("PASS: plugin archive Ed25519 signature pinning and verified install/upgrade");
+  print("PASS: plugin worker Ed25519 signature verification before spawn");
+  print("PASS: plugin policy public key revocation blocks archives and workers");
+  print("PASS: plugin keyring persistence and key rotation");
+  print("PASS: plugin upgrade rollback restores previous package on commit failure");
+  print("PASS: plugin symlink paths rejected and outside files preserved");
+  print("PASS: plugin sandbox kernel confinement denies escaped reads");
+  print("plugin-boundary: ok");
+}

@@ -1,0 +1,247 @@
+// Live PostgreSQL migration-ledger verification for both reusable drivers
+// (wire `pg_migrations_apply` and libpq `pgf_migrations_apply`):
+//   - legacy ledger upgrade preserves old rows and adds the checksum column
+//   - applied SQL checksum mismatches are refused
+//   - a failing migration statement rolls back DDL and the ledger row, and the
+//     corrected plan applies on retry
+//
+// Usage: migrations_live_test HOST PORT USER PASSWORD DATABASE
+import "../src/pg_migrations.sd";
+import "../src/pg_migrations_libpq.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("pg migrations live test failed: " + message); }
+}
+
+fn wire_scalar(ref socket: file, sql: string) -> string {
+  let result = pg_query(ref socket, sql);
+  check(db_result_ok(ref result) && db_result_row_count(ref result) == 1 &&
+      db_result_column_count(ref result) >= 1, "wire scalar query: " + sql);
+  return db_as_text(db_result_value(ref result, 0, 0));
+}
+
+fn libpq_scalar(conn: int, sql: string) -> string {
+  let result = pgf_exec(conn, sql);
+  check(db_result_ok(ref result) && db_result_row_count(ref result) == 1 &&
+      db_result_column_count(ref result) >= 1, "libpq scalar query: " + sql);
+  return db_as_text(db_result_value(ref result, 0, 0));
+}
+
+fn wire_exec(ref socket: file, sql: string) {
+  let result = pg_query(ref socket, sql);
+  check(db_result_ok(ref result), "wire exec: " + sql + " - " +
+      db_result_error(ref result));
+}
+
+fn libpq_exec(conn: int, sql: string) {
+  let result = pgf_exec(conn, sql);
+  check(db_result_ok(ref result), "libpq exec: " + sql + " - " +
+      db_result_error(ref result));
+}
+
+fn reset(ref socket: file, conn: int) {
+  wire_exec(ref socket,
+      "DROP TABLE IF EXISTS seed_migrations, legacy_wire_probe, legacy_wire_v2, legacy_libpq_probe, legacy_libpq_v2, wire_checksum_probe, libpq_checksum_probe, wire_rollback_probe, libpq_rollback_probe");
+  let probe = pgf_exec(conn, "SELECT 1");
+  check(db_result_ok(ref probe), "libpq connection alive");
+}
+
+fn legacy_wire(ref socket: file) {
+  wire_exec(ref socket,
+      "CREATE TABLE seed_migrations (module_key TEXT NOT NULL, version BIGINT NOT NULL, migration_key TEXT NOT NULL, applied_at BIGINT NOT NULL, PRIMARY KEY (module_key, version))");
+  wire_exec(ref socket,
+      "INSERT INTO seed_migrations (module_key, version, migration_key, applied_at) VALUES ('legacy_wire', 1, 'initial', 1000)");
+  wire_exec(ref socket,
+      "CREATE TABLE legacy_wire_probe (id INTEGER PRIMARY KEY)");
+
+  let initial = List[string]();
+  push(ref initial, "CREATE TABLE legacy_wire_probe (id INTEGER PRIMARY KEY)");
+  match pg_migrations_apply(ref socket, "legacy_wire", 1, "initial",
+      initial, 2000) {
+    Result.Ok(applied) => {
+      check(!applied, "legacy row is recognized as already applied");
+    }
+    Result.Err(error) => { die("legacy ledger upgrade failed: " + error); }
+  }
+  let columns = wire_scalar(ref socket,
+      "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'seed_migrations' AND column_name = 'checksum'");
+  check(columns == "1", "legacy ledger gained checksum column");
+  let legacy_row = wire_scalar(ref socket,
+      "SELECT applied_at || E'\\n' || checksum FROM seed_migrations WHERE module_key = 'legacy_wire' AND version = 1");
+  check(legacy_row == "1000\n", "legacy ledger row preserved with empty checksum");
+
+  let second = List[string]();
+  push(ref second, "CREATE TABLE legacy_wire_v2 (id INTEGER PRIMARY KEY)");
+  match pg_migrations_apply(ref socket, "legacy_wire", 2, "second",
+      second, 2001) {
+    Result.Ok(applied) => { check(applied, "new migration after legacy upgrade"); }
+    Result.Err(error) => { die("legacy upgrade follow-up failed: " + error); }
+  }
+  check(wire_scalar(ref socket,
+      "SELECT COUNT(*) FROM seed_migrations WHERE module_key = 'legacy_wire'") == "2",
+      "legacy and new ledger rows coexist");
+  print("old_ledger_wire=upgraded_checksum_column=1 legacy_row_preserved=1 followup_applied=1");
+}
+
+fn legacy_libpq(conn: int, ref socket: file) {
+  wire_exec(ref socket,
+      "DROP TABLE IF EXISTS seed_migrations, legacy_libpq_probe, legacy_libpq_v2");
+  libpq_exec(conn,
+      "CREATE TABLE seed_migrations (module_key TEXT NOT NULL, version BIGINT NOT NULL, migration_key TEXT NOT NULL, applied_at BIGINT NOT NULL, PRIMARY KEY (module_key, version))");
+  libpq_exec(conn,
+      "INSERT INTO seed_migrations (module_key, version, migration_key, applied_at) VALUES ('legacy_libpq', 1, 'initial', 1500)");
+  libpq_exec(conn, "CREATE TABLE legacy_libpq_probe (id INTEGER PRIMARY KEY)");
+
+  let initial = List[string]();
+  push(ref initial, "CREATE TABLE legacy_libpq_probe (id INTEGER PRIMARY KEY)");
+  match pgf_migrations_apply(conn, "legacy_libpq", 1, "initial", initial, 2500) {
+    Result.Ok(applied) => {
+      check(!applied, "legacy row recognized by libpq driver");
+    }
+    Result.Err(error) => { die("libpq legacy ledger upgrade failed: " + error); }
+  }
+  let columns = libpq_scalar(conn,
+      "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'seed_migrations' AND column_name = 'checksum'");
+  check(columns == "1", "libpq legacy ledger gained checksum column");
+  let legacy_row = libpq_scalar(conn,
+      "SELECT applied_at || E'\\n' || checksum FROM seed_migrations WHERE module_key = 'legacy_libpq' AND version = 1");
+  check(legacy_row == "1500\n", "libpq legacy row preserved with empty checksum");
+
+  let second = List[string]();
+  push(ref second, "CREATE TABLE legacy_libpq_v2 (id INTEGER PRIMARY KEY)");
+  match pgf_migrations_apply(conn, "legacy_libpq", 2, "second", second, 2501) {
+    Result.Ok(applied) => { check(applied, "libpq follow-up after legacy upgrade"); }
+    Result.Err(error) => { die("libpq legacy follow-up failed: " + error); }
+  }
+  check(libpq_scalar(conn,
+      "SELECT COUNT(*) FROM seed_migrations WHERE module_key = 'legacy_libpq'") == "2",
+      "libpq legacy and new rows coexist");
+  print("old_ledger_libpq=upgraded_checksum_column=1 legacy_row_preserved=1 followup_applied=1");
+}
+
+fn checksum_mismatch(ref socket: file, conn: int) {
+  let plan = List[string]();
+  push(ref plan, "CREATE TABLE wire_checksum_probe (id INTEGER PRIMARY KEY)");
+  match pg_migrations_apply(ref socket, "wire_checksum", 1, "initial", plan, 3000) {
+    Result.Ok(applied) => { check(applied, "wire migration initial apply"); }
+    Result.Err(error) => { die("wire checksum setup failed: " + error); }
+  }
+  let tampered = List[string]();
+  push(ref tampered, "CREATE TABLE wire_checksum_probe (id BIGINT PRIMARY KEY)");
+  match pg_migrations_apply(ref socket, "wire_checksum", 1, "initial", tampered, 3001) {
+    Result.Ok(applied) => { die("wire checksum mismatch was accepted"); }
+    Result.Err(error) => {
+      check(error == "applied migration SQL checksum does not match source",
+          "wire checksum refusal message: " + error);
+    }
+  }
+  check(wire_scalar(ref socket,
+      "SELECT COUNT(*) FROM seed_migrations WHERE module_key = 'wire_checksum' AND checksum <> ''") == "1",
+      "wire ledger keeps original checksum");
+
+  let libpq_plan = List[string]();
+  push(ref libpq_plan, "CREATE TABLE libpq_checksum_probe (id INTEGER PRIMARY KEY)");
+  match pgf_migrations_apply(conn, "libpq_checksum", 1, "initial", libpq_plan, 3100) {
+    Result.Ok(applied) => { check(applied, "libpq migration initial apply"); }
+    Result.Err(error) => { die("libpq checksum setup failed: " + error); }
+  }
+  let libpq_tampered = List[string]();
+  push(ref libpq_tampered, "CREATE TABLE libpq_checksum_probe (id BIGINT PRIMARY KEY)");
+  match pgf_migrations_apply(conn, "libpq_checksum", 1, "initial", libpq_tampered, 3101) {
+    Result.Ok(applied) => { die("libpq checksum mismatch was accepted"); }
+    Result.Err(error) => {
+      check(error == "applied migration SQL checksum does not match source",
+          "libpq checksum refusal message: " + error);
+    }
+  }
+  check(libpq_scalar(conn,
+      "SELECT COUNT(*) FROM seed_migrations WHERE module_key = 'libpq_checksum' AND checksum <> ''") == "1",
+      "libpq ledger keeps original checksum");
+  print("checksum_mismatch=wire_rejected=1 libpq_rejected=1");
+}
+
+fn rollback_and_retry(ref socket: file, conn: int) {
+  let failing = List[string]();
+  push(ref failing, "CREATE TABLE wire_rollback_probe (id INTEGER PRIMARY KEY)");
+  push(ref failing, "SELECT FROM deliberately_invalid_sql");
+  match pg_migrations_apply(ref socket, "wire_rollback", 1, "initial", failing, 4000) {
+    Result.Ok(applied) => { die("wire failing migration committed"); }
+    Result.Err(error) => {
+      check(error != "", "wire failing migration reports error");
+    }
+  }
+  check(wire_scalar(ref socket,
+      "SELECT to_regclass('wire_rollback_probe') IS NULL") == "t",
+      "wire DDL rolled back after failed statement");
+  check(wire_scalar(ref socket,
+      "SELECT COUNT(*) FROM seed_migrations WHERE module_key = 'wire_rollback'") == "0",
+      "wire ledger row rolled back");
+  let fixed = List[string]();
+  push(ref fixed, "CREATE TABLE wire_rollback_probe (id INTEGER PRIMARY KEY)");
+  match pg_migrations_apply(ref socket, "wire_rollback", 1, "initial", fixed, 4001) {
+    Result.Ok(applied) => { check(applied, "wire retry after rollback applies"); }
+    Result.Err(error) => { die("wire retry after rollback failed: " + error); }
+  }
+  check(wire_scalar(ref socket,
+      "SELECT COUNT(*) FROM seed_migrations WHERE module_key = 'wire_rollback'") == "1",
+      "wire ledger row recorded after retry");
+
+  let libpq_failing = List[string]();
+  push(ref libpq_failing, "CREATE TABLE libpq_rollback_probe (id INTEGER PRIMARY KEY)");
+  push(ref libpq_failing, "SELECT FROM deliberately_invalid_sql");
+  match pgf_migrations_apply(conn, "libpq_rollback", 1, "initial",
+      libpq_failing, 4100) {
+    Result.Ok(applied) => { die("libpq failing migration committed"); }
+    Result.Err(error) => {
+      check(error != "", "libpq failing migration reports error");
+    }
+  }
+  check(libpq_scalar(conn,
+      "SELECT to_regclass('libpq_rollback_probe') IS NULL") == "t",
+      "libpq DDL rolled back after failed statement");
+  check(libpq_scalar(conn,
+      "SELECT COUNT(*) FROM seed_migrations WHERE module_key = 'libpq_rollback'") == "0",
+      "libpq ledger row rolled back");
+  let libpq_fixed = List[string]();
+  push(ref libpq_fixed, "CREATE TABLE libpq_rollback_probe (id INTEGER PRIMARY KEY)");
+  match pgf_migrations_apply(conn, "libpq_rollback", 1, "initial",
+      libpq_fixed, 4101) {
+    Result.Ok(applied) => { check(applied, "libpq retry after rollback applies"); }
+    Result.Err(error) => { die("libpq retry after rollback failed: " + error); }
+  }
+  check(libpq_scalar(conn,
+      "SELECT COUNT(*) FROM seed_migrations WHERE module_key = 'libpq_rollback'") == "1",
+      "libpq ledger row recorded after retry");
+  print("migration_rollback=wire_absent=1 libpq_absent=1 ledger_rows=0 retries_applied=2");
+}
+
+fn main() {
+  let a = args();
+  if len(a) != 5 {
+    die("usage: migrations_live_test HOST PORT USER PASSWORD DATABASE");
+  }
+  let host = get(ref a, 0);
+  let port = int(get(ref a, 1));
+  let user = get(ref a, 2);
+  let password = get(ref a, 3);
+  let database = get(ref a, 4);
+  let conninfo = "host=" + host + " port=" + str(port) + " dbname=" +
+      database + " user=" + user + " password=" + password +
+      " sslmode=disable connect_timeout=3";
+  let conn = pgf_open(conninfo);
+  if conn == 0 { die("libpq connect failed: " + pgf_open_error()); }
+  match pg_connect(host, port, user, password, database) {
+    Result.Err(error) => { pgf_close(conn); die("wire connect failed: " + error); }
+    Result.Ok(socket) => {
+      wire_exec(ref socket, "SET client_min_messages = warning");
+      libpq_exec(conn, "SET client_min_messages = warning");
+      reset(ref socket, conn);
+      legacy_wire(ref socket);
+      legacy_libpq(conn, ref socket);
+      checksum_mismatch(ref socket, conn);
+      rollback_and_retry(ref socket, conn);
+      pg_close(socket);
+      pgf_close(conn);
+    }
+  }
+}

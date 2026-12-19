@@ -1,0 +1,241 @@
+import "../src/persist.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("persist test failed: " + message); }
+}
+
+fn scenario(ref handle: DbHandle, ref socket: file, create_sql: string) {
+  let dropped = db_exec(ref handle, ref socket, "drop table if exists persist_test_t");
+  let _dropped_ok = db_result_ok(ref dropped);
+  let dropped_mig = db_exec(ref handle, ref socket,
+      "drop table if exists persist_test_mig");
+  let _dropped_mig_ok = db_result_ok(ref dropped_mig);
+  let dropped_ledger = db_exec(ref handle, ref socket,
+      "drop table if exists seedweb_migrations");
+  let _dropped_ledger_ok = db_result_ok(ref dropped_ledger);
+
+  let created = db_exec(ref handle, ref socket, create_sql);
+  check(db_result_ok(ref created), "create table through contract");
+
+  let params = List[DbValue]();
+  push(ref params, db_int(1));
+  push(ref params, db_text("seed"));
+  push(ref params, db_float("1.5"));
+  let inserted = db_run(ref handle, ref socket,
+      "insert into persist_test_t (id, name, score) values (?, ?, ?)",
+      params);
+  check(db_result_ok(ref inserted), "parameterized insert with ? markers");
+  check(inserted.affected == 1, "insert affected one row");
+
+  let selector = List[DbValue]();
+  push(ref selector, db_int(1));
+  let selected = db_run(ref handle, ref socket,
+      "select id, name, score from persist_test_t where id = ?", selector);
+  check(db_result_ok(ref selected), "parameterized select");
+  check(db_result_row_count(ref selected) == 1, "select one row");
+  let id_out = 0;
+  check(db_value_int_checked(db_result_value(ref selected, 0, 0),
+      ref id_out) && id_out == 1, "integer cell reads back");
+  let name_out = "";
+  check(db_value_text_checked(db_result_value(ref selected, 0, 1),
+      ref name_out) && name_out == "seed", "text cell reads back");
+  let score_out = "";
+  check(db_value_text_checked(db_result_value(ref selected, 0, 2),
+      ref score_out) && score_out == "1.5", "float cell reads back as text");
+
+  // Repository helpers: row accessors, pagination, nullable cells.
+  let checked_int = 0;
+  check(db_row_int(ref selected, 0, 0, ref checked_int) && checked_int == 1,
+      "row int helper");
+  check(!db_row_int(ref selected, 9, 0, ref checked_int),
+      "row int helper rejects out-of-range row");
+  let checked_text = "";
+  check(db_row_text(ref selected, 0, 1, ref checked_text) &&
+      checked_text == "seed", "row text helper");
+  check(!db_row_text(ref selected, 0, 9, ref checked_text),
+      "row text helper rejects out-of-range column");
+  let off = 0;
+  check(db_page_offset(3, 10, ref off) && off == 20,
+      "page offset computes (page-1)*size");
+  check(!db_page_offset(0, 10, ref off), "page zero rejected");
+  check(!db_page_offset(1, 201, ref off), "page size cap enforced");
+  let page_sql = ""; let page_params = List[DbValue]();
+  let base_params = List[DbValue]();
+  push(ref base_params, db_int(1));
+  check(db_paginate_sql(
+      "select id, name from persist_test_t where id = ?", base_params,
+      1, 10, ref page_sql, ref page_params) &&
+      page_sql == "select id, name from persist_test_t where id = ? limit ? offset ?" &&
+      len(page_params) == 3, "pagination appends limit/offset placeholders");
+  let page_sql2 = ""; let page_params2 = List[DbValue]();
+  check(!db_paginate_sql("select id from t limit 5", base_params, 1, 10,
+      ref page_sql2, ref page_params2), "pagination rejects existing limit");
+  let paged = db_query_page(ref handle, ref socket,
+      "select id, name, score from persist_test_t where id = ?",
+      base_params, 1, 10);
+  check(db_result_ok(ref paged) && db_result_row_count(ref paged) == 1,
+      "paginated query returns the row");
+  let nullable_text = ""; let nullable_found = false;
+  let nullable = db_run(ref handle, ref socket,
+      "select null as note from persist_test_t where id = ?", base_params);
+  check(db_result_ok(ref nullable) && db_result_row_count(ref nullable) == 1,
+      "nullable query runs");
+  check(db_row_text_nullable(ref nullable, 0, 0, ref nullable_text,
+      ref nullable_found) && !nullable_found,
+      "nullable helper reports NULL cell without error");
+
+  // Bounded pool leases and per-statement deadlines.
+  let pool = db_pool_new(handle.backend, 1);
+  check(db_pool_acquire(ref pool), "pool first lease");
+  check(db_pool_in_use(pool) == 1, "pool counts the held lease");
+  check(!db_pool_acquire(ref pool), "pool rejects beyond capacity");
+  check(db_pool_rejected(pool) == 1, "pool counts the rejection");
+  let no_values = List[DbValue]();
+  let exhausted = db_pool_run(ref pool, ref handle, ref socket,
+      "select 1", no_values);
+  check(!db_result_ok(ref exhausted), "pool run refuses when exhausted");
+  check(db_pool_release(ref pool), "pool releases the lease");
+  check(db_pool_acquire(ref pool), "pool can acquire after release");
+  check(db_pool_release(ref pool), "release the reacquired lease");
+  let leased = db_pool_run(ref pool, ref handle, ref socket,
+      "select name from persist_test_t where id = ?", selector);
+  check(db_result_ok(ref leased) && db_result_row_count(ref leased) == 1,
+      "pool run executes and releases");
+  check(db_pool_in_use(pool) == 0, "pool run released its lease");
+  let wrong_pool = db_pool_new(handle.backend + 1, 1);
+  let no_values2 = List[DbValue]();
+  let refused = db_pool_run(ref wrong_pool, ref handle, ref socket,
+      "select 1", no_values2);
+  check(!db_result_ok(ref refused),
+      "pool refuses a handle from a different backend");
+  check(db_statement_timeout(ref handle, ref socket, 5000),
+      "statement timeout applies");
+  check(!db_statement_timeout(ref handle, ref socket, 0),
+      "statement timeout rejects zero");
+  let timed = db_pool_run_timeout(ref pool, ref handle, ref socket,
+      "select name from persist_test_t where id = ?", selector, 5000);
+  check(db_result_ok(ref timed) && db_result_row_count(ref timed) == 1,
+      "pool run with timeout executes and releases");
+  check(db_pool_in_use(pool) == 0, "timed run released its lease");
+
+  // Native prepared path: no SQL literal is built from the parameters.
+  let prep_params = List[DbValue]();
+  push(ref prep_params, db_int(7));
+  push(ref prep_params, db_text("O'Reilly; --"));
+  push(ref prep_params, db_null());
+  let prep_insert = db_run_prepared(ref handle, ref socket,
+      "insert into persist_test_t (id, name, score) values (?, ?, ?)",
+      prep_params);
+  check(db_result_ok(ref prep_insert), "prepared insert");
+  let prep_selector = List[DbValue]();
+  push(ref prep_selector, db_int(7));
+  let prep_row = db_run_prepared(ref handle, ref socket,
+      "select name, score from persist_test_t where id = ?", prep_selector);
+  check(db_result_ok(ref prep_row) && db_result_row_count(ref prep_row) == 1,
+      "prepared select");
+  let prep_name = "";
+  check(db_row_text(ref prep_row, 0, 0, ref prep_name) &&
+      prep_name == "O'Reilly; --", "prepared text parameter roundtrip");
+  let prep_score = ""; let prep_found = false;
+  check(db_row_text_nullable(ref prep_row, 0, 1, ref prep_score,
+      ref prep_found) && !prep_found, "prepared NULL parameter roundtrip");
+  let prep_bad_selector = List[DbValue]();
+  push(ref prep_bad_selector, db_int(1));
+  let prep_bad = db_run_prepared(ref handle, ref socket,
+      "update persist_test_missing set x = ?", prep_bad_selector);
+  check(!db_result_ok(ref prep_bad), "prepared statement error");
+
+  let began = db_begin(ref handle, ref socket);
+  check(db_result_ok(ref began), "begin transaction");
+  let tx_params = List[DbValue]();
+  push(ref tx_params, db_int(99));
+  push(ref tx_params, db_text("temp"));
+  push(ref tx_params, db_float("2.5"));
+  let tx_insert = db_run(ref handle, ref socket,
+      "insert into persist_test_t (id, name, score) values (?, ?, ?)",
+      tx_params);
+  check(db_result_ok(ref tx_insert), "insert inside transaction");
+  let rolled = db_rollback(ref handle, ref socket);
+  check(db_result_ok(ref rolled), "rollback transaction");
+  let ghost_params = List[DbValue]();
+  push(ref ghost_params, db_int(99));
+  let ghost = db_run(ref handle, ref socket,
+      "select id from persist_test_t where id = ?", ghost_params);
+  check(db_result_ok(ref ghost) &&
+      db_result_row_count(ref ghost) == 0, "rolled back row is gone");
+
+  let statements = List[string]();
+  push(ref statements, "create table persist_test_mig (name text)");
+  match db_migrate_apply(ref handle, ref socket, "persist_test", 1, statements,
+      "2026-12-16T00:00:00Z") {
+    Result.Ok(applied) => {
+      check(applied, "first migration application reports applied");
+    }
+    Result.Err(error) => { die("migration failed: " + error); }
+  }
+  match db_migrate_apply(ref handle, ref socket, "persist_test", 1, statements,
+      "2026-12-16T00:00:00Z") {
+    Result.Ok(applied) => {
+      check(!applied, "reapplying a migration is an idempotent no-op");
+    }
+    Result.Err(error) => { die("migration reapply failed: " + error); }
+  }
+  let tampered = List[string]();
+  push(ref tampered, "create table persist_test_mig (name text, extra text)");
+  match db_migrate_apply(ref handle, ref socket, "persist_test", 1, tampered,
+      "2026-12-16T00:00:00Z") {
+    Result.Ok(applied) => {
+      die("tampered migration fingerprint was accepted");
+    }
+    Result.Err(error) => {
+      check(len(error) > 0, "tampered migration fails closed");
+    }
+  }
+  let checksum = "";
+  check(db_migration_applied(ref handle, ref socket, "persist_test", 1,
+      ref checksum) == 1 && len(checksum) == 64,
+      "applied migration reports its checksum");
+  check(db_migration_applied(ref handle, ref socket, "persist_test", 2,
+      ref checksum) == 0, "unapplied migration reports absent");
+}
+
+fn sqlite_live() {
+  let error = "";
+  let handle = db_open_sqlite(":memory:", ref error);
+  check(handle.backend == DB_BACKEND_SQLITE, "open sqlite: " + error);
+  let socket = db_dummy_socket();
+  scenario(ref handle, ref socket,
+      "create table persist_test_t (id integer primary key, name text, score real)");
+  check(db_close(ref handle, socket), "close sqlite");
+}
+
+fn mysql_live() {
+  match db_socket_open_mysql("127.0.0.1", 3306, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_MYSQL);
+      scenario(ref handle, ref socket,
+          "create table persist_test_t (id int primary key, name varchar(64), score double)");
+      check(db_close(ref handle, socket), "close mysql");
+    }
+    Result.Err(_) => { }
+  }
+}
+
+fn postgres_live() {
+  match db_socket_open_postgres("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_POSTGRES);
+      scenario(ref handle, ref socket,
+          "create table persist_test_t (id int primary key, name text, score double precision)");
+      check(db_close(ref handle, socket), "close postgres");
+    }
+    Result.Err(_) => { }
+  }
+}
+
+fn main() {
+  sqlite_live();
+  mysql_live();
+  postgres_live();
+  print("ok");
+}

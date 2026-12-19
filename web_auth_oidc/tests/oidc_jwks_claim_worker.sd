@@ -1,0 +1,122 @@
+// Concurrency worker for the neutral OIDC JWKS refresh claim on PostgreSQL.
+// Driven by seed-apps/seed-web/tools/pg-jwks-concurrency-check.sd.
+//
+//   setup                                     reset auth tables and migrate
+//   claim NOW COOLDOWN BARRIER                one refresh-claim attempt
+//   cached NOW TTL COOLDOWN BARRIER TOKEN     one web_auth_oidc_persist_jwks_cached call
+//
+// The claim/cached modes wait for BARRIER (a file created by the driver) so
+// all workers race on the same instant. Output:
+//   claimed=1|0
+//   cached rc=... has_kid=1|0
+import "../src/web_auth_oidc_persist.sd";
+import "../../fs/src/fs.sd";
+
+fn issuer_url() -> string { return "https://localhost:18470"; }
+fn jwks_uri() -> string { return "https://localhost:18470/jwks"; }
+
+fn check(ok: bool, message: string) {
+  if !ok { die("jwks claim worker failed: " + message); }
+}
+
+fn reset_tables(ref handle: DbHandle, ref socket: file) {
+  let tables = List[string]();
+  push(ref tables, "seedweb_external_identities");
+  push(ref tables, "seedweb_sessions");
+  push(ref tables, "seedweb_user_roles");
+  push(ref tables, "seedweb_role_permissions");
+  push(ref tables, "seedweb_roles");
+  push(ref tables, "seedweb_oidc_transactions");
+  push(ref tables, "seedweb_oidc_jwks_cache");
+  push(ref tables, "seedweb_users");
+  push(ref tables, "seedweb_migrations");
+  let i = 0;
+  while i < len(tables) {
+    let dropped = db_exec(ref handle, ref socket,
+        "drop table if exists " + get(ref tables, i) + " cascade");
+    let _ok = db_result_ok(ref dropped);
+    i = i + 1;
+  }
+}
+
+fn mode_setup(ref handle: DbHandle, ref socket: file) {
+  reset_tables(ref handle, ref socket);
+  match web_auth_persist_migrate_all(ref handle, ref socket, 1000) {
+    Result.Ok(applied) => { check(applied, "migrations apply"); }
+    Result.Err(error) => { die("migration failed: " + error); }
+  }
+  print("setup ok");
+}
+
+fn wait_barrier(barrier: string) {
+  let started = clock_monotonic_ms();
+  while !file_exists(barrier) {
+    if clock_monotonic_ms() - started > 15000 {
+      die("barrier wait timed out");
+    }
+  }
+}
+
+fn mode_claim(ref handle: DbHandle, ref socket: file, now: int,
+    cooldown: int, barrier: string) {
+  wait_barrier(barrier);
+  match web_auth_persist_oidc_jwks_refresh_claim(ref handle, ref socket,
+      issuer_url(), jwks_uri(), now, cooldown) {
+    Result.Ok(claimed) => {
+      if claimed { print("claimed=1"); } else { print("claimed=0"); }
+    }
+    Result.Err(error) => { die("claim failed: " + error); }
+  }
+}
+
+fn mode_cached(ref handle: DbHandle, ref socket: file, now: int, ttl: int,
+    cooldown: int, barrier: string, token_path: string) {
+  let token = fs_read_text_fatal(token_path);
+  let provider = WebAuthOidcProvider {
+    issuer: issuer_url(), authorization_endpoint: issuer_url() + "/authorize",
+    token_endpoint: issuer_url() + "/token", jwks_uri: jwks_uri(),
+    basic_client_auth_supported: true, post_client_auth_supported: false,
+    public_client_auth_supported: true
+  };
+  wait_barrier(barrier);
+  let jwks = "";
+  let rc = web_auth_oidc_persist_jwks_cached(ref handle, ref socket,
+      provider, token, now, ttl, cooldown, ref jwks);
+  let kid = "";
+  match web_auth_oidc_id_token_kid(token) {
+    Result.Ok(value) => { kid = value; }
+    Result.Err(error) => { die("token kid failed: " + error); }
+  }
+  let has_kid = 0;
+  if rc == 1 && web_auth_oidc_jwks_has_kid(jwks, kid) { has_kid = 1; }
+  print("cached rc=" + str(rc) + " has_kid=" + str(has_kid));
+}
+
+fn main() {
+  let a = args();
+  if len(a) < 1 { die("usage: worker setup|claim|cached ..."); }
+  let mode = get(ref a, 0);
+  let socket = db_dummy_socket();
+  match db_socket_open_postgres("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_POSTGRES);
+      if mode == "setup" {
+        mode_setup(ref handle, ref socket);
+      } else if mode == "claim" {
+        if len(a) != 4 { die("claim needs NOW COOLDOWN BARRIER"); }
+        mode_claim(ref handle, ref socket, int(get(ref a, 1)),
+            int(get(ref a, 2)), get(ref a, 3));
+      } else if mode == "cached" {
+        if len(a) != 6 { die("cached needs NOW TTL COOLDOWN BARRIER TOKEN"); }
+        mode_cached(ref handle, ref socket, int(get(ref a, 1)),
+            int(get(ref a, 2)), int(get(ref a, 3)), get(ref a, 4),
+            get(ref a, 5));
+      } else {
+        die("unknown mode: " + mode);
+      }
+      let closed = db_close(ref handle, socket);
+      check(closed, "close postgres");
+    }
+    Result.Err(error) => { die("postgres connect failed: " + error); }
+  }
+}

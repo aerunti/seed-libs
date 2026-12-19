@@ -5,6 +5,15 @@ import "std.os";
 // client library, so one source runs on Linux, macOS and Windows: the only
 // platform primitive is the TCP socket from the core runtime.
 //
+// TLS: MySQL upgrades the connection mid-handshake and the TLS session must
+// outlive each call. In this subset a `bytes` value can only be passed by
+// `ref` from a local variable, and bytes ref parameters, bytes struct fields
+// and structs holding bytes cannot be reassigned, so no session can be
+// threaded through the packet layer. A TLS-capable client therefore needs the
+// entire exchange in one function that owns the session as a local; the
+// current API is plaintext-only and a TLS listener should terminate at the
+// network boundary until that design lands.
+//
 // Supported:
 //   - protocol 4.1 handshake;
 //   - mysql_native_password (SHA-1) and caching_sha2_password fast auth
@@ -649,6 +658,147 @@ fn mysql_result(ref socket: file, first: MysqlPacket) -> DbResult {
   return result;
 }
 
+// ------------------------------------------------- server-side prepared
+// COM_STMT_PREPARE / EXECUTE / CLOSE for the write path. Parameters travel as
+// typed binary values, so no SQL literal is ever built from user data.
+fn mysql_lenenc_put(ref out: Buf, value: bytes) {
+  let n = len(value);
+  if n < 251 {
+    append_u8(ref out, n);
+  } else if n < 65536 {
+    append_u8(ref out, 252);
+    append_u8(ref out, n % 256);
+    append_u8(ref out, (n / 256) % 256);
+  } else {
+    append_u8(ref out, 253);
+    append_u8(ref out, n % 256);
+    append_u8(ref out, (n / 256) % 256);
+    append_u8(ref out, (n / 65536) % 256);
+  }
+  let i = 0;
+  while i < n {
+    append_u8(ref out, value[i]);
+    i = i + 1;
+  }
+}
+
+fn mysql_prepare(ref socket: file, sql: string, ref stmt_id: int,
+    ref columns: int, ref params: int) -> string {
+  stmt_id = 0; columns = 0; params = 0;
+  let payload = Buf();
+  append_u8(ref payload, 22); // COM_STMT_PREPARE
+  mysql_buf_bytes(ref payload, mysql_text_bytes(sql));
+  let error = mysql_write_packet(ref socket, 0, bytes(payload));
+  if error != "" { return error; }
+  let packet = mysql_read_packet(ref socket);
+  if packet.error != "" { return packet.error; }
+  let data = packet.data;
+  if len(data) == 0 { return "mysql: empty prepare response"; }
+  if byte_at(data, 0) == 255 { return mysql_parse_error(data); }
+  if byte_at(data, 0) != 0 || len(data) < 12 {
+    return "mysql: malformed prepare response";
+  }
+  stmt_id = mysql_read_u32(data, 1);
+  columns = mysql_read_u16(data, 5);
+  params = mysql_read_u16(data, 7);
+  // Consume parameter and column definitions plus their EOF packets so the
+  // connection stays usable for the execute that follows.
+  let to_read = params + columns;
+  if params > 0 { to_read = to_read + 1; }
+  if columns > 0 { to_read = to_read + 1; }
+  let i = 0;
+  while i < to_read {
+    let definition = mysql_read_packet(ref socket);
+    if definition.error != "" { return definition.error; }
+    if len(definition.data) > 0 && byte_at(definition.data, 0) == 255 {
+      return mysql_parse_error(definition.data);
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn mysql_stmt_close(ref socket: file, stmt_id: int) {
+  let payload = Buf();
+  append_u8(ref payload, 25); // COM_STMT_CLOSE: the server sends no answer
+  mysql_put_u32(ref payload, stmt_id);
+  let error = mysql_write_packet(ref socket, 0, bytes(payload));
+}
+
+fn mysql_prepared_execute(ref socket: file, stmt_id: int,
+    params: List[DbValue]) -> DbResult {
+  let result = db_result_empty();
+  let payload = Buf();
+  append_u8(ref payload, 23); // COM_STMT_EXECUTE
+  mysql_put_u32(ref payload, stmt_id);
+  append_u8(ref payload, 0); // CURSOR_TYPE_NO_CURSOR
+  mysql_put_u32(ref payload, 1); // iteration count
+  if len(params) > 0 {
+    let bitmap = buffer((len(params) + 7) / 8);
+    let i = 0;
+    while i < len(params) {
+      if get(ref params, i).kind == 0 {
+        let b = i / 8;
+        let bit = i % 8;
+        bitmap[b] = bitmap[b] | (1 << bit);
+      }
+      i = i + 1;
+    }
+    mysql_buf_bytes(ref payload, bitmap);
+    append_u8(ref payload, 1); // parameters are bound in this execute
+    i = 0;
+    while i < len(params) {
+      let kind = get(ref params, i).kind;
+      if kind == 0 { append_u8(ref payload, 6); } // NULL
+      else if kind == 1 { append_u8(ref payload, 8); } // LONGLONG
+      else if kind == 4 { append_u8(ref payload, 252); } // BLOB
+      else { append_u8(ref payload, 253); } // VAR_STRING
+      append_u8(ref payload, 0); // signed
+      i = i + 1;
+    }
+    i = 0;
+    while i < len(params) {
+      let value = get(ref params, i);
+      if value.kind == 1 {
+        let k = 0;
+        while k < 8 {
+          append_u8(ref payload, (value.integer >> (8 * k)) & 255);
+          k = k + 1;
+        }
+      } else if value.kind == 3 {
+        mysql_lenenc_put(ref payload, mysql_text_bytes(value.text));
+      } else if value.kind == 4 {
+        mysql_lenenc_put(ref payload, db_hex_decode(value.text));
+      }
+      i = i + 1;
+    }
+  }
+  let error = mysql_write_packet(ref socket, 0, bytes(payload));
+  if error != "" {
+    db_result_set_error(ref result, error);
+    return result;
+  }
+  let answer = mysql_read_packet(ref socket);
+  if answer.error != "" {
+    db_result_set_error(ref result, answer.error);
+    return result;
+  }
+  if len(answer.data) == 0 {
+    db_result_set_error(ref result, "mysql: empty execute response");
+    return result;
+  }
+  let marker = byte_at(answer.data, 0);
+  if marker == 0 {
+    mysql_parse_ok(answer.data, ref result);
+  } else if marker == 255 {
+    db_result_set_error(ref result, mysql_parse_error(answer.data));
+  } else {
+    db_result_set_error(ref result,
+        "mysql: unexpected result set from a prepared write");
+  }
+  return result;
+}
+
 // ---------------------------------------------------------------- public
 // mysql_connect opens an authenticated TCP connection. The host must be an
 // IPv4 literal because the portable Seed network layer has no Windows/macOS
@@ -766,4 +916,50 @@ pub fn mysql_run(ref socket: file, sql: string, params: List[DbValue]) -> DbResu
     return result;
   }
   return mysql_query(ref socket, built);
+}
+
+// mysql_run_prepared executes a write through a server-side prepared
+// statement: COM_STMT_PREPARE, COM_STMT_EXECUTE with binary parameters, then
+// COM_STMT_CLOSE. Nothing is interpolated into the SQL text.
+//
+// It falls back to mysql_run when the statement returns a result set (prepare
+// reports columns) or carries a float parameter, because this subset cannot
+// convert float text to the binary double the protocol needs. Integer, text,
+// blob, and NULL parameters are bound directly.
+pub fn mysql_run_prepared(ref socket: file, sql: string,
+    params: List[DbValue]) -> DbResult {
+  let i = 0;
+  while i < len(params) {
+    let kind = get(ref params, i).kind;
+    if kind == 2 { return mysql_run(ref socket, sql, params); }
+    if kind < 0 || kind > 4 {
+      let result = db_result_empty();
+      db_result_set_error(ref result, "mysql: invalid parameter kind");
+      return result;
+    }
+    i = i + 1;
+  }
+  let stmt_id = 0;
+  let columns = 0;
+  let expected = 0;
+  let error = mysql_prepare(ref socket, sql, ref stmt_id, ref columns,
+      ref expected);
+  if error != "" {
+    let result = db_result_empty();
+    db_result_set_error(ref result, error);
+    return result;
+  }
+  if columns > 0 {
+    mysql_stmt_close(ref socket, stmt_id);
+    return mysql_run(ref socket, sql, params);
+  }
+  if expected != len(params) {
+    mysql_stmt_close(ref socket, stmt_id);
+    let result = db_result_empty();
+    db_result_set_error(ref result, "mysql: parameter count mismatch");
+    return result;
+  }
+  let result = mysql_prepared_execute(ref socket, stmt_id, params);
+  mysql_stmt_close(ref socket, stmt_id);
+  return result;
 }

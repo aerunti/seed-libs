@@ -1,0 +1,3385 @@
+//! DNS wire codec, master-zone parser and authoritative lookup.
+//!
+import "../../crypto/src/crypto.sd";
+import "../../text/src/text.sd";
+import "../../ed25519/src/ed25519.sd";
+import "../../ecdsa/src/ecdsa.sd";
+import "../../rsa/src/rsa.sd";
+import "../../bignum/src/bignum.sd";
+//! Pure data code: no sockets, no files, no clock. Records carry their rdata
+//! in presentation text (`DnsRecord.rdata`) and are encoded to wire bytes on
+//! build; `string` is used for opaque wire payloads so a message can travel
+//! through structs without a `bytes` field. See `seed-apps/seed-dns/docs`.
+
+const DNS_T_A = 1;
+const DNS_T_NS = 2;
+const DNS_T_CNAME = 5;
+const DNS_T_SOA = 6;
+const DNS_T_PTR = 12;
+const DNS_T_MX = 15;
+const DNS_T_TXT = 16;
+const DNS_T_AAAA = 28;
+const DNS_T_SRV = 33;
+const DNS_T_CAA = 257;
+const DNS_T_DS = 43;
+const DNS_T_RRSIG = 46;
+const DNS_T_NSEC = 47;
+const DNS_T_DNSKEY = 48;
+const DNS_T_NSEC3 = 50;
+const DNS_T_NSEC3PARAM = 51;
+const DNS_T_TLSA = 52;
+const DNS_T_ANY = 255;
+const DNS_T_TSIG = 250;
+const DNS_T_IXFR = 251;
+const DNS_T_AXFR = 252;
+
+const DNS_C_IN = 1;
+
+const DNS_F_QR = 32768;
+const DNS_F_AA = 1024;
+const DNS_F_TC = 512;
+const DNS_F_RD = 256;
+const DNS_F_RA = 128;
+
+pub struct DnsName {
+  name: string;
+  next: int;
+  ok: bool;
+}
+
+pub struct DnsHeader {
+  id: int;
+  flags: int;
+  qd: int;
+  an: int;
+  ns: int;
+  ar: int;
+}
+
+pub struct DnsRecord {
+  name: string;
+  rtype: int;
+  rclass: int;
+  ttl: int;
+  rdata: string;
+}
+
+pub struct DnsQuestion {
+  name: string;
+  qtype: int;
+  qclass: int;
+}
+
+pub struct DnsMessage {
+  id: int;
+  flags: int;
+  qd: int;
+  an: int;
+  ns: int;
+  ar: int;
+  qname: string;
+  qtype: int;
+  qclass: int;
+  answers: List[DnsRecord];
+  authority: List[DnsRecord];
+  additional: List[DnsRecord];
+}
+
+pub struct DnsZone {
+  origin: string;
+  records: List[DnsRecord];
+  nsecs: List[DnsRecord];
+  nsec3s: List[DnsRecord];
+}
+
+// ---------------------------------------------------------------- types
+
+pub fn dns_type_from_name(s: string) -> int {
+  let u = dnsx_upper(s);
+  if u == "A" { return DNS_T_A; }
+  if u == "NS" { return DNS_T_NS; }
+  if u == "CNAME" { return DNS_T_CNAME; }
+  if u == "SOA" { return DNS_T_SOA; }
+  if u == "PTR" { return DNS_T_PTR; }
+  if u == "MX" { return DNS_T_MX; }
+  if u == "TXT" { return DNS_T_TXT; }
+  if u == "AAAA" { return DNS_T_AAAA; }
+  if u == "SRV" { return DNS_T_SRV; }
+  if u == "CAA" { return DNS_T_CAA; }
+  if u == "ANY" { return DNS_T_ANY; }
+  if u == "DS" { return DNS_T_DS; }
+  if u == "RRSIG" { return DNS_T_RRSIG; }
+  if u == "NSEC" { return DNS_T_NSEC; }
+  if u == "NSEC3" { return DNS_T_NSEC3; }
+  if u == "NSEC3PARAM" { return DNS_T_NSEC3PARAM; }
+  if u == "TLSA" { return DNS_T_TLSA; }
+  if u == "DNSKEY" { return DNS_T_DNSKEY; }
+  if u == "TSIG" { return DNS_T_TSIG; }
+  if u == "OPT" { return 41; }
+  if u == "IXFR" { return DNS_T_IXFR; }
+  if u == "AXFR" { return DNS_T_AXFR; }
+  if len(u) > 4 && u[0..4] == "TYPE" {
+    let v = 0;
+    let i = 4;
+    while i < len(u) {
+      let c = byte_at(u, i);
+      if c < 48 || c > 57 { return 0 - 1; }
+      v = v * 10 + c - 48;
+      i = i + 1;
+    }
+    if v >= 0 && v <= 65535 { return v; }
+  }
+  return 0 - 1;
+}
+
+pub fn dns_type_name(t: int) -> string {
+  if t == DNS_T_A { return "A"; }
+  if t == DNS_T_NS { return "NS"; }
+  if t == DNS_T_CNAME { return "CNAME"; }
+  if t == DNS_T_SOA { return "SOA"; }
+  if t == DNS_T_PTR { return "PTR"; }
+  if t == DNS_T_MX { return "MX"; }
+  if t == DNS_T_TXT { return "TXT"; }
+  if t == DNS_T_AAAA { return "AAAA"; }
+  if t == DNS_T_SRV { return "SRV"; }
+  if t == DNS_T_CAA { return "CAA"; }
+  if t == DNS_T_ANY { return "ANY"; }
+  if t == DNS_T_DS { return "DS"; }
+  if t == DNS_T_RRSIG { return "RRSIG"; }
+  if t == DNS_T_NSEC { return "NSEC"; }
+  if t == DNS_T_NSEC3 { return "NSEC3"; }
+  if t == DNS_T_NSEC3PARAM { return "NSEC3PARAM"; }
+  if t == DNS_T_TLSA { return "TLSA"; }
+  if t == DNS_T_DNSKEY { return "DNSKEY"; }
+  if t == DNS_T_TSIG { return "TSIG"; }
+  if t == 41 { return "OPT"; }
+  if t == DNS_T_IXFR { return "IXFR"; }
+  if t == DNS_T_AXFR { return "AXFR"; }
+  return "TYPE" + str(t);
+}
+
+pub fn dns_class_name(c: int) -> string {
+  if c == DNS_C_IN { return "IN"; }
+  return "CLASS" + str(c);
+}
+
+pub fn dns_rcode_name(r: int) -> string {
+  if r == 0 { return "NOERROR"; }
+  if r == 1 { return "FORMERR"; }
+  if r == 2 { return "SERVFAIL"; }
+  if r == 3 { return "NXDOMAIN"; }
+  if r == 4 { return "NOTIMP"; }
+  if r == 5 { return "REFUSED"; }
+  if r == 23 { return "BADCOOKIE"; }
+  return "RCODE" + str(r);
+}
+
+pub fn dns_header_parse(msg: bytes) -> DnsHeader {
+  let h = DnsHeader {
+    id: dnsx_u16(msg, 0),
+    flags: dnsx_u16(msg, 2),
+    qd: dnsx_u16(msg, 4),
+    an: dnsx_u16(msg, 6),
+    ns: dnsx_u16(msg, 8),
+    ar: dnsx_u16(msg, 10)
+  };
+  return h;
+}
+
+pub fn dns_message_rcode(ref m: DnsMessage) -> int {
+  let r = dns_rcode(m.flags);
+  let i = 0;
+  while i < len(m.additional) {
+    let a = get(ref m.additional, i);
+    if a.rtype == 41 {
+      let ext = (a.ttl >> 24) & 255;
+      if ext != 0 { r = r | (ext << 4); }
+    }
+    i = i + 1;
+  }
+  return r;
+}
+
+pub fn dns_rcode(flags: int) -> int {
+  return flags & 15;
+}
+
+pub fn dns_opcode(flags: int) -> int {
+  return (flags >> 11) & 15;
+}
+
+pub fn dns_is_response(flags: int) -> bool {
+  return (flags & DNS_F_QR) != 0;
+}
+
+// ---------------------------------------------------------------- names
+
+fn dnsx_lower_byte(c: int) -> int {
+  if c >= 65 && c <= 90 { return c + 32; }
+  return c;
+}
+
+fn dnsx_upper(s: string) -> string {
+  let b = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 97 && c <= 122 { c = c - 32; }
+    append_u8(ref b, c);
+    i = i + 1;
+  }
+  return dnsx_bytes_to_text(b);
+}
+
+// Builds a string from bytes that are known ASCII (names, hex, labels).
+fn dnsx_bytes_to_text(b: Buf) -> string {
+  return str(bytes(b));
+}
+
+pub fn dns_name_normalize(name: string) -> string {
+  let n = name;
+  while len(n) > 0 && byte_at(n, len(n) - 1) == 46 {
+    n = n[0 .. len(n) - 1];
+  }
+  if n == "." { n = ""; }
+  let b = Buf();
+  let i = 0;
+  while i < len(n) {
+    append_u8(ref b, dnsx_lower_byte(byte_at(n, i)));
+    i = i + 1;
+  }
+  return dnsx_bytes_to_text(b);
+}
+
+pub fn dns_name_equal(a: string, b: string) -> bool {
+  return dns_name_normalize(a) == dns_name_normalize(b);
+}
+
+pub fn dns_name_valid(name: string) -> bool {
+  let n = dns_name_normalize(name);
+  if len(n) == 0 { return true; }
+  if len(n) > 253 { return false; }
+  let start = 0;
+  let i = 0;
+  while i <= len(n) {
+    if i == len(n) || byte_at(n, i) == 46 {
+      let size = i - start;
+      if size < 1 || size > 63 { return false; }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// True when name is zone itself or a name below it. zone "" is the root.
+pub fn dns_name_in_zone(name: string, zone: string) -> bool {
+  let n = dns_name_normalize(name);
+  let z = dns_name_normalize(zone);
+  if z == "" { return true; }
+  if n == z { return true; }
+  if len(n) > len(z) + 1 {
+    if n[len(n) - len(z) - 1 .. len(n) - len(z)] == "." {
+      return n[len(n) - len(z) .. len(n)] == z;
+    }
+  }
+  return false;
+}
+
+fn dnsx_parent(name: string) -> string {
+  let n = dns_name_normalize(name);
+  let i = 0;
+  while i < len(n) {
+    if byte_at(n, i) == 46 { return n[i + 1 .. len(n)]; }
+    i = i + 1;
+  }
+  return "";
+}
+
+pub fn dns_name_wire(ref out: Buf, name: string) {
+  let n = dns_name_normalize(name);
+  if len(n) == 0 {
+    append_u8(ref out, 0);
+    return;
+  }
+  let start = 0;
+  let i = 0;
+  while i <= len(n) {
+    if i == len(n) || byte_at(n, i) == 46 {
+      append_u8(ref out, i - start);
+      let j = start;
+      while j < i {
+        append_u8(ref out, byte_at(n, j));
+        j = j + 1;
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  append_u8(ref out, 0);
+}
+
+fn dns_comp_find(ref names: List[string], ref offs: List[int], suffix: string) -> int {
+  let i = 0;
+  while i < len(names) {
+    if get(ref names, i) == suffix { return get(ref offs, i); }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// Writes a name using RFC 1035 compression pointers for any suffix already
+// seen in this message; registers new suffixes in parallel lists (name,
+// offset). Using lists instead of a Map avoids the Map backing allocation
+// on the hot response path.
+fn dns_name_wire_comp(ref out: Buf, name: string, ref comp_names: List[string],
+                      ref comp_offs: List[int]) {
+  let n = dns_name_normalize(name);
+  if len(n) == 0 {
+    append_u8(ref out, 0);
+    return;
+  }
+  let pos = 0;
+  while pos <= len(n) {
+    let suffix = n[pos .. len(n)];
+    let off = dns_comp_find(ref comp_names, ref comp_offs, suffix);
+    if off > 0 && off < 16384 {
+      append_u8(ref out, 192 + off / 256);
+      append_u8(ref out, off % 256);
+      return;
+    }
+    let here = len(out);
+    if here > 0 && here < 16384 && off == 0 {
+      push(ref comp_names, suffix);
+      push(ref comp_offs, here);
+    }
+    let dot = len(n);
+    let i = pos;
+    while i < len(n) {
+      if byte_at(n, i) == 46 { dot = i; break; }
+      i = i + 1;
+    }
+    append_u8(ref out, dot - pos);
+    let j = pos;
+    while j < dot {
+      append_u8(ref out, byte_at(n, j));
+      j = j + 1;
+    }
+    if dot == len(n) {
+      append_u8(ref out, 0);
+      return;
+    }
+    pos = dot + 1;
+  }
+}
+
+pub fn dns_name_parse(msg: bytes, start: int) -> DnsName {
+  let out = Buf();
+  let pos = start;
+  let next = 0 - 1;
+  let jumps = 0;
+  let done = false;
+  let ok = true;
+  let total = 0;
+  while !done {
+    if pos < 0 || pos >= len(msg) { ok = false; done = true; continue; }
+    let size = msg[pos];
+    if size == 0 {
+      if next < 0 { next = pos + 1; }
+      done = true;
+      continue;
+    }
+    if (size & 192) == 192 {
+      if pos + 1 >= len(msg) { ok = false; done = true; continue; }
+      let target = (size & 63) * 256 + msg[pos + 1];
+      if next < 0 { next = pos + 2; }
+      jumps = jumps + 1;
+      if jumps > 16 || target >= len(msg) { ok = false; done = true; continue; }
+      pos = target;
+      continue;
+    }
+    if (size & 192) != 0 { ok = false; done = true; continue; }
+    if pos + 1 + size > len(msg) { ok = false; done = true; continue; }
+    total = total + size + 1;
+    if total > 255 { ok = false; done = true; continue; }
+    if len(out) > 0 { append_u8(ref out, 46); }
+    let i = 0;
+    while i < size {
+      append_u8(ref out, dnsx_lower_byte(msg[pos + 1 + i]));
+      i = i + 1;
+    }
+    pos = pos + 1 + size;
+  }
+  if !ok { next = 0 - 1; }
+  return DnsName { name: dnsx_bytes_to_text(out), next: next, ok: ok };
+}
+
+// ---------------------------------------------------------------- integers
+
+fn dnsx_u16(msg: bytes, off: int) -> int {
+  if off < 0 || off + 2 > len(msg) { return 0; }
+  return msg[off] * 256 + msg[off + 1];
+}
+
+fn dnsx_u32(msg: bytes, off: int) -> int {
+  if off < 0 || off + 4 > len(msg) { return 0; }
+  return msg[off] * 16777216 + msg[off + 1] * 65536 +
+         msg[off + 2] * 256 + msg[off + 3];
+}
+
+fn dnsx_put16(ref out: Buf, v: int) {
+  let x = v & 65535;
+  append_u8(ref out, x / 256);
+  append_u8(ref out, x % 256);
+}
+
+fn dnsx_put32(ref out: Buf, v: int) {
+  append_u8(ref out, (v >> 24) & 255);
+  append_u8(ref out, (v >> 16) & 255);
+  append_u8(ref out, (v >> 8) & 255);
+  append_u8(ref out, v & 255);
+}
+
+fn dnsx_parse_int(s: string) -> Result[int, string] {
+  let t = dnsx_trim(s);
+  if len(t) == 0 { return Result.Err("empty number"); }
+  let i = 0;
+  let neg = false;
+  if byte_at(t, 0) == 45 { neg = true; i = 1; }
+  if i >= len(t) { return Result.Err("bad number: " + s); }
+  let v = 0;
+  while i < len(t) {
+    let c = byte_at(t, i);
+    if c < 48 || c > 57 { return Result.Err("bad number: " + s); }
+    v = v * 10 + c - 48;
+    i = i + 1;
+  }
+  if neg { v = 0 - v; }
+  return Result.Ok(v);
+}
+
+// TTL in seconds: plain digits or a BIND suffix (s, m, h, d, w).
+fn dnsx_parse_ttl(s: string) -> Result[int, string] {
+  let t = dnsx_trim(s);
+  if len(t) == 0 { return Result.Err("empty TTL"); }
+  let mult = 1;
+  let body = t;
+  let last = byte_at(t, len(t) - 1);
+  if last == 115 { body = t[0 .. len(t) - 1]; }
+  else if last == 109 { mult = 60; body = t[0 .. len(t) - 1]; }
+  else if last == 104 { mult = 3600; body = t[0 .. len(t) - 1]; }
+  else if last == 100 { mult = 86400; body = t[0 .. len(t) - 1]; }
+  else if last == 119 { mult = 604800; body = t[0 .. len(t) - 1]; }
+  match dnsx_parse_int(body) {
+    Result.Ok(v) => { return Result.Ok(v * mult); }
+    Result.Err(e) => { return Result.Err("bad TTL: " + s); }
+  }
+}
+
+fn dnsx_trim(s: string) -> string {
+  let a = 0;
+  let b = len(s);
+  while a < b {
+    let c = byte_at(s, a);
+    if c == 32 || c == 9 || c == 13 || c == 10 { a = a + 1; } else { break; }
+  }
+  while b > a {
+    let c = byte_at(s, b - 1);
+    if c == 32 || c == 9 || c == 13 || c == 10 { b = b - 1; } else { break; }
+  }
+  return s[a .. b];
+}
+
+fn dnsx_split_ws(s: string) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  let n = len(s);
+  while i < n {
+    while i < n {
+      let c = byte_at(s, i);
+      if c == 32 || c == 9 || c == 13 || c == 10 { i = i + 1; } else { break; }
+    }
+    if i >= n { break; }
+    let start = i;
+    let quoted = false;
+    let qc = 0;
+    while i < n {
+      let c = byte_at(s, i);
+      if quoted {
+        if c == 92 && i + 1 < n { i = i + 2; continue; }
+        if c == qc { quoted = false; }
+        i = i + 1;
+      } else {
+        if c == 32 || c == 9 || c == 13 || c == 10 { break; }
+        if c == 34 || c == 39 { quoted = true; qc = c; }
+        i = i + 1;
+      }
+    }
+    push(ref out, s[start .. i]);
+  }
+  return out;
+}
+
+fn dnsx_first_token(s: string) -> string {
+  let toks = dnsx_split_ws(s);
+  if len(toks) == 0 { return ""; }
+  return get(ref toks, 0);
+}
+
+// ---------------------------------------------------------------- IPv4/IPv6 text
+
+fn dnsx_ipv4_wire(ref out: Buf, text: string) -> Result[int, string] {
+  let t = dnsx_trim(text);
+  let part = 0;
+  let value = 0;
+  let digits = 0;
+  let i = 0;
+  while i <= len(t) {
+    if i == len(t) || byte_at(t, i) == 46 {
+      if digits == 0 || value > 255 || part > 3 {
+        return Result.Err("bad IPv4 address: " + text);
+      }
+      append_u8(ref out, value);
+      part = part + 1;
+      value = 0;
+      digits = 0;
+    } else {
+      let c = byte_at(t, i);
+      if c < 48 || c > 57 { return Result.Err("bad IPv4 address: " + text); }
+      value = value * 10 + c - 48;
+      digits = digits + 1;
+      if digits > 3 { return Result.Err("bad IPv4 address: " + text); }
+    }
+    i = i + 1;
+  }
+  if part != 4 { return Result.Err("bad IPv4 address: " + text); }
+  return Result.Ok(4);
+}
+
+fn dnsx_ipv4_text(msg: bytes, off: int) -> string {
+  return str(msg[off]) + "." + str(msg[off + 1]) + "." +
+         str(msg[off + 2]) + "." + str(msg[off + 3]);
+}
+
+fn dnsx_ipv6_wire(ref out: Buf, text: string) -> Result[int, string] {
+  let t = dnsx_trim(text);
+  let groups = List[int]();
+  let left = List[int]();
+  let right = List[int]();
+  let seen_dc = false;
+  let i = 0;
+  let n = len(t);
+  let cur = 0;
+  let digits = 0;
+  while i <= n {
+    if i == n || byte_at(t, i) == 58 {
+      if digits == 0 {
+        if !(i + 1 < n && byte_at(t, i) == 58 && byte_at(t, i + 1) == 58) {
+          return Result.Err("bad IPv6 address: " + text);
+        }
+      }
+      if seen_dc { push(ref right, cur); } else { push(ref left, cur); }
+      cur = 0;
+      digits = 0;
+      if i + 1 < n && byte_at(t, i) == 58 && byte_at(t, i + 1) == 58 {
+        if seen_dc { return Result.Err("bad IPv6 address: " + text); }
+        seen_dc = true;
+        i = i + 2;
+        continue;
+      }
+    } else {
+      let c = byte_at(t, i);
+      if c >= 65 && c <= 70 { c = c + 32; }
+      let v = 0;
+      if c >= 48 && c <= 57 { v = c - 48; }
+      else if c >= 97 && c <= 102 { v = c - 97 + 10; }
+      else { return Result.Err("bad IPv6 address: " + text); }
+      cur = cur * 16 + v;
+      digits = digits + 1;
+      if digits > 4 { return Result.Err("bad IPv6 address: " + text); }
+    }
+    i = i + 1;
+  }
+  let lc = len(left);
+  let rc = len(right);
+  if seen_dc {
+    if lc + rc > 7 { return Result.Err("bad IPv6 address: " + text); }
+  } else {
+    if lc != 8 { return Result.Err("bad IPv6 address: " + text); }
+  }
+  let total = 0;
+  let k = 0;
+  while k < lc { dnsx_put16(ref out, get(ref left, k)); total = total + 1; k = k + 1; }
+  let zeros = 8 - lc - rc;
+  k = 0;
+  while k < zeros { dnsx_put16(ref out, 0); total = total + 1; k = k + 1; }
+  k = 0;
+  while k < rc { dnsx_put16(ref out, get(ref right, k)); total = total + 1; k = k + 1; }
+  if total != 8 { return Result.Err("bad IPv6 address: " + text); }
+  return Result.Ok(16);
+}
+
+fn dnsx_ipv6_text(msg: bytes, off: int) -> string {
+  let g = List[int]();
+  let i = 0;
+  while i < 8 {
+    push(ref g, dnsx_u16(msg, off + i * 2));
+    i = i + 1;
+  }
+  // longest run of zeros (length >= 2) for :: compression
+  let best_start = 0 - 1;
+  let best_len = 0;
+  let cur_start = 0 - 1;
+  let cur_len = 0;
+  i = 0;
+  while i < 8 {
+    if get(ref g, i) == 0 {
+      if cur_start < 0 { cur_start = i; cur_len = 0; }
+      cur_len = cur_len + 1;
+      if cur_len > best_len { best_len = cur_len; best_start = cur_start; }
+    } else {
+      cur_start = 0 - 1;
+      cur_len = 0;
+    }
+    i = i + 1;
+  }
+  if best_len < 2 { best_start = 0 - 1; best_len = 0; }
+  let out = "";
+  i = 0;
+  while i < 8 {
+    if i == best_start {
+      out = out + "::";
+      i = i + best_len;
+      continue;
+    }
+    if len(out) > 0 && !(len(out) >= 2 && out[len(out) - 2 .. len(out)] == "::") {
+      out = out + ":";
+    }
+    out = out + dnsx_hex16(get(ref g, i));
+    i = i + 1;
+  }
+  if len(out) == 0 { out = "::"; }
+  return out;
+}
+
+fn dnsx_hex16(v: int) -> string {
+  let digits = "0123456789abcdef";
+  let out = "";
+  let started = false;
+  let shift = 12;
+  while shift >= 0 {
+    let d = (v >> shift) & 15;
+    if d != 0 || started || shift == 0 {
+      out = out + digits[d .. d + 1];
+      started = true;
+    }
+    shift = shift - 4;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- rdata
+
+fn dnsx_name_text_to_wire(ref out: Buf, text: string, origin: string) {
+  dns_name_wire(ref out, dnsx_abs_name(text, origin));
+}
+
+// Resolves a presentation name against origin: "@" is origin, a trailing
+// dot is absolute, anything else is relative.
+pub fn dnsx_abs_name(name: string, origin: string) -> string {
+  let t = dnsx_trim(name);
+  if t == "@" { return dns_name_normalize(origin); }
+  if len(t) > 0 && byte_at(t, len(t) - 1) == 46 { return dns_name_normalize(t); }
+  let o = dns_name_normalize(origin);
+  if o == "" { return dns_name_normalize(t); }
+  return dns_name_normalize(t + "." + o);
+}
+
+fn dnsx_append_text(ref out: Buf, s: string) {
+  let i = 0;
+  while i < len(s) {
+    append_u8(ref out, byte_at(s, i));
+    i = i + 1;
+  }
+}
+
+fn dnsx_unescape(s: string) -> string {
+  let t = dnsx_trim(s);
+  if len(t) >= 2 && byte_at(t, 0) == 34 && byte_at(t, len(t) - 1) == 34 {
+    t = t[1 .. len(t) - 1];
+  }
+  return t;
+}
+
+fn dnsx_txt_encode(ref out: Buf, text: string) -> Result[int, string] {
+  let t = dnsx_trim(text);
+  if len(t) == 0 {
+    append_u8(ref out, 0);
+    return Result.Ok(1);
+  }
+  // A sequence of quoted chunks ("a" "b") or one plain value.
+  let i = 0;
+  let wrote = 0;
+  let n = len(t);
+  while i < n {
+    while i < n && (byte_at(t, i) == 32 || byte_at(t, i) == 9) { i = i + 1; }
+    if i >= n { break; }
+    let chunk = Buf();
+    if byte_at(t, i) == 34 {
+      i = i + 1;
+      while i < n && byte_at(t, i) != 34 {
+        if byte_at(t, i) == 92 && i + 1 < n { i = i + 1; }
+        append_u8(ref chunk, byte_at(t, i));
+        i = i + 1;
+      }
+      if i < n { i = i + 1; }
+    } else {
+      while i < n && byte_at(t, i) != 32 && byte_at(t, i) != 9 {
+        append_u8(ref chunk, byte_at(t, i));
+        i = i + 1;
+      }
+    }
+    let cs = dnsx_bytes_to_text(chunk);
+    if len(cs) > 255 { return Result.Err("TXT chunk exceeds 255 bytes"); }
+    append_u8(ref out, len(cs));
+    append_bytes(ref out, cs);
+    wrote = wrote + 1;
+  }
+  if wrote == 0 { append_u8(ref out, 0); wrote = 1; }
+  return Result.Ok(wrote);
+}
+
+fn dnsx_txt_text(msg: bytes, off: int, lenr: int) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < lenr {
+    let size = msg[off + i];
+    i = i + 1;
+    if i + size > lenr { size = lenr - i; }
+    let j = 0;
+    while j < size {
+      append_u8(ref out, msg[off + i + j]);
+      j = j + 1;
+    }
+    i = i + size;
+    if i < lenr { append_u8(ref out, 32); }
+  }
+  return dnsx_bytes_to_text(out);
+}
+
+fn dnsx_b64_decode_to(ref out: Buf, s: string) -> int {
+  let max = text_b64_decoded_max_len(len(s)) + 4;
+  let buf = buffer(max);
+  let n = 0;
+  if !text_b64_decode(s, ref buf, ref n) { return 0 - 1; }
+  let i = 0;
+  while i < n { append_u8(ref out, buf[i]); i = i + 1; }
+  return n;
+}
+
+fn dnsx_hex_decode_to(ref out: Buf, s: string) -> int {
+  let max = len(s) / 2 + 4;
+  let buf = buffer(max);
+  let n = 0;
+  if !text_hex_decode(s, ref buf, ref n) { return 0 - 1; }
+  let i = 0;
+  while i < n { append_u8(ref out, buf[i]); i = i + 1; }
+  return n;
+}
+
+fn dnsx_bitmap_encode(ref out: Buf, ref types: List[int]) {
+  // insertion sort ascending
+  let i = 1;
+  while i < len(types) {
+    let v = get(ref types, i);
+    let j = i - 1;
+    while j >= 0 && get(ref types, j) > v {
+      types[j + 1] = get(ref types, j);
+      j = j - 1;
+    }
+    types[j + 1] = v;
+    i = i + 1;
+  }
+  let k = 0;
+  while k < len(types) {
+    let win = get(ref types, k) / 256;
+    let last = k;
+    while last < len(types) && get(ref types, last) / 256 == win { last = last + 1; }
+    let maxbit = get(ref types, last - 1) % 256;
+    let blen = maxbit / 8 + 1;
+    let bm = buffer(32);
+    let m = k;
+    while m < last {
+      let bit = get(ref types, m) % 256;
+      bm[bit / 8] = bm[bit / 8] | (128 >> (bit % 8));
+      m = m + 1;
+    }
+    append_u8(ref out, win);
+    append_u8(ref out, blen);
+    m = 0;
+    while m < blen { append_u8(ref out, bm[m]); m = m + 1; }
+    k = last;
+  }
+}
+
+// Encodes presentation rdata (names resolved against origin) into wire form.
+pub fn dns_rdata_encode(ref out: Buf, rtype: int, text: string, origin: string) -> Result[int, string] {
+  let start = len(out);
+  if rtype == 41 {
+    if text == "" { return Result.Ok(0); }
+    if dnsx_hex_decode_to(ref out, text) < 0 { return Result.Err("bad OPT options hex"); }
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_A {
+    match dnsx_ipv4_wire(ref out, text) {
+      Result.Ok(n) => { return Result.Ok(n); }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  if rtype == DNS_T_AAAA {
+    match dnsx_ipv6_wire(ref out, text) {
+      Result.Ok(n) => { return Result.Ok(n); }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  if rtype == DNS_T_NS || rtype == DNS_T_CNAME || rtype == DNS_T_PTR {
+    dnsx_name_text_to_wire(ref out, text, origin);
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_MX {
+    let toks = dnsx_split_ws(text);
+    if len(toks) != 2 { return Result.Err("MX needs preference and exchange"); }
+    match dnsx_parse_int(get(ref toks, 0)) {
+      Result.Ok(pref) => { dnsx_put16(ref out, pref); }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+    dnsx_name_text_to_wire(ref out, get(ref toks, 1), origin);
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_TXT {
+    let n = dnsx_txt_encode(ref out, text);
+    match n {
+      Result.Ok(w) => { return Result.Ok(len(out) - start); }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  if rtype == DNS_T_SOA {
+    let toks = dnsx_split_ws(text);
+    if len(toks) != 7 { return Result.Err("SOA needs 7 fields"); }
+    dnsx_name_text_to_wire(ref out, get(ref toks, 0), origin);
+    dnsx_name_text_to_wire(ref out, get(ref toks, 1), origin);
+    let k = 2;
+    while k < 7 {
+      match dnsx_parse_ttl(get(ref toks, k)) {
+        Result.Ok(v) => { dnsx_put32(ref out, v); }
+        Result.Err(e) => { return Result.Err(e); }
+      }
+      k = k + 1;
+    }
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_SRV {
+    let toks = dnsx_split_ws(text);
+    if len(toks) != 4 { return Result.Err("SRV needs priority weight port target"); }
+    let k = 0;
+    while k < 3 {
+      match dnsx_parse_int(get(ref toks, k)) {
+        Result.Ok(v) => { dnsx_put16(ref out, v); }
+        Result.Err(e) => { return Result.Err(e); }
+      }
+      k = k + 1;
+    }
+    dnsx_name_text_to_wire(ref out, get(ref toks, 3), origin);
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_CAA {
+    let toks = dnsx_split_ws(text);
+    if len(toks) != 3 { return Result.Err("CAA needs flags tag value"); }
+    match dnsx_parse_int(get(ref toks, 0)) {
+      Result.Ok(flags) => { append_u8(ref out, flags & 255); }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+    let tag = dnsx_unescape(get(ref toks, 1));
+    append_u8(ref out, len(tag));
+    dnsx_append_text(ref out, tag);
+    let val = dnsx_unescape(get(ref toks, 2));
+    dnsx_append_text(ref out, val);
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_TLSA {
+    let toks = dnsx_split_ws(text);
+    if len(toks) != 4 { return Result.Err("TLSA needs usage selector matching hex"); }
+    let usage = 0;
+    let selector = 0;
+    let matching = 0;
+    match dnsx_parse_int(get(ref toks, 0)) {
+      Result.Ok(v) => { usage = v; }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+    match dnsx_parse_int(get(ref toks, 1)) {
+      Result.Ok(v) => { selector = v; }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+    match dnsx_parse_int(get(ref toks, 2)) {
+      Result.Ok(v) => { matching = v; }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+    if usage < 0 || usage > 3 || selector < 0 || selector > 1 ||
+       matching < 0 || matching > 2 {
+      return Result.Err("TLSA field out of range");
+    }
+    append_u8(ref out, usage);
+    append_u8(ref out, selector);
+    append_u8(ref out, matching);
+    let n = dnsx_hex_decode_to(ref out, get(ref toks, 3));
+    if n <= 0 { return Result.Err("TLSA hex association invalid"); }
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_DNSKEY {
+    let toks = dnsx_split_ws(text);
+    if len(toks) != 4 { return Result.Err("DNSKEY needs flags protocol algorithm key"); }
+    let flags = 0;
+    let proto = 0;
+    let alg = 0;
+    match dnsx_parse_int(get(ref toks, 0)) { Result.Ok(v) => { flags = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 1)) { Result.Ok(v) => { proto = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 2)) { Result.Ok(v) => { alg = v; } Result.Err(e) => { return Result.Err(e); } }
+    let kb = Buf();
+    if dnsx_b64_decode_to(ref kb, get(ref toks, 3)) < 0 { return Result.Err("bad DNSKEY base64"); }
+    dnsx_put16(ref out, flags);
+    append_u8(ref out, proto & 255);
+    append_u8(ref out, alg & 255);
+    dnsx_append_bytes_buf(ref out, bytes(kb));
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_DS {
+    let toks = dnsx_split_ws(text);
+    if len(toks) != 4 { return Result.Err("DS needs keytag algorithm digesttype digest"); }
+    let tag = 0;
+    let alg = 0;
+    let dt = 0;
+    match dnsx_parse_int(get(ref toks, 0)) { Result.Ok(v) => { tag = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 1)) { Result.Ok(v) => { alg = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 2)) { Result.Ok(v) => { dt = v; } Result.Err(e) => { return Result.Err(e); } }
+    let dg = Buf();
+    if dnsx_hex_decode_to(ref dg, get(ref toks, 3)) < 0 { return Result.Err("bad DS hex digest"); }
+    dnsx_put16(ref out, tag);
+    append_u8(ref out, alg & 255);
+    append_u8(ref out, dt & 255);
+    dnsx_append_bytes_buf(ref out, bytes(dg));
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_RRSIG {
+    let toks = dnsx_split_ws(text);
+    if len(toks) != 9 { return Result.Err("RRSIG needs 9 fields"); }
+    let covered = dns_type_from_name(get(ref toks, 0));
+    if covered < 0 { covered = int(get(ref toks, 0)); }
+    let alg = 0;
+    let labels = 0;
+    let ttl = 0;
+    let exp = 0;
+    let inc = 0;
+    let tag = 0;
+    match dnsx_parse_int(get(ref toks, 1)) { Result.Ok(v) => { alg = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 2)) { Result.Ok(v) => { labels = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 3)) { Result.Ok(v) => { ttl = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 4)) { Result.Ok(v) => { exp = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 5)) { Result.Ok(v) => { inc = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 6)) { Result.Ok(v) => { tag = v; } Result.Err(e) => { return Result.Err(e); } }
+    dnsx_put16(ref out, covered);
+    append_u8(ref out, alg & 255);
+    append_u8(ref out, labels & 255);
+    dnsx_put32(ref out, ttl);
+    dnsx_put32(ref out, exp);
+    dnsx_put32(ref out, inc);
+    dnsx_put16(ref out, tag);
+    dnsx_name_text_to_wire(ref out, get(ref toks, 7), origin);
+    let sb = Buf();
+    if dnsx_b64_decode_to(ref sb, get(ref toks, 8)) < 0 { return Result.Err("bad RRSIG base64"); }
+    dnsx_append_bytes_buf(ref out, bytes(sb));
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_NSEC {
+    let toks = dnsx_split_ws(text);
+    if len(toks) < 2 { return Result.Err("NSEC needs next name and types"); }
+    dnsx_name_text_to_wire(ref out, get(ref toks, 0), origin);
+    let types = List[int]();
+    let k = 1;
+    while k < len(toks) {
+      let t = dns_type_from_name(get(ref toks, k));
+      if t < 0 { return Result.Err("bad NSEC type " + get(ref toks, k)); }
+      push(ref types, t);
+      k = k + 1;
+    }
+    dnsx_bitmap_encode(ref out, ref types);
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_NSEC3 {
+    let toks = dnsx_split_ws(text);
+    if len(toks) < 5 { return Result.Err("NSEC3 needs 5 fields"); }
+    let alg = 0; let flags = 0; let iters = 0;
+    match dnsx_parse_int(get(ref toks, 0)) { Result.Ok(v) => { alg = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 1)) { Result.Ok(v) => { flags = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 2)) { Result.Ok(v) => { iters = v; } Result.Err(e) => { return Result.Err(e); } }
+    let salt = Buf();
+    if get(ref toks, 3) != "-" {
+      if dnsx_hex_decode_to(ref salt, get(ref toks, 3)) < 0 { return Result.Err("bad NSEC3 salt"); }
+    }
+    let saltb = bytes(salt);
+    let nextb = buffer(64);
+    let nextlen = 0;
+    if get(ref toks, 4) != "-" {
+      nextlen = dns_b32hex_decode(get(ref toks, 4), ref nextb);
+      if nextlen < 0 { return Result.Err("bad NSEC3 next hash"); }
+    }
+    append_u8(ref out, alg & 255);
+    append_u8(ref out, flags & 255);
+    dnsx_put16(ref out, iters);
+    append_u8(ref out, len(saltb));
+    let si = 0;
+    while si < len(saltb) { append_u8(ref out, saltb[si]); si = si + 1; }
+    append_u8(ref out, nextlen);
+    let ni = 0;
+    while ni < nextlen { append_u8(ref out, nextb[ni]); ni = ni + 1; }
+    let types = List[int]();
+    let k = 5;
+    while k < len(toks) {
+      let t = dns_type_from_name(get(ref toks, k));
+      if t < 0 { return Result.Err("bad NSEC3 type " + get(ref toks, k)); }
+      push(ref types, t);
+      k = k + 1;
+    }
+    dnsx_bitmap_encode(ref out, ref types);
+    return Result.Ok(len(out) - start);
+  }
+  if rtype == DNS_T_NSEC3PARAM {
+    let toks = dnsx_split_ws(text);
+    if len(toks) < 4 { return Result.Err("NSEC3PARAM needs 4 fields"); }
+    let alg = 0; let flags = 0; let iters = 0;
+    match dnsx_parse_int(get(ref toks, 0)) { Result.Ok(v) => { alg = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 1)) { Result.Ok(v) => { flags = v; } Result.Err(e) => { return Result.Err(e); } }
+    match dnsx_parse_int(get(ref toks, 2)) { Result.Ok(v) => { iters = v; } Result.Err(e) => { return Result.Err(e); } }
+    let salt = Buf();
+    if get(ref toks, 3) != "-" {
+      if dnsx_hex_decode_to(ref salt, get(ref toks, 3)) < 0 { return Result.Err("bad NSEC3PARAM salt"); }
+    }
+    let saltb = bytes(salt);
+    append_u8(ref out, alg & 255);
+    append_u8(ref out, flags & 255);
+    dnsx_put16(ref out, iters);
+    append_u8(ref out, len(saltb));
+    let si = 0;
+    while si < len(saltb) { append_u8(ref out, saltb[si]); si = si + 1; }
+    return Result.Ok(len(out) - start);
+  }
+  return Result.Err("unsupported record type " + str(rtype));
+}
+
+fn dnsx_rdata_text(msg: bytes, off: int, lenr: int, rtype: int) -> string {
+  if rtype == DNS_T_A && lenr == 4 {
+    return dnsx_ipv4_text(msg, off);
+  }
+  if rtype == DNS_T_AAAA && lenr == 16 {
+    return dnsx_ipv6_text(msg, off);
+  }
+  if rtype == DNS_T_NS || rtype == DNS_T_CNAME || rtype == DNS_T_PTR {
+    let nm = dns_name_parse(msg, off);
+    if !nm.ok { return ""; }
+    return nm.name;
+  }
+  if rtype == DNS_T_MX && lenr >= 3 {
+    let nm = dns_name_parse(msg, off + 2);
+    if !nm.ok { return ""; }
+    return str(dnsx_u16(msg, off)) + " " + nm.name;
+  }
+  if rtype == DNS_T_TXT {
+    return dnsx_txt_text(msg, off, lenr);
+  }
+  if rtype == DNS_T_SOA {
+    let m = dns_name_parse(msg, off);
+    if !m.ok { return ""; }
+    let r = dns_name_parse(msg, m.next);
+    if !r.ok { return ""; }
+    let p = r.next;
+    if p + 20 > off + lenr { return ""; }
+    return m.name + " " + r.name + " " + str(dnsx_u32(msg, p)) + " " +
+           str(dnsx_u32(msg, p + 4)) + " " + str(dnsx_u32(msg, p + 8)) + " " +
+           str(dnsx_u32(msg, p + 12)) + " " + str(dnsx_u32(msg, p + 16));
+  }
+  if rtype == DNS_T_SRV && lenr >= 7 {
+    let nm = dns_name_parse(msg, off + 6);
+    if !nm.ok { return ""; }
+    return str(dnsx_u16(msg, off)) + " " + str(dnsx_u16(msg, off + 2)) + " " +
+           str(dnsx_u16(msg, off + 4)) + " " + nm.name;
+  }
+  if rtype == DNS_T_CAA && lenr >= 2 {
+    let taglen = msg[off + 1];
+    if 2 + taglen > lenr { return ""; }
+    let tag = Buf();
+    let i = 0;
+    while i < taglen { append_u8(ref tag, msg[off + 2 + i]); i = i + 1; }
+    let val = Buf();
+    let j = 0;
+    while j < lenr - 2 - taglen {
+      append_u8(ref val, msg[off + 2 + taglen + j]);
+      j = j + 1;
+    }
+    return str(msg[off]) + " " + dnsx_bytes_to_text(tag) + " \"" +
+           dnsx_bytes_to_text(val) + "\"";
+  }
+  if rtype == DNS_T_TLSA && lenr >= 4 {
+    let n = lenr - 3;
+    let assoc = buffer(n);
+    let i = 0;
+    while i < n { assoc[i] = msg[off + 3 + i]; i = i + 1; }
+    return str(msg[off]) + " " + str(msg[off + 1]) + " " +
+           str(msg[off + 2]) + " " + text_hex_encode_string(assoc[0 .. n]);
+  }
+  if rtype == DNS_T_DNSKEY && lenr >= 4 {
+    let kb = Buf();
+    let i = 4;
+    while i < lenr { append_u8(ref kb, msg[off + i]); i = i + 1; }
+    return str(dnsx_u16(msg, off)) + " " + str(msg[off + 2]) + " " +
+           str(msg[off + 3]) + " " + text_b64_encode_string(bytes(kb));
+  }
+  if rtype == DNS_T_DS && lenr >= 4 {
+    let dg = Buf();
+    let i = 4;
+    while i < lenr { append_u8(ref dg, msg[off + i]); i = i + 1; }
+    return str(dnsx_u16(msg, off)) + " " + str(msg[off + 2]) + " " +
+           str(msg[off + 3]) + " " + text_hex_encode_string(bytes(dg));
+  }
+  if rtype == DNS_T_RRSIG && lenr >= 19 {
+    let covered = dnsx_u16(msg, off);
+    let alg = msg[off + 2];
+    let labels = msg[off + 3];
+    let ttl = dnsx_u32(msg, off + 4);
+    let exp = dnsx_u32(msg, off + 8);
+    let inc = dnsx_u32(msg, off + 12);
+    let tag = dnsx_u16(msg, off + 16);
+    let nm = dns_name_parse(msg, off + 18);
+    if !nm.ok { return ""; }
+    let sb = Buf();
+    let p = nm.next;
+    while p < off + lenr { append_u8(ref sb, msg[p]); p = p + 1; }
+    let signer = nm.name;
+    if len(signer) == 0 { signer = "."; }
+    return dns_type_name(covered) + " " + str(alg) + " " + str(labels) + " " +
+           str(ttl) + " " + str(exp) + " " + str(inc) + " " + str(tag) + " " +
+           signer + " " + text_b64_encode_string(bytes(sb));
+  }
+  if rtype == DNS_T_NSEC && lenr >= 2 {
+    let nm = dns_name_parse(msg, off);
+    if !nm.ok { return ""; }
+    let out = nm.name;
+    if len(out) == 0 { out = "."; }
+    let p = nm.next;
+    let end = off + lenr;
+    while p + 2 <= end {
+      let win = msg[p];
+      let blen = msg[p + 1];
+      p = p + 2;
+      if p + blen > end { return out; }
+      let bi = 0;
+      while bi < blen {
+        let b = msg[p + bi];
+        let bit = 0;
+        while bit < 8 {
+          if (b & (128 >> bit)) != 0 {
+            let t = win * 256 + bi * 8 + bit;
+            out = out + " " + dns_type_name(t);
+          }
+          bit = bit + 1;
+        }
+        bi = bi + 1;
+      }
+      p = p + blen;
+    }
+    return out;
+  }
+  if rtype == DNS_T_NSEC3 && lenr >= 6 {
+    let end = off + lenr;
+    let alg = msg[off];
+    let flags = msg[off + 1];
+    let iters = msg[off + 2] * 256 + msg[off + 3];
+    let slen = msg[off + 4];
+    let p = off + 5;
+    if p + slen + 1 > end { return ""; }
+    let sb = Buf();
+    let si = 0;
+    while si < slen { append_u8(ref sb, msg[p + si]); si = si + 1; }
+    p = p + slen;
+    let hlen = msg[p];
+    p = p + 1;
+    if p + hlen > end { return ""; }
+    let hb = Buf();
+    let hi = 0;
+    while hi < hlen { append_u8(ref hb, msg[p + hi]); hi = hi + 1; }
+    p = p + hlen;
+    let salt_txt = "-";
+    if slen > 0 { salt_txt = text_hex_encode_string(bytes(sb)); }
+    let next_txt = "-";
+    if hlen > 0 { next_txt = dns_b32hex_encode(bytes(hb)); }
+    let out = str(alg) + " " + str(flags) + " " + str(iters) + " " + salt_txt + " " + next_txt;
+    while p + 2 <= end {
+      let win = msg[p];
+      let blen = msg[p + 1];
+      p = p + 2;
+      if p + blen > end { return out; }
+      let bi = 0;
+      while bi < blen {
+        let b = msg[p + bi];
+        let bit = 0;
+        while bit < 8 {
+          if (b & (128 >> bit)) != 0 {
+            out = out + " " + dns_type_name(win * 256 + bi * 8 + bit);
+          }
+          bit = bit + 1;
+        }
+        bi = bi + 1;
+      }
+      p = p + blen;
+    }
+    return out;
+  }
+  if rtype == DNS_T_NSEC3PARAM && lenr >= 5 {
+    let slen = msg[off + 4];
+    if 5 + slen > lenr { return ""; }
+    let sb = Buf();
+    let si = 0;
+    while si < slen { append_u8(ref sb, msg[off + 5 + si]); si = si + 1; }
+    let salt_txt = "-";
+    if slen > 0 { salt_txt = text_hex_encode_string(bytes(sb)); }
+    return str(msg[off]) + " " + str(msg[off + 1]) + " " +
+           str(msg[off + 2] * 256 + msg[off + 3]) + " " + salt_txt;
+  }
+  if rtype == 41 {
+    let ob = Buf();
+    let oi = 0;
+    while oi < lenr { append_u8(ref ob, msg[off + oi]); oi = oi + 1; }
+    return text_hex_encode_string(bytes(ob));
+  }
+  return "";
+}
+
+pub fn dns_rdata_decode(msg: bytes, off: int, lenr: int, rtype: int) -> string {
+  return dnsx_rdata_text(msg, off, lenr, rtype);
+}
+
+// ---------------------------------------------------------------- messages
+
+// Query with an EDNS0 OPT record (UDP payload size, no options).
+fn dnsx_build_query_edns_opts(ref out: Buf, id: int, name: string, qtype: int,
+                              rd: bool, payload: int, do_bit: bool,
+                              opt_hex: string) {
+  dnsx_put16(ref out, id);
+  let flags = 0;
+  if rd { flags = DNS_F_RD; }
+  dnsx_put16(ref out, flags);
+  dnsx_put16(ref out, 1);
+  dnsx_put16(ref out, 0);
+  dnsx_put16(ref out, 0);
+  dnsx_put16(ref out, 1);
+  dns_name_wire(ref out, name);
+  dnsx_put16(ref out, qtype);
+  dnsx_put16(ref out, DNS_C_IN);
+  // OPT pseudo-RR: root owner, type 41, class = payload size, TTL = DO bit.
+  append_u8(ref out, 0);
+  dnsx_put16(ref out, 41);
+  dnsx_put16(ref out, payload);
+  let opt_ttl = 0;
+  if do_bit { opt_ttl = 32768; }
+  dnsx_put32(ref out, opt_ttl);
+  let opts = Buf();
+  if opt_hex != "" { let ignored = dnsx_hex_decode_to(ref opts, opt_hex); }
+  let ob = bytes(opts);
+  dnsx_put16(ref out, len(ob));
+  let oi = 0;
+  while oi < len(ob) { append_u8(ref out, ob[oi]); oi = oi + 1; }
+}
+
+pub fn dns_build_query_edns(ref out: Buf, id: int, name: string, qtype: int,
+                            rd: bool, payload: int, do_bit: bool) {
+  dnsx_build_query_edns_opts(ref out, id, name, qtype, rd, payload, do_bit, "");
+}
+
+// EDNS query whose OPT record carries options as hex (presentation of OPT rdata).
+pub fn dns_build_query_edns_hex(ref out: Buf, id: int, name: string, qtype: int,
+                                rd: bool, payload: int, do_bit: bool,
+                                opt_hex: string) {
+  dnsx_build_query_edns_opts(ref out, id, name, qtype, rd, payload, do_bit, opt_hex);
+}
+
+// Finds EDNS option `code` in an OPT rdata hex string (presentation decode).
+// Copies the option data into `out` and returns its length, or 0.
+pub fn dns_opt_option_get(opt_hex: string, code: int, ref out: bytes) -> int {
+  let buf = buffer(len(opt_hex) / 2 + 4);
+  let n = 0;
+  if !text_hex_decode(opt_hex, ref buf, ref n) { return 0; }
+  let i = 0;
+  while i + 4 <= n {
+    let oc = buf[i] * 256 + buf[i + 1];
+    let olen = buf[i + 2] * 256 + buf[i + 3];
+    i = i + 4;
+    if i + olen > n { return 0; }
+    if oc == code {
+      let cp = olen;
+      if cp > len(out) { cp = len(out); }
+      let j = 0;
+      while j < cp { out[j] = buf[i + j]; j = j + 1; }
+      return cp;
+    }
+    i = i + olen;
+  }
+  return 0;
+}
+
+pub const DNS_OPT_COOKIE = 10;
+
+pub fn dns_opt_cookie_get(opt_hex: string, ref out: bytes) -> int {
+  return dns_opt_option_get(opt_hex, DNS_OPT_COOKIE, ref out);
+}
+
+// Builds OPT rdata hex carrying the COOKIE option (code 10).
+pub fn dns_opt_cookie_hex(client_cookie: bytes, server_cookie: bytes) -> string {
+  let b = Buf();
+  append_u8(ref b, 0);
+  append_u8(ref b, DNS_OPT_COOKIE);
+  let total = len(client_cookie) + len(server_cookie);
+  append_u8(ref b, total / 256);
+  append_u8(ref b, total % 256);
+  let i = 0;
+  while i < len(client_cookie) { append_u8(ref b, client_cookie[i]); i = i + 1; }
+  i = 0;
+  while i < len(server_cookie) { append_u8(ref b, server_cookie[i]); i = i + 1; }
+  return text_hex_encode_string(bytes(b));
+}
+
+pub fn dns_build_query(ref out: Buf, id: int, name: string, qtype: int, rd: bool) {
+  dnsx_put16(ref out, id);
+  let flags = 0;
+  if rd { flags = DNS_F_RD; }
+  dnsx_put16(ref out, flags);
+  dnsx_put16(ref out, 1);
+  dnsx_put16(ref out, 0);
+  dnsx_put16(ref out, 0);
+  dnsx_put16(ref out, 0);
+  dns_name_wire(ref out, name);
+  dnsx_put16(ref out, qtype);
+  dnsx_put16(ref out, DNS_C_IN);
+}
+
+fn dnsx_write_record(ref out: Buf, rec: DnsRecord,
+                     ref comp_names: List[string],
+                     ref comp_offs: List[int]) -> Result[int, string] {
+  dns_name_wire_comp(ref out, rec.name, ref comp_names, ref comp_offs);
+  dnsx_put16(ref out, rec.rtype);
+  dnsx_put16(ref out, rec.rclass);
+  dnsx_put32(ref out, rec.ttl);
+  let rd = Buf();
+  let enc = dns_rdata_encode(ref rd, rec.rtype, rec.rdata, "");
+  match enc {
+    Result.Ok(n) => {
+      let rb = bytes(rd);
+      dnsx_put16(ref out, len(rb));
+      let ri = 0;
+      while ri < len(rb) {
+        append_u8(ref out, rb[ri]);
+        ri = ri + 1;
+      }
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+pub fn dns_build_response(ref out: Buf, id: int, flags: int, rcode: int,
+                          qname: string, qtype: int, qclass: int,
+                          ref answers: List[DnsRecord],
+                          ref authority: List[DnsRecord],
+                          ref additional: List[DnsRecord]) -> Result[int, string] {
+  dnsx_put16(ref out, id);
+  dnsx_put16(ref out, (flags | DNS_F_QR) | (rcode & 15));
+  dnsx_put16(ref out, 1);
+  dnsx_put16(ref out, len(answers));
+  dnsx_put16(ref out, len(authority));
+  dnsx_put16(ref out, len(additional));
+  let comp_names = List[string]();
+  let comp_offs = List[int]();
+  dns_name_wire_comp(ref out, qname, ref comp_names, ref comp_offs);
+  dnsx_put16(ref out, qtype);
+  dnsx_put16(ref out, qclass);
+  let i = 0;
+  while i < len(answers) {
+    let r = dnsx_write_record(ref out, get(ref answers, i), ref comp_names, ref comp_offs);
+    match r { Result.Ok(x) => { } Result.Err(e) => { return Result.Err(e); } }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(authority) {
+    let r = dnsx_write_record(ref out, get(ref authority, i), ref comp_names, ref comp_offs);
+    match r { Result.Ok(x) => { } Result.Err(e) => { return Result.Err(e); } }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(additional) {
+    let r = dnsx_write_record(ref out, get(ref additional, i), ref comp_names, ref comp_offs);
+    match r { Result.Ok(x) => { } Result.Err(e) => { return Result.Err(e); } }
+    i = i + 1;
+  }
+  return Result.Ok(len(out));
+}
+
+pub struct DnsParseRecord {
+  rec: DnsRecord;
+  next: int;
+  ok: bool;
+}
+
+fn dnsx_record_parse(msg: bytes, off: int) -> DnsParseRecord {
+  let empty = DnsRecord { name: "", rtype: 0, rclass: 0, ttl: 0, rdata: "" };
+  let nm = dns_name_parse(msg, off);
+  if !nm.ok { return DnsParseRecord { rec: empty, next: off, ok: false }; }
+  let p = nm.next;
+  if p + 10 > len(msg) { return DnsParseRecord { rec: empty, next: off, ok: false }; }
+  let rtype = dnsx_u16(msg, p);
+  let rclass = dnsx_u16(msg, p + 2);
+  let ttl = dnsx_u32(msg, p + 4);
+  let rdlen = dnsx_u16(msg, p + 8);
+  let rd = p + 10;
+  if rd + rdlen > len(msg) { return DnsParseRecord { rec: empty, next: off, ok: false }; }
+  let text = dnsx_rdata_text(msg, rd, rdlen, rtype);
+  let rec = DnsRecord { name: nm.name, rtype: rtype, rclass: rclass, ttl: ttl, rdata: text };
+  return DnsParseRecord { rec: rec, next: rd + rdlen, ok: true };
+}
+
+// Parses the full message into a caller-owned DnsMessage. The caller fills
+// the List fields with empty lists first; on error a message is returned.
+pub fn dns_message_parse(msg: bytes, ref m: DnsMessage) -> Result[int, string] {
+  if len(msg) < 12 { return Result.Err("DNS message shorter than header"); }
+  let h = dns_header_parse(msg);
+  m.id = h.id;
+  m.flags = h.flags;
+  m.qd = h.qd;
+  m.an = h.an;
+  m.ns = h.ns;
+  m.ar = h.ar;
+  let off = 12;
+  let qi = 0;
+  while qi < h.qd {
+    let nm = dns_name_parse(msg, off);
+    if !nm.ok { return Result.Err("bad question name"); }
+    off = nm.next;
+    if off + 4 > len(msg) { return Result.Err("truncated question"); }
+    if qi == 0 {
+      m.qname = nm.name;
+      m.qtype = dnsx_u16(msg, off);
+      m.qclass = dnsx_u16(msg, off + 2);
+    }
+    off = off + 4;
+    qi = qi + 1;
+  }
+  let i = 0;
+  while i < h.an {
+    let pr = dnsx_record_parse(msg, off);
+    if !pr.ok { return Result.Err("bad answer record"); }
+    push(ref m.answers, pr.rec);
+    off = pr.next;
+    i = i + 1;
+  }
+  i = 0;
+  while i < h.ns {
+    let pr = dnsx_record_parse(msg, off);
+    if !pr.ok { return Result.Err("bad authority record"); }
+    push(ref m.authority, pr.rec);
+    off = pr.next;
+    i = i + 1;
+  }
+  i = 0;
+  while i < h.ar {
+    let pr = dnsx_record_parse(msg, off);
+    if !pr.ok { return Result.Err("bad additional record"); }
+    push(ref m.additional, pr.rec);
+    off = pr.next;
+    i = i + 1;
+  }
+  return Result.Ok(off);
+}
+
+pub fn dns_message_new() -> DnsMessage {
+  return DnsMessage {
+    id: 0, flags: 0, qd: 0, an: 0, ns: 0, ar: 0,
+    qname: "", qtype: 0, qclass: 0,
+    answers: List[DnsRecord](), authority: List[DnsRecord](),
+    additional: List[DnsRecord]()
+  };
+}
+
+// ---------------------------------------------------------------- zone file
+
+fn dnsx_strip_comment(line: string) -> string {
+  let quoted = false;
+  let qc = 0;
+  let i = 0;
+  while i < len(line) {
+    let c = byte_at(line, i);
+    if quoted {
+      if c == 92 { i = i + 2; continue; }
+      if c == qc { quoted = false; }
+    } else {
+      if c == 59 { return line[0 .. i]; }
+      if c == 34 || c == 39 { quoted = true; qc = c; }
+    }
+    i = i + 1;
+  }
+  return line;
+}
+
+fn dnsx_leading_ws(line: string) -> bool {
+  if len(line) == 0 { return false; }
+  let c = byte_at(line, 0);
+  return c == 32 || c == 9;
+}
+
+fn dnsx_starts_with_dollar(line: string) -> bool {
+  return len(line) > 0 && byte_at(line, 0) == 36;
+}
+
+fn dnsx_join_tokens(ref toks: List[string], from: int) -> string {
+  let out = "";
+  let i = from;
+  while i < len(toks) {
+    if i > from { out = out + " "; }
+    out = out + get(ref toks, i);
+    i = i + 1;
+  }
+  return out;
+}
+
+// Parses master-format text into `z` (the caller owns z.records and starts
+// with it empty). Returns the number of records loaded.
+pub fn dns_zone_parse(ref z: DnsZone, text: string, default_origin: string) -> Result[int, string] {
+  z.origin = dns_name_normalize(default_origin);
+  let origin = z.origin;
+  let default_ttl = 3600;
+  let last_owner = "";
+  let lines = dnsx_logical_lines(text);
+  let li = 0;
+  while li < len(lines) {
+    let raw = get(ref lines, li);
+    let lead = dnsx_leading_ws(raw);
+    let line = dnsx_trim(dnsx_strip_comment(raw));
+    li = li + 1;
+    if len(line) == 0 { continue; }
+    if dnsx_starts_with_dollar(line) {
+      let toks = dnsx_split_ws(line);
+      let kw = dnsx_upper(get(ref toks, 0));
+      if kw == "$ORIGIN" && len(toks) >= 2 {
+        origin = dnsx_abs_name(get(ref toks, 1), origin);
+        z.origin = origin;
+      } else if kw == "$TTL" && len(toks) >= 2 {
+        match dnsx_parse_ttl(get(ref toks, 1)) {
+          Result.Ok(v) => { default_ttl = v; }
+          Result.Err(e) => { return Result.Err("line " + str(li) + ": " + e); }
+        }
+      } else {
+        return Result.Err("line " + str(li) + ": unsupported directive");
+      }
+      continue;
+    }
+    let toks = dnsx_split_ws(line);
+    let ti = 0;
+    let owner = last_owner;
+    if lead {
+      if last_owner == "" {
+        return Result.Err("line " + str(li) + ": indented record without owner");
+      }
+    } else {
+      owner = dnsx_abs_name(get(ref toks, 0), origin);
+      last_owner = owner;
+      ti = 1;
+    }
+    let ttl = default_ttl;
+    let have_ttl = false;
+    let have_class = false;
+    let rtype = 0 - 1;
+    while ti < len(toks) {
+      let tok = get(ref toks, ti);
+      let u = dnsx_upper(tok);
+      if !have_class && u == "IN" {
+        have_class = true;
+        ti = ti + 1;
+        continue;
+      }
+      let maybe_type = dns_type_from_name(tok);
+      if rtype < 0 && maybe_type >= 0 {
+        rtype = maybe_type;
+        ti = ti + 1;
+        break;
+      }
+      if !have_ttl {
+        match dnsx_parse_ttl(tok) {
+          Result.Ok(v) => { ttl = v; have_ttl = true; ti = ti + 1; continue; }
+          Result.Err(e) => { return Result.Err("line " + str(li) + ": bad TTL or type '" + tok + "'"); }
+        }
+      }
+      return Result.Err("line " + str(li) + ": unexpected token '" + tok + "'");
+    }
+    if rtype < 0 {
+      return Result.Err("line " + str(li) + ": missing record type");
+    }
+    let rest = dnsx_join_tokens(ref toks, ti);
+    // Resolve relative names inside rdata against origin before encoding.
+    let rdata = dnsx_resolve_rdata(rtype, rest, origin);
+    let rec = DnsRecord { name: owner, rtype: rtype, rclass: DNS_C_IN, ttl: ttl, rdata: rdata };
+    let check = Buf();
+    match dns_rdata_encode(ref check, rtype, rdata, origin) {
+      Result.Ok(n) => { push(ref z.records, rec); }
+      Result.Err(e) => { return Result.Err("line " + str(li) + ": " + e); }
+    }
+  }
+  dns_zone_reindex(ref z);
+  return Result.Ok(len(z.records));
+}
+
+fn dnsx_sort_records(ref z: DnsZone) {
+  let n = len(z.records);
+  let gap = n / 2;
+  while gap > 0 {
+    let i = gap;
+    while i < n {
+      let tmp = get(ref z.records, i);
+      let j = i;
+      let moving = true;
+      while j >= gap && moving {
+        let prev = get(ref z.records, j - gap);
+        if prev.name > tmp.name {
+          z.records[j] = prev;
+          j = j - gap;
+        } else {
+          moving = false;
+        }
+      }
+      z.records[j] = tmp;
+      i = i + 1;
+    }
+    gap = gap / 2;
+  }
+}
+
+// Rebuilds the name-sorted record table and the canonical-order NSEC index.
+pub fn dns_zone_reindex(ref z: DnsZone) {
+  dnsx_sort_records(ref z);
+  z.nsecs = List[DnsRecord]();
+  z.nsec3s = List[DnsRecord]();
+  let i = 0;
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.rtype == DNS_T_NSEC { push(ref z.nsecs, r); }
+    if r.rtype == DNS_T_NSEC3 { push(ref z.nsec3s, r); }
+    i = i + 1;
+  }
+  // insertion sort by canonical DNS name order (one per owner); for NSEC3
+  // owners with the same zone suffix this orders by hashed-owner label.
+  i = 1;
+  while i < len(z.nsecs) {
+    let v = get(ref z.nsecs, i);
+    let j = i - 1;
+    let moving = true;
+    while j >= 0 && moving {
+      let pv = get(ref z.nsecs, j);
+      if dns_name_cmp(pv.name, v.name) <= 0 { moving = false; } else {
+        z.nsecs[j + 1] = pv;
+        j = j - 1;
+      }
+    }
+    z.nsecs[j + 1] = v;
+    i = i + 1;
+  }
+  i = 1;
+  while i < len(z.nsec3s) {
+    let v = get(ref z.nsec3s, i);
+    let j = i - 1;
+    let moving = true;
+    while j >= 0 && moving {
+      let pv = get(ref z.nsec3s, j);
+      if dns_name_cmp(pv.name, v.name) <= 0 { moving = false; } else {
+        z.nsec3s[j + 1] = pv;
+        j = j - 1;
+      }
+    }
+    z.nsec3s[j + 1] = v;
+    i = i + 1;
+  }
+}
+
+fn dnsx_lower_bound(ref z: DnsZone, name: string) -> int {
+  let lo = 0;
+  let hi = len(z.records);
+  while lo < hi {
+    let mid = (lo + hi) / 2;
+    if get(ref z.records, mid).name < name { lo = mid + 1; } else { hi = mid; }
+  }
+  return lo;
+}
+
+fn dnsx_resolve_rdata(rtype: int, rest: string, origin: string) -> string {
+  if rtype == DNS_T_NS || rtype == DNS_T_CNAME || rtype == DNS_T_PTR {
+    return dnsx_abs_name(rest, origin);
+  }
+  if rtype == DNS_T_MX {
+    let toks = dnsx_split_ws(rest);
+    if len(toks) == 2 {
+      return get(ref toks, 0) + " " + dnsx_abs_name(get(ref toks, 1), origin);
+    }
+  }
+  if rtype == DNS_T_SOA {
+    let toks = dnsx_split_ws(rest);
+    if len(toks) == 7 {
+      let out = dnsx_abs_name(get(ref toks, 0), origin) + " " +
+                dnsx_abs_name(get(ref toks, 1), origin) + " " +
+                get(ref toks, 2);
+      let k = 3;
+      while k < 7 {
+        match dnsx_parse_ttl(get(ref toks, k)) {
+          Result.Ok(v) => { out = out + " " + str(v); }
+          Result.Err(e) => { out = out + " " + get(ref toks, k); }
+        }
+        k = k + 1;
+      }
+      return out;
+    }
+  }
+  if rtype == DNS_T_SRV {
+    let toks = dnsx_split_ws(rest);
+    if len(toks) == 4 {
+      return get(ref toks, 0) + " " + get(ref toks, 1) + " " +
+             get(ref toks, 2) + " " + dnsx_abs_name(get(ref toks, 3), origin);
+    }
+  }
+  return rest;
+}
+
+fn dnsx_split_lines(text: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 10 {
+      let end = i;
+      if end > start && byte_at(text, end - 1) == 13 { end = end - 1; }
+      push(ref out, text[start .. end]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// Joins physical lines inside parentheses into one logical line and drops
+// the parentheses characters. Comments are stripped per physical line.
+fn dnsx_logical_lines(text: string) -> List[string] {
+  let out = List[string]();
+  let raw = dnsx_split_lines(text);
+  let acc = "";
+  let depth = 0;
+  let li = 0;
+  while li < len(raw) {
+    let line = dnsx_strip_comment(get(ref raw, li));
+    let clean = Buf();
+    let inq = false;
+    let qc = 0;
+    let j = 0;
+    while j < len(line) {
+      let c = byte_at(line, j);
+      if inq {
+        if c == 92 && j + 1 < len(line) {
+          append_u8(ref clean, c);
+          append_u8(ref clean, byte_at(line, j + 1));
+          j = j + 2;
+          continue;
+        }
+        if c == qc { inq = false; }
+        append_u8(ref clean, c);
+      } else {
+        if c == 34 || c == 39 { inq = true; qc = c; append_u8(ref clean, c); }
+        else if c == 40 { depth = depth + 1; append_u8(ref clean, 32); }
+        else if c == 41 { if depth > 0 { depth = depth - 1; } append_u8(ref clean, 32); }
+        else { append_u8(ref clean, c); }
+      }
+      j = j + 1;
+    }
+    let piece = str(bytes(clean));
+    if len(acc) == 0 {
+      acc = piece;
+    } else {
+      acc = acc + " " + dnsx_trim(piece);
+    }
+    if depth == 0 {
+      if len(dnsx_trim(acc)) > 0 { push(ref out, acc); }
+      acc = "";
+    }
+    li = li + 1;
+  }
+  if len(dnsx_trim(acc)) > 0 { push(ref out, acc); }
+  return out;
+}
+
+// ---------------------------------------------------------------- DNSSEC (Ed25519, algorithm 15)
+
+pub fn dns_dnskey_tag(dnskey_rdata: string) -> int {
+  let b = Buf();
+  match dns_rdata_encode(ref b, DNS_T_DNSKEY, dnskey_rdata, "") {
+    Result.Ok(n) => { }
+    Result.Err(e) => { return 0; }
+  }
+  let rb = bytes(b);
+  let ac = 0;
+  let i = 0;
+  while i + 1 < len(rb) {
+    ac = ac + rb[i] * 256 + rb[i + 1];
+    i = i + 2;
+  }
+  if i < len(rb) { ac = ac + rb[i] * 256; }
+  ac = ac + ((ac >> 16) & 65535);
+  return ac & 65535;
+}
+
+fn dnsx_bytes_cmp(a: bytes, b: bytes) -> int {
+  let n = len(a);
+  if len(b) < n { n = len(b); }
+  let i = 0;
+  while i < n {
+    if a[i] < b[i] { return 0 - 1; }
+    if a[i] > b[i] { return 1; }
+    i = i + 1;
+  }
+  if len(a) < len(b) { return 0 - 1; }
+  if len(a) > len(b) { return 1; }
+  return 0;
+}
+
+fn dnsx_rec_rdata_cmp(a: DnsRecord, b: DnsRecord) -> int {
+  let ba = Buf();
+  let bb = Buf();
+  match dns_rdata_encode(ref ba, a.rtype, a.rdata, "") { Result.Ok(n) => { } Result.Err(e) => { } }
+  match dns_rdata_encode(ref bb, b.rtype, b.rdata, "") { Result.Ok(n) => { } Result.Err(e) => { } }
+  let ab = bytes(ba);
+  let bbb = bytes(bb);
+  return dnsx_bytes_cmp(ab, bbb);
+}
+
+fn dnsx_count_labels(name: string) -> int {
+  let n = dns_name_normalize(name);
+  if len(n) == 0 { return 0; }
+  let labels = 1;
+  let i = 0;
+  while i < len(n) {
+    if byte_at(n, i) == 46 { labels = labels + 1; }
+    i = i + 1;
+  }
+  if len(n) >= 2 && byte_at(n, 0) == 42 && byte_at(n, 1) == 46 { labels = labels - 1; }
+  return labels;
+}
+
+fn dnsx_write_canonical_rr(ref out: Buf, rec: DnsRecord, ttl: int) {
+  dns_name_wire(ref out, rec.name);
+  dnsx_put16(ref out, rec.rtype);
+  dnsx_put16(ref out, rec.rclass);
+  dnsx_put32(ref out, ttl);
+  let rb = Buf();
+  match dns_rdata_encode(ref rb, rec.rtype, rec.rdata, "") { Result.Ok(n) => { } Result.Err(e) => { } }
+  let rbytes = bytes(rb);
+  dnsx_put16(ref out, len(rbytes));
+  dnsx_append_bytes_buf(ref out, rbytes);
+}
+
+// RRSIG signing input (RFC 4034 §3.1.8.1): RRSIG rdata prefix + canonical
+// RRset sorted by canonical rdata.
+fn dnsx_rrsig_input(ref out: Buf, ref rrset: List[DnsRecord], type_covered: int,
+                    alg: int, labels: int, orig_ttl: int, exp: int, inc: int,
+                    tag: int, signer: string) {
+  dnsx_put16(ref out, type_covered);
+  append_u8(ref out, alg & 255);
+  append_u8(ref out, labels & 255);
+  dnsx_put32(ref out, orig_ttl);
+  dnsx_put32(ref out, exp);
+  dnsx_put32(ref out, inc);
+  dnsx_put16(ref out, tag);
+  dns_name_wire(ref out, signer);
+  let n = len(rrset);
+  let order = List[int]();
+  let i = 0;
+  while i < n { push(ref order, i); i = i + 1; }
+  i = 1;
+  while i < n {
+    let v = get(ref order, i);
+    let rv = get(ref rrset, v);
+    let j = i - 1;
+    let stop = false;
+    while j >= 0 && !stop {
+      let rj = get(ref rrset, get(ref order, j));
+      if dnsx_rec_rdata_cmp(rj, rv) <= 0 { stop = true; } else {
+        order[j + 1] = get(ref order, j);
+        j = j - 1;
+      }
+    }
+    order[j + 1] = v;
+    i = i + 1;
+  }
+  i = 0;
+  while i < n {
+    dnsx_write_canonical_rr(ref out, get(ref rrset, get(ref order, i)), orig_ttl);
+    i = i + 1;
+  }
+}
+
+// Signs one RRset (all records of the same name/type) and returns the RRSIG
+// presentation rdata. Ed25519 (algorithm 15); signer is the zone apex.
+pub fn dns_sign_rrset(ref rrset: List[DnsRecord], signer: string, key_tag: int,
+                      orig_ttl: int, expiration: int, inception: int,
+                      seed: bytes) -> Result[string, string] {
+  return dns_sign_rrset_alg(ref rrset, signer, key_tag, orig_ttl, expiration,
+                            inception, 15, seed);
+}
+
+// Builds the exact RRSIG signing input for an RRset (exposed for tests and
+// external signing tools).
+pub fn dns_rrsig_signing_input(ref out: Buf, ref rrset: List[DnsRecord],
+                              signer: string, key_tag: int, orig_ttl: int,
+                              expiration: int, inception: int, alg: int) {
+  if len(rrset) == 0 { return; }
+  let first = get(ref rrset, 0);
+  let labels = dnsx_count_labels(first.name);
+  dnsx_rrsig_input(ref out, ref rrset, first.rtype, alg, labels, orig_ttl,
+                    expiration, inception, key_tag, signer);
+}
+
+// alg 15 = Ed25519, alg 13 = ECDSA P-256 SHA-256 (RFC 6605).
+pub fn dns_sign_rrset_alg(ref rrset: List[DnsRecord], signer: string, key_tag: int,
+                          orig_ttl: int, expiration: int, inception: int,
+                          alg: int, secret: bytes) -> Result[string, string] {
+  if len(rrset) == 0 { return Result.Err("empty RRset"); }
+  let first = get(ref rrset, 0);
+  let type_covered = first.rtype;
+  let labels = dnsx_count_labels(first.name);
+  let input = Buf();
+  dnsx_rrsig_input(ref input, ref rrset, type_covered, alg, labels, orig_ttl,
+                    expiration, inception, key_tag, signer);
+  let sig = buffer(64);
+  if alg == 15 {
+    let s15 = ed25519_sign(secret, bytes(input));
+    if len(s15) != 64 { return Result.Err("ed25519_sign failed"); }
+    let i = 0;
+    while i < 64 { sig[i] = s15[i]; i = i + 1; }
+  } else if alg == 13 {
+    let r = buffer(32);
+    let s32 = buffer(32);
+    let digest = sha256(bytes(input));
+    if !ecdsa_sign(secret, digest, ref r, ref s32) {
+      return Result.Err("ecdsa_sign failed");
+    }
+    let i = 0;
+    while i < 32 { sig[i] = r[i]; sig[32 + i] = s32[i]; i = i + 1; }
+  } else {
+    return Result.Err("unsupported DNSSEC algorithm " + str(alg));
+  }
+  let b64 = text_b64_encode_string(bytes(sig));
+  let signer_txt = dns_name_normalize(signer);
+  if len(signer_txt) == 0 { signer_txt = "."; }
+  return Result.Ok(dns_type_name(type_covered) + " " + str(alg) + " " + str(labels) + " " +
+                   str(orig_ttl) + " " + str(expiration) + " " + str(inception) +
+                   " " + str(key_tag) + " " + signer_txt + " " + b64);
+}
+
+pub fn dns_rrsig_covers(rrsig: DnsRecord, rtype: int) -> bool {
+  let toks = dnsx_split_ws(rrsig.rdata);
+  if len(toks) < 9 { return false; }
+  let t = dns_type_from_name(get(ref toks, 0));
+  if t < 0 { t = int(get(ref toks, 0)); }
+  return t == rtype;
+}
+
+// Verifies an RRSIG over an RRset with a DNSKEY rdata (presentation text).
+pub fn dns_verify_rrset(ref rrset: List[DnsRecord], rrsig: DnsRecord,
+                        dnskey_rdata: string) -> bool {
+  if len(rrset) == 0 { return false; }
+  let toks = dnsx_split_ws(rrsig.rdata);
+  if len(toks) != 9 { return false; }
+  let kt = dnsx_split_ws(dnskey_rdata);
+  if len(kt) != 4 { return false; }
+  let covered = dns_type_from_name(get(ref toks, 0));
+  if covered < 0 { covered = int(get(ref toks, 0)); }
+  let alg = int(get(ref toks, 1));
+  let labels = int(get(ref toks, 2));
+  let ttl = int(get(ref toks, 3));
+  let exp = int(get(ref toks, 4));
+  let inc = int(get(ref toks, 5));
+  let tag = int(get(ref toks, 6));
+  let signer = get(ref toks, 7);
+  let kalg = int(get(ref kt, 2));
+  if alg != kalg { return false; }
+  if dns_dnskey_tag(dnskey_rdata) != tag { return false; }
+  // Only the records covered by this signature belong to the RRset.
+  let set = List[DnsRecord]();
+  let i = 0;
+  while i < len(rrset) {
+    let r = get(ref rrset, i);
+    if r.rtype == covered { push(ref set, r); }
+    i = i + 1;
+  }
+  if len(set) == 0 { return false; }
+  let input = Buf();
+  dnsx_rrsig_input(ref input, ref set, covered, alg, labels, ttl, exp, inc,
+                    tag, signer);
+  let kb = Buf();
+  if dnsx_b64_decode_to(ref kb, get(ref kt, 3)) < 0 { return false; }
+  let sb = Buf();
+  if dnsx_b64_decode_to(ref sb, get(ref toks, 8)) < 0 { return false; }
+  let keyb = bytes(kb);
+  let sigb = bytes(sb);
+  if alg == 15 {
+    return ed25519_verify(keyb, bytes(input), sigb);
+  }
+  if alg == 13 {
+    if len(keyb) != 64 || len(sigb) != 64 { return false; }
+    let sec1 = buffer(65);
+    sec1[0] = 4;
+    let i = 0;
+    while i < 64 { sec1[1 + i] = keyb[i]; i = i + 1; }
+    let point = ecdsa_new_point();
+    if !ecdsa_decode(sec1, ref point) { return false; }
+    let r = sigb[0 .. 32];
+    let s32 = sigb[32 .. 64];
+    let digest = sha256(bytes(input));
+    return ecdsa_verify(ref point, digest, r, s32);
+  }
+  if alg == 8 {
+    // DNSKEY RSA public key (RFC 3110): exponent length, exponent, modulus.
+    if len(keyb) < 4 { return false; }
+    let elen = keyb[0];
+    let pos0 = 1;
+    if elen == 0 {
+      if len(keyb) < 3 { return false; }
+      elen = keyb[1] * 256 + keyb[2];
+      pos0 = 3;
+    }
+    if pos0 + elen >= len(keyb) { return false; }
+    let expb = keyb[pos0 .. pos0 + elen];
+    let modb = keyb[pos0 + elen .. len(keyb)];
+    let der = Buf();
+    let body = Buf();
+    dnsx_der_integer(ref body, modb);
+    dnsx_der_integer(ref body, expb);
+    let bb = bytes(body);
+    append_u8(ref der, 48);
+    dnsx_der_len(ref der, len(bb));
+    dnsx_append_bytes_buf(ref der, bb);
+    let derb = bytes(der);
+    let dpos = 0;
+    let e = 0;
+    let ctx = rsa_read_public(derb, ref dpos, ref e);
+    if len(ctx) == 0 { return false; }
+    let digest = sha256(bytes(input));
+    return rsa_verify_sha256(ref ctx, e, digest, sigb);
+  }
+  return false;
+}
+
+fn dnsx_der_len(ref out: Buf, n: int) {
+  if n < 128 {
+    append_u8(ref out, n);
+  } else if n < 256 {
+    append_u8(ref out, 129);
+    append_u8(ref out, n);
+  } else {
+    append_u8(ref out, 130);
+    append_u8(ref out, n / 256);
+    append_u8(ref out, n % 256);
+  }
+}
+
+fn dnsx_der_integer(ref out: Buf, raw: bytes) {
+  let start = 0;
+  while start < len(raw) - 1 && raw[start] == 0 { start = start + 1; }
+  let n = len(raw) - start;
+  let need_zero = n > 0 && (raw[start] & 128) != 0;
+  append_u8(ref out, 2);
+  let lenval = n;
+  if need_zero { lenval = n + 1; }
+  dnsx_der_len(ref out, lenval);
+  if need_zero { append_u8(ref out, 0); }
+  let i = start;
+  while i < len(raw) { append_u8(ref out, raw[i]); i = i + 1; }
+}
+
+// DS rdata (digest type 2 = SHA-256) for a DNSKEY rdata of a zone apex.
+pub fn dns_ds_rdata(origin: string, dnskey_rdata: string) -> string {
+  let b = Buf();
+  dns_name_wire(ref b, origin);
+  let r = Buf();
+  match dns_rdata_encode(ref r, DNS_T_DNSKEY, dnskey_rdata, "") {
+    Result.Ok(n) => { }
+    Result.Err(e) => { return ""; }
+  }
+  let rb = bytes(r);
+  dnsx_append_bytes_buf(ref b, rb);
+  let dig = sha256(bytes(b));
+  let kt = dnsx_split_ws(dnskey_rdata);
+  let alg = 15;
+  if len(kt) >= 3 {
+    match dnsx_parse_int(get(ref kt, 2)) { Result.Ok(v) => { alg = v; } Result.Err(e) => { } }
+  }
+  return str(dns_dnskey_tag(dnskey_rdata)) + " " + str(alg) + " 2 " + text_hex_encode_string(dig);
+}
+
+// Canonical DNS name order (RFC 4034 §6.1): label sequence from the right.
+pub fn dns_name_cmp(a: string, b: string) -> int {
+  let la = dnsx_split_ws(dnsx_dots_to_spaces(dns_name_normalize(a)));
+  let lb = dnsx_split_ws(dnsx_dots_to_spaces(dns_name_normalize(b)));
+  let ia = len(la) - 1;
+  let ib = len(lb) - 1;
+  while ia >= 0 && ib >= 0 {
+    let xa = get(ref la, ia);
+    let xb = get(ref lb, ib);
+    if xa < xb { return 0 - 1; }
+    if xa > xb { return 1; }
+    ia = ia - 1;
+    ib = ib - 1;
+  }
+  if ia < ib { return 0 - 1; }
+  if ia > ib { return 1; }
+  return 0;
+}
+
+fn dnsx_dots_to_spaces(s: string) -> string {
+  let b = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 46 { append_u8(ref b, 32); } else { append_u8(ref b, c); }
+    i = i + 1;
+  }
+  return dnsx_bytes_to_text(b);
+}
+
+// ---------------------------------------------------------------- NSEC3 helpers
+
+fn dns_b32hex_val(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 118 { return c - 87; }
+  if c >= 65 && c <= 86 { return c - 55; }
+  return 0 - 1;
+}
+
+pub fn dns_b32hex_encode(data: bytes) -> string {
+  let alpha = "0123456789abcdefghijklmnopqrstuv";
+  let out = Buf();
+  let bits = 0;
+  let val = 0;
+  let i = 0;
+  while i < len(data) {
+    val = (val << 8) | data[i];
+    bits = bits + 8;
+    while bits >= 5 {
+      bits = bits - 5;
+      append_u8(ref out, byte_at(alpha, (val >> bits) & 31));
+    }
+    val = val & ((1 << bits) - 1);
+    i = i + 1;
+  }
+  if bits > 0 {
+    append_u8(ref out, byte_at(alpha, (val << (5 - bits)) & 31));
+  }
+  return str(bytes(out));
+}
+
+// Decodes unpadded base32hex into `out`; returns bytes written or -1.
+pub fn dns_b32hex_decode(text: string, ref out: bytes) -> int {
+  let bits = 0;
+  let val = 0;
+  let olen = 0;
+  let i = 0;
+  while i < len(text) {
+    let v = dns_b32hex_val(byte_at(text, i));
+    if v < 0 { return 0 - 1; }
+    val = (val << 5) | v;
+    bits = bits + 5;
+    while bits >= 8 {
+      bits = bits - 8;
+      if olen >= len(out) { return 0 - 1; }
+      out[olen] = (val >> bits) & 255;
+      olen = olen + 1;
+    }
+    val = val & ((1 << bits) - 1);
+    i = i + 1;
+  }
+  return olen;
+}
+
+// RFC 5155 NSEC3 hash: base32hex(SHA-1(canonical owner-wire || salt)) iterated.
+pub fn dns_nsec3_hash(name: string, salt: bytes, iterations: int,
+                      ref out: bytes) -> bool {
+  if len(out) < 20 { return false; }
+  if iterations < 0 || iterations > 150 { return false; }
+  let w = Buf();
+  dns_name_wire(ref w, name);
+  let si = 0;
+  while si < len(salt) { append_u8(ref w, salt[si]); si = si + 1; }
+  let digest = sha1(bytes(w));
+  if len(digest) != 20 { return false; }
+  let it = 0;
+  while it < iterations {
+    let b = Buf();
+    let di = 0;
+    while di < 20 { append_u8(ref b, digest[di]); di = di + 1; }
+    si = 0;
+    while si < len(salt) { append_u8(ref b, salt[si]); si = si + 1; }
+    digest = sha1(bytes(b));
+    if len(digest) != 20 { return false; }
+    it = it + 1;
+  }
+  let oi = 0;
+  while oi < 20 { out[oi] = digest[oi]; oi = oi + 1; }
+  return true;
+}
+
+// Hash of `name` using NSEC3 parameters taken from a presentation rdata
+// (`alg flags iterations salt next types...`), returned as base32hex label.
+pub fn dns_nsec3_name_hash(name: string, rdata: string) -> string {
+  let toks = dnsx_split_ws(rdata);
+  if len(toks) < 5 { return ""; }
+  let iters = 0;
+  match dnsx_parse_int(get(ref toks, 2)) {
+    Result.Ok(v) => { iters = v; }
+    Result.Err(e) => { return ""; }
+  }
+  let salt = buffer(255);
+  let slen = 0;
+  if get(ref toks, 3) != "-" {
+    if !text_hex_decode(get(ref toks, 3), ref salt, ref slen) { return ""; }
+  }
+  let sb = salt[0 .. slen];
+  let h = buffer(20);
+  if !dns_nsec3_hash(name, sb, iters, ref h) { return ""; }
+  return dns_b32hex_encode(h);
+}
+
+pub fn dns_nsec3_owner_label(owner: string) -> string {
+  let n = dns_name_normalize(owner);
+  let i = 0;
+  while i < len(n) {
+    if byte_at(n, i) == 46 { return n[0 .. i]; }
+    i = i + 1;
+  }
+  return n;
+}
+
+pub fn dns_nsec3_flags(rdata: string) -> int {
+  let toks = dnsx_split_ws(rdata);
+  if len(toks) < 2 { return 0; }
+  match dnsx_parse_int(get(ref toks, 1)) {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { return 0; }
+  }
+  return 0;
+}
+
+pub fn dns_nsec3_has_type(rdata: string, rtype: int) -> bool {
+  let toks = dnsx_split_ws(rdata);
+  let i = 5;
+  while i < len(toks) {
+    if dns_type_from_name(get(ref toks, i)) == rtype { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// True when target label hash lies strictly between owner label and the next
+// hashed owner label (with wraparound), base32hex order = hash order.
+pub fn dns_nsec3_covers(owner: string, rdata: string, target_label: string) -> bool {
+  let toks = dnsx_split_ws(rdata);
+  if len(toks) < 5 { return false; }
+  let o = dns_name_normalize(dns_nsec3_owner_label(owner));
+  let n = dns_name_normalize(get(ref toks, 4));
+  let t = dns_name_normalize(target_label);
+  if o < n { return o < t && t < n; }
+  if o == n { return t != o; }
+  return t > o || t < n;
+}
+
+// ---------------------------------------------------------------- NSEC helpers
+
+pub fn dns_nsec_next(rdata: string) -> string {
+  let toks = dnsx_split_ws(rdata);
+  if len(toks) == 0 { return ""; }
+  return dns_name_normalize(get(ref toks, 0));
+}
+
+pub fn dns_nsec_has_type(rdata: string, rtype: int) -> bool {
+  let toks = dnsx_split_ws(rdata);
+  let i = 1;
+  while i < len(toks) {
+    if dns_type_from_name(get(ref toks, i)) == rtype { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// True when `owner` < `target` < next(owner) in canonical order, with the
+// wrap of the last NSEC in the chain.
+pub fn dns_nsec_covers(owner: string, rdata: string, target: string) -> bool {
+  let toks = dnsx_split_ws(rdata);
+  if len(toks) < 2 { return false; }
+  let next = dns_name_normalize(get(ref toks, 0));
+  let o = dns_name_normalize(owner);
+  let t = dns_name_normalize(target);
+  if dns_name_cmp(o, next) < 0 {
+    return dns_name_cmp(o, t) < 0 && dns_name_cmp(t, next) < 0;
+  }
+  return dns_name_cmp(o, t) < 0 || dns_name_cmp(t, next) < 0;
+}
+
+fn dnsx_nsec_find_exact(ref z: DnsZone, name: string) -> DnsRecord {
+  let i = dnsx_lower_bound(ref z, name);
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.name != name { break; }
+    if r.rtype == DNS_T_NSEC { return r; }
+    i = i + 1;
+  }
+  return DnsRecord { name: "", rtype: 0, rclass: 0, ttl: 0, rdata: "" };
+}
+
+// Binary search the canonically sorted NSEC chain for the record covering
+// `target` (falls back to a linear scan if the index is empty/stale).
+fn dnsx_nsec_find_cover(ref z: DnsZone, target: string) -> DnsRecord {
+  if len(z.nsecs) > 0 {
+    let lo = 0;
+    let hi = len(z.nsecs);
+    while lo < hi {
+      let mid = (lo + hi) / 2;
+      if dns_name_cmp(get(ref z.nsecs, mid).name, target) <= 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    let idx = lo - 1;
+    if idx < 0 { idx = len(z.nsecs) - 1; }
+    let cand = get(ref z.nsecs, idx);
+    if dns_nsec_covers(cand.name, cand.rdata, target) { return cand; }
+  }
+  let i = 0;
+  while i < len(z.nsecs) {
+    let r = get(ref z.nsecs, i);
+    if dns_nsec_covers(r.name, r.rdata, target) { return r; }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.rtype == DNS_T_NSEC && dns_nsec_covers(r.name, r.rdata, target) { return r; }
+    i = i + 1;
+  }
+  return DnsRecord { name: "", rtype: 0, rclass: 0, ttl: 0, rdata: "" };
+}
+
+fn dnsx_nsec_push(ref z: DnsZone, rec: DnsRecord, ref out: List[DnsRecord]) {
+  if rec.rtype != DNS_T_NSEC { return; }
+  push(ref out, rec);
+  dnsx_add_rrsigs(ref z, rec.name, DNS_T_NSEC, ref out);
+}
+
+// ---------------------------------------------------------------- NSEC3 proof
+
+fn dnsx_nsec3_lower_bound(ref z: DnsZone, name: string) -> int {
+  let lo = 0;
+  let hi = len(z.nsec3s);
+  while lo < hi {
+    let mid = (lo + hi) / 2;
+    if dns_name_cmp(get(ref z.nsec3s, mid).name, name) < 0 { lo = mid + 1; }
+    else { hi = mid; }
+  }
+  return lo;
+}
+
+fn dnsx_nsec3_first(ref z: DnsZone, origin: string) -> DnsRecord {
+  if len(z.nsec3s) > 0 {
+    let lb = dnsx_nsec3_lower_bound(ref z, origin);
+    let i = lb;
+    while i < len(z.nsec3s) {
+      let r = get(ref z.nsec3s, i);
+      if dns_name_in_zone(r.name, origin) { return r; }
+      i = i + 1;
+    }
+    i = 0;
+    while i < lb {
+      let r = get(ref z.nsec3s, i);
+      if dns_name_in_zone(r.name, origin) { return r; }
+      i = i + 1;
+    }
+    return DnsRecord { name: "", rtype: 0, rclass: DNS_C_IN, ttl: 0, rdata: "" };
+  }
+  let i = 0;
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.rtype == DNS_T_NSEC3 && dns_name_in_zone(r.name, origin) { return r; }
+    i = i + 1;
+  }
+  return DnsRecord { name: "", rtype: 0, rclass: DNS_C_IN, ttl: 0, rdata: "" };
+}
+
+fn dnsx_nsec3_owner(origin: string, label: string) -> string {
+  if origin == "" { return label; }
+  return label + "." + origin;
+}
+
+fn dnsx_nsec3_find_exact(ref z: DnsZone, origin: string, label: string) -> DnsRecord {
+  let owner = dnsx_nsec3_owner(origin, label);
+  if len(z.nsec3s) > 0 {
+    let idx = dnsx_nsec3_lower_bound(ref z, owner);
+    if idx < len(z.nsec3s) {
+      let r = get(ref z.nsec3s, idx);
+      if r.rtype == DNS_T_NSEC3 && dns_name_cmp(r.name, owner) == 0 { return r; }
+    }
+    return DnsRecord { name: "", rtype: 0, rclass: DNS_C_IN, ttl: 0, rdata: "" };
+  }
+  let i = 0;
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.rtype == DNS_T_NSEC3 && r.name == owner { return r; }
+    i = i + 1;
+  }
+  return DnsRecord { name: "", rtype: 0, rclass: DNS_C_IN, ttl: 0, rdata: "" };
+}
+
+fn dnsx_nsec3_find_cover(ref z: DnsZone, origin: string, label: string) -> DnsRecord {
+  let target = dnsx_nsec3_owner(origin, label);
+  if len(z.nsec3s) > 0 {
+    // Sorted canonical owner index: the predecessor of the target owner
+    // name in the same zone is the NSEC3 interval that covers it.
+    let lb = dnsx_nsec3_lower_bound(ref z, target);
+    let i = lb - 1;
+    while i >= 0 {
+      let r = get(ref z.nsec3s, i);
+      if dns_name_in_zone(r.name, origin) {
+        if dns_nsec3_covers(r.name, r.rdata, label) { return r; }
+        break;
+      }
+      i = i - 1;
+    }
+    // Wrap: target sorts before the first hash in the zone; last is owner.
+    i = len(z.nsec3s) - 1;
+    while i >= 0 {
+      let r = get(ref z.nsec3s, i);
+      if dns_name_in_zone(r.name, origin) {
+        if dns_nsec3_covers(r.name, r.rdata, label) { return r; }
+        break;
+      }
+      i = i - 1;
+    }
+    return DnsRecord { name: "", rtype: 0, rclass: DNS_C_IN, ttl: 0, rdata: "" };
+  }
+  let i = 0;
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.rtype == DNS_T_NSEC3 && dns_name_in_zone(r.name, origin) &&
+       dns_nsec3_covers(r.name, r.rdata, label) { return r; }
+    i = i + 1;
+  }
+  return DnsRecord { name: "", rtype: 0, rclass: DNS_C_IN, ttl: 0, rdata: "" };
+}
+
+fn dnsx_nsec3_push(ref z: DnsZone, rec: DnsRecord, ref out: List[DnsRecord]) {
+  if rec.rtype != DNS_T_NSEC3 { return; }
+  let i = 0;
+  while i < len(out) {
+    let r = get(ref out, i);
+    if r.rtype == DNS_T_NSEC3 && r.name == rec.name { return; }
+    i = i + 1;
+  }
+  push(ref out, rec);
+  dnsx_add_rrsigs(ref z, rec.name, DNS_T_NSEC3, ref out);
+}
+
+fn dnsx_nsec3_nodata(ref z: DnsZone, qname: string, ref out: List[DnsRecord]) {
+  let params = dnsx_nsec3_first(ref z, z.origin);
+  if params.rtype != DNS_T_NSEC3 { return; }
+  let h = dns_nsec3_name_hash(qname, params.rdata);
+  if h == "" { return; }
+  let ex = dnsx_nsec3_find_exact(ref z, z.origin, h);
+  if ex.rtype == DNS_T_NSEC3 { dnsx_nsec3_push(ref z, ex, ref out); return; }
+  let cov = dnsx_nsec3_find_cover(ref z, z.origin, h);
+  dnsx_nsec3_push(ref z, cov, ref out);
+}
+
+fn dnsx_nsec3_nxdomain(ref z: DnsZone, qname: string, ref out: List[DnsRecord]) {
+  let params = dnsx_nsec3_first(ref z, z.origin);
+  if params.rtype != DNS_T_NSEC3 { return; }
+  let origin = z.origin;
+  let encloser = origin;
+  let parent = dnsx_parent(qname);
+  let searching = true;
+  while searching {
+    let ph = dns_nsec3_name_hash(parent, params.rdata);
+    if ph != "" && dnsx_nsec3_find_exact(ref z, origin, ph).rtype == DNS_T_NSEC3 {
+      encloser = parent;
+      searching = false;
+    } else if parent == origin || parent == "" {
+      encloser = parent;
+      searching = false;
+    } else {
+      parent = dnsx_parent(parent);
+    }
+  }
+  let eh = dns_nsec3_name_hash(encloser, params.rdata);
+  if eh != "" { dnsx_nsec3_push(ref z, dnsx_nsec3_find_exact(ref z, origin, eh), ref out); }
+  let next_closer = qname;
+  let np = dnsx_parent(next_closer);
+  let moving = true;
+  while moving && next_closer != "" {
+    if np == encloser { moving = false; }
+    else if np == "" { moving = false; }
+    else { next_closer = np; np = dnsx_parent(next_closer); }
+  }
+  let nch = dns_nsec3_name_hash(next_closer, params.rdata);
+  if nch != "" { dnsx_nsec3_push(ref z, dnsx_nsec3_find_cover(ref z, origin, nch), ref out); }
+  let wild = "*." + encloser;
+  if encloser == "" { wild = "*"; }
+  let wh = dns_nsec3_name_hash(wild, params.rdata);
+  if wh != "" && dnsx_nsec3_find_exact(ref z, origin, wh).rtype != DNS_T_NSEC3 {
+    dnsx_nsec3_push(ref z, dnsx_nsec3_find_cover(ref z, origin, wh), ref out);
+  }
+}
+
+// NSEC proof for NODATA: the NSEC at the name (type absent), or the NSEC
+// covering it when the name is an empty non-terminal.
+fn dnsx_nsec_nodata(ref z: DnsZone, qname: string, ref out: List[DnsRecord]) {
+  if dnsx_nsec3_first(ref z, z.origin).rtype == DNS_T_NSEC3 {
+    dnsx_nsec3_nodata(ref z, qname, ref out);
+    return;
+  }
+  let exact = dnsx_nsec_find_exact(ref z, qname);
+  if exact.rtype == DNS_T_NSEC {
+    dnsx_nsec_push(ref z, exact, ref out);
+    return;
+  }
+  let cov = dnsx_nsec_find_cover(ref z, qname);
+  dnsx_nsec_push(ref z, cov, ref out);
+}
+
+// NSEC proof for NXDOMAIN: covering NSEC for qname plus covering NSEC for
+// the wildcard at the closest encloser (when the wildcard does not exist).
+fn dnsx_nsec_nxdomain(ref z: DnsZone, qname: string, ref out: List[DnsRecord]) {
+  if dnsx_nsec3_first(ref z, z.origin).rtype == DNS_T_NSEC3 {
+    dnsx_nsec3_nxdomain(ref z, qname, ref out);
+    return;
+  }
+  let cov = dnsx_nsec_find_cover(ref z, qname);
+  dnsx_nsec_push(ref z, cov, ref out);
+  // Closest encloser: deepest ancestor that owns an NSEC (or the apex).
+  let encloser = z.origin;
+  let parent = dnsx_parent(qname);
+  let searching = true;
+  while searching {
+    if dnsx_nsec_find_exact(ref z, parent).rtype == DNS_T_NSEC {
+      encloser = parent;
+      searching = false;
+    } else if parent == z.origin || parent == "" {
+      encloser = parent;
+      searching = false;
+    } else {
+      parent = dnsx_parent(parent);
+    }
+  }
+  let wild = "*." + encloser;
+  if dnsx_nsec_find_exact(ref z, wild).rtype == DNS_T_NSEC { return; }
+  let wcov = dnsx_nsec_find_cover(ref z, wild);
+  if wcov.rtype == DNS_T_NSEC && wcov.name != cov.name {
+    dnsx_nsec_push(ref z, wcov, ref out);
+  }
+}
+
+// ---------------------------------------------------------------- zone lookup
+
+pub fn dns_zone_soa(ref z: DnsZone) -> DnsRecord {
+  let i = dnsx_lower_bound(ref z, z.origin);
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.name != z.origin { break; }
+    if r.rtype == DNS_T_SOA { return r; }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.rtype == DNS_T_SOA { return r; }
+    i = i + 1;
+  }
+  return DnsRecord { name: z.origin, rtype: DNS_T_SOA, rclass: DNS_C_IN, ttl: 0,
+                     rdata: "" };
+}
+
+fn dnsx_records_at(ref z: DnsZone, name: string, ref out: List[DnsRecord]) -> int {
+  let n = 0;
+  let i = dnsx_lower_bound(ref z, name);
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.name != name { break; }
+    push(ref out, r);
+    n = n + 1;
+    i = i + 1;
+  }
+  return n;
+}
+
+fn dnsx_type_at(ref z: DnsZone, name: string, rtype: int, ref out: List[DnsRecord]) -> int {
+  let n = 0;
+  let i = dnsx_lower_bound(ref z, name);
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.name != name { break; }
+    if rtype == DNS_T_ANY || r.rtype == rtype {
+      push(ref out, r);
+      n = n + 1;
+    }
+    i = i + 1;
+  }
+  return n;
+}
+
+fn dnsx_add_rrsigs(ref z: DnsZone, name: string, rtype: int,
+                   ref out: List[DnsRecord]) {
+  let i = dnsx_lower_bound(ref z, name);
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if r.name != name { break; }
+    if r.rtype == DNS_T_RRSIG && dns_rrsig_covers(r, rtype) {
+      push(ref out, r);
+    }
+    i = i + 1;
+  }
+}
+
+fn dnsx_push_soa(ref z: DnsZone, ref out: List[DnsRecord]) {
+  let soa = dns_zone_soa(ref z);
+  push(ref out, soa);
+  dnsx_add_rrsigs(ref z, soa.name, DNS_T_SOA, ref out);
+}
+
+fn dnsx_add_ns(ref z: DnsZone, ref out: List[DnsRecord]) {
+  dnsx_type_at(ref z, z.origin, DNS_T_NS, ref out);
+  dnsx_add_rrsigs(ref z, z.origin, DNS_T_NS, ref out);
+}
+
+fn dnsx_add_glue(ref z: DnsZone, ref ns: List[DnsRecord],
+                 ref out: List[DnsRecord]) {
+  let i = 0;
+  while i < len(ns) {
+    let n = get(ref ns, i);
+    if n.rtype == DNS_T_NS {
+      let target = n.rdata;
+      let j = dnsx_lower_bound(ref z, target);
+      while j < len(z.records) {
+        let r = get(ref z.records, j);
+        if r.name != target { break; }
+        if r.rtype == DNS_T_A || r.rtype == DNS_T_AAAA { push(ref out, r); }
+        j = j + 1;
+      }
+    }
+    i = i + 1;
+  }
+}
+
+// Closest delegation point at or above `q` (strictly below the apex), or "".
+fn dnsx_delegation(ref z: DnsZone, q: string) -> string {
+  let cur = q;
+  while cur != z.origin && cur != "" {
+    let ns = List[DnsRecord]();
+    if dnsx_type_at(ref z, cur, DNS_T_NS, ref ns) > 0 { return cur; }
+    cur = dnsx_parent(cur);
+  }
+  return "";
+}
+
+// Answers a query for `name`/`qtype` from `z`. Fills the three caller-owned
+// lists (start empty). Return codes: 0 authoritative NOERROR (answer or
+// NODATA), 3 NXDOMAIN, 5 REFUSED (outside the zone), 6 referral (NOERROR,
+// non-authoritative, NS in authority and glue in additional).
+pub fn dns_zone_answer(ref z: DnsZone, name: string, qtype: int,
+                      ref answers: List[DnsRecord],
+                      ref authority: List[DnsRecord],
+                      ref additional: List[DnsRecord]) -> int {
+  let q = dns_name_normalize(name);
+  if !dns_name_in_zone(q, z.origin) {
+    return 5;
+  }
+  // Delegation below the apex: referral, never authoritative. A DS query
+  // at the delegation point itself is answered by the parent zone.
+  let del = dnsx_delegation(ref z, q);
+  if del != "" && !(del == q && qtype == DNS_T_DS) {
+    dnsx_type_at(ref z, del, DNS_T_NS, ref authority);
+    dnsx_add_glue(ref z, ref authority, ref additional);
+    return 6;
+  }
+  let found = dnsx_type_at(ref z, q, qtype, ref answers);
+  if found > 0 {
+    dnsx_add_rrsigs(ref z, q, qtype, ref answers);
+    dnsx_add_ns(ref z, ref authority);
+    dnsx_add_glue(ref z, ref authority, ref additional);
+    return 0;
+  }
+  // CNAME at the exact name: answer it and chase inside the zone.
+  let cname = List[DnsRecord]();
+  let has_cname = dnsx_type_at(ref z, q, DNS_T_CNAME, ref cname) > 0;
+  if has_cname && qtype != DNS_T_CNAME {
+    let target = get(ref cname, 0);
+    push(ref answers, target);
+    dnsx_add_rrsigs(ref z, q, DNS_T_CNAME, ref answers);
+    let cur = target.rdata;
+    let hops = 0;
+    let done = false;
+    while hops < 8 && !done {
+      if !dns_name_in_zone(cur, z.origin) { done = true; continue; }
+      let hit = dnsx_type_at(ref z, cur, qtype, ref answers);
+      if hit > 0 {
+        dnsx_add_rrsigs(ref z, cur, qtype, ref answers);
+        done = true;
+        continue;
+      }
+      let next = List[DnsRecord]();
+      if dnsx_type_at(ref z, cur, DNS_T_CNAME, ref next) > 0 {
+        push(ref answers, get(ref next, 0));
+        cur = get(ref next, 0).rdata;
+        hops = hops + 1;
+      } else {
+        done = true;
+      }
+    }
+    dnsx_add_ns(ref z, ref authority);
+    dnsx_add_glue(ref z, ref authority, ref additional);
+    return 0;
+  }
+  // Exact name exists with other types -> NODATA.
+  let any = List[DnsRecord]();
+  if dnsx_records_at(ref z, q, ref any) > 0 {
+    dnsx_push_soa(ref z, ref authority);
+    dnsx_nsec_nodata(ref z, q, ref authority);
+    return 0;
+  }
+  // Wildcard: closest encloser wildcard, walking up to the apex.
+  let parent = dnsx_parent(q);
+  let searching = true;
+  while searching {
+    if !dns_name_in_zone(parent, z.origin) {
+      searching = false;
+      continue;
+    }
+    let wild = "*." + parent;
+    let wrec = List[DnsRecord]();
+    if dnsx_records_at(ref z, wild, ref wrec) > 0 {
+      let i = 0;
+      while i < len(wrec) {
+        let r = get(ref wrec, i);
+        if r.rtype == DNS_T_CNAME {
+          if qtype != DNS_T_CNAME {
+            let rr = DnsRecord { name: q, rtype: r.rtype, rclass: r.rclass, ttl: r.ttl, rdata: r.rdata };
+            push(ref answers, rr);
+            dnsx_add_ns(ref z, ref authority);
+            dnsx_add_glue(ref z, ref authority, ref additional);
+            return 0;
+          }
+        } else if qtype == DNS_T_ANY || r.rtype == qtype {
+          let rr = DnsRecord { name: q, rtype: r.rtype, rclass: r.rclass, ttl: r.ttl, rdata: r.rdata };
+          push(ref answers, rr);
+        }
+        i = i + 1;
+      }
+      if len(answers) > 0 {
+        // RRSIGs for the wildcard owner are rewritten to the query name.
+        let sigs = List[DnsRecord]();
+        dnsx_add_rrsigs(ref z, wild, qtype, ref sigs);
+        let si = 0;
+        while si < len(sigs) {
+          let sr = get(ref sigs, si);
+          push(ref answers, DnsRecord { name: q, rtype: sr.rtype, rclass: sr.rclass, ttl: sr.ttl, rdata: sr.rdata });
+          si = si + 1;
+        }
+        dnsx_add_ns(ref z, ref authority);
+        dnsx_add_glue(ref z, ref authority, ref additional);
+        return 0;
+      }
+      // Wildcard exists but not for this type: NODATA with its denial.
+      dnsx_push_soa(ref z, ref authority);
+      if dnsx_nsec3_first(ref z, z.origin).rtype == DNS_T_NSEC3 {
+        dnsx_nsec3_nodata(ref z, wild, ref authority);
+      } else {
+        let wns = dnsx_nsec_find_exact(ref z, wild);
+        dnsx_nsec_push(ref z, wns, ref authority);
+      }
+      return 0;
+    }
+    if parent == z.origin || parent == "" {
+      searching = false;
+    } else {
+      parent = dnsx_parent(parent);
+    }
+  }
+  // Empty non-terminal: some record exists strictly below q, so the name
+  // exists -> NODATA, not NXDOMAIN.
+  let ei = 0;
+  while ei < len(z.records) {
+    let er = get(ref z.records, ei);
+    if er.name != q && dns_name_in_zone(er.name, q) && dns_name_in_zone(er.name, z.origin) {
+      dnsx_push_soa(ref z, ref authority);
+      dnsx_nsec_nodata(ref z, q, ref authority);
+      return 0;
+    }
+    ei = ei + 1;
+  }
+  // NXDOMAIN with SOA in authority and NSEC denial proof.
+  dnsx_push_soa(ref z, ref authority);
+  dnsx_nsec_nxdomain(ref z, q, ref authority);
+  return 3;
+}
+
+
+// ---------------------------------------------------------------- zone text writer
+
+fn dnsx_dot_name(name: string) -> string {
+  if len(name) == 0 { return "."; }
+  return name + ".";
+}
+
+fn dnsx_rdata_abs_text(rtype: int, rdata: string) -> string {
+  let toks = dnsx_split_ws(rdata);
+  if rtype == DNS_T_NS || rtype == DNS_T_CNAME || rtype == DNS_T_PTR {
+    return dnsx_dot_name(rdata);
+  }
+  if rtype == DNS_T_MX && len(toks) == 2 {
+    return get(ref toks, 0) + " " + dnsx_dot_name(get(ref toks, 1));
+  }
+  if rtype == DNS_T_SOA && len(toks) == 7 {
+    return dnsx_dot_name(get(ref toks, 0)) + " " + dnsx_dot_name(get(ref toks, 1)) + " " +
+           get(ref toks, 2) + " " + get(ref toks, 3) + " " + get(ref toks, 4) + " " +
+           get(ref toks, 5) + " " + get(ref toks, 6);
+  }
+  if rtype == DNS_T_SRV && len(toks) == 4 {
+    return get(ref toks, 0) + " " + get(ref toks, 1) + " " + get(ref toks, 2) + " " +
+           dnsx_dot_name(get(ref toks, 3));
+  }
+  if rtype == DNS_T_RRSIG && len(toks) == 9 {
+    return get(ref toks, 0) + " " + get(ref toks, 1) + " " + get(ref toks, 2) + " " +
+           get(ref toks, 3) + " " + get(ref toks, 4) + " " + get(ref toks, 5) + " " +
+           get(ref toks, 6) + " " + dnsx_dot_name(get(ref toks, 7)) + " " + get(ref toks, 8);
+  }
+  if rtype == DNS_T_NSEC && len(toks) >= 2 {
+    let out = dnsx_dot_name(get(ref toks, 0));
+    let i = 1;
+    while i < len(toks) {
+      out = out + " " + get(ref toks, i);
+      i = i + 1;
+    }
+    return out;
+  }
+  return rdata;
+}
+
+pub fn dns_record_zone_line(r: DnsRecord) -> string {
+  let owner = dnsx_dot_name(r.name);
+  let rd = dnsx_rdata_abs_text(r.rtype, r.rdata);
+  if r.rtype == DNS_T_TXT && !(len(rd) > 0 && byte_at(rd, 0) == 34) {
+    rd = "\"" + rd + "\"";
+  }
+  return owner + " " + str(r.ttl) + " IN " + dns_type_name(r.rtype) + " " + rd + "\n";
+}
+
+// Formats all records of `origin` in z as a master zone file.
+pub fn dns_zone_text(ref z: DnsZone, origin: string) -> string {
+  let out = Buf();
+  let oh = dnsx_dot_name(dns_name_normalize(origin));
+  append_bytes(ref out, "$ORIGIN " + oh + "\n$TTL 300\n");
+  let i = 0;
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if dns_name_in_zone(r.name, origin) {
+      append_bytes(ref out, dns_record_zone_line(r));
+    }
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+// ---------------------------------------------------------------- AXFR helpers
+
+pub fn dns_zone_serial(ref z: DnsZone) -> int {
+  let soa = dns_zone_soa(ref z);
+  let toks = dnsx_split_ws(soa.rdata);
+  if len(toks) < 3 { return 0; }
+  match dnsx_parse_int(get(ref toks, 2)) {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { return 0; }
+  }
+}
+
+// Fills `out` with the zone records for an AXFR answer: SOA first, every
+// other record, SOA last.
+pub fn dns_zone_axfr_records(ref z: DnsZone, ref out: List[DnsRecord]) -> int {
+  let soa = dns_zone_soa(ref z);
+  push(ref out, soa);
+  let i = 0;
+  while i < len(z.records) {
+    let r = get(ref z.records, i);
+    if dns_name_in_zone(r.name, z.origin) &&
+       !(r.rtype == DNS_T_SOA && r.name == z.origin) {
+      push(ref out, r);
+    }
+    i = i + 1;
+  }
+  push(ref out, soa);
+  return len(out);
+}
+
+// ---------------------------------------------------------------- TSIG
+// RFC 8945 TSIG keyed by HMAC-SHA1/224/256/384/512.
+
+const DNS_TSIG_FUDGE = 300;
+
+pub fn dns_tsig_alg_full_len(alg: string) -> int {
+  let a = dns_name_normalize(alg);
+  if a == "hmac-sha1" || a == "hmac-sha1-96" { return 20; }
+  if a == "hmac-sha224" || a == "hmac-sha224-128" { return 28; }
+  if a == "hmac-sha256" || a == "hmac-sha256-128" { return 32; }
+  if a == "hmac-sha384" || a == "hmac-sha384-192" { return 48; }
+  if a == "hmac-sha512" || a == "hmac-sha512-256" { return 64; }
+  return 0;
+}
+
+// Output MAC length for an algorithm name: full length for full names,
+// fixed truncated length for RFC 4635/8945 truncated names.
+pub fn dns_tsig_alg_mac_len(alg: string) -> int {
+  let a = dns_name_normalize(alg);
+  if a == "hmac-sha1" { return 20; }
+  if a == "hmac-sha1-96" { return 12; }
+  if a == "hmac-sha224" { return 28; }
+  if a == "hmac-sha224-128" { return 16; }
+  if a == "hmac-sha256" { return 32; }
+  if a == "hmac-sha256-128" { return 16; }
+  if a == "hmac-sha384" { return 48; }
+  if a == "hmac-sha384-192" { return 24; }
+  if a == "hmac-sha512" { return 64; }
+  if a == "hmac-sha512-256" { return 32; }
+  return 0;
+}
+
+// RFC 8945 §5.2.2.1 security floor: larger of 10 octets and half hash output.
+pub fn dns_tsig_alg_min_mac(alg: string) -> int {
+  let full = dns_tsig_alg_full_len(alg);
+  if full <= 0 { return 0; }
+  let half = full / 2;
+  if half < 10 { return 10; }
+  return half;
+}
+
+pub fn dns_tsig_alg_supported(alg: string) -> bool {
+  return dns_tsig_alg_mac_len(alg) > 0;
+}
+
+fn dns_tsig_hmac(alg: string, key: bytes, data: bytes) -> bytes {
+  let a = dns_name_normalize(alg);
+  if a == "hmac-sha1" || a == "hmac-sha1-96" { return hmac_sha1(key, data); }
+  if a == "hmac-sha224" || a == "hmac-sha224-128" { return hmac_sha224(key, data); }
+  if a == "hmac-sha384" || a == "hmac-sha384-192" { return hmac_sha384(key, data); }
+  if a == "hmac-sha512" || a == "hmac-sha512-256" { return hmac_sha512(key, data); }
+  return hmac_sha256(key, data);
+}
+
+fn dnsx_b64_into(s: string, ref out: bytes) -> int {
+  let n = 0;
+  if !text_b64_decode(s, ref out, ref n) { return 0 - 1; }
+  return n;
+}
+
+fn dnsx_put48(ref out: Buf, v: int) {
+  append_u8(ref out, (v >> 40) & 255);
+  append_u8(ref out, (v >> 32) & 255);
+  append_u8(ref out, (v >> 24) & 255);
+  append_u8(ref out, (v >> 16) & 255);
+  append_u8(ref out, (v >> 8) & 255);
+  append_u8(ref out, v & 255);
+}
+
+fn dnsx_read48(msg: bytes, off: int) -> int {
+  let v = 0;
+  let i = 0;
+  while i < 6 {
+    v = v * 256 + msg[off + i];
+    i = i + 1;
+  }
+  return v;
+}
+
+fn dnsx_append_bytes_buf(ref out: Buf, data: bytes) {
+  let i = 0;
+  while i < len(data) {
+    append_u8(ref out, data[i]);
+    i = i + 1;
+  }
+}
+
+// TSIG variables (RFC 8945 §4.3.3): key name, class ANY, TTL 0, algorithm,
+// time signed, fudge, error, other len + other data.
+fn dnsx_tsig_vars(ref out: Buf, key_name: string, time_signed: int, fudge: int,
+                  error: int, other: bytes, alg: string) {
+  dns_name_wire(ref out, key_name);
+  dnsx_put16(ref out, 255);
+  dnsx_put32(ref out, 0);
+  dns_name_wire(ref out, alg);
+  dnsx_put48(ref out, time_signed);
+  dnsx_put16(ref out, fudge);
+  dnsx_put16(ref out, error);
+  dnsx_put16(ref out, len(other));
+  dnsx_append_bytes_buf(ref out, other);
+}
+
+// Appends a TSIG record to `base` (the unsigned message with its ARCOUNT not
+// yet counting TSIG) and writes the result into `final`. `request_mac` is
+// empty for a request and the request's MAC for a response; for multi-message
+// AXFR it is the previous message's MAC. `mac_out` receives this MAC.
+pub fn dns_tsig_sign(ref final: Buf, base: bytes, key_name: string,
+                     secret_b64: string, request_mac: bytes, now_sec: int,
+                     error: int, ref mac_out: Buf) -> Result[int, string] {
+  return dns_tsig_sign_alg(ref final, base, key_name, secret_b64, request_mac,
+                           now_sec, error, "hmac-sha256", ref mac_out);
+}
+
+pub fn dns_tsig_sign_alg(ref final: Buf, base: bytes, key_name: string,
+                         secret_b64: string, request_mac: bytes, now_sec: int,
+                         error: int, alg: string,
+                         ref mac_out: Buf) -> Result[int, string] {
+  return dnsx_tsig_sign_core(ref final, base, key_name, secret_b64,
+                             request_mac, now_sec, error, alg, 0, 0, ref mac_out);
+}
+
+// Generic MAC truncation with RFC 8945 floor (larger of 10 and half hash).
+pub fn dns_tsig_sign_mac_alg(ref final: Buf, base: bytes, key_name: string,
+                             secret_b64: string, request_mac: bytes,
+                             now_sec: int, error: int, alg: string,
+                             mac_len: int, ref mac_out: Buf) -> Result[int, string] {
+  return dnsx_tsig_sign_core(ref final, base, key_name, secret_b64,
+                             request_mac, now_sec, error, alg, 0, mac_len,
+                             ref mac_out);
+}
+
+// RFC 8945 §5.3.1: a continuation message in a signed multi-message
+// response digests the prior MAC, the message, and only the TSIG timers.
+pub fn dns_tsig_sign_continued_alg(ref final: Buf, base: bytes,
+                                   key_name: string, secret_b64: string,
+                                   prior_mac: bytes, now_sec: int, alg: string,
+                                   ref mac_out: Buf) -> Result[int, string] {
+  return dnsx_tsig_sign_core(ref final, base, key_name, secret_b64,
+                             prior_mac, now_sec, 0, alg, 1, 0, ref mac_out);
+}
+
+pub fn dns_tsig_sign_continued_mac_alg(ref final: Buf, base: bytes,
+                                       key_name: string, secret_b64: string,
+                                       prior_mac: bytes, now_sec: int,
+                                       alg: string, mac_len: int,
+                                       ref mac_out: Buf) -> Result[int, string] {
+  return dnsx_tsig_sign_core(ref final, base, key_name, secret_b64,
+                             prior_mac, now_sec, 0, alg, 1, mac_len,
+                             ref mac_out);
+}
+
+fn dnsx_tsig_sign_core(ref final: Buf, base: bytes, key_name: string,
+                       secret_b64: string, request_mac: bytes, now_sec: int,
+                       error: int, alg: string, timers_only: int,
+                       mac_override: int, ref mac_out: Buf) -> Result[int, string] {
+  let algorithm = dns_name_normalize(alg);
+  if !dns_tsig_alg_supported(algorithm) {
+    return Result.Err("unsupported TSIG algorithm");
+  }
+  let full_len = dns_tsig_alg_full_len(algorithm);
+  let defined_len = dns_tsig_alg_mac_len(algorithm);
+  let floor = dns_tsig_alg_min_mac(algorithm);
+  let out_len = defined_len;
+  if mac_override > 0 {
+    if defined_len < full_len {
+      if mac_override != defined_len {
+        return Result.Err("truncated TSIG algorithm has fixed MAC length");
+      }
+    } else {
+      if mac_override < floor || mac_override > full_len {
+        return Result.Err("TSIG MAC length below security floor or above hash");
+      }
+      out_len = mac_override;
+    }
+  }
+  if defined_len == full_len && len(request_mac) > out_len &&
+     len(request_mac) <= full_len {
+    out_len = len(request_mac);
+  }
+  if out_len < floor || out_len > full_len {
+    return Result.Err("TSIG MAC length below security floor");
+  }
+  let sec = buffer(len(secret_b64) + 4);
+  let n = dnsx_b64_into(secret_b64, ref sec);
+  if n <= 0 { return Result.Err("bad TSIG secret"); }
+  let ar = dnsx_u16(base, 10) + 1;
+  let i = 0;
+  while i < len(base) {
+    if i == 10 { append_u8(ref final, ar / 256); }
+    else if i == 11 { append_u8(ref final, ar % 256); }
+    else { append_u8(ref final, base[i]); }
+    i = i + 1;
+  }
+  let digest = Buf();
+  if len(request_mac) > 0 {
+    dnsx_put16(ref digest, len(request_mac));
+    dnsx_append_bytes_buf(ref digest, request_mac);
+  }
+  dnsx_append_bytes_buf(ref digest, base);
+  if timers_only == 1 {
+    dnsx_put48(ref digest, now_sec);
+    dnsx_put16(ref digest, DNS_TSIG_FUDGE);
+  } else {
+    let empty = buffer(0);
+    dnsx_tsig_vars(ref digest, key_name, now_sec, DNS_TSIG_FUDGE, error, empty,
+                   algorithm);
+  }
+  let key = sec[0 .. n];
+  let full_mac = dns_tsig_hmac(algorithm, key, bytes(digest));
+  let mac = full_mac[0 .. out_len];
+  dnsx_append_bytes_buf(ref mac_out, mac);
+  // TSIG RR: name, type, class ANY, TTL 0, rdata
+  dns_name_wire(ref final, key_name);
+  dnsx_put16(ref final, DNS_T_TSIG);
+  dnsx_put16(ref final, 255);
+  dnsx_put32(ref final, 0);
+  let rd = Buf();
+  dns_name_wire(ref rd, algorithm);
+  dnsx_put48(ref rd, now_sec);
+  dnsx_put16(ref rd, DNS_TSIG_FUDGE);
+  dnsx_put16(ref rd, len(mac));
+  dnsx_append_bytes_buf(ref rd, mac);
+  dnsx_put16(ref rd, dnsx_u16(base, 0));
+  dnsx_put16(ref rd, error);
+  dnsx_put16(ref rd, 0);
+  let rdb = bytes(rd);
+  dnsx_put16(ref final, len(rdb));
+  dnsx_append_bytes_buf(ref final, rdb);
+  return Result.Ok(len(mac));
+}
+
+// Returns the owner name of the TSIG record (last record of additional), or
+// "" when the message has no TSIG.
+pub fn dns_tsig_key_name(msg: bytes) -> string {
+  if len(msg) < 12 { return ""; }
+  let h = dns_header_parse(msg);
+  let off = 12;
+  let qi = 0;
+  while qi < h.qd {
+    let nm = dns_name_parse(msg, off);
+    if !nm.ok { return ""; }
+    off = nm.next + 4;
+    qi = qi + 1;
+  }
+  let total = h.an + h.ns + h.ar;
+  let i = 0;
+  while i < total {
+    let nm = dns_name_parse(msg, off);
+    if !nm.ok { return ""; }
+    let p = nm.next;
+    if p + 10 > len(msg) { return ""; }
+    let rtype = dnsx_u16(msg, p);
+    let rdlen = dnsx_u16(msg, p + 8);
+    let rd = p + 10;
+    if rd + rdlen > len(msg) { return ""; }
+    if rtype == DNS_T_TSIG && i == total - 1 { return nm.name; }
+    off = rd + rdlen;
+    i = i + 1;
+  }
+  return "";
+}
+
+// Returns the algorithm name of the TSIG record (last record of additional),
+// or "" when the message has no TSIG.
+pub fn dns_tsig_algorithm(msg: bytes) -> string {
+  if len(msg) < 12 { return ""; }
+  let h = dns_header_parse(msg);
+  let off = 12;
+  let qi = 0;
+  while qi < h.qd {
+    let nm = dns_name_parse(msg, off);
+    if !nm.ok { return ""; }
+    off = nm.next + 4;
+    qi = qi + 1;
+  }
+  let total = h.an + h.ns + h.ar;
+  let i = 0;
+  while i < total {
+    let nm = dns_name_parse(msg, off);
+    if !nm.ok { return ""; }
+    let p = nm.next;
+    if p + 10 > len(msg) { return ""; }
+    let rtype = dnsx_u16(msg, p);
+    let rdlen = dnsx_u16(msg, p + 8);
+    let rd = p + 10;
+    if rd + rdlen > len(msg) { return ""; }
+    if rtype == DNS_T_TSIG && i == total - 1 {
+      let alg = dns_name_parse(msg, rd);
+      if !alg.ok || alg.next > rd + rdlen { return ""; }
+      return dns_name_normalize(alg.name);
+    }
+    off = rd + rdlen;
+    i = i + 1;
+  }
+  return "";
+}
+
+// Verifies the TSIG of `msg`. `request_mac` is empty when verifying a
+// request and the request MAC when verifying a response. On success writes
+// this message's MAC into mac_out and returns true.
+pub fn dns_tsig_verify(msg: bytes, key_name: string, secret_b64: string,
+                       request_mac: bytes, now_sec: int,
+                       ref mac_out: Buf) -> bool {
+  let alg = dns_tsig_algorithm(msg);
+  if alg == "" { return false; }
+  return dns_tsig_verify_alg(msg, key_name, secret_b64, request_mac, now_sec,
+                             alg, ref mac_out);
+}
+
+// Strict verification against the key's configured algorithm.
+pub fn dns_tsig_verify_alg(msg: bytes, key_name: string, secret_b64: string,
+                           request_mac: bytes, now_sec: int, alg: string,
+                           ref mac_out: Buf) -> bool {
+  return dnsx_tsig_verify_core(msg, key_name, secret_b64, request_mac,
+                              now_sec, alg, 0, 0, ref mac_out);
+}
+
+// Verification with an operator minimum MAC length policy (bytes).
+pub fn dns_tsig_verify_policy_alg(msg: bytes, key_name: string,
+                                  secret_b64: string, request_mac: bytes,
+                                  now_sec: int, alg: string, min_mac: int,
+                                  ref mac_out: Buf) -> bool {
+  return dnsx_tsig_verify_core(msg, key_name, secret_b64, request_mac,
+                              now_sec, alg, 0, min_mac, ref mac_out);
+}
+
+// RFC 8945 §5.3.1 continuation message: prior MAC + message + TSIG timers.
+pub fn dns_tsig_verify_continued_alg(msg: bytes, key_name: string,
+                                     secret_b64: string, prior_mac: bytes,
+                                     now_sec: int, alg: string,
+                                     ref mac_out: Buf) -> bool {
+  return dnsx_tsig_verify_core(msg, key_name, secret_b64, prior_mac,
+                              now_sec, alg, 1, 0, ref mac_out);
+}
+
+pub fn dns_tsig_verify_continued_policy_alg(msg: bytes, key_name: string,
+                                            secret_b64: string,
+                                            prior_mac: bytes, now_sec: int,
+                                            alg: string, min_mac: int,
+                                            ref mac_out: Buf) -> bool {
+  return dnsx_tsig_verify_core(msg, key_name, secret_b64, prior_mac,
+                              now_sec, alg, 1, min_mac, ref mac_out);
+}
+
+fn dnsx_tsig_verify_core(msg: bytes, key_name: string, secret_b64: string,
+                         request_mac: bytes, now_sec: int, alg: string,
+                         timers_only: int, min_mac: int,
+                         ref mac_out: Buf) -> bool {
+  if len(msg) < 12 { return false; }
+  let expected_alg = dns_name_normalize(alg);
+  if !dns_tsig_alg_supported(expected_alg) { return false; }
+  let sec = buffer(len(secret_b64) + 4);
+  let n = dnsx_b64_into(secret_b64, ref sec);
+  if n <= 0 { return false; }
+  let h = dns_header_parse(msg);
+  let off = 12;
+  let qi = 0;
+  while qi < h.qd {
+    let nm = dns_name_parse(msg, off);
+    if !nm.ok { return false; }
+    off = nm.next + 4;
+    qi = qi + 1;
+  }
+  let total = h.an + h.ns + h.ar;
+  let tsig_start = 0 - 1;
+  let rd_off = 0;
+  let rd_len = 0;
+  let owner = "";
+  let i = 0;
+  while i < total {
+    let start = off;
+    let nm = dns_name_parse(msg, off);
+    if !nm.ok { return false; }
+    let p = nm.next;
+    if p + 10 > len(msg) { return false; }
+    let rtype = dnsx_u16(msg, p);
+    let rdlen = dnsx_u16(msg, p + 8);
+    let rd = p + 10;
+    if rd + rdlen > len(msg) { return false; }
+    if rtype == DNS_T_TSIG && i == total - 1 {
+      tsig_start = start;
+      rd_off = rd;
+      rd_len = rdlen;
+      owner = nm.name;
+    }
+    off = rd + rdlen;
+    i = i + 1;
+  }
+  if tsig_start < 0 { return false; }
+  if owner != dns_name_normalize(key_name) { return false; }
+  let rec_alg = dns_name_parse(msg, rd_off);
+  if !rec_alg.ok || dns_name_normalize(rec_alg.name) != expected_alg { return false; }
+  let p = rec_alg.next;
+  if p + 10 > rd_off + rd_len { return false; }
+  let time_signed = dnsx_read48(msg, p);
+  let fudge = dnsx_u16(msg, p + 6);
+  let maclen = dnsx_u16(msg, p + 8);
+  let mac_off = p + 10;
+  if mac_off + maclen + 6 > rd_off + rd_len { return false; }
+  let full_len = dns_tsig_alg_full_len(expected_alg);
+  let defined_len = dns_tsig_alg_mac_len(expected_alg);
+  let floor = dns_tsig_alg_min_mac(expected_alg);
+  if min_mac > floor { floor = min_mac; }
+  if maclen > full_len || maclen < floor { return false; }
+  if defined_len < full_len && maclen != defined_len { return false; }
+  let orig_id = dnsx_u16(msg, mac_off + maclen);
+  let error = dnsx_u16(msg, mac_off + maclen + 2);
+  let other_len = dnsx_u16(msg, mac_off + maclen + 4);
+  let other_off = mac_off + maclen + 6;
+  if other_off + other_len > rd_off + rd_len { return false; }
+  let diff = now_sec - time_signed;
+  if diff < 0 { diff = 0 - diff; }
+  if diff > fudge { return false; }
+  // Unsigned message: bytes before TSIG, ARCOUNT-1.
+  let ar = dnsx_u16(msg, 10) - 1;
+  let base = Buf();
+  let k = 0;
+  while k < tsig_start {
+    if k == 10 { append_u8(ref base, ar / 256); }
+    else if k == 11 { append_u8(ref base, ar % 256); }
+    else { append_u8(ref base, msg[k]); }
+    k = k + 1;
+  }
+  let digest = Buf();
+  if len(request_mac) > 0 {
+    dnsx_put16(ref digest, len(request_mac));
+    dnsx_append_bytes_buf(ref digest, request_mac);
+  }
+  dnsx_append_bytes_buf(ref digest, bytes(base));
+  if timers_only == 1 {
+    dnsx_put48(ref digest, time_signed);
+    dnsx_put16(ref digest, fudge);
+  } else {
+    let other = msg[other_off .. other_off + other_len];
+    dnsx_tsig_vars(ref digest, owner, time_signed, fudge, error, other,
+                   expected_alg);
+  }
+  let key = sec[0 .. n];
+  let expect_full = dns_tsig_hmac(expected_alg, key, bytes(digest));
+  if len(expect_full) < maclen { return false; }
+  let expect = expect_full[0 .. maclen];
+  let got = msg[mac_off .. mac_off + maclen];
+  if !const_eq(expect, got) { return false; }
+  dnsx_append_bytes_buf(ref mac_out, got);
+  return true;
+}

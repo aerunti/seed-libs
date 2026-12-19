@@ -1,0 +1,60 @@
+// mailstore_condstore_test.sd — CONDSTORE/QRESYNC modseq + tombstones.
+import "../src/mailstore.sd";
+import "../../fs/src/fs.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { print("FAIL: " + msg); die("mailstore condstore test failed: " + msg); }
+}
+
+fn main() {
+  let tmp = "";
+  match fs_temp_dir("ms-condstore-") {
+    Result.Ok(p) => { tmp = p; }
+    Result.Err(e) => { die("tmp: " + e); }
+  }
+  let db = mailstore_open(tmp, "u1");
+  check(db != 0, "open");
+  let inbox = mailstore_mailbox_id(db, "INBOX");
+  let hm0 = mailstore_mailbox_highestmodseq(db, inbox);
+  check(hm0 >= 1, "initial highestmodseq >= 1");
+  let raw = "From: a@example.com\r\nSubject: modseq\r\n\r\nbody\r\n";
+  let u1 = mailstore_append(db, tmp, "u1", inbox, raw, 0, 1700000000);
+  check(u1 == 1, "append uid1");
+  let hm1 = mailstore_mailbox_highestmodseq(db, inbox);
+  check(hm1 > hm0, "append bumps highestmodseq " + str(hm0) + " -> " + str(hm1));
+  let m = MailstoreMsg { uid: 0, flags: 0, size: 0, internal_date: 0, sha256: "", msg_id: 0, modseq: 0 };
+  check(mailstore_get(db, inbox, 1, ref m), "get");
+  check(m.modseq == hm1, "message modseq equals highest " + str(m.modseq) + "/" + str(hm1));
+  check(mailstore_set_flags(db, inbox, 1, 1), "set flags");
+  let m2 = MailstoreMsg { uid: 0, flags: 0, size: 0, internal_date: 0, sha256: "", msg_id: 0, modseq: 0 };
+  check(mailstore_get(db, inbox, 1, ref m2), "get2");
+  check(m2.modseq > m.modseq, "flag store bumps modseq");
+  check(mailstore_mailbox_highestmodseq(db, inbox) == m2.modseq, "flags bumps highest");
+  let before_delete = m2.modseq;
+  check(mailstore_delete_message(db, tmp, "u1", inbox, 1), "delete");
+  let hm2 = mailstore_mailbox_highestmodseq(db, inbox);
+  check(hm2 > before_delete, "delete/expunge bumps highest " + str(hm2));
+  let tomb = List[int]();
+  check(mailstore_tombstones(db, inbox, before_delete, ref tomb), "tombstones");
+  check(len(tomb) == 1 && get(ref tomb, 0) == 1, "tombstone uid1");
+  let tomb_old = List[int]();
+  check(mailstore_tombstones(db, inbox, hm2, ref tomb_old), "tombstones since hm2");
+  check(len(tomb_old) == 0, "older tombstone filtered");
+  // Another mailbox is independent apart from sharing the global modseq.
+  let junk = mailstore_mailbox_id(db, "Junk");
+  let th = List[int]();
+  check(mailstore_tombstones(db, junk, 0, ref th), "junk tombstones");
+  check(len(th) == 0, "no cross-mailbox tombstones");
+  // Second expunge + copy to another mailbox keeps tombstones per mailbox.
+  let u2 = mailstore_append(db, tmp, "u1", inbox, raw + "2", 0, 1700000100);
+  check(u2 == 2, "append uid2");
+  let u3 = mailstore_copy(db, tmp, "u1", inbox, 2, junk);
+  check(u3 == 1, "copy uid1 to junk");
+  check(mailstore_delete_message(db, tmp, "u1", inbox, 2), "delete uid2");
+  let t2 = List[int]();
+  check(mailstore_tombstones(db, inbox, before_delete, ref t2), "tombstones2");
+  check(len(t2) == 2 && get(ref t2, 0) == 1 && get(ref t2, 1) == 2, "two tombstones ascending");
+  mailstore_close(db);
+  let ign = fs_remove(tmp + "/accounts/u1/index.db");
+  print("ok");
+}

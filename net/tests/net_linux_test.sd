@@ -49,6 +49,12 @@ fn main() {
       }
       close(listener);
       check(client_ok, "round trip completed");
+      // The accepted connection can leave a server-side TIME_WAIT entry;
+      // net_listen's SO_REUSEADDR must let an immediate rebind succeed.
+      match net_listen(address, port) {
+        Result.Err(error) => { die("rebind after TIME_WAIT failed: " + error); }
+        Result.Ok(rebound) => { close(rebound); }
+      }
     }
   }
   print("ok");

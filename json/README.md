@@ -1,6 +1,6 @@
 # json
 
-Experimental flat JSON document model for Seed. The API stores parsed nodes in parallel arenas so callers can inspect nested documents without recursive value copies.
+Flat JSON document model for Seed. The API stores parsed nodes in parallel arenas so callers can inspect nested documents without recursive value copies. The DOM is schema-free: callers validate root type, required fields, field types and domain constraints themselves (`tests/json_test.sd` pins that pattern).
 
 ## Safe parsing of external input
 

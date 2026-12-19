@@ -1,0 +1,342 @@
+// End-to-end OIDC flow over the neutral persist contract:
+// discovery -> authorization transaction (one-time state) -> PKCE code
+// exchange against a disposable local HTTPS provider -> RS256 ID-token
+// verification -> external-identity mapping -> session issuance, plus
+// unlinked-identity denial, unknown-kid cooldown, JWKS refresh and expiry.
+//
+// Usage: oidc_persist_e2e_test PROVIDER_BASE_URL CLIENT_ID CLIENT_SECRET
+// Run with SSL_CERT_FILE pointing at the fixture's ca.pem.
+import "../src/web_auth_oidc_persist.sd";
+import "../../datetime/src/datetime.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("oidc persist e2e test failed: " + message); }
+}
+
+fn fresh_token() -> string {
+  let token = "";
+  match web_auth_token_new() {
+    Result.Ok(value) => { token = value; }
+    Result.Err(error) => { die("token: " + error); }
+  }
+  return token;
+}
+
+// Runs the full login transaction and code exchange for one subject. The
+// fourth code field tells the fixture to activate its second signing key.
+fn login_token(ref handle: DbHandle, ref socket: file,
+    provider: WebAuthOidcProvider, client_id: string, client_secret: string,
+    now: int, subject: string, rotate: bool, ref nonce_out: string) -> string {
+  let state = "";
+  let tx = WebAuthOidcLoginTransaction { state_hash: "", nonce: "",
+      code_verifier: "", expires_at: 0, consumed: false };
+  match web_auth_oidc_transaction_new(now, 300, ref state, ref tx) {
+    Result.Ok(created) => { check(created, "transaction created"); }
+    Result.Err(error) => { die("transaction_new failed: " + error); }
+  }
+  match web_auth_persist_oidc_transaction_store(ref handle, ref socket,
+      tx.state_hash, tx.nonce, tx.code_verifier, "https://app.example.test/callback",
+      tx.expires_at, now) {
+    Result.Ok(stored) => { check(stored, "transaction stored"); }
+    Result.Err(error) => { die("transaction store failed: " + error); }
+  }
+  let consumed_hash = "";
+  let consumed_nonce = "";
+  let consumed_verifier = "";
+  let consumed_redirect = "";
+  let consumed_expiry = 0;
+  match web_auth_persist_oidc_transaction_consume(ref handle, ref socket,
+      state, now + 1, ref consumed_hash, ref consumed_nonce,
+      ref consumed_verifier, ref consumed_redirect, ref consumed_expiry) {
+    Result.Ok(consumed) => {
+      check(consumed, "state consumes once");
+      check(consumed_hash == tx.state_hash &&
+          consumed_nonce == tx.nonce &&
+          consumed_verifier == tx.code_verifier &&
+          consumed_redirect == "https://app.example.test/callback" &&
+          consumed_expiry == tx.expires_at,
+          "consume returns stored transaction values");
+    }
+    Result.Err(error) => { die("transaction consume failed: " + error); }
+  }
+  let replay_hash = "";
+  let replay_nonce = "";
+  let replay_verifier = "";
+  let replay_redirect = "";
+  let replay_expiry = 0;
+  match web_auth_persist_oidc_transaction_consume(ref handle, ref socket,
+      state, now + 1, ref replay_hash, ref replay_nonce,
+      ref replay_verifier, ref replay_redirect, ref replay_expiry) {
+    Result.Ok(replayed) => { check(!replayed, "state replay refused"); }
+    Result.Err(error) => { die("replay check failed: " + error); }
+  }
+  let challenge = "";
+  match web_auth_oidc_pkce_challenge(consumed_verifier) {
+    Result.Ok(value) => { challenge = value; }
+    Result.Err(error) => { die("PKCE challenge failed: " + error); }
+  }
+  let code = consumed_nonce + "|" + challenge + "|" + subject;
+  if rotate { code = code + "|rotate"; }
+  let consumed_tx = WebAuthOidcLoginTransaction {
+    state_hash: consumed_hash, nonce: consumed_nonce,
+    code_verifier: consumed_verifier, expires_at: consumed_expiry,
+    consumed: true
+  };
+  let token = "";
+  match web_auth_oidc_code_exchange(provider, client_id, client_secret, code,
+      "https://app.example.test/callback", consumed_tx, now + 1) {
+    Result.Ok(value) => { token = value; }
+    Result.Err(error) => { die("code exchange failed: " + error); }
+  }
+  nonce_out = consumed_nonce;
+  return token;
+}
+
+fn scenario(ref handle: DbHandle, ref socket: file, base_url: string,
+    client_id: string, client_secret: string) {
+  let now = time_now_seconds();
+  check(now > 0, "current time available");
+  match web_auth_persist_migrate_all(ref handle, ref socket, now) {
+    Result.Ok(applied) => { check(applied, "neutral auth migrations apply"); }
+    Result.Err(error) => { die("neutral auth migration failed: " + error); }
+  }
+
+  let provider = WebAuthOidcProvider {
+    issuer: "", authorization_endpoint: "", token_endpoint: "",
+    jwks_uri: "", basic_client_auth_supported: false,
+    post_client_auth_supported: false, public_client_auth_supported: false
+  };
+  match web_auth_oidc_discover(base_url + "/.well-known/openid-configuration",
+      base_url, ref provider) {
+    Result.Ok(found) => {
+      check(found && provider.issuer == base_url &&
+          provider.token_endpoint == base_url + "/token" &&
+          provider.jwks_uri == base_url + "/jwks",
+          "discovery resolves the local provider");
+    }
+    Result.Err(error) => { die("discovery failed: " + error); }
+  }
+
+  let user_id = 0;
+  match web_auth_persist_user_create(ref handle, ref socket,
+      "linked@example.test", "Linked User", "link-pass", now, ref user_id) {
+    Result.Ok(created) => { check(created && user_id > 0, "local user created"); }
+    Result.Err(error) => { die("user create failed: " + error); }
+  }
+  match web_auth_persist_external_identity_link(ref handle, ref socket,
+      "issuer_subject", provider.issuer, "sub-linked", user_id, now) {
+    Result.Ok(linked) => { check(linked, "external identity linked"); }
+    Result.Err(error) => { die("identity link failed: " + error); }
+  }
+  match web_auth_persist_external_identity_link(ref handle, ref socket,
+      "issuer_subject", provider.issuer, "sub-linked", user_id, now) {
+    Result.Ok(linked) => { check(!linked, "repeated link is idempotent"); }
+    Result.Err(error) => { die("identity relink failed: " + error); }
+  }
+
+  let linked_nonce = "";
+  let token_linked = login_token(ref handle, ref socket, provider, client_id,
+      client_secret, now, "sub-linked", false, ref linked_nonce);
+  let jwks = "";
+  let cache_rc = web_auth_oidc_persist_jwks_cached(ref handle, ref socket,
+      provider, token_linked, now + 1, 300, 60, ref jwks);
+  check(cache_rc == 1, "first JWKS cache fetch succeeds");
+  let identity = WebAuthOidcIdentity {
+    issuer: "", subject: "", email: "", email_verified: false,
+    display_name: "", tenant_id: "", object_id: ""
+  };
+  match web_auth_oidc_id_token_verify(token_linked, jwks, provider.issuer,
+      client_id, linked_nonce, now + 1, ref identity) {
+    Result.Ok(valid) => {
+      check(valid && identity.subject == "sub-linked" &&
+          identity.issuer == provider.issuer,
+          "linked ID token verifies with the cached JWKS");
+    }
+    Result.Err(error) => { die("linked token verify failed: " + error); }
+  }
+  let linked_user = 0;
+  match web_auth_persist_external_identity_user(ref handle, ref socket,
+      "issuer_subject", identity.issuer, identity.subject, ref linked_user) {
+    Result.Ok(found) => {
+      check(found && linked_user == user_id,
+          "linked identity maps to the local user");
+    }
+    Result.Err(error) => { die("linked identity lookup failed: " + error); }
+  }
+
+  // Unlinked identity: the token is valid but no local account is linked, so
+  // login is denied (never linked automatically from claims/email).
+  let unlinked_nonce = "";
+  let token_unlinked = login_token(ref handle, ref socket, provider,
+      client_id, client_secret, now, "sub-unlinked", false, ref unlinked_nonce);
+  let unlinked_identity = WebAuthOidcIdentity {
+    issuer: "", subject: "", email: "", email_verified: false,
+    display_name: "", tenant_id: "", object_id: ""
+  };
+  match web_auth_oidc_id_token_verify(token_unlinked, jwks, provider.issuer,
+      client_id, unlinked_nonce, now + 1, ref unlinked_identity) {
+    Result.Ok(valid) => { check(valid, "unlinked ID token is cryptographically valid"); }
+    Result.Err(error) => { die("unlinked token verify failed: " + error); }
+  }
+  let unlinked_user = 0;
+  match web_auth_persist_external_identity_user(ref handle, ref socket,
+      "issuer_subject", provider.issuer, "sub-unlinked", ref unlinked_user) {
+    Result.Ok(found) => {
+      check(!found && unlinked_user == 0, "unlinked identity is denied");
+    }
+    Result.Err(error) => { die("unlinked lookup failed: " + error); }
+  }
+
+  // Linked-account session issuance over the neutral contract.
+  let session_token = fresh_token();
+  let csrf_token = fresh_token();
+  let expiry = 0;
+  match web_auth_persist_session_create(ref handle, ref socket, linked_user,
+      session_token, csrf_token, now + 2, 600) {
+    Result.Ok(value) => { expiry = value; }
+    Result.Err(error) => { die("session create failed: " + error); }
+  }
+  check(expiry == now + 602, "session expiry set");
+  let session_user = 0;
+  let session_csrf = "";
+  let session_expiry = 0;
+  match web_auth_persist_session_lookup(ref handle, ref socket,
+      session_token, now + 3, ref session_user, ref session_csrf,
+      ref session_expiry) {
+    Result.Ok(found) => {
+      check(found && session_user == user_id && session_expiry == expiry &&
+          web_auth_persist_csrf_valid(session_csrf, csrf_token),
+          "linked-account session issues and resolves");
+    }
+    Result.Err(error) => { die("session lookup failed: " + error); }
+  }
+
+  // Key rotation: a token signed with a new kid cannot refresh a fresh cache
+  // inside the cooldown; after the cooldown the refresh fetches the new key.
+  let rotated_nonce = "";
+  let token_rotated = login_token(ref handle, ref socket, provider, client_id,
+      client_secret, now, "sub-linked", true, ref rotated_nonce);
+  let stale_jwks = "";
+  let cooldown_rc = web_auth_oidc_persist_jwks_cached(ref handle, ref socket,
+      provider, token_rotated, now + 2, 300, 60, ref stale_jwks);
+  check(cooldown_rc == 1, "cooldown returns the fresh cached JWKS");
+  let rotated_identity = WebAuthOidcIdentity {
+    issuer: "", subject: "", email: "", email_verified: false,
+    display_name: "", tenant_id: "", object_id: ""
+  };
+  match web_auth_oidc_id_token_verify(token_rotated, stale_jwks,
+      provider.issuer, client_id, rotated_nonce, now + 2, ref rotated_identity) {
+    Result.Ok(valid) => { die("unknown kid token verified inside cooldown"); }
+    Result.Err(error) => { check(len(error) > 0, "unknown kid refused inside cooldown"); }
+  }
+  let refreshed_jwks = "";
+  let refresh_rc = web_auth_oidc_persist_jwks_cached(ref handle, ref socket,
+      provider, token_rotated, now + 62, 300, 60, ref refreshed_jwks);
+  check(refresh_rc == 1, "JWKS refresh after cooldown succeeds");
+  let refreshed_identity = WebAuthOidcIdentity {
+    issuer: "", subject: "", email: "", email_verified: false,
+    display_name: "", tenant_id: "", object_id: ""
+  };
+  match web_auth_oidc_id_token_verify(token_rotated, refreshed_jwks,
+      provider.issuer, client_id, rotated_nonce, now + 62,
+      ref refreshed_identity) {
+    Result.Ok(valid) => {
+      check(valid && refreshed_identity.subject == "sub-linked",
+          "rotated ID token verifies after JWKS refresh");
+    }
+    Result.Err(error) => { die("rotated token verify failed: " + error); }
+  }
+
+  // Expired cache entry requires a new claim/fetch and then verifies again.
+  let later = now + 62 + 300 + 5;
+  let later_jwks = "";
+  let expiry_rc = web_auth_oidc_persist_jwks_cached(ref handle, ref socket,
+      provider, token_rotated, later, 300, 60, ref later_jwks);
+  check(expiry_rc == 1 && len(later_jwks) > 0,
+      "expired JWKS cache refreshes after a new claim");
+  let later_identity = WebAuthOidcIdentity {
+    issuer: "", subject: "", email: "", email_verified: false,
+    display_name: "", tenant_id: "", object_id: ""
+  };
+  match web_auth_oidc_id_token_verify(token_rotated, later_jwks,
+      provider.issuer, client_id, rotated_nonce, later, ref later_identity) {
+    Result.Ok(valid) => { check(valid, "token verifies with refreshed expired cache"); }
+    Result.Err(error) => { die("post-expiry verify failed: " + error); }
+  }
+}
+
+fn reset_tables(ref handle: DbHandle, ref socket: file, cascade: bool) {
+  let suffix = "";
+  if cascade { suffix = " cascade"; }
+  let tables = List[string]();
+  push(ref tables, "seedweb_external_identities");
+  push(ref tables, "seedweb_sessions");
+  push(ref tables, "seedweb_user_roles");
+  push(ref tables, "seedweb_role_permissions");
+  push(ref tables, "seedweb_roles");
+  push(ref tables, "seedweb_oidc_transactions");
+  push(ref tables, "seedweb_oidc_jwks_cache");
+  push(ref tables, "seedweb_users");
+  push(ref tables, "seedweb_migrations");
+  let i = 0;
+  while i < len(tables) {
+    let dropped = db_exec(ref handle, ref socket,
+        "drop table if exists " + get(ref tables, i) + suffix);
+    let _ok = db_result_ok(ref dropped);
+    i = i + 1;
+  }
+}
+
+fn sqlite_live(base_url: string, client_id: string, client_secret: string) {
+  let error = "";
+  let handle = db_open_sqlite(":memory:", ref error);
+  check(db_backend_name(handle.backend) == "sqlite", "open sqlite: " + error);
+  let socket = db_dummy_socket();
+  scenario(ref handle, ref socket, base_url, client_id, client_secret);
+  let closed = db_close(ref handle, socket);
+  check(closed, "close sqlite");
+}
+
+fn mysql_live(base_url: string, client_id: string, client_secret: string) {
+  match db_socket_open_mysql("127.0.0.1", 3306, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_MYSQL);
+      reset_tables(ref handle, ref socket, false);
+      scenario(ref handle, ref socket, base_url, client_id, client_secret);
+      let closed = db_close(ref handle, socket);
+      check(closed, "close mysql");
+    }
+    Result.Err(error) => {
+      print("skip mysql oidc e2e (no server): " + error);
+    }
+  }
+}
+
+fn postgres_live(base_url: string, client_id: string, client_secret: string) {
+  match db_socket_open_postgres("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_POSTGRES);
+      reset_tables(ref handle, ref socket, true);
+      scenario(ref handle, ref socket, base_url, client_id, client_secret);
+      let closed = db_close(ref handle, socket);
+      check(closed, "close postgres");
+    }
+    Result.Err(error) => {
+      print("skip postgres oidc e2e (no server): " + error);
+    }
+  }
+}
+
+fn main() {
+  let a = args();
+  if len(a) != 3 {
+    die("usage: oidc_persist_e2e_test PROVIDER_BASE_URL CLIENT_ID CLIENT_SECRET");
+  }
+  let base_url = get(ref a, 0);
+  let client_id = get(ref a, 1);
+  let client_secret = get(ref a, 2);
+  sqlite_live(base_url, client_id, client_secret);
+  mysql_live(base_url, client_id, client_secret);
+  postgres_live(base_url, client_id, client_secret);
+  print("ok");
+}

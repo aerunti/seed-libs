@@ -81,5 +81,7 @@ pub fn psys_kill(pid: int, signal: int) -> int {
 }
 
 pub fn psys_exit(code: int) {
-  die("proc_spawn is not supported on this target");
+  // Fallback backend: avoid calling the `die` builtin here because a tool that
+  // imports vendor/process.sd may define its own private `die` helper.
+  exit(1);
 }

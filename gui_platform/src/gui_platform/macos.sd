@@ -1,0 +1,768 @@
+import "std.os";
+// gui_platform/macos.sd — AppKit backend for the macOS target.
+//
+// Selected by the compiler's target-import override for gui_platform.sd. All
+// AppKit/Cocoa types, events and drawing stay in native/macos.m; this file only
+// declares scalar FFI entry points and maps failures to Result.Err.
+
+extern fn sgp_path_lstat_kind(path: ptr u8) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_path_delete_allowed(path: ptr u8) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_test_accessibility_notifications(platform: int, window: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_test_run_external_ax_probe(probe_path: ptr u8, label: ptr u8,
+    timeout_ms: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_open() -> int from "libseed_gui_macos.so";
+extern fn sgp_close(platform: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_flush(platform: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_dpi(platform: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_window_create(platform: int, parent: int, x: int, y: int,
+                            width: int, height: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_destroy(platform: int, window: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_show(platform: int, window: int, visible: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_move(platform: int, window: int, x: int, y: int,
+                          width: int, height: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_fill(platform: int, window: int, rgb: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_text(platform: int, window: int, x: int, y: int,
+                          text: ptr u8, length: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_focus(platform: int, window: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_close_protocol(platform: int, window: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_title(platform: int, window: int, title: ptr u8,
+                           length: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_pixel(platform: int, window: int, x: int, y: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_window_fill_rect(platform: int, window: int, packed: ptr u8,
+    packed_len: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_window_text_rgb(platform: int, window: int, packed: ptr u8,
+    packed_len: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_sandbox_confine(root: ptr u8, control: ptr u8, program: ptr u8,
+    capabilities: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_terminal_start_confined(program: ptr u8, arguments: ptr u8,
+    directory: ptr u8, columns: int, rows: int, policy: ptr u8) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_clipboard_set(platform: int, text: ptr u8, length: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_clipboard_get(platform: int, out: ptr u8, capacity: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_pick_folder(platform: int, title: ptr u8, title_len: int,
+                         out: ptr u8, capacity: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_dialog_run(platform: int, kind: int, packed: ptr u8,
+                          packed_len: int, out: ptr u8, capacity: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_next_event(platform: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_event_window(platform: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_event_x(platform: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_event_y(platform: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_event_key(platform: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_event_char(platform: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_test_click(platform: int, x: int, y: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_test_resize(platform: int, width: int, height: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_test_click_window(platform: int, window: int, x: int, y: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_test_key(platform: int, character: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_test_dialog_click(platform: int, x: int, y: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_test_drag_window(platform: int, window: int, x1: int, y1: int,
+                              x2: int, y2: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_window_accessible(platform: int, window: int, packed: ptr u8,
+                                packed_len: int) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_window_accessible_state(platform: int, window: int, flags: int,
+                                      actions: int) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_window_accessible_text(platform: int, window: int, text: ptr u8,
+                                     text_len: int, caret: int) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_test_ax_snapshot(platform: int, window: int, out: ptr u8,
+                               capacity: int) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_test_ax_press(platform: int, window: int, label: ptr u8,
+                            label_len: int) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_event_ime_text(platform: int, out: ptr u8, capacity: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_event_ime_cursor(platform: int) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_test_ime_mark(platform: int, window: int, text: ptr u8,
+                            text_len: int, selected_location: int) -> int
+  from "libseed_gui_macos.so";
+
+pub fn gui_platform_pick_folder(platform: int, title: string)
+  -> Result[string, string] {
+  let raw = bytes(title);
+  let output = buffer(131072);
+  let length = 0;
+  unsafe {
+    length = sgp_pick_folder(platform, bytes_ptr(raw), len(raw),
+      bytes_ptr(output), 131072);
+  }
+  if length == -2 { return Result.Err("Folder picker result exceeded its read buffer"); }
+  if length < 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+fn gui_platform_dialog_run(platform: int, kind: int, packed: string,
+                            capacity: int) -> Result[string, string] {
+  let raw = bytes(packed);
+  let output = buffer(capacity);
+  let length = 0;
+  unsafe {
+    length = sgp_dialog_run(platform, kind, bytes_ptr(raw), len(raw),
+      bytes_ptr(output), capacity);
+  }
+  if length == -2 { return Result.Err("dialog result exceeds its read buffer"); }
+  if length < 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_dialog_input(platform: int, title: string, prompt: string,
+                                 action: string) -> Result[string, string] {
+  let packed = title + str(rune(0)) + prompt + str(rune(0)) + action;
+  return gui_platform_dialog_run(platform, 0, packed, 131072);
+}
+
+pub fn gui_platform_dialog_password(platform: int, title: string,
+                                    prompt: string) -> Result[string, string] {
+  let packed = title + str(rune(0)) + prompt + str(rune(0));
+  return gui_platform_dialog_run(platform, 1, packed, 4096);
+}
+
+pub fn gui_platform_dialog_select(platform: int, title: string, prompt: string,
+                                  items: string) -> Result[string, string] {
+  if len(items) == 0 || len(items) > 524288 {
+    return Result.Err("Selection list is empty or exceeds 512 KiB");
+  }
+  let packed = title + str(rune(0)) + prompt + str(rune(0)) + items;
+  return gui_platform_dialog_run(platform, 2, packed, 4096);
+}
+
+pub fn gui_platform_dialog_quick_open(platform: int, title: string,
+    prompt: string, items: string) -> Result[string, string] {
+  if len(items) == 0 || len(items) > 524288 {
+    return Result.Err("Quick Open file list is empty or exceeds 512 KiB");
+  }
+  let packed = title + str(rune(0)) + prompt + str(rune(0)) + items;
+  return gui_platform_dialog_run(platform, 3, packed, 131072);
+}
+
+pub fn gui_platform_clipboard_set(platform: int, text: string)
+  -> Result[int, string] {
+  if len(text) > 65536 { return Result.Err("clipboard text exceeds 65536 bytes"); }
+  let raw = bytes(text);
+  let status = 0;
+  unsafe { status = sgp_clipboard_set(platform, bytes_ptr(raw), len(raw)); }
+  if status != 0 { return Result.Err("clipboard write failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_clipboard_get(platform: int) -> Result[string, string] {
+  let output = buffer(65536);
+  let length = 0;
+  unsafe { length = sgp_clipboard_get(platform, bytes_ptr(output), 65536); }
+  if length == -2 { return Result.Err("clipboard text exceeds the 64 KiB buffer"); }
+  if length < 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_open() -> Result[int, string] {
+  let handle = 0;
+  unsafe { handle = sgp_open(); }
+  if handle == 0 { return Result.Err("no macOS display available"); }
+  return Result.Ok(handle);
+}
+
+pub fn gui_platform_close(platform: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_close(platform); }
+  if status != 0 { return Result.Err("macOS display close failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_flush(platform: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_flush(platform); }
+  if status != 0 { return Result.Err("macOS flush failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_dpi(platform: int) -> Result[int, string] {
+  let dpi = 0;
+  unsafe { dpi = sgp_dpi(platform); }
+  if dpi <= 0 { return Result.Err("macOS DPI could not be measured"); }
+  return Result.Ok(dpi);
+}
+
+pub fn gui_platform_window_create(platform: int, parent: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  let window = 0;
+  unsafe {
+    window = sgp_window_create(platform, parent, x, y, width, height);
+  }
+  if window == 0 { return Result.Err("macOS window creation failed"); }
+  return Result.Ok(window);
+}
+
+pub fn gui_platform_window_destroy(platform: int,
+                                   window: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_destroy(platform, window); }
+  if status != 0 { return Result.Err("macOS window destroy failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_show(platform: int, window: int,
+                                visible: bool) -> Result[int, string] {
+  let shown = 0;
+  if visible { shown = 1; }
+  let status = 0;
+  unsafe { status = sgp_window_show(platform, window, shown); }
+  if status != 0 { return Result.Err("macOS window visibility change failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_move(platform: int, window: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  let status = 0;
+  unsafe {
+    status = sgp_window_move(platform, window, x, y, width, height);
+  }
+  if status != 0 { return Result.Err("macOS window move failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_fill(platform: int, window: int,
+                                rgb: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_fill(platform, window, rgb); }
+  if status != 0 { return Result.Err("macOS window fill failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_text(platform: int, window: int, x: int, y: int,
+                                text: string) -> Result[int, string] {
+  let raw = bytes(text);
+  let status = 0;
+  unsafe {
+    status = sgp_window_text(platform, window, x, y, bytes_ptr(raw), len(raw));
+  }
+  if status != 0 { return Result.Err("macOS text drawing failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_focus(platform: int,
+                                 window: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_focus(platform, window); }
+  if status != 0 { return Result.Err("macOS window focus failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_close_protocol(platform: int,
+    window: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_close_protocol(platform, window); }
+  if status != 0 { return Result.Err("macOS close protocol setup failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_title(platform: int, window: int,
+                                 title: string) -> Result[int, string] {
+  let raw = bytes(title);
+  let status = 0;
+  unsafe { status = sgp_window_title(platform, window, bytes_ptr(raw), len(raw)); }
+  if status != 0 { return Result.Err("macOS window title failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_pixel(platform: int, window: int, x: int,
+    y: int) -> Result[int, string] {
+  let rgb = 0;
+  unsafe { rgb = sgp_window_pixel(platform, window, x, y); }
+  if rgb < 0 { return Result.Err("macOS pixel readback failed"); }
+  return Result.Ok(rgb);
+}
+
+pub fn gui_platform_next_event(platform: int) -> Result[int, string] {
+  let kind = 0;
+  unsafe { kind = sgp_next_event(platform); }
+  if kind <= 0 { return Result.Err("macOS event read failed"); }
+  return Result.Ok(kind);
+}
+
+pub fn gui_platform_event_window(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_window(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_event_x(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_x(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_event_y(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_y(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_event_key(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_key(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_event_char(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgp_event_char(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_test_inject_click(platform: int, x: int,
+    y: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_test_click(platform, x, y); }
+  if status != 0 { return Result.Err("macOS test click injection failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_inject_dialog_click(platform: int, x: int,
+    y: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_test_dialog_click(platform, x, y); }
+  if status != 0 { return Result.Err("macOS test dialog click injection failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_inject_key(platform: int,
+    character: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_test_key(platform, character); }
+  if status != 0 { return Result.Err("macOS test key injection failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_resize(platform: int, width: int,
+                                height: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_test_resize(platform, width, height); }
+  if status != 0 { return Result.Err("macOS test resize failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_inject_click_window(platform: int, window: int,
+    x: int, y: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_test_click_window(platform, window, x, y); }
+  if status != 0 { return Result.Err("macOS test window click injection failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_inject_drag_window(platform: int, window: int,
+    x1: int, y1: int, x2: int, y2: int) -> Result[int, string] {
+  let status = 0;
+  unsafe {
+    status = sgp_test_drag_window(platform, window, x1, y1, x2, y2);
+  }
+  if status != 0 { return Result.Err("macOS test window drag injection failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_accessible(platform: int, window: int,
+    role: string, label: string, description: string, language: string)
+  -> Result[int, string] {
+  let packed = role + str(rune(0)) + label + str(rune(0)) + description +
+    str(rune(0)) + language;
+  let raw = bytes(packed);
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible(platform, window, bytes_ptr(raw), len(raw));
+  }
+  if status != 0 { return Result.Err("macOS accessibility metadata update failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_accessible_state(platform: int, window: int,
+    flags: int, actions: int) -> Result[int, string] {
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible_state(platform, window, flags, actions);
+  }
+  if status != 0 { return Result.Err("macOS accessibility state update failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_accessible_text(platform: int, window: int,
+    text: string, caret: int) -> Result[int, string] {
+  let raw = bytes(text);
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible_text(platform, window, bytes_ptr(raw),
+      len(raw), caret);
+  }
+  if status != 0 { return Result.Err("macOS accessibility text update failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_event_ime_text(platform: int) -> Result[string, string] {
+  let output = buffer(4096);
+  let length = 0;
+  unsafe { length = sgp_event_ime_text(platform, bytes_ptr(output), 4096); }
+  if length < 0 { return Result.Err("macOS IME text read failed"); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_event_ime_cursor(platform: int) -> Result[int, string] {
+  let cursor = 0;
+  unsafe { cursor = sgp_event_ime_cursor(platform); }
+  return Result.Ok(cursor);
+}
+
+pub fn gui_platform_test_ime_mark(platform: int, window: int, text: string,
+    cursor: int) -> Result[int, string] {
+  let raw = bytes(text);
+  let status = 0;
+  unsafe {
+    status = sgp_test_ime_mark(platform, window, bytes_ptr(raw), len(raw),
+      cursor);
+  }
+  if status != 0 { return Result.Err("macOS IME mark hook failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_accessibility_snapshot(platform: int, window: int)
+  -> Result[string, string] {
+  let output = buffer(131072);
+  let length = 0;
+  unsafe {
+    length = sgp_test_ax_snapshot(platform, window, bytes_ptr(output), 131072);
+  }
+  if length < 0 { return Result.Err("macOS accessibility snapshot failed"); }
+  if length > 131072 { return Result.Err("macOS accessibility snapshot too large"); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_test_accessibility_press(platform: int, window: int,
+    label: string) -> Result[int, string] {
+  let raw = bytes(label);
+  let status = 0;
+  unsafe {
+    status = sgp_test_ax_press(platform, window, bytes_ptr(raw), len(raw));
+  }
+  if status != 0 { return Result.Err("macOS accessibility press failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_win32_test_dialog_action(action: int, value: string)
+  -> Result[int, string] {
+  return Result.Err("Windows dialog test hook is Windows-only");
+}
+
+// UI6 terminal platform-view PTY backend backed by native/macos.m.
+extern fn sgp_terminal_start(program: ptr u8, arguments: ptr u8,
+    directory: ptr u8, columns: int, rows: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_terminal_resize(session: int, columns: int, rows: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_terminal_write(session: int, data: ptr u8, length: int)
+  -> int from "libseed_gui_macos.so";
+extern fn sgp_terminal_read(session: int, output: ptr u8, capacity: int,
+    timeout_ms: int) -> int from "libseed_gui_macos.so";
+extern fn sgp_terminal_status(session: int) -> int
+  from "libseed_gui_macos.so";
+extern fn sgp_terminal_close(session: int, terminate: int) -> int
+  from "libseed_gui_macos.so";
+
+fn gui_platform_mac_bytes(text: string) -> bytes {
+  let result = buffer(len(text) + 1);
+  let index = 0;
+  while index < len(text) {
+    result[index] = byte_at(text, index);
+    index = index + 1;
+  }
+  result[len(text)] = 0;
+  return result;
+}
+
+fn gui_platform_mac_has_nul(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 0 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn gui_platform_terminal_start(program: string, arguments: string,
+    directory: string, columns: int, rows: int) -> Result[int, string] {
+  if len(program) == 0 || len(program) > 32768 ||
+     len(arguments) > 32768 || len(directory) > 32768 ||
+     gui_platform_mac_has_nul(program) ||
+     gui_platform_mac_has_nul(arguments) ||
+     gui_platform_mac_has_nul(directory) {
+    return Result.Err("terminal start arguments are invalid");
+  }
+  if columns < 2 || columns > 500 || rows < 1 || rows > 200 {
+    return Result.Err("terminal dimensions are out of range");
+  }
+  let program_bytes = gui_platform_mac_bytes(program);
+  let argument_bytes = gui_platform_mac_bytes(arguments);
+  let directory_bytes = gui_platform_mac_bytes(directory);
+  let handle = 0;
+  unsafe {
+    handle = sgp_terminal_start(bytes_ptr(program_bytes),
+      bytes_ptr(argument_bytes), bytes_ptr(directory_bytes), columns, rows);
+  }
+  if handle == -1 { return Result.Err("terminal start arguments are invalid"); }
+  if handle == -2 { return Result.Err("terminal session limit reached"); }
+  if handle == -4 { return Result.Err("terminal start arguments could not be parsed"); }
+  if handle == -5 { return Result.Err("terminal PTY start failed"); }
+  if handle <= 0 { return Result.Err("terminal session could not be started"); }
+  return Result.Ok(handle);
+}
+
+pub fn gui_platform_terminal_resize(session: int, columns: int, rows: int)
+  -> Result[int, string] {
+  if columns < 2 || columns > 500 || rows < 1 || rows > 200 {
+    return Result.Err("terminal dimensions are out of range");
+  }
+  let status = 0;
+  unsafe { status = sgp_terminal_resize(session, columns, rows); }
+  if status == -1 { return Result.Err("terminal session or dimensions are invalid"); }
+  if status != 0 { return Result.Err("terminal PTY resize failed"); }
+  return Result.Ok(status);
+}
+
+pub fn gui_platform_terminal_write(session: int, text: string)
+  -> Result[int, string] {
+  if gui_platform_mac_has_nul(text) {
+    return Result.Err("terminal input contains NUL");
+  }
+  let data = gui_platform_mac_bytes(text);
+  let count = 0;
+  unsafe { count = sgp_terminal_write(session, bytes_ptr(data), len(text)); }
+  if count == -1 { return Result.Err("terminal input arguments are invalid"); }
+  if count < 0 { return Result.Err("terminal input pipe is closed"); }
+  return Result.Ok(count);
+}
+
+pub fn gui_platform_terminal_read(session: int, capacity: int,
+    timeout_ms: int) -> Result[string, string] {
+  if capacity < 8 || capacity > 65536 || timeout_ms < 0 ||
+     timeout_ms > 600000 {
+    return Result.Err("terminal read capacity or timeout is outside its limits");
+  }
+  let output = buffer(capacity);
+  let count = 0;
+  unsafe {
+    count = sgp_terminal_read(session, bytes_ptr(output), capacity, timeout_ms);
+  }
+  if count == -1 { return Result.Err("terminal read arguments are invalid"); }
+  if count == -2 { return Result.Err("terminal output read failed"); }
+  if count == -3 { return Result.Err("terminal session ended inside a UTF-8 character"); }
+  if count == -4 { return Result.Err("terminal output is not valid UTF-8"); }
+  if count < 0 { return Result.Err("terminal output read failed"); }
+  if count == 0 { return Result.Ok(""); }
+  return Result.Ok(string_from_bytes(output, count));
+}
+
+pub fn gui_platform_terminal_status(session: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_terminal_status(session); }
+  if status == -2 { return Result.Err("terminal session handle is invalid"); }
+  return Result.Ok(status);
+}
+
+pub fn gui_platform_terminal_close(session: int, terminate: bool)
+  -> Result[int, string] {
+  let force = 0;
+  if terminate { force = 1; }
+  let status = 0;
+  unsafe { status = sgp_terminal_close(session, force); }
+  if status != 0 { return Result.Err("terminal session handle is invalid"); }
+  return Result.Ok(status);
+}
+
+fn gui_platform_mac_pack_i32(ref data: bytes, offset: int, value: int) {
+  let v = value;
+  if v < 0 { v = v + 4294967296; }
+  data[offset] = u8(v & 255);
+  data[offset + 1] = u8((v >> 8) & 255);
+  data[offset + 2] = u8((v >> 16) & 255);
+  data[offset + 3] = u8((v >> 24) & 255);
+}
+
+pub fn gui_platform_window_fill_rect(platform: int, window: int, x: int,
+    y: int, width: int, height: int, rgb: int) -> Result[int, string] {
+  if width < 1 || height < 1 || width > 32768 || height > 32768 ||
+     x < 0 - 32768 || x > 32767 || y < 0 - 32768 || y > 32767 ||
+     rgb < 0 || rgb > 16777215 {
+    return Result.Err("window rect bounds are out of range");
+  }
+  let packed = buffer(20);
+  gui_platform_mac_pack_i32(ref packed, 0, x);
+  gui_platform_mac_pack_i32(ref packed, 4, y);
+  gui_platform_mac_pack_i32(ref packed, 8, width);
+  gui_platform_mac_pack_i32(ref packed, 12, height);
+  gui_platform_mac_pack_i32(ref packed, 16, rgb);
+  let status = 0;
+  unsafe {
+    status = sgp_window_fill_rect(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("window rect fill failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_window_text_rgb(platform: int, window: int, x: int,
+    y: int, rgb: int, text: string) -> Result[int, string] {
+  if len(text) > 65536 || x < 0 - 32768 || x > 32767 ||
+     y < 0 - 32768 || y > 32767 || rgb < 0 || rgb > 16777215 {
+    return Result.Err("window text color arguments are out of range");
+  }
+  if len(text) == 0 { return Result.Ok(0); }
+  let packed = buffer(12 + len(text));
+  gui_platform_mac_pack_i32(ref packed, 0, x);
+  gui_platform_mac_pack_i32(ref packed, 4, y);
+  gui_platform_mac_pack_i32(ref packed, 8, rgb);
+  let i = 0;
+  while i < len(text) {
+    packed[12 + i] = byte_at(text, i);
+    i = i + 1;
+  }
+  let status = 0;
+  unsafe {
+    status = sgp_window_text_rgb(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("window text color draw failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_mac_cstr(text: string) -> bytes {
+  let out = buffer(len(text) + 1);
+  let i = 0;
+  while i < len(text) { out[i] = u8(byte_at(text, i)); i = i + 1; }
+  out[len(text)] = 0;
+  return out;
+}
+
+pub fn gui_platform_sandbox_confine(root: string, control: string,
+    program: string, capabilities: int) -> Result[int, string] {
+  if capabilities < 0 || capabilities > 3 {
+    return Result.Err("sandbox capabilities exceed the known mask");
+  }
+  let r = gui_platform_mac_cstr(root);
+  let c = gui_platform_mac_cstr(control);
+  let p = gui_platform_mac_cstr(program);
+  let status = 0;
+  unsafe {
+    status = sgp_sandbox_confine(bytes_ptr(r), bytes_ptr(c), bytes_ptr(p),
+      capabilities);
+  }
+  if status != 0 {
+    return Result.Err("kernel sandbox confinement failed (" + str(status) + ")");
+  }
+  return Result.Ok(0);
+}
+
+fn gui_platform_mac_quote(text: string) -> string {
+  let out = "\"";
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b == 34 { out = out + "\\\""; }
+    else if b == 92 { out = out + "\\\\"; }
+    else { out = out + text[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out + "\"";
+}
+
+fn gui_platform_mac_rule_paths(path: string, permission: string,
+    ref profile: string) {
+  profile = profile + "(" + permission + " (subpath \"" + path + "\"))";
+  if len(path) >= 2 && path[0 .. 2] == "/v" {
+    profile = profile + "(" + permission + " (subpath \"/private" + path + "\"))";
+    return;
+  }
+  if len(path) >= 2 && path[0 .. 2] == "/t" &&
+     byte_at(path, 1) == 116 && byte_at(path, 2) == 109 && byte_at(path, 3) == 112 {
+    profile = profile + "(" + permission + " (subpath \"/private" + path + "\"))";
+  }
+}
+
+pub fn gui_platform_terminal_start_confined(program: string, arguments: string,
+    directory: string, columns: int, rows: int, control: string,
+    capabilities: int) -> Result[int, string] {
+  if capabilities < 0 || capabilities > 3 {
+    return Result.Err("sandbox capabilities exceed the known mask");
+  }
+  let launcher = env("SEED_SANDBOX_LAUNCHER");
+  if len(launcher) == 0 {
+    return Result.Err("kernel confinement unavailable on macOS (SEED_SANDBOX_LAUNCHER not configured)");
+  }
+  let launcher_arguments = "--root " + gui_platform_mac_quote(directory) +
+    " --control " + gui_platform_mac_quote(control) +
+    " --capabilities " + str(capabilities) +
+    " --program " + gui_platform_mac_quote(program) + " --";
+  if len(arguments) > 0 { launcher_arguments = launcher_arguments + " " + arguments; }
+  return gui_platform_terminal_start(launcher, launcher_arguments, directory,
+    columns, rows);
+}
+
+pub fn gui_platform_path_lstat_kind(path: string) -> Result[int, string] {
+  if len(path) == 0 || len(path) > 4096 {
+    return Result.Err("path lstat arguments are invalid");
+  }
+  let raw = gui_platform_mac_cstr(path);
+  let kind = 0;
+  unsafe { kind = sgp_path_lstat_kind(bytes_ptr(raw)); }
+  if kind < 0 - 1 { return Result.Err("path lstat failed"); }
+  return Result.Ok(kind);
+}
+
+pub fn gui_platform_path_delete_allowed(path: string) -> Result[int, string] {
+  if len(path) == 0 || len(path) > 4096 {
+    return Result.Err("path delete check arguments are invalid");
+  }
+  let raw = gui_platform_mac_cstr(path);
+  let allowed = 0;
+  unsafe { allowed = sgp_path_delete_allowed(bytes_ptr(raw)); }
+  if allowed < 0 { return Result.Err("path delete check failed"); }
+  return Result.Ok(allowed);
+}
+
+pub fn gui_platform_test_accessibility_notifications(platform: int,
+    window: int) -> Result[int, string] {
+  let count = 0;
+  unsafe { count = sgp_test_accessibility_notifications(platform, window); }
+  if count < 0 { return Result.Err("macOS accessibility notification read failed"); }
+  return Result.Ok(count);
+}
+
+pub fn gui_platform_test_run_external_ax_probe(probe_path: string, label: string,
+    timeout_ms: int) -> Result[int, string] {
+  if len(probe_path) == 0 || len(label) == 0 {
+    return Result.Err("AX probe arguments are invalid");
+  }
+  let probe_bytes = gui_platform_mac_cstr(probe_path);
+  let label_bytes = gui_platform_mac_cstr(label);
+  let status = 0;
+  unsafe {
+    status = sgp_test_run_external_ax_probe(bytes_ptr(probe_bytes),
+      bytes_ptr(label_bytes), timeout_ms);
+  }
+  if status != 0 { return Result.Err("external AXObserver probe failed (" + str(status) + ")"); }
+  return Result.Ok(0);
+}

@@ -1,0 +1,384 @@
+// linux_wayland.sd — Wayland client target implementation (UI3b).
+//
+// Same portable contract as linux.sd, backed by libseed_gui_wayland.so.1
+// (native/wayland.c). linux.sd dispatches at runtime between X11 and Wayland.
+
+extern fn sgpwl_open() -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_close(platform: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_flush(platform: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_dpi(platform: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_create(platform: int, parent: int, x: int, y: int,
+                            width: int, height: int)
+  -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_destroy(platform: int, window: int)
+  -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_show(platform: int, window: int, visible: int)
+  -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_move(platform: int, window: int, x: int, y: int,
+                          width: int, height: int)
+  -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_fill(platform: int, window: int, rgb: int)
+  -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_text(platform: int, window: int, x: int, y: int,
+                          text: ptr u8, length: int)
+  -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_focus(platform: int, window: int)
+  -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_close_protocol(platform: int, window: int)
+  -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_title(platform: int, window: int, title: ptr u8,
+                           length: int)
+  -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_window_pixel(platform: int, window: int, x: int, y: int)
+  -> int from "libseed_gui_wayland.so.1";
+extern fn sgpwl_window_fill_rect(platform: int, window: int, packed: ptr u8,
+    packed_len: int) -> int from "libseed_gui_wayland.so.1";
+extern fn sgpwl_window_text_rgb(platform: int, window: int, packed: ptr u8,
+    packed_len: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_next_event(platform: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_event_window(platform: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_event_x(platform: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_event_y(platform: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_event_key(platform: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_event_char(platform: int) -> int from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_clipboard_set(platform: int, text: ptr u8, length: int) -> int
+  from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_clipboard_get(platform: int, out: ptr u8, capacity: int) -> int
+  from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_dialog_run(platform: int, kind: int, packed: ptr u8,
+                          packed_len: int, out: ptr u8, capacity: int) -> int
+  from "libseed_gui_wayland.so.1";
+
+extern fn sgpwl_pick_folder(platform: int, title: ptr u8, title_len: int,
+                           out: ptr u8, capacity: int) -> int
+  from "libseed_gui_wayland.so.1";
+
+pub fn gui_platform_wl_close(platform: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgpwl_close(platform); }
+  if status != 0 { return Result.Err("X11 display close failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_dpi(platform: int) -> Result[int, string] {
+  let dpi = 0;
+  unsafe { dpi = sgpwl_dpi(platform); }
+  if dpi <= 0 { return Result.Err("X11 DPI could not be measured"); }
+  return Result.Ok(dpi);
+}
+
+
+pub fn gui_platform_wl_event_char(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgpwl_event_char(platform); }
+  return Result.Ok(value);
+}
+
+pub fn gui_platform_wl_event_key(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgpwl_event_key(platform); }
+  return Result.Ok(value);
+}
+
+
+pub fn gui_platform_wl_event_window(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgpwl_event_window(platform); }
+  return Result.Ok(value);
+}
+
+
+pub fn gui_platform_wl_event_x(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgpwl_event_x(platform); }
+  return Result.Ok(value);
+}
+
+
+pub fn gui_platform_wl_event_y(platform: int) -> Result[int, string] {
+  let value = 0;
+  unsafe { value = sgpwl_event_y(platform); }
+  return Result.Ok(value);
+}
+
+
+pub fn gui_platform_wl_flush(platform: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgpwl_flush(platform); }
+  if status != 0 { return Result.Err("X11 flush failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_next_event(platform: int) -> Result[int, string] {
+  let kind = 0;
+  unsafe { kind = sgpwl_next_event(platform); }
+  if kind <= 0 { return Result.Err("X11 event read failed"); }
+  return Result.Ok(kind);
+}
+
+
+pub fn gui_platform_wl_open() -> Result[int, string] {
+  let handle = 0;
+  unsafe { handle = sgpwl_open(); }
+  if handle == 0 { return Result.Err("no X11 display available"); }
+  return Result.Ok(handle);
+}
+
+
+pub fn gui_platform_wl_window_close_protocol(platform: int,
+    window: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgpwl_window_close_protocol(platform, window); }
+  if status != 0 { return Result.Err("X11 close protocol setup failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_window_create(platform: int, parent: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  let window = 0;
+  unsafe {
+    window = sgpwl_window_create(platform, parent, x, y, width, height);
+  }
+  if window == 0 { return Result.Err("X11 window creation failed"); }
+  return Result.Ok(window);
+}
+
+
+pub fn gui_platform_wl_window_destroy(platform: int,
+                                   window: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgpwl_window_destroy(platform, window); }
+  if status != 0 { return Result.Err("X11 window destroy failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_window_fill(platform: int, window: int,
+                                rgb: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgpwl_window_fill(platform, window, rgb); }
+  if status != 0 { return Result.Err("X11 window fill failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_window_focus(platform: int,
+                                 window: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgpwl_window_focus(platform, window); }
+  if status != 0 { return Result.Err("X11 window focus failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_window_move(platform: int, window: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  let status = 0;
+  unsafe {
+    status = sgpwl_window_move(platform, window, x, y, width, height);
+  }
+  if status != 0 { return Result.Err("X11 window move failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_window_pixel(platform: int, window: int, x: int,
+    y: int) -> Result[int, string] {
+  let rgb = 0;
+  unsafe { rgb = sgpwl_window_pixel(platform, window, x, y); }
+  if rgb < 0 { return Result.Err("X11 pixel readback failed"); }
+  return Result.Ok(rgb);
+}
+
+
+pub fn gui_platform_wl_window_show(platform: int, window: int,
+                                visible: bool) -> Result[int, string] {
+  let shown = 0;
+  if visible { shown = 1; }
+  let status = 0;
+  unsafe { status = sgpwl_window_show(platform, window, shown); }
+  if status != 0 { return Result.Err("X11 window visibility change failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_window_text(platform: int, window: int, x: int, y: int,
+                                text: string) -> Result[int, string] {
+  let raw = bytes(text);
+  let status = 0;
+  unsafe {
+    status = sgpwl_window_text(platform, window, x, y, bytes_ptr(raw), len(raw));
+  }
+  if status != 0 { return Result.Err("X11 text drawing failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_window_title(platform: int, window: int,
+                                 title: string) -> Result[int, string] {
+  let raw = bytes(title);
+  let status = 0;
+  unsafe { status = sgpwl_window_title(platform, window, bytes_ptr(raw), len(raw)); }
+  if status != 0 { return Result.Err("X11 window title failed"); }
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_wl_clipboard_get(platform: int) -> Result[string, string] {
+  let output = buffer(65536);
+  let length = 0;
+  unsafe { length = sgpwl_clipboard_get(platform, bytes_ptr(output), 65536); }
+  if length == -2 { return Result.Err("Wayland clipboard text exceeds the 64 KiB buffer"); }
+  if length < 0 { return Result.Err("Wayland clipboard read failed"); }
+  if length == 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_wl_clipboard_set(platform: int, text: string)
+  -> Result[int, string] {
+  if len(text) > 65536 { return Result.Err("clipboard text exceeds 65536 bytes"); }
+  let raw = bytes(text);
+  let status = 0;
+  unsafe { status = sgpwl_clipboard_set(platform, bytes_ptr(raw), len(raw)); }
+  if status != 0 { return Result.Err("Wayland clipboard write failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_wl_dialog_run(platform: int, kind: int, packed: string,
+                               capacity: int) -> Result[string, string] {
+  let raw = bytes(packed);
+  let output = buffer(capacity);
+  let length = 0;
+  unsafe {
+    length = sgpwl_dialog_run(platform, kind, bytes_ptr(raw), len(raw),
+      bytes_ptr(output), capacity);
+  }
+  if length == -2 { return Result.Err("dialog result exceeds its read buffer"); }
+  if length < 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+pub fn gui_platform_wl_dialog_input(platform: int, title: string,
+    prompt: string, action: string) -> Result[string, string] {
+  let packed = title + str(rune(0)) + prompt + str(rune(0)) + action;
+  return gui_platform_wl_dialog_run(platform, 0, packed, 131072);
+}
+
+pub fn gui_platform_wl_dialog_password(platform: int, title: string,
+    prompt: string) -> Result[string, string] {
+  let packed = title + str(rune(0)) + prompt + str(rune(0));
+  return gui_platform_wl_dialog_run(platform, 1, packed, 4096);
+}
+
+pub fn gui_platform_wl_dialog_select(platform: int, title: string,
+    prompt: string, items: string) -> Result[string, string] {
+  if len(items) == 0 || len(items) > 524288 {
+    return Result.Err("Selection list is empty or exceeds 512 KiB");
+  }
+  let packed = title + str(rune(0)) + prompt + str(rune(0)) + items;
+  return gui_platform_wl_dialog_run(platform, 2, packed, 4096);
+}
+
+pub fn gui_platform_wl_dialog_quick_open(platform: int, title: string,
+    prompt: string, items: string) -> Result[string, string] {
+  if len(items) == 0 || len(items) > 524288 {
+    return Result.Err("Quick Open file list is empty or exceeds 512 KiB");
+  }
+  let packed = title + str(rune(0)) + prompt + str(rune(0)) + items;
+  return gui_platform_wl_dialog_run(platform, 3, packed, 131072);
+}
+
+pub fn gui_platform_wl_pick_folder(platform: int, title: string)
+  -> Result[string, string] {
+  let raw = bytes(title);
+  let output = buffer(131072);
+  let length = 0;
+  unsafe {
+    length = sgpwl_pick_folder(platform, bytes_ptr(raw), len(raw),
+      bytes_ptr(output), 131072);
+  }
+  if length == -2 { return Result.Err("Folder picker result exceeded its read buffer"); }
+  if length < 0 { return Result.Ok(""); }
+  return Result.Ok(str(output[0 .. length]));
+}
+
+fn gui_platform_wl_pack_i32(ref data: bytes, offset: int, value: int) {
+  let v = value;
+  if v < 0 { v = v + 4294967296; }
+  data[offset] = u8(v & 255);
+  data[offset + 1] = u8((v >> 8) & 255);
+  data[offset + 2] = u8((v >> 16) & 255);
+  data[offset + 3] = u8((v >> 24) & 255);
+}
+
+pub fn gui_platform_wl_window_fill_rect(platform: int, window: int, x: int,
+    y: int, width: int, height: int, rgb: int) -> Result[int, string] {
+  if width < 1 || height < 1 || width > 32768 || height > 32768 ||
+     x < 0 - 32768 || x > 32767 || y < 0 - 32768 || y > 32767 ||
+     rgb < 0 || rgb > 16777215 {
+    return Result.Err("window rect bounds are out of range");
+  }
+  let packed = buffer(20);
+  gui_platform_wl_pack_i32(ref packed, 0, x);
+  gui_platform_wl_pack_i32(ref packed, 4, y);
+  gui_platform_wl_pack_i32(ref packed, 8, width);
+  gui_platform_wl_pack_i32(ref packed, 12, height);
+  gui_platform_wl_pack_i32(ref packed, 16, rgb);
+  let status = 0;
+  unsafe {
+    status = sgpwl_window_fill_rect(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("window rect fill failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_wl_window_text_rgb(platform: int, window: int, x: int,
+    y: int, rgb: int, text: string) -> Result[int, string] {
+  if len(text) > 65536 || x < 0 - 32768 || x > 32767 ||
+     y < 0 - 32768 || y > 32767 || rgb < 0 || rgb > 16777215 {
+    return Result.Err("window text color arguments are out of range");
+  }
+  if len(text) == 0 { return Result.Ok(0); }
+  let packed = buffer(12 + len(text));
+  gui_platform_wl_pack_i32(ref packed, 0, x);
+  gui_platform_wl_pack_i32(ref packed, 4, y);
+  gui_platform_wl_pack_i32(ref packed, 8, rgb);
+  let i = 0;
+  while i < len(text) {
+    packed[12 + i] = byte_at(text, i);
+    i = i + 1;
+  }
+  let status = 0;
+  unsafe {
+    status = sgpwl_window_text_rgb(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("window text color draw failed"); }
+  return Result.Ok(0);
+}

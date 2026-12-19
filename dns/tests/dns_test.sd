@@ -1,0 +1,592 @@
+import "../src/dns.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print("FAIL: " + msg);
+    die("dns test failed");
+  }
+}
+
+fn main() {
+  // Names: normalize, validity, zone membership.
+  check(dns_name_normalize("Example.COM.") == "example.com", "normalize");
+  check(dns_name_normalize(".") == "", "root normalize");
+  check(dns_name_valid("www.example.com"), "valid name");
+  check(!dns_name_valid("a..b"), "empty label refused");
+  check(dns_name_in_zone("www.example.com", "example.com"), "in zone");
+  check(dns_name_in_zone("example.com", "example.com"), "apex in zone");
+  check(!dns_name_in_zone("badexample.com", "example.com"), "suffix boundary");
+  check(dns_name_in_zone("anything.test", ""), "root zone holds all");
+
+  // Query build and parse.
+  let q = Buf();
+  dns_build_query(ref q, 4660, "www.example.com", 1, true);
+  let qb = bytes(q);
+  check(len(qb) == 33, "query length");
+  let h = dns_header_parse(qb);
+  check(h.id == 4660, "id");
+  check(h.qd == 1 && h.an == 0, "counts");
+  check((h.flags & 256) != 0, "RD set");
+  let m = dns_message_new();
+  match dns_message_parse(qb, ref m) {
+    Result.Ok(end) => {
+      check(end == 33, "question consumed");
+      check(m.qname == "www.example.com", "qname parsed");
+      check(m.qtype == 1, "qtype parsed");
+    }
+    Result.Err(e) => { check(false, "query parse: " + e); }
+  }
+
+  // Zone parse and lookup.
+  let z = DnsZone { origin: "", records: List[DnsRecord](), nsecs: List[DnsRecord](), nsec3s: List[DnsRecord]() };
+  let zt = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns.example.com. host.example.com. 1 3600 600 86400 300\n@ IN NS ns.example.com.\nns IN A 192.0.2.1\nwww 120 IN A 192.0.2.2\nwww IN AAAA 2001:db8::2\nalias IN CNAME www\ntxt IN TXT \"hello world\"\nmx IN MX 10 mail\nmail IN A 192.0.2.3\nsrv IN SRV 10 20 443 www\ncaa IN CAA 0 issue \"ca.example\"\n*.wild IN A 192.0.2.9\n";
+  match dns_zone_parse(ref z, zt, "example.com") {
+    Result.Ok(n) => { check(n == 12, "zone record count: " + str(n)); }
+    Result.Err(e) => { check(false, "zone parse: " + e); }
+  }
+  let an = List[DnsRecord]();
+  let au = List[DnsRecord]();
+  let ad = List[DnsRecord]();
+  check(dns_zone_answer(ref z, "www.example.com", 1, ref an, ref au, ref ad) == 0, "A rcode");
+  check(len(an) == 1 && get(ref an, 0).rdata == "192.0.2.2", "A rdata");
+  check(get(ref an, 0).ttl == 120, "explicit ttl");
+  check(len(au) >= 1 && get(ref au, 0).rtype == 2, "authority NS");
+  check(len(ad) >= 1, "additional glue");
+
+  let an = List[DnsRecord]();
+  let au = List[DnsRecord]();
+  let ad = List[DnsRecord]();
+  check(dns_zone_answer(ref z, "www.example.com", 28, ref an, ref au, ref ad) == 0, "AAAA rcode");
+  check(get(ref an, 0).rdata == "2001:db8::2", "AAAA text: " + get(ref an, 0).rdata);
+
+  let an = List[DnsRecord]();
+  let au = List[DnsRecord]();
+  let ad = List[DnsRecord]();
+  check(dns_zone_answer(ref z, "alias.example.com", 1, ref an, ref au, ref ad) == 0, "CNAME rcode");
+  check(len(an) == 2, "CNAME + chased A");
+  check(get(ref an, 0).rtype == 5 && get(ref an, 1).rdata == "192.0.2.2", "chase order");
+
+  let an = List[DnsRecord]();
+  let au = List[DnsRecord]();
+  let ad = List[DnsRecord]();
+  check(dns_zone_answer(ref z, "www.example.com", 15, ref an, ref au, ref ad) == 0, "NODATA rcode");
+  check(len(an) == 0 && len(au) == 1 && get(ref au, 0).rtype == 6, "NODATA SOA");
+
+  let an = List[DnsRecord]();
+  let au = List[DnsRecord]();
+  let ad = List[DnsRecord]();
+  check(dns_zone_answer(ref z, "nope.example.com", 1, ref an, ref au, ref ad) == 3, "NXDOMAIN");
+  check(len(au) == 1 && get(ref au, 0).rtype == 6, "NXDOMAIN SOA");
+
+  let an = List[DnsRecord]();
+  let au = List[DnsRecord]();
+  let ad = List[DnsRecord]();
+  check(dns_zone_answer(ref z, "x.wild.example.com", 1, ref an, ref au, ref ad) == 0, "wildcard rcode");
+  check(len(an) == 1 && get(ref an, 0).name == "x.wild.example.com", "wildcard owner rewritten");
+
+  let an = List[DnsRecord]();
+  let au = List[DnsRecord]();
+  let ad = List[DnsRecord]();
+  check(dns_zone_answer(ref z, "a.b.wild.example.com", 1, ref an, ref au, ref ad) == 0, "deep wildcard rcode");
+  check(len(an) == 1 && get(ref an, 0).name == "a.b.wild.example.com", "deep wildcard matches closest encloser");
+
+  let an = List[DnsRecord]();
+  let au = List[DnsRecord]();
+  let ad = List[DnsRecord]();
+  check(dns_zone_answer(ref z, "other.test", 1, ref an, ref au, ref ad) == 5, "REFUSED outside zone");
+
+  // TXT, MX, SOA, SRV, CAA presentation rdata round-trips through wire.
+  check(dns_rdata_roundtrip(16, "hello world") == "hello world", "TXT");
+  check(dns_rdata_roundtrip(15, "10 mail.example.com") == "10 mail.example.com", "MX");
+  check(dns_rdata_roundtrip(33, "10 20 443 www.example.com") == "10 20 443 www.example.com", "SRV");
+  check(dns_rdata_roundtrip(6, "ns.example.com host.example.com 1 3600 600 86400 300") ==
+        "ns.example.com host.example.com 1 3600 600 86400 300", "SOA");
+  check(dns_rdata_roundtrip(257, "0 issue \"ca.example\"") == "0 issue \"ca.example\"", "CAA");
+
+  // TTL suffixes and parenthesized multi-line records.
+  let zt2 = "$ORIGIN ttl.test.\n$TTL 1h\n@ IN SOA ns.ttl.test. host.ttl.test. (\n  1 ; serial\n  2h ; refresh\n  600 ; retry\n  1d ; expire\n  5m ) ; minimum\n@ IN NS ns.ttl.test.\nns IN A 192.0.2.1\nwww 30m IN A 192.0.2.5\n";
+  let z3 = DnsZone { origin: "", records: List[DnsRecord](), nsecs: List[DnsRecord](), nsec3s: List[DnsRecord]() };
+  match dns_zone_parse(ref z3, zt2, "ttl.test") {
+    Result.Ok(n) => {
+      check(n == 4, "parenthesized zone count: " + str(n));
+      let soa = dns_zone_soa(ref z3);
+      check(soa.ttl == 3600, "1h ttl: " + str(soa.ttl));
+      check(soa.rdata == "ns.ttl.test host.ttl.test 1 7200 600 86400 300", "soa multi-line: " + soa.rdata);
+      let an = List[DnsRecord]();
+      let au = List[DnsRecord]();
+      let ad = List[DnsRecord]();
+      dns_zone_answer(ref z3, "www.ttl.test", 1, ref an, ref au, ref ad);
+      check(get(ref an, 0).ttl == 1800, "30m ttl: " + str(get(ref an, 0).ttl));
+    }
+    Result.Err(e) => { check(false, "parenthesized zone: " + e); }
+  }
+
+  // Response build and parse (ASCII-safe values).
+  let z2 = DnsZone { origin: "", records: List[DnsRecord](), nsecs: List[DnsRecord](), nsec3s: List[DnsRecord]() };
+  let z2t = "$ORIGIN example.com.\n@ IN SOA ns.example.com. host.example.com. 1 3600 600 86400 300\n@ IN NS ns.example.com.\nns IN A 192.0.2.1\nwww IN A 192.0.2.2\n";
+  match dns_zone_parse(ref z2, z2t, "example.com") {
+    Result.Ok(n) => { check(n == 4, "zone2 count"); }
+    Result.Err(e) => { check(false, "zone2 parse: " + e); }
+  }
+  let an2 = List[DnsRecord]();
+  let au2 = List[DnsRecord]();
+  let ad2 = List[DnsRecord]();
+  dns_zone_answer(ref z2, "www.example.com", 1, ref an2, ref au2, ref ad2);
+  let out = Buf();
+  match dns_build_response(ref out, 4660, 1024, 0, "www.example.com", 1, 1, ref an2, ref au2, ref ad2) {
+    Result.Ok(n) => {
+      let rb = bytes(out);
+      let r = dns_message_new();
+      match dns_message_parse(rb, ref r) {
+        Result.Ok(end2) => {
+          check(r.id == 4660, "response id");
+          check(dns_is_response(r.flags), "QR set");
+          check((r.flags & 1024) != 0, "AA set");
+          check(r.an == 1, "answer count");
+          check(get(ref r.answers, 0).rdata == "192.0.2.2", "answer rdata parsed");
+          check(get(ref r.answers, 0).name == "www.example.com", "answer owner parsed");
+          check(r.qname == "www.example.com", "response qname");
+        }
+        Result.Err(e) => { check(false, "response parse: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "response build: " + e); }
+  }
+  // TSIG: sign a request, verify it, sign a response with the request MAC.
+  let q2 = Buf();
+  dns_build_query(ref q2, 4660, "www.example.com", 1, true);
+  let q2b = bytes(q2);
+  let signed = Buf();
+  let qmac = Buf();
+  match dns_tsig_sign(ref signed, q2b, "key.example", "c2VjcmV0", buffer(0), 1700000000, 0, ref qmac) {
+    Result.Ok(n) => {
+      let sb = bytes(signed);
+      check(len(sb) > len(q2b), "TSIG appended");
+      check(dns_tsig_key_name(sb) == "key.example", "TSIG key name: " + dns_tsig_key_name(sb));
+      let vmac = Buf();
+      check(dns_tsig_verify(sb, "key.example", "c2VjcmV0", buffer(0), 1700000005, ref vmac), "TSIG verify ok");
+      let rm = bytes(vmac);
+      let tmp1 = Buf();
+      check(!dns_tsig_verify(sb, "key.example", "c2VjcmV0", buffer(0), 1700000500, ref tmp1), "TSIG time skew refused");
+      let tmp2 = Buf();
+      check(!dns_tsig_verify(sb, "other.example", "c2VjcmV0", buffer(0), 1700000000, ref tmp2), "TSIG wrong key refused");
+      // Response signed with the request MAC.
+      let resp = Buf();
+      let empty = List[DnsRecord]();
+      let e2 = List[DnsRecord]();
+      let e3 = List[DnsRecord]();
+      match dns_build_response(ref resp, 4660, 1024, 0, "www.example.com", 1, 1, ref empty, ref e2, ref e3) {
+        Result.Ok(nb) => { }
+        Result.Err(e) => { check(false, "resp build: " + e); }
+      }
+      let rbase = bytes(resp);
+      let rsigned = Buf();
+      let rmac = Buf();
+      match dns_tsig_sign(ref rsigned, rbase, "key.example", "c2VjcmV0", rm, 1700000000, 0, ref rmac) {
+        Result.Ok(n2) => {
+          let rb = bytes(rsigned);
+          let tmp3 = Buf();
+          check(dns_tsig_verify(rb, "key.example", "c2VjcmV0", rm, 1700000002, ref tmp3), "TSIG response verify");
+          // Tamper one byte of the MAC.
+          let bad = bytes(rsigned);
+          bad[len(bad) - 3] = bad[len(bad) - 3] ^ 1;
+          let tmp4 = Buf();
+          check(!dns_tsig_verify(bad, "key.example", "c2VjcmV0", rm, 1700000002, ref tmp4), "TSIG tamper refused");
+        }
+        Result.Err(e) => { check(false, "TSIG response sign: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "TSIG sign: " + e); }
+  }
+
+  // TSIG algorithms: sign/verify round-trip and MAC lengths for each.
+  let algs = List[string]();
+  push(ref algs, "hmac-sha1");
+  push(ref algs, "hmac-sha224");
+  push(ref algs, "hmac-sha256");
+  push(ref algs, "hmac-sha384");
+  push(ref algs, "hmac-sha512");
+  push(ref algs, "hmac-sha1-96");
+  push(ref algs, "hmac-sha224-128");
+  push(ref algs, "hmac-sha256-128");
+  push(ref algs, "hmac-sha384-192");
+  push(ref algs, "hmac-sha512-256");
+  let ai = 0;
+  while ai < len(algs) {
+    let alg = get(ref algs, ai);
+    let want_len = dns_tsig_alg_mac_len(alg);
+    let s = Buf();
+    let m = Buf();
+    match dns_tsig_sign_alg(ref s, q2b, "key.example", "c2VjcmV0", buffer(0),
+                            1700000000, 0, alg, ref m) {
+      Result.Ok(sn) => {
+        let sb = bytes(s);
+        check(len(bytes(m)) == want_len, "TSIG MAC length " + alg);
+        check(dns_tsig_algorithm(sb) == alg, "TSIG algorithm " + alg);
+        let vm = Buf();
+        check(dns_tsig_verify_alg(sb, "key.example", "c2VjcmV0", buffer(0),
+                                  1700000001, alg, ref vm),
+              "TSIG algorithm verify " + alg);
+        check(len(bytes(vm)) == want_len, "TSIG verified MAC len " + alg);
+        let polok = Buf();
+        check(dns_tsig_verify_policy_alg(sb, "key.example", "c2VjcmV0",
+                                         buffer(0), 1700000001, alg, want_len,
+                                         ref polok),
+              "TSIG policy floor accepts " + alg);
+        let polbad = Buf();
+        check(!dns_tsig_verify_policy_alg(sb, "key.example", "c2VjcmV0",
+                                          buffer(0), 1700000001, alg,
+                                          want_len + 1, ref polbad),
+              "TSIG policy floor rejects " + alg);
+        let wrong = Buf();
+        let other = "hmac-sha256";
+        if alg == "hmac-sha256" { other = "hmac-sha1"; }
+        check(!dns_tsig_verify_alg(sb, "key.example", "c2VjcmV0", buffer(0),
+                                   1700000001, other, ref wrong),
+              "TSIG algorithm mismatch " + alg);
+      }
+      Result.Err(e) => { check(false, "TSIG algorithm sign " + alg + ": " + e); }
+    }
+    ai = ai + 1;
+  }
+  // Generic MAC truncation: full algorithm name with a shorter MAC size
+  // accepted only at or above the RFC 8945 floor (16 bytes for SHA-256).
+  let tm = Buf();
+  let tmac = Buf();
+  match dns_tsig_sign_mac_alg(ref tm, q2b, "key.example", "c2VjcmV0",
+                              buffer(0), 1700000000, 0, "hmac-sha256", 20,
+                              ref tmac) {
+    Result.Ok(_) => {
+      check(len(bytes(tmac)) == 20, "TSIG generic MAC truncated to 20");
+      let tv = Buf();
+      check(dns_tsig_verify_alg(bytes(tm), "key.example", "c2VjcmV0",
+                                buffer(0), 1700000001, "hmac-sha256", ref tv),
+            "TSIG generic truncated MAC verifies");
+      let pv = Buf();
+      check(dns_tsig_verify_policy_alg(bytes(tm), "key.example", "c2VjcmV0",
+                                       buffer(0), 1700000001, "hmac-sha256",
+                                       20, ref pv),
+            "TSIG policy accepts 20-byte MAC at floor 20");
+      let pv2 = Buf();
+      check(!dns_tsig_verify_policy_alg(bytes(tm), "key.example", "c2VjcmV0",
+                                        buffer(0), 1700000001, "hmac-sha256",
+                                        24, ref pv2),
+            "TSIG policy rejects 20-byte MAC at floor 24");
+    }
+    Result.Err(e) => { check(false, "TSIG generic truncate sign: " + e); }
+  }
+  let low = Buf();
+  let lowmac = Buf();
+  match dns_tsig_sign_mac_alg(ref low, q2b, "key.example", "c2VjcmV0",
+                              buffer(0), 1700000000, 0, "hmac-sha256", 12,
+                              ref lowmac) {
+    Result.Ok(_) => { check(false, "TSIG below-floor MAC was signed"); }
+    Result.Err(_) => { }
+  }
+  check(dns_tsig_alg_min_mac("hmac-sha256") == 16 &&
+        dns_tsig_alg_min_mac("hmac-sha512") == 32 &&
+        dns_tsig_alg_min_mac("hmac-sha1") == 10, "TSIG MAC floors");
+  // RFC 8945 §5.3.1: continuation multi-message TSIG digests prior MAC +
+  // message + timers only (not full key/algorithm variables).
+  let cfirst = Buf();
+  let cfmac = Buf();
+  match dns_tsig_sign_alg(ref cfirst, q2b, "key.example", "c2VjcmV0",
+                          buffer(0), 1700000000, 0, "hmac-sha256", ref cfmac) {
+    Result.Ok(_) => {
+      let csecond = Buf();
+      let csmac = Buf();
+      match dns_tsig_sign_continued_alg(ref csecond, q2b, "key.example",
+                                        "c2VjcmV0", bytes(cfmac), 1700000001,
+                                        "hmac-sha256", ref csmac) {
+        Result.Ok(_) => {
+          let cvm = Buf();
+          check(dns_tsig_verify_continued_alg(bytes(csecond), "key.example",
+                                              "c2VjcmV0", bytes(cfmac),
+                                              1700000002, "hmac-sha256", ref cvm),
+                "TSIG continuation verify");
+          let cbad = Buf();
+          check(!dns_tsig_verify_alg(bytes(csecond), "key.example", "c2VjcmV0",
+                                     bytes(cfmac), 1700000002, "hmac-sha256",
+                                     ref cbad),
+                "TSIG continuation refuses full-vars form");
+        }
+        Result.Err(e) => { check(false, "TSIG continuation sign: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "TSIG continuation first: " + e); }
+  }
+  // Truncated-algorithm continuation also carries/uses the truncated MAC.
+  let c2f = Buf();
+  let c2fm = Buf();
+  match dns_tsig_sign_alg(ref c2f, q2b, "key.example", "c2VjcmV0", buffer(0),
+                          1700000000, 0, "hmac-sha512-256", ref c2fm) {
+    Result.Ok(_) => {
+      check(len(bytes(c2fm)) == 32, "TSIG sha512-256 first MAC length");
+      let c2s = Buf();
+      let c2sm = Buf();
+      match dns_tsig_sign_continued_alg(ref c2s, q2b, "key.example",
+                                        "c2VjcmV0", bytes(c2fm), 1700000001,
+                                        "hmac-sha512-256", ref c2sm) {
+        Result.Ok(_) => {
+          check(len(bytes(c2sm)) == 32, "TSIG sha512-256 continuation MAC length");
+          let c2v = Buf();
+          check(dns_tsig_verify_continued_policy_alg(bytes(c2s), "key.example",
+                                                     "c2VjcmV0", bytes(c2fm),
+                                                     1700000002,
+                                                     "hmac-sha512-256", 32,
+                                                     ref c2v),
+                "TSIG sha512-256 continuation verify");
+        }
+        Result.Err(e) => { check(false, "TSIG truncated continuation sign: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "TSIG truncated continuation first: " + e); }
+  }
+  // Response MAC must be at least as long as a longer request MAC.
+  let rf = Buf();
+  let rfm = Buf();
+  let reqmac = buffer(32);
+  match dns_tsig_sign_alg(ref rf, q2b, "key.example", "c2VjcmV0",
+                          reqmac, 1700000000, 0, "hmac-sha256", ref rfm) {
+    Result.Ok(_) => {
+      let rshort = Buf();
+      let rshortm = Buf();
+      match dns_tsig_sign_mac_alg(ref rshort, q2b, "key.example", "c2VjcmV0",
+                                  reqmac, 1700000000, 0, "hmac-sha256", 16,
+                                  ref rshortm) {
+        Result.Ok(_) => {
+          check(len(bytes(rshortm)) == 32,
+                "TSIG response MAC keeps request MAC length");
+        }
+        Result.Err(e) => { check(false, "TSIG response length sign: " + e); }
+      }
+    }
+    Result.Err(e) => { check(false, "TSIG response length prep: " + e); }
+  }
+  let bad_alg = Buf();
+  let bad_mac = Buf();
+  match dns_tsig_sign_alg(ref bad_alg, q2b, "key.example", "c2VjcmV0", buffer(0),
+                          1700000000, 0, "hmac-md5", ref bad_mac) {
+    Result.Ok(_) => { check(false, "TSIG unsupported algorithm accepted"); }
+    Result.Err(_) => { }
+  }
+
+  // DNSSEC: DNSKEY/DS/RRSIG/NSEC rdata round-trip and Ed25519 verify.
+  let pk_rdata = "257 3 15 U6zR79lL0XSc+bvpK3w5XEhjo4bv+Q8kNdPcC1eya5w=";
+  check(dns_dnskey_tag(pk_rdata) > 0, "DNSKEY key tag");
+  check(dns_rdata_roundtrip(48, pk_rdata) == pk_rdata, "DNSKEY roundtrip");
+  let ds_rd = dns_ds_rdata("example.com", pk_rdata);
+  check(len(sdns_test_tokens(ds_rd)) == 4, "DS rdata fields");
+  check(dns_rdata_roundtrip(257, "0 issue \"ca.example\"") == "0 issue \"ca.example\"", "CAA still ok");
+  check(dns_rdata_roundtrip(47, "next.example.com NS SOA RRSIG NSEC DNSKEY CAA") ==
+        "next.example.com NS SOA RRSIG NSEC DNSKEY CAA", "NSEC bitmap roundtrip");
+  check(dns_nsec_covers("www.example.com", "example.com A RRSIG NSEC",
+        "zzz.example.com"), "NSEC wrap covers later name");
+  check(dns_nsec_covers("example.com", "deep.example.com NS RRSIG NSEC",
+        "*.example.com"), "NSEC interval covers wildcard");
+  check(!dns_nsec_covers("example.com", "deep.example.com A RRSIG NSEC",
+        "zzz.example.com"), "NSEC interval rejects outside name");
+  check(dns_rdata_roundtrip(50, "1 0 12 aabbccdd 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom A RRSIG") ==
+        "1 0 12 aabbccdd 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom A RRSIG",
+        "NSEC3 bitmap roundtrip");
+  check(dns_rdata_roundtrip(51, "1 0 12 aabbccdd") == "1 0 12 aabbccdd",
+        "NSEC3PARAM roundtrip");
+  let n3salt = buffer(4);
+  n3salt[0] = 170; n3salt[1] = 187; n3salt[2] = 204; n3salt[3] = 221;
+  let n3h = buffer(20);
+  check(dns_nsec3_hash("example.com", n3salt[0 .. 4], 0, ref n3h),
+        "NSEC3 hash runs");
+  let n3lbl = dns_b32hex_encode(n3h[0 .. 20]);
+  check(dns_type_name(50) == "NSEC3" && dns_type_name(51) == "NSEC3PARAM",
+        "NSEC3 type names");
+  check(dns_nsec3_covers("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.com",
+        "1 0 12 aabbccdd 35mthgpgcu1qg68fab165klnsnk3dpvl A RRSIG",
+        "2vptu5timamqttgl4luu9kg21e0aor3s"), "NSEC3 covers hash interval");
+  check(!dns_nsec3_covers("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.com",
+        "1 0 12 aabbccdd 35mthgpgcu1qg68fab165klnsnk3dpvl A RRSIG",
+        "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom"), "NSEC3 owner does not cover itself");
+  check(dns_nsec3_has_type("1 0 12 aabbccdd 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom A RRSIG", 46),
+        "NSEC3 bitmap has RRSIG");
+  check(dns_nsec3_flags("1 0 12 aabbccdd 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom A RRSIG") == 0,
+        "NSEC3 flags zero");
+  check(dns_nsec3_flags("1 1 0 - 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom A RRSIG") == 1,
+        "NSEC3 opt-out flag parsed");
+  check(dns_rdata_roundtrip(50, "1 1 0 - 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom A RRSIG") ==
+        "1 1 0 - 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom A RRSIG",
+        "NSEC3 opt-out bitmap roundtrip");
+  // Fixed seed (32 bytes hex) -> known public key from keygen above.
+  let seed_buf = buffer(32);
+  let sn = 0;
+  let hexseed = "c52d28019a16b7c7b5b73812bf6f1418d17db773ae068b9f4fa7602da881ab57";
+  check(text_hex_decode(hexseed, ref seed_buf, ref sn) && sn == 32, "seed hex decode");
+  let seed = seed_buf[0..32];
+  let rr = List[DnsRecord]();
+  push(ref rr, DnsRecord { name: "www.example.com", rtype: 1, rclass: 1, ttl: 300, rdata: "192.0.2.2" });
+  push(ref rr, DnsRecord { name: "www.example.com", rtype: 1, rclass: 1, ttl: 300, rdata: "192.0.2.3" });
+  let tag = dns_dnskey_tag(pk_rdata);
+  match dns_sign_rrset(ref rr, "example.com", tag, 300, 1800000000, 1700000000, seed) {
+    Result.Ok(sigtext) => {
+      let sigrec = DnsRecord { name: "www.example.com", rtype: 46, rclass: 1, ttl: 300, rdata: sigtext };
+      check(dns_rrsig_covers(sigrec, 1), "RRSIG covers A");
+      check(dns_verify_rrset(ref rr, sigrec, pk_rdata), "RRSIG verifies");
+      let bad = List[DnsRecord]();
+      push(ref bad, DnsRecord { name: "www.example.com", rtype: 1, rclass: 1, ttl: 300, rdata: "192.0.2.9" });
+      check(!dns_verify_rrset(ref bad, sigrec, pk_rdata), "tampered rdata refused");
+      check(!dns_verify_rrset(ref rr, sigrec, "257 3 15 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="), "wrong key refused");
+    }
+    Result.Err(e) => { check(false, "sign rrset: " + e); }
+  }
+
+  // ECDSA P-256 (algorithm 13) sign/verify and DS alg field.
+  let eseed = buffer(32);
+  let ei = 0;
+  while ei < 32 { eseed[ei] = 7 + ei; ei = ei + 1; }
+  let epub65 = ecdh_public(0, eseed);
+  let epub64 = epub65[1 .. 65];
+  let e_rdata = "257 3 13 " + text_b64_encode_string(epub64);
+  let e_tag = dns_dnskey_tag(e_rdata);
+  check(e_tag > 0, "ECDSA key tag");
+  let e_rr = List[DnsRecord]();
+  push(ref e_rr, DnsRecord { name: "ec.example.com", rtype: 1, rclass: 1, ttl: 300, rdata: "192.0.2.44" });
+  match dns_sign_rrset_alg(ref e_rr, "example.com", e_tag, 300, 1800000000, 1700000000, 13, eseed) {
+    Result.Ok(esig) => {
+      let esigrec = DnsRecord { name: "ec.example.com", rtype: 46, rclass: 1, ttl: 300, rdata: esig };
+      check(dns_verify_rrset(ref e_rr, esigrec, e_rdata), "ECDSA RRSIG verifies");
+      let ebad = List[DnsRecord]();
+      push(ref ebad, DnsRecord { name: "ec.example.com", rtype: 1, rclass: 1, ttl: 300, rdata: "192.0.2.45" });
+      check(!dns_verify_rrset(ref ebad, esigrec, e_rdata), "ECDSA tampered rdata refused");
+      check(dns_ds_rdata("example.com", e_rdata) != "", "ECDSA DS rdata");
+      let dtoks = sdns_test_tokens(dns_ds_rdata("example.com", e_rdata));
+      check(len(dtoks) == 4 && get(ref dtoks, 1) == "13", "DS carries algorithm 13");
+    }
+    Result.Err(e) => { check(false, "ECDSA sign: " + e); }
+  }
+
+  // EDNS COOKIE option codec (RFC 7873 wire format, option code 10).
+  let cc8 = buffer(8);
+  let ci = 0;
+  while ci < 8 { cc8[ci] = ci + 1; ci = ci + 1; }
+  let sc16 = buffer(16);
+  let sj = 0;
+  while sj < 16 { sc16[sj] = 16 + sj; sj = sj + 1; }
+  let opt = dns_opt_cookie_hex(cc8[0 .. 8], sc16[0 .. 16]);
+  check(opt == "000a00180102030405060708101112131415161718191a1b1c1d1e1f",
+        "cookie option hex format");
+  check(dns_rdata_roundtrip(41, opt) == opt, "OPT rdata hex roundtrip");
+  let gotck = buffer(40);
+  let gotn = dns_opt_cookie_get(opt, ref gotck);
+  check(gotn == 24 && gotck[0] == 1 && gotck[8] == 16 && gotck[23] == 31,
+        "cookie extraction from OPT");
+  let qb = Buf();
+  dns_build_query_edns_hex(ref qb, 4660, "www.example.com", 1, true, 1232, false, opt);
+  let qm = dns_message_new();
+  match dns_message_parse(bytes(qb), ref qm) {
+    Result.Ok(pe) => {
+      let qcock = buffer(40);
+      let qn2 = 0;
+      let oi = 0;
+      while oi < len(qm.additional) {
+        if get(ref qm.additional, oi).rtype == 41 {
+          qn2 = dns_opt_cookie_get(get(ref qm.additional, oi).rdata, ref qcock);
+        }
+        oi = oi + 1;
+      }
+      check(qn2 == 24 && qcock[0] == 1, "query COOKIE option parses");
+    }
+    Result.Err(e) => { check(false, "EDNS cookie query parse: " + e); }
+  }
+
+  // NSEC3 precomputed hash index: dns_zone_reindex orders NSEC3s by
+  // canonical owner (hash label order within a zone) and lookups prove
+  // NODATA/NXDOMAIN from the sorted index.
+  let n3z = DnsZone { origin: "example.com", records: List[DnsRecord](),
+    nsecs: List[DnsRecord](), nsec3s: List[DnsRecord]() };
+  push(ref n3z.records, DnsRecord { name: "example.com", rtype: 6, rclass: 1, ttl: 300,
+    rdata: "ns.example.com host.example.com 1 3600 600 86400 300" });
+  push(ref n3z.records, DnsRecord { name: "example.com", rtype: 2, rclass: 1, ttl: 300,
+    rdata: "ns.example.com" });
+  push(ref n3z.records, DnsRecord { name: "example.com", rtype: 51, rclass: 1, ttl: 300,
+    rdata: "1 0 0 -" });
+  push(ref n3z.records, DnsRecord { name: "www.example.com", rtype: 1, rclass: 1, ttl: 300,
+    rdata: "192.0.2.2" });
+  let n3salt = buffer(0);
+  let n3n1 = buffer(20);
+  let n3n2 = buffer(20);
+  check(dns_nsec3_hash("example.com", n3salt[0 .. 0], 0, ref n3n1), "nsec3 idx hash1");
+  check(dns_nsec3_hash("www.example.com", n3salt[0 .. 0], 0, ref n3n2),
+        "nsec3 idx hash2");
+  let n3l1 = dns_b32hex_encode(n3n1);
+  let n3l2 = dns_b32hex_encode(n3n2);
+  let n3names = List[string]();
+  let n3labels = List[string]();
+  let n3types = List[string]();
+  push(ref n3names, "example.com"); push(ref n3labels, n3l1);
+  push(ref n3types, "NS SOA RRSIG NSEC3PARAM");
+  push(ref n3names, "www.example.com"); push(ref n3labels, n3l2);
+  push(ref n3types, "A RRSIG");
+  if get(ref n3labels, 0) > get(ref n3labels, 1) {
+    let tl = get(ref n3labels, 0); n3labels[0] = get(ref n3labels, 1); n3labels[1] = tl;
+    let tn = get(ref n3names, 0); n3names[0] = get(ref n3names, 1); n3names[1] = tn;
+    let tt = get(ref n3types, 0); n3types[0] = get(ref n3types, 1); n3types[1] = tt;
+  }
+  // Push in reverse order so reindex has to sort the NSEC3 index.
+  let n3i = 1;
+  while n3i >= 0 {
+    let nxt = get(ref n3labels, 1 - n3i);
+    push(ref n3z.records, DnsRecord { name: get(ref n3labels, n3i) + ".example.com",
+      rtype: 50, rclass: 1, ttl: 300,
+      rdata: "1 0 0 - " + nxt + " " + get(ref n3types, n3i) });
+    n3i = n3i - 1;
+  }
+  dns_zone_reindex(ref n3z);
+  check(len(n3z.nsec3s) == 2 &&
+        dns_name_cmp(get(ref n3z.nsec3s, 0).name, get(ref n3z.nsec3s, 1).name) < 0,
+        "NSEC3 index sorted canonically");
+  let n3ans = List[DnsRecord]();
+  let n3au = List[DnsRecord]();
+  let n3ad = List[DnsRecord]();
+  let n3rc = dns_zone_answer(ref n3z, "zzz.example.com", 1, ref n3ans, ref n3au, ref n3ad);
+  let n3count = 0;
+  let n3k = 0;
+  while n3k < len(n3au) {
+    if get(ref n3au, n3k).rtype == 50 { n3count = n3count + 1; }
+    n3k = n3k + 1;
+  }
+  check(n3rc == 3 && n3count >= 1, "NSEC3 index synthesizes NXDOMAIN proof");
+  let n3ans2 = List[DnsRecord]();
+  let n3au2 = List[DnsRecord]();
+  let n3ad2 = List[DnsRecord]();
+  let n3rc2 = dns_zone_answer(ref n3z, "www.example.com", 28, ref n3ans2, ref n3au2, ref n3ad2);
+  let n3count2 = 0;
+  n3k = 0;
+  while n3k < len(n3au2) {
+    if get(ref n3au2, n3k).rtype == 50 { n3count2 = n3count2 + 1; }
+    n3k = n3k + 1;
+  }
+  check(n3rc2 == 0 && n3count2 == 1, "NSEC3 index proves NODATA");
+
+  print("ok");
+}
+
+fn dns_rdata_roundtrip(rtype: int, text: string) -> string {
+  let out = Buf();
+  match dns_rdata_encode(ref out, rtype, text, "") {
+    Result.Ok(n) => {
+      let b = bytes(out);
+      return dns_rdata_decode(b, 0, len(b), rtype);
+    }
+    Result.Err(e) => { return "ERR " + e; }
+  }
+}
+
+fn sdns_test_tokens(s: string) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i < len(s) {
+    while i < len(s) && byte_at(s, i) == 32 { i = i + 1; }
+    let st = i;
+    while i < len(s) && byte_at(s, i) != 32 { i = i + 1; }
+    if i > st { push(ref out, s[st .. i]); }
+  }
+  return out;
+}

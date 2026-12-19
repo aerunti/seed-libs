@@ -17,8 +17,6 @@ import "../../db/src/db.sd";
 import "../../text/src/text.sd";
 
 // ---------------------------------------------------------------- C runtime
-extern fn strlen(s: ptr u8) -> int from "libc.so.6";
-extern fn memcpy(dst: ptr u8, src: ptr u8, n: int) -> ptr u8 from "libc.so.6";
 
 // ---------------------------------------------------------------------- libpq
 extern fn PQconnectdb(conninfo: ptr u8) -> int from "libpq.so.5";
@@ -74,10 +72,10 @@ fn pgf_cbytes(value: string) -> bytes {
 fn pgf_cstr(text: ptr u8) -> string {
   unsafe {
     if text == 0 { return ""; }
-    let count = strlen(text);
+    let count = db_cstr_len(text);
     if count <= 0 { return ""; }
     let out = buffer(count);
-    memcpy(bytes_ptr(out), text, count);
+    db_cstr_copy(bytes_ptr(out), text, count);
     return string_from_bytes(out, count);
   }
 }
@@ -85,7 +83,7 @@ fn pgf_cstr(text: ptr u8) -> string {
 fn pgf_pstr(text: ptr u8, count: int) -> string {
   if count <= 0 { return ""; }
   let out = buffer(count);
-  unsafe { memcpy(bytes_ptr(out), text, count); }
+  unsafe { db_cstr_copy(bytes_ptr(out), text, count); }
   return string_from_bytes(out, count);
 }
 

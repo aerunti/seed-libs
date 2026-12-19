@@ -4,6 +4,19 @@ fn check(ok: bool, message: string) {
   if !ok { die("web_framework test failed: " + message); }
 }
 
+fn has_text(haystack: string, needle: string) -> bool {
+  let i = 0;
+  while i + len(needle) <= len(haystack) {
+    let j = 0;
+    while j < len(needle) && byte_at(haystack, i + j) == byte_at(needle, j) {
+      j = j + 1;
+    }
+    if j == len(needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
 fn main() {
   let methods = List[string]();
   let paths = List[string]();
@@ -246,5 +259,197 @@ fn main() {
         "validate registry and produce startup order"); }
     Result.Err(error) => { die("unified registry validation failed: " + error); }
   }
+  // Form fields: strict decoding, duplicate rejection, content-type gate.
+  let form_request = HttpRequest { method: "POST", target: "/submit",
+      version: "HTTP/1.1",
+      headers: "Content-Type: application/x-www-form-urlencoded" +
+          str(rune(13)) + "\nHost: localhost" + str(rune(13)) + "\n",
+      body: "title=Hello+World&count=42&count=43&empty=" };
+  let form_context = web_framework_request_context(form_request, "req-form");
+  let form_value = "";
+  check(web_framework_request_form_parameter(form_context, "title",
+      ref form_value) == 1 && form_value == "Hello World",
+      "read unique form field");
+  check(web_framework_request_form_parameter(form_context, "count",
+      ref form_value) == -1, "reject duplicate form field");
+  check(web_framework_request_form_parameter(form_context, "absent",
+      ref form_value) == 0, "report absent form field");
+  let form_int = 0;
+  check(web_framework_request_form_positive_integer(form_context, "title",
+      ref form_int) == -1, "reject non-integer form field");
+  let plain_context = web_framework_request_context(
+      HttpRequest { method: "POST", target: "/submit", version: "HTTP/1.1",
+          headers: "Content-Type: text/plain\n", body: "title=x" }, "req-plain");
+  check(web_framework_request_form_parameter(plain_context, "title",
+      ref form_value) == -1, "reject form read without form content type");
+  // JSON fields: typed reads with malformed/wrong-type rejection.
+  let json_body = "{\"title\":\"Spec\",\"count\":7,\"ratio\":1.5," +
+      "\"big\":99999999999999999999,\"flag\":true,\"nested\":{\"x\":1}}";
+  let json_string = "";
+  check(web_framework_json_field_string(json_body, "title",
+      ref json_string) == 1 && json_string == "Spec", "read JSON string");
+  check(web_framework_json_field_string(json_body, "count",
+      ref json_string) == -1, "reject non-string JSON field as string");
+  check(web_framework_json_field_string(json_body, "absent",
+      ref json_string) == 0, "report absent JSON field");
+  check(web_framework_json_field_string("{\"broken\":", "title",
+      ref json_string) == -1, "reject malformed JSON body");
+  check(web_framework_json_field_string("[1,2]", "title",
+      ref json_string) == -1, "reject non-object JSON body");
+  let json_int = 0;
+  check(web_framework_json_field_positive_integer(json_body, "count",
+      ref json_int) == 1 && json_int == 7, "read JSON positive integer");
+  check(web_framework_json_field_positive_integer(json_body, "ratio",
+      ref json_int) == -1, "reject fractional JSON number");
+  check(web_framework_json_field_positive_integer(json_body, "big",
+      ref json_int) == -1, "reject overflowing JSON integer");
+  let json_bool = false;
+  check(web_framework_json_field_bool(json_body, "flag",
+      ref json_bool) == 1 && json_bool, "read JSON boolean");
+  check(web_framework_json_field_bool(json_body, "title",
+      ref json_bool) == -1, "reject non-boolean JSON field as boolean");
+  // Validation accumulator and structured error document.
+  let err_fields = List[string](); let err_messages = List[string]();
+  check(!web_framework_validate_required("", "title", "title is required",
+      ref err_fields, ref err_messages), "record required error");
+  check(web_framework_validate_required("ok", "title", "title is required",
+      ref err_fields, ref err_messages), "accept present required field");
+  check(!web_framework_validate_positive_integer("0", "count",
+      "count must be positive", ref err_fields, ref err_messages),
+      "record positive integer error");
+  check(web_framework_validate_max_length("abc", 8, "title", "too long",
+      ref err_fields, ref err_messages), "accept field within limit");
+  check(!web_framework_validate_max_length("abcdefghi", 8, "summary",
+      "too long", ref err_fields, ref err_messages),
+      "record max length error");
+  check(web_framework_validation_errors_json(err_fields, err_messages) ==
+      "{\"errors\":{\"title\":\"title is required\",\"count\":\"count must be positive\",\"summary\":\"too long\"}}",
+      "build structured validation errors");
+  let dup_fields = List[string](); push(ref dup_fields, "title");
+  push(ref dup_fields, "title");
+  let dup_messages = List[string](); push(ref dup_messages, "one");
+  push(ref dup_messages, "two");
+  check(web_framework_validation_errors_json(dup_fields, dup_messages) == "",
+      "reject duplicate validation fields");
+  // Multipart fields: bounded extraction, duplicate rejection.
+  let crlf = str(rune(13)) + "\n";
+  let multipart_body = "--seed-boundary" + crlf +
+      "Content-Disposition: form-data; name=\"title\"" + crlf + crlf +
+      "Hello" + crlf + "--seed-boundary" + crlf +
+      "Content-Disposition: form-data; name=\"notes\"" + crlf + crlf +
+      "line1" + crlf + "--seed-boundary--" + crlf;
+  let part_value = "";
+  check(web_framework_multipart_field(multipart_body, "seed-boundary",
+      "title", 64, ref part_value) && part_value == "Hello",
+      "read multipart field");
+  check(!web_framework_multipart_field(multipart_body, "seed-boundary",
+      "title", 4, ref part_value), "reject multipart field over limit");
+  check(!web_framework_multipart_field(multipart_body, "seed-boundary",
+      "absent", 64, ref part_value), "reject absent multipart field");
+  let dup_body = "--b" + crlf +
+      "Content-Disposition: form-data; name=\"x\"" + crlf + crlf + "1" + crlf +
+      "--b" + crlf +
+      "Content-Disposition: form-data; name=\"x\"" + crlf + crlf + "2" + crlf +
+      "--b--" + crlf;
+  check(!web_framework_multipart_field(dup_body, "b", "x", 64, ref part_value),
+      "reject duplicate multipart field");
+  // Dispatch completeness over the route table registered above.
+  let dispatched = List[string]();
+  push(ref dispatched, "home"); push(ref dispatched, "demand.list");
+  check(web_framework_dispatch_complete(handlers, dispatched),
+      "accept complete dispatch table");
+  check(web_framework_routes_dispatch_complete(methods, paths, handlers,
+      permissions, dispatched), "accept complete route dispatch");
+  let partial_dispatch = List[string](); push(ref partial_dispatch, "home");
+  check(!web_framework_dispatch_complete(handlers, partial_dispatch),
+      "reject incomplete dispatch table");
+  let dup_dispatch = List[string]();
+  push(ref dup_dispatch, "home"); push(ref dup_dispatch, "home");
+  push(ref dup_dispatch, "demand.list");
+  check(!web_framework_dispatch_complete(handlers, dup_dispatch),
+      "reject duplicate dispatch entries");
+  check(!web_framework_routes_dispatch_complete(methods, paths, handlers,
+      permissions, partial_dispatch), "reject incomplete route dispatch");
+  // Standard middleware pipeline and the test context harness.
+  let test_locales = List[string]();
+  push(ref test_locales, "en"); push(ref test_locales, "pt-BR");
+  let crlf2 = str(rune(13)) + "\n";
+  let test_headers = "Accept-Language: en" + crlf2 + "Host: localhost" + crlf2;
+  let harness = web_framework_test_context("GET", "/demands?state=open",
+      test_headers, "", methods, paths, handlers, permissions, reader,
+      test_locales, "pt-BR");
+  check(harness.status == 0 && harness.handler == "demand.list" &&
+      harness.locale == "en" && harness.request_id == "req-test-1",
+      "test harness resolves route, locale and request id");
+  let harness_guest = web_framework_test_context("GET", "/demands",
+      test_headers, "", methods, paths, handlers, permissions, guest,
+      test_locales, "pt-BR");
+  check(harness_guest.status == 403, "test harness records denial");
+  let harness_missing = web_framework_test_context("GET", "/missing",
+      test_headers, "", methods, paths, handlers, permissions, guest,
+      test_locales, "pt-BR");
+  check(harness_missing.status == 404, "test harness reports missing route");
+  let unknown_chain = web_framework_middleware_chain();
+  check(web_framework_middleware_add(ref unknown_chain, "request_id") &&
+      web_framework_middleware_add(ref unknown_chain, "not_a_stage"),
+      "register unknown middleware stage");
+  let unknown_context = web_framework_request_context(
+      HttpRequest { method: "GET", target: "/", version: "HTTP/1.1",
+          headers: "", body: "" }, "req-unknown");
+  check(web_framework_middleware_run(ref unknown_context, unknown_chain,
+      methods, paths, handlers, permissions, guest, test_locales, "pt-BR") == 500,
+      "unknown middleware stage fails closed with 500");
+  // Secure default headers.
+  let sec = web_framework_response(200, "OK", "text/html; charset=utf-8", "x");
+  check(web_framework_response_security_headers(ref sec, false),
+      "add security headers");
+  check(len(sec.headers) == 4, "four security headers without TLS");
+  check(!web_framework_response_security_headers(ref sec, true),
+      "duplicate security headers are rejected");
+  let sec_tls = web_framework_response(200, "OK", "text/html; charset=utf-8", "x");
+  check(web_framework_response_security_headers(ref sec_tls, true) &&
+      len(sec_tls.headers) == 5, "HSTS added on secure deployments");
+  // Streaming response metadata, bounded chunk writes, and termination.
+  let stream_meta = web_framework_response(200, "OK",
+      "text/csv; charset=utf-8", "");
+  check(web_framework_response_header(ref stream_meta, "Content-Disposition",
+      "inline"), "stream header accepted");
+  match web_framework_response_stream_head(stream_meta) {
+    Result.Ok(head) => {
+      check(has_text(head, "Transfer-Encoding: chunked"),
+          "stream head advertises chunked transfer");
+      check(has_text(head, "Content-Type: text/csv; charset=utf-8"),
+          "stream head carries content type");
+      check(!has_text(head, "Content-Length:"),
+          "stream head omits content length");
+    }
+    Result.Err(error) => { die("stream head failed: " + error); }
+  }
+  let body_stream = web_framework_response(200, "OK", "text/plain", "x");
+  match web_framework_response_stream_head(body_stream) {
+    Result.Ok(head) => { die("stream head accepted a prebuilt body"); }
+    Result.Err(error) => { }
+  }
+  let no_body_stream = web_framework_response(204, "No Content",
+      "text/plain", "");
+  match web_framework_response_stream_head(no_body_stream) {
+    Result.Ok(head) => { die("stream head accepted bodyless status"); }
+    Result.Err(error) => { }
+  }
+  let sink_path = "/dev/null";
+  if env("OS") == "Windows_NT" { sink_path = "NUL"; }
+  let sink = open(sink_path, "w");
+  match web_framework_stream_write(ref sink, "abcdef", 1000, 3, 0) {
+    Result.Ok(sent) => { die("stream write exceeded total limit"); }
+    Result.Err(error) => { }
+  }
+  let big_chunk = "";
+  let bi = 0;
+  while bi < 65537 { big_chunk = big_chunk + "x"; bi = bi + 1; }
+  match web_framework_stream_write(ref sink, big_chunk, 1000, 100000, 0) {
+    Result.Ok(sent) => { die("stream write accepted oversized chunk"); }
+    Result.Err(error) => { }
+  }
+  close(sink);
   print("ok");
 }

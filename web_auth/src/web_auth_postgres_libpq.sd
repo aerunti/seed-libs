@@ -462,7 +462,7 @@ pub fn web_auth_postgres_libpq_login_allowed(conn: int, client_key: string,
     now: int, max_attempts: int, ref retry_after: int)
     -> Result[bool, string] {
   retry_after = 0;
-  if !web_auth_postgres_libpq_key_valid(client_key, 80) || now < 0 ||
+  if !web_auth_pgcore_client_key_valid(client_key, 80) || now < 0 ||
      max_attempts < 1 || max_attempts > 100 {
     return Result.Err("invalid login limit fields");
   }
@@ -491,7 +491,7 @@ pub fn web_auth_postgres_libpq_login_allowed(conn: int, client_key: string,
 /// HTTP adapter should not count malformed forms or invalid CSRF submissions.
 pub fn web_auth_postgres_libpq_login_failure(conn: int, client_key: string,
     now: int, window_seconds: int) -> Result[int, string] {
-  if !web_auth_postgres_libpq_key_valid(client_key, 80) || now < 0 ||
+  if !web_auth_pgcore_client_key_valid(client_key, 80) || now < 0 ||
      window_seconds < 60 || window_seconds > 86400 {
     return Result.Err("invalid login failure fields");
   }
@@ -522,7 +522,7 @@ pub fn web_auth_postgres_libpq_login_failure(conn: int, client_key: string,
 /// Clears the failed-login counter after successful authentication.
 pub fn web_auth_postgres_libpq_login_reset(conn: int, client_key: string)
     -> Result[bool, string] {
-  if !web_auth_postgres_libpq_key_valid(client_key, 80) {
+  if !web_auth_pgcore_client_key_valid(client_key, 80) {
     return Result.Err("invalid login client key");
   }
   let params = List[DbValue]();

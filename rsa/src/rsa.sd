@@ -31,8 +31,8 @@
 // - the checks of those octets accumulate differences instead of returning at
 //   the first one, so the time taken does not depend on how much of the padding
 //   was right.
-// - no private-key operation lives here, and the multiply behind it is not
-//   constant-time; verification only uses public exponents.
+// - verification only uses public exponents; signing uses the private
+//   exponentiation of seed/libs/bignum whose multiply is not constant-time.
 // - cost is the modular power. Measured on a Debian 13 x86-64 host: one
 //   `rsa_verify_sha256` over the fixture certificate's 2048-bit key is 1.26 ms
 //   and one `rsa_verify_pss_sha256` is 1.31 ms, the extra 50 µs being the seven
@@ -41,6 +41,7 @@
 import "../../asn1/src/asn1.sd";
 import "../../bignum/src/bignum.sd";
 import "../../crypto/src/crypto.sd";
+import "../../text/src/text.sd";
 
 // The AlgorithmIdentifier DigestInfo for SHA-256, RFC 8017 section 9.2 note 1:
 // SEQUENCE { SEQUENCE { OID sha256, NULL }, OCTET STRING(32) }.
@@ -290,4 +291,208 @@ pub fn rsa_verify_pss_sha256(ref ctx: List[int], e: int, digest: bytes,
     i = i + 1;
   }
   return diff == 0;
+}
+
+// ---------------------------------------------------------------- signing
+// RSASSA-PKCS1-v1_5 SHA-256 signing and PKCS#1/PKCS#8 private-key reading.
+//
+// Private key material is written into fixed 516-byte zero-padded buffers
+// (RSA_PRIV_BUF): leading zeros are ignored by bignum's loader.
+//
+// shortcut: the private exponentiation uses bn_powmod_be without constant-time
+// branching or RSA blinding; add both before exposing signing to an untrusted
+// timing oracle (offline DKIM/TLS key use on a single host is the current scope).
+
+const RSA_PRIV_BUF = 516;
+
+fn rsa_der_int_raw(ref der: bytes, ref pos: int) -> bytes {
+  let bad = buffer(0);
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return bad; }
+  if tag != DER_INTEGER || vlen < 1 || vlen > 1024 { return bad; }
+  let skip = 0;
+  if der[val] == 0 && vlen > 1 { skip = 1; }
+  let n = vlen - skip;
+  let b = buffer(n);
+  let i = 0;
+  while i < n { b[i] = der[val + skip + i]; i = i + 1; }
+  return b;
+}
+
+fn rsa_pad_into(ref out: bytes, val: bytes) {
+  let i = 0;
+  while i < len(out) { out[i] = 0; i = i + 1; }
+  let n = len(val);
+  if n > len(out) { n = len(out); }
+  let off = len(out) - n;
+  i = 0;
+  while i < n { out[off + i] = val[n - n + i]; i = i + 1; }
+}
+
+fn rsa_parse_pkcs1(der: bytes, ref mod516: bytes, ref d516: bytes,
+                   ref out_e: int) -> bool {
+  if len(mod516) != RSA_PRIV_BUF || len(d516) != RSA_PRIV_BUF { return false; }
+  let pos = 0;
+  let seq_tag = 0;
+  let seq_val = 0;
+  let seq_len = 0;
+  if !der_read(ref der, ref pos, ref seq_tag, ref seq_val, ref seq_len) { return false; }
+  if seq_tag != DER_SEQUENCE { return false; }
+  let end = seq_val + seq_len;
+  if end > len(der) { return false; }
+  let p = seq_val;
+  let version = 0;
+  if !der_int(ref der, ref p, ref version) { return false; }
+  if version != 0 { return false; }
+  let n = rsa_der_int_raw(ref der, ref p);
+  if len(n) < 64 || len(n) > RSA_PRIV_BUF { return false; }
+  let e = 0;
+  if !der_int(ref der, ref p, ref e) { return false; }
+  let d = rsa_der_int_raw(ref der, ref p);
+  if len(d) < 32 || len(d) > RSA_PRIV_BUF { return false; }
+  let k = 0;
+  while k < 5 {
+    if !der_skip(ref der, ref p) { return false; }
+    k = k + 1;
+  }
+  if p != end || e < 3 || (e & 1) == 0 { return false; }
+  rsa_pad_into(ref mod516, n);
+  rsa_pad_into(ref d516, d);
+  out_e = e;
+  return true;
+}
+
+// Parse a PKCS#1 RSAPrivateKey DER (or unwrap a PKCS#8 PrivateKeyInfo) into
+// zero-padded modulus and private-exponent buffers. Returns false on failure.
+pub fn rsa_read_private_der(der: bytes, ref mod516: bytes, ref d516: bytes,
+                            ref out_e: int) -> bool {
+  if rsa_parse_pkcs1(der, ref mod516, ref d516, ref out_e) { return true; }
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_SEQUENCE || len(der) != val + vlen { return false; }
+  let p = val;
+  let version = 0;
+  if !der_int(ref der, ref p, ref version) { return false; }
+  if !der_skip(ref der, ref p) { return false; }
+  let otag = 0;
+  let oval = 0;
+  let olen = 0;
+  if !der_read(ref der, ref p, ref otag, ref oval, ref olen) { return false; }
+  if otag != DER_OCTETSTRING || p != val + vlen { return false; }
+  let inner = buffer(olen);
+  let i = 0;
+  while i < olen { inner[i] = der[oval + i]; i = i + 1; }
+  let slice = inner[0 .. olen];
+  return rsa_parse_pkcs1(slice, ref mod516, ref d516, ref out_e);
+}
+
+// Read a PEM private key (PKCS#1 or PKCS#8) into the same padded buffers.
+pub fn rsa_read_private_pem(pem: string, ref mod516: bytes, ref d516: bytes,
+                            ref out_e: int) -> bool {
+  let cap = text_b64_decoded_max_len(len(pem));
+  if cap <= 0 || cap > 1048576 { return false; }
+  let der = buffer(cap);
+  let n = 0;
+  if !text_pem_body(pem, ref der, ref n) { return false; }
+  if n < 64 { return false; }
+  let slice = der[0 .. n];
+  return rsa_read_private_der(slice, ref mod516, ref d516, ref out_e);
+}
+
+// Sign a SHA-256 digest (32 bytes) as RSASSA-PKCS1-v1_5 into sig_out; the
+// signature occupies sig_out[0..out_len]. Returns false when the key is bad.
+pub fn rsa_sign_sha256(mod516: bytes, d516: bytes, digest: bytes,
+                       ref sig_out: bytes, ref out_len: int) -> bool {
+  out_len = 0;
+  if len(mod516) != RSA_PRIV_BUF || len(d516) != RSA_PRIV_BUF { return false; }
+  if len(digest) != RSA_DIGEST_LEN { return false; }
+  let ctx = bn_new(mod516);
+  if !bn_valid(ref ctx) { return false; }
+  let k = bn_bytes(ref ctx);
+  let ps = k - 3 - 19 - RSA_DIGEST_LEN;
+  if ps < RSA_PAD_MIN || k > len(sig_out) { return false; }
+  let em = buffer(k);
+  em[0] = 0;
+  em[1] = 1;
+  let i = 2;
+  while i < 2 + ps { em[i] = 255; i = i + 1; }
+  em[2 + ps] = 0;
+  let di = buffer(19);
+  rsa_digest_info(ref di);
+  i = 0;
+  while i < 19 { em[3 + ps + i] = di[i]; i = i + 1; }
+  i = 0;
+  while i < RSA_DIGEST_LEN { em[3 + ps + 19 + i] = digest[i]; i = i + 1; }
+  let m = bn_list(ref ctx);
+  if !bn_load(ref ctx, em, ref m) { return false; }
+  let sig = bn_list(ref ctx);
+  bn_powmod_be(ref ctx, ref m, d516, ref sig);
+  let raw = bn_bytes_of(ref ctx, ref sig);
+  i = 0;
+  while i < k { sig_out[i] = raw[i]; i = i + 1; }
+  out_len = k;
+  return true;
+}
+
+// Sign a SHA-256 digest as RSASSA-PSS (RFC 8017 section 8.1.1) with
+// MGF1-SHA-256 and a caller-supplied salt. TLS 1.3 rsa_pss_rsae_sha256
+// uses a 32-byte salt.
+pub fn rsa_sign_pss_sha256(mod516: bytes, d516: bytes, digest: bytes,
+                           salt: bytes, ref sig_out: bytes, ref out_len: int) -> bool {
+  out_len = 0;
+  if len(mod516) != RSA_PRIV_BUF || len(d516) != RSA_PRIV_BUF { return false; }
+  if len(digest) != RSA_DIGEST_LEN { return false; }
+  let ctx = bn_new(mod516);
+  if !bn_valid(ref ctx) { return false; }
+  let k = bn_bytes(ref ctx);
+  let bits = bn_bits(ref ctx);
+  if bits < 2 || k > len(sig_out) { return false; }
+  let em_bits = bits - 1;
+  let em_len = (em_bits + 7) / 8;
+  if em_len > k || em_len < 2 * RSA_DIGEST_LEN + len(salt) + 2 { return false; }
+  let padded = buffer(8 + RSA_DIGEST_LEN + len(salt));
+  let i = 0;
+  while i < RSA_DIGEST_LEN { padded[8 + i] = digest[i]; i = i + 1; }
+  i = 0;
+  while i < len(salt) { padded[8 + RSA_DIGEST_LEN + i] = salt[i]; i = i + 1; }
+  let h = sha256(padded);
+  let db_len = em_len - RSA_DIGEST_LEN - 1;
+  let db = buffer(db_len);
+  let ps = db_len - len(salt) - 1;
+  db[ps] = 1;
+  i = 0;
+  while i < len(salt) { db[ps + 1 + i] = salt[i]; i = i + 1; }
+  let mask = mgf1_sha256(h, db_len);
+  i = 0;
+  while i < db_len { db[i] = db[i] ^ mask[i]; i = i + 1; }
+  let left = 8 * em_len - em_bits;
+  if left > 0 && left < 8 { db[0] = db[0] & (255 >> left); }
+  let em = buffer(em_len);
+  i = 0;
+  while i < db_len { em[i] = db[i]; i = i + 1; }
+  i = 0;
+  while i < RSA_DIGEST_LEN { em[db_len + i] = h[i]; i = i + 1; }
+  em[em_len - 1] = PSS_TRAILER;
+  let m = bn_list(ref ctx);
+  if !bn_load(ref ctx, em, ref m) { return false; }
+  let sig = bn_list(ref ctx);
+  bn_powmod_be(ref ctx, ref m, d516, ref sig);
+  let raw = bn_bytes_of(ref ctx, ref sig);
+  if len(raw) < k { return false; }
+  i = 0;
+  while i < k { sig_out[i] = raw[i]; i = i + 1; }
+  out_len = k;
+  return true;
+}
+
+// Sign a message: SHA-256 then RSASSA-PKCS1-v1_5.
+pub fn rsa_sign_message(mod516: bytes, d516: bytes, message: bytes,
+                        ref sig_out: bytes, ref out_len: int) -> bool {
+  let digest = sha256(message);
+  return rsa_sign_sha256(mod516, d516, digest, ref sig_out, ref out_len);
 }

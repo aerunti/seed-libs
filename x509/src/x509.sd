@@ -57,6 +57,8 @@ struct X509Cert {
   key_alg: string;    // OID of the subjectPublicKeyInfo algorithm
   key_start: int;     // public key bytes: for RSA, the DER RSAPublicKey
   key_len: int;
+  spki_start: int;    // whole SubjectPublicKeyInfo TLV (DANE selector 1)
+  spki_len: int;
   not_before: int;    // epoch seconds
   not_after: int;
   ca: bool;           // basicConstraints cA, only read when has_ca
@@ -66,6 +68,7 @@ struct X509Cert {
   has_san: bool;      // a SAN with no dNSName is still a SAN
   server_auth: bool;  // extendedKeyUsage, when the certificate states it
   client_auth: bool;
+  ocsp_signing: bool; // id-kp-OCSPSigning: an authorized OCSP responder
   has_eku: bool;      // an EKU extension was present at all
   unhandled: int;     // critical extensions this reader did not act on
 }
@@ -73,18 +76,28 @@ struct X509Cert {
 pub fn x509_empty() -> X509Cert {
   return X509Cert { version: 0, tbs_start: 0, tbs_len: 0, sig_start: 0,
     sig_len: 0, ser_start: 0, ser_len: 0, sig_alg: "", issuer: "", subject: "",
-    cn: "", dns: "", key_alg: "", key_start: 0, key_len: 0, not_before: 0,
+    cn: "", dns: "", key_alg: "", key_start: 0, key_len: 0,
+    spki_start: 0, spki_len: 0, not_before: 0,
     not_after: 0, ca: false, has_ca: false, path_len: 0, has_path_len: false,
-    has_san: false, server_auth: false, client_auth: false, has_eku: false,
+    has_san: false, server_auth: false, client_auth: false,
+    ocsp_signing: false, has_eku: false,
     unhandled: 0 };
 }
 
 // The whole certificate. `count` is how many bytes of `der` hold it, because a
 // caller reading a TLS message hands over a buffer larger than the body.
 pub fn x509_parse(ref der: bytes, count: int, ref cert: X509Cert) -> bool {
-  if count < 1 || count > len(der) { return false; }
+  return x509_parse_from(ref der, 0, count, ref cert);
+}
+
+// Parse the certificate that starts at `start` and ends at `count` (absolute
+// offsets into `der`). A chain lives in one buffer, so every parsed certificate
+// indexes the same bytes and signatures can be checked pairwise.
+pub fn x509_parse_from(ref der: bytes, start: int, count: int,
+                       ref cert: X509Cert) -> bool {
+  if start < 0 || count < start + 1 || count > len(der) { return false; }
   cert = x509_empty();
-  let pos = 0;
+  let pos = start;
   let tag = 0;
   let val = 0;
   let vlen = 0;
@@ -154,6 +167,7 @@ pub fn x509_parse(ref der: bytes, count: int, ref cert: X509Cert) -> bool {
 
   // subjectPublicKeyInfo ::= SEQUENCE { AlgorithmIdentifier, BIT STRING }
   let ke = 0;
+  let spki_at = pos;
   if !der_enter(ref der, ref pos, ref v, ref n, ref ke) { return false; }
   let key_alg = "";
   if !x509_alg_id(ref der, ref pos, ref key_alg) { return false; }
@@ -163,6 +177,8 @@ pub fn x509_parse(ref der: bytes, count: int, ref cert: X509Cert) -> bool {
   cert.key_alg = key_alg;
   cert.key_start = val + 1;
   cert.key_len = vlen - 1;
+  cert.spki_start = spki_at;
+  cert.spki_len = ke - spki_at;
   pos = ke;
 
   // optional unique ids, then the extensions block
@@ -542,6 +558,7 @@ fn x509_usages(ref der: bytes, val: int, vlen: int, ref cert: X509Cert) -> bool 
     if !der_oid_at(ref der, ref pos, ref oid) { return false; }
     if oid == "1.3.6.1.5.5.7.3.1" { cert.server_auth = true; }
     if oid == "1.3.6.1.5.5.7.3.2" { cert.client_auth = true; }
+    if oid == "1.3.6.1.5.5.7.3.9" { cert.ocsp_signing = true; }
   }
   return pos == end;
 }
@@ -577,6 +594,117 @@ pub fn x509_equal(der: bytes, cert: X509Cert, other_der: bytes,
   return true;
 }
 
+struct X509Crl {
+  tbs_start: int;
+  tbs_len: int;
+  sig_start: int;
+  sig_len: int;
+  sig_alg: string;
+  issuer: string;
+  this_update: int;
+  next_update: int;
+  has_next: bool;
+  revoked_start: int;
+  revoked_len: int;
+}
+
+pub fn x509_crl_empty() -> X509Crl {
+  return X509Crl { tbs_start: 0, tbs_len: 0, sig_start: 0, sig_len: 0,
+    sig_alg: "", issuer: "", this_update: 0, next_update: 0, has_next: false,
+    revoked_start: 0, revoked_len: 0 };
+}
+
+pub fn x509_crl_parse(ref der: bytes, count: int, ref crl: X509Crl) -> bool {
+  if count < 1 || count > len(der) { return false; }
+  crl = x509_crl_empty();
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_SEQUENCE { return false; }
+  if val + vlen != count { return false; }
+  let outer_end = val + vlen;
+  pos = val;
+  let tbs_at = pos;
+  let v = 0;
+  let n = 0;
+  let end = 0;
+  if !der_enter(ref der, ref pos, ref v, ref n, ref end) { return false; }
+  crl.tbs_start = tbs_at;
+  crl.tbs_len = end - tbs_at;
+  if der_peek(ref der, pos) == DER_INTEGER {
+    if !der_skip(ref der, ref pos) { return false; }
+  }
+  let inner_alg = "";
+  if !x509_alg_id(ref der, ref pos, ref inner_alg) { return false; }
+  let issuer = "";
+  let issuer_cn = "";
+  if !x509_name(ref der, ref pos, ref issuer, ref issuer_cn) { return false; }
+  crl.issuer = issuer;
+  let this_update = 0;
+  if !der_time(ref der, ref pos, ref this_update) { return false; }
+  crl.this_update = this_update;
+  let seen = der_peek(ref der, pos);
+  if seen == DER_UTC_TIME || seen == DER_GENERALIZED_TIME {
+    let next_update = 0;
+    if !der_time(ref der, ref pos, ref next_update) { return false; }
+    crl.next_update = next_update;
+    crl.has_next = true;
+  }
+  if der_peek(ref der, pos) == DER_SEQUENCE {
+    let rv = 0;
+    let rn = 0;
+    let rend = 0;
+    if !der_enter(ref der, ref pos, ref rv, ref rn, ref rend) { return false; }
+    crl.revoked_start = rv;
+    crl.revoked_len = rend - rv;
+    pos = rend;
+  }
+  if der_peek(ref der, pos) == DER_CTX_0 {
+    if !der_skip(ref der, ref pos) { return false; }
+  }
+  if pos != end { return false; }
+  let outer_alg = "";
+  if !x509_alg_id(ref der, ref pos, ref outer_alg) { return false; }
+  crl.sig_alg = outer_alg;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_BITSTRING { return false; }
+  if vlen < 2 || der[val] != 0 { return false; }
+  crl.sig_start = val + 1;
+  crl.sig_len = vlen - 1;
+  if pos != outer_end { return false; }
+  if outer_alg != inner_alg { return false; }
+  return true;
+}
+
+pub fn x509_crl_revoked(ref der: bytes, ref crl: X509Crl, serial: bytes) -> bool {
+  let pos = crl.revoked_start;
+  let end = crl.revoked_start + crl.revoked_len;
+  while pos < end {
+    let v = 0;
+    let n = 0;
+    let e = 0;
+    if !der_enter(ref der, ref pos, ref v, ref n, ref e) { return false; }
+    let tag = 0;
+    let val = 0;
+    let vlen = 0;
+    if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+    if tag != DER_INTEGER { return false; }
+    if vlen == len(serial) {
+      let same = 1;
+      let i = 0;
+      while i < vlen {
+        if der[val + i] != serial[i] { same = 0; }
+        i = i + 1;
+      }
+      if same == 1 { return true; }
+    }
+    pos = e;
+  }
+  return false;
+}
+
 // ------------------------------------------------------------------ signature
 // Does `cert` carry a signature that `issuer`'s public key actually produced
 // over its own TBSCertificate? This is the one question that turns "the bytes
@@ -592,21 +720,22 @@ pub fn x509_equal(der: bytes, cert: X509Cert, other_der: bytes,
 // type other than RSA and the two NIST curves — is false, never "close enough".
 // The hash is taken from the certificate's own algorithm, so an ECDSA signature is
 // read with SHA-256 or SHA-384 and the curve comes from the issuer's key.
-pub fn x509_verify(der: bytes, cert: X509Cert, issuer_der: bytes,
-                   issuer: X509Cert) -> bool {
-  if cert.tbs_len < 1 || cert.sig_len < 1 || cert.sig_start + cert.sig_len > len(der) {
+fn x509_verify_parts(der: bytes, tbs_start: int, tbs_len: int,
+                     sig_start: int, sig_len: int, sig_alg: string,
+                     issuer_der: bytes, issuer: X509Cert) -> bool {
+  if tbs_len < 1 || sig_len < 1 || sig_start + sig_len > len(der) {
     return false;
   }
   if issuer.key_start + issuer.key_len > len(issuer_der) || issuer.key_len < 1 {
     return false;
   }
-  let tbs = clone(der[cert.tbs_start .. cert.tbs_start + cert.tbs_len]);
-  let sig = clone(der[cert.sig_start .. cert.sig_start + cert.sig_len]);
+  let tbs = clone(der[tbs_start .. tbs_start + tbs_len]);
+  let sig = clone(der[sig_start .. sig_start + sig_len]);
   let issuer_key = clone(issuer_der[issuer.key_start ..
                                     issuer.key_start + issuer.key_len]);
   if issuer.key_alg == "1.2.840.10045.2.1" {
-    if cert.sig_alg != "1.2.840.10045.4.3.2" &&
-       cert.sig_alg != "1.2.840.10045.4.3.3" {
+    if sig_alg != "1.2.840.10045.4.3.2" &&
+       sig_alg != "1.2.840.10045.4.3.3" {
       return false;
     }
     // The hash belongs to the signature algorithm, not to the key: a P-384
@@ -615,7 +744,7 @@ pub fn x509_verify(der: bytes, cert: X509Cert, issuer_der: bytes,
     // issuer's point, which is what makes the ecdsa library ask for no argument
     // saying which of the two this is.
     let digest = sha256(tbs);
-    if cert.sig_alg == "1.2.840.10045.4.3.3" {
+    if sig_alg == "1.2.840.10045.4.3.3" {
       digest = sha384(tbs);
     }
     let point = ecdsa_new_point();
@@ -623,8 +752,8 @@ pub fn x509_verify(der: bytes, cert: X509Cert, issuer_der: bytes,
     return ecdsa_verify_der(ref point, digest, sig);
   }
   if issuer.key_alg == "1.2.840.113549.1.1.1" {
-    if cert.sig_alg != "1.2.840.113549.1.1.11" &&
-       cert.sig_alg != "1.2.840.113549.1.1.10" {
+    if sig_alg != "1.2.840.113549.1.1.11" &&
+       sig_alg != "1.2.840.113549.1.1.10" {
       return false;
     }
     let digest = sha256(tbs);
@@ -632,10 +761,284 @@ pub fn x509_verify(der: bytes, cert: X509Cert, issuer_der: bytes,
     let e = 0;
     let ctx = rsa_read_public(issuer_key, ref pos, ref e);
     if len(ctx) == 0 { return false; }
-    if cert.sig_alg == "1.2.840.113549.1.1.11" {
+    if sig_alg == "1.2.840.113549.1.1.11" {
       return rsa_verify_sha256(ref ctx, e, digest, sig);
     }
     return rsa_verify_pss_sha256(ref ctx, e, digest, sig, -1);
   }
   return false;
+}
+
+pub fn x509_verify(der: bytes, cert: X509Cert, issuer_der: bytes,
+                   issuer: X509Cert) -> bool {
+  return x509_verify_parts(der, cert.tbs_start, cert.tbs_len, cert.sig_start,
+    cert.sig_len, cert.sig_alg, issuer_der, issuer);
+}
+
+// The CRL carries its own tbsCertList and signature algorithm; the issuer is
+// the CA certificate the caller trusts.
+pub fn x509_crl_verify(der: bytes, crl: X509Crl, issuer_der: bytes,
+                       issuer: X509Cert) -> bool {
+  return x509_verify_parts(der, crl.tbs_start, crl.tbs_len, crl.sig_start,
+    crl.sig_len, crl.sig_alg, issuer_der, issuer);
+}
+
+// Pairwise chain step: is `cert` issued by `issuer`, with the issuer still a
+// valid, time-window-valid CA at `now`? The signature, the name link and the
+// basicConstraints decision stay separate on purpose: a reader that answered
+// "trusted" here would hide which check failed.
+pub fn x509_issued_by(der: bytes, cert: X509Cert, issuer_der: bytes,
+                      issuer: X509Cert, now: int) -> bool {
+  if !issuer.has_ca || !issuer.ca { return false; }
+  if !x509_time_ok(ref issuer, now) { return false; }
+  if cert.issuer != issuer.subject { return false; }
+  if issuer.has_path_len && issuer.path_len < 0 { return false; }
+  return x509_verify(der, cert, issuer_der, issuer);
+}
+
+// Leaf-to-CA validation for a single trust anchor: the leaf window at `now`
+// plus the pairwise step above.
+pub fn x509_chain_ok(leaf_der: bytes, leaf: X509Cert, ca_der: bytes,
+                     ca: X509Cert, now: int) -> bool {
+  if !x509_time_ok(ref leaf, now) { return false; }
+  return x509_issued_by(leaf_der, leaf, ca_der, ca, now);
+}
+
+// OCSP (RFC 6960): the response the revocation check actually consumes.
+// Only the successful response path is read; a status other than successful
+// is a refusal, not an empty answer.
+struct X509Ocsp {
+  tbs_start: int;
+  tbs_len: int;
+  sig_start: int;
+  sig_len: int;
+  sig_alg: string;
+  produced_at: int;
+  this_update: int;
+  next_update: int;
+  has_next: bool;
+  ser_start: int;
+  ser_len: int;
+  status: int;        // 0 good, 1 revoked, 2 unknown
+  revoked_at: int;
+}
+
+pub fn x509_ocsp_empty() -> X509Ocsp {
+  return X509Ocsp { tbs_start: 0, tbs_len: 0, sig_start: 0, sig_len: 0,
+    sig_alg: "", produced_at: 0, this_update: 0, next_update: 0,
+    has_next: false, ser_start: 0, ser_len: 0, status: 0 - 1,
+    revoked_at: 0 };
+}
+
+pub fn x509_ocsp_parse(ref der: bytes, count: int, ref ocsp: X509Ocsp) -> bool {
+  if count < 1 || count > len(der) { return false; }
+  ocsp = x509_ocsp_empty();
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_SEQUENCE { return false; }
+  if val + vlen != count { return false; }
+  pos = val;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != 0x0a { return false; }                    // ENUMERATED
+  if vlen != 1 || der[val] != 0 { return false; }
+  if der_peek(ref der, pos) != DER_CTX_0 { return false; }
+  let re = 0;
+  let rn = 0;
+  let rend = 0;
+  if !der_enter(ref der, ref pos, ref re, ref rn, ref rend) { return false; }
+  let be = 0;
+  let bn = 0;
+  let bend = 0;
+  if !der_enter(ref der, ref pos, ref be, ref bn, ref bend) { return false; }
+  // responseType OID (id-pkix-ocsp-basic)
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_OID { return false; }
+  // response OCTET STRING holding BasicOCSPResponse
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_OCTETSTRING { return false; }
+  let basic_end = val + vlen;
+  pos = val;
+  let te = 0;
+  let tn = 0;
+  let tend = 0;
+  if !der_enter(ref der, ref pos, ref te, ref tn, ref tend) { return false; }
+  // tbsResponseData
+  let tbs_at = pos;
+  let de = 0;
+  let dn = 0;
+  let dend = 0;
+  if !der_enter(ref der, ref pos, ref de, ref dn, ref dend) { return false; }
+  ocsp.tbs_start = tbs_at;
+  ocsp.tbs_len = dend - tbs_at;
+  if der_peek(ref der, pos) == DER_CTX_0 {              // version
+    if !der_skip(ref der, ref pos) { return false; }
+  }
+  if !der_skip(ref der, ref pos) { return false; }      // responderID
+  let produced = 0;
+  if !der_time(ref der, ref pos, ref produced) { return false; }
+  ocsp.produced_at = produced;
+  let se = 0;
+  let sn = 0;
+  let send = 0;
+  if !der_enter(ref der, ref pos, ref se, ref sn, ref send) { return false; }
+  // the first SingleResponse; a multi-response OCSP answer keeps the rest out
+  let sse = 0;
+  let ssn = 0;
+  let ssend = 0;
+  if !der_enter(ref der, ref pos, ref sse, ref ssn, ref ssend) { return false; }
+  // certID
+  let ce = 0;
+  let cn = 0;
+  let cend = 0;
+  if !der_enter(ref der, ref pos, ref ce, ref cn, ref cend) { return false; }
+  if !der_skip(ref der, ref pos) { return false; }      // hashAlgorithm
+  if !der_skip(ref der, ref pos) { return false; }      // issuerNameHash
+  if !der_skip(ref der, ref pos) { return false; }      // issuerKeyHash
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_INTEGER { return false; }
+  ocsp.ser_start = val;
+  ocsp.ser_len = vlen;
+  pos = cend;
+  // certStatus CHOICE
+  let cs = der_peek(ref der, pos);
+  if cs == 0x80 {                                     // good [0] IMPLICIT NULL
+    ocsp.status = 0;
+    if !der_skip(ref der, ref pos) { return false; }
+  } else if cs == 0xa1 {                               // revoked [1] IMPLICIT
+    ocsp.status = 1;
+    if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+    let rpos = val;
+    let revoked_at = 0;
+    if !der_time(ref der, ref rpos, ref revoked_at) { return false; }
+    ocsp.revoked_at = revoked_at;
+  } else if cs == 0x82 {                               // unknown [2]
+    ocsp.status = 2;
+    if !der_skip(ref der, ref pos) { return false; }
+  } else {
+    return false;
+  }
+  let this_update = 0;
+  if !der_time(ref der, ref pos, ref this_update) { return false; }
+  ocsp.this_update = this_update;
+  if der_peek(ref der, pos) == DER_CTX_0 {
+    let ne = 0;
+    let nn = 0;
+    let nend = 0;
+    if !der_enter(ref der, ref pos, ref ne, ref nn, ref nend) { return false; }
+    let next_update = 0;
+    if !der_time(ref der, ref pos, ref next_update) { return false; }
+    ocsp.next_update = next_update;
+    ocsp.has_next = true;
+    pos = nend;
+  }
+  if pos < ssend && der_peek(ref der, pos) == 0xa1 {    // singleExtensions
+    if !der_skip(ref der, ref pos) { return false; }
+  }
+  if pos != ssend { return false; }
+  pos = send;
+  if der_peek(ref der, pos) == 0xa1 {                   // responseExtensions
+    if !der_skip(ref der, ref pos) { return false; }
+  }
+  if pos != dend { return false; }
+  let sig_alg = "";
+  if !x509_alg_id(ref der, ref pos, ref sig_alg) { return false; }
+  ocsp.sig_alg = sig_alg;
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != DER_BITSTRING { return false; }
+  if vlen < 2 || der[val] != 0 { return false; }
+  ocsp.sig_start = val + 1;
+  ocsp.sig_len = vlen - 1;
+  if der_peek(ref der, pos) == DER_CTX_0 {              // certs [0] EXPLICIT
+    if !der_skip(ref der, ref pos) { return false; }
+  }
+  if pos != tend { return false; }
+  if tend != basic_end { return false; }
+  return true;
+}
+
+// The status the response carries for `serial`, or -1 when it answers about
+// another certificate.
+pub fn x509_ocsp_status(ref der: bytes, ref ocsp: X509Ocsp,
+                       serial: bytes) -> int {
+  if ocsp.ser_len != len(serial) { return 0 - 1; }
+  let i = 0;
+  while i < len(serial) {
+    if der[ocsp.ser_start + i] != serial[i] { return 0 - 1; }
+    i = i + 1;
+  }
+  return ocsp.status;
+}
+
+// RFC 6960: the responder is either the CA itself or a certificate the CA
+// authorized with id-kp-OCSPSigning. Callers still check that the responder is
+// issued by the CA they trust; this answers only the authorization question.
+pub fn x509_ocsp_authorized(ref cert: X509Cert) -> bool {
+  if cert.has_ca && cert.ca { return true; }
+  return cert.ocsp_signing;
+}
+
+pub fn x509_ocsp_verify(der: bytes, ocsp: X509Ocsp, responder_der: bytes,
+                       responder: X509Cert) -> bool {
+  return x509_verify_parts(der, ocsp.tbs_start, ocsp.tbs_len, ocsp.sig_start,
+    ocsp.sig_len, ocsp.sig_alg, responder_der, responder);
+}
+
+// Multi-level chain validation over one buffer holding concatenated DER
+// certificates, leaf first and trust anchor last. Every certificate must be
+// valid at `now`, each issuer must be a CA, names must link, signatures must
+// verify, and a CA's pathLenConstraint bounds the non-self-issued CA
+// certificates below it (RFC 5280 6.1.4: the leaf and self-issued
+// intermediates are not counted).
+// The TLV bounds of every certificate in a concatenated DER buffer.
+pub fn x509_chain_bounds(ref der: bytes, count: int, ref starts: List[int],
+                        ref ends: List[int]) -> bool {
+  if count < 1 || count > len(der) { return false; }
+  let pos = 0;
+  while pos < count {
+    let start = pos;
+    let tag = 0;
+    let val = 0;
+    let vlen = 0;
+    if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+    if tag != DER_SEQUENCE { return false; }
+    let end = val + vlen;
+    if end > count || end <= val { return false; }
+    push(ref starts, start);
+    push(ref ends, end);
+    pos = end;
+  }
+  return pos == count;
+}
+
+pub fn x509_chain_validate(ref der: bytes, count: int, now: int) -> bool {
+  let starts = List[int]();
+  let ends = List[int]();
+  if !x509_chain_bounds(ref der, count, ref starts, ref ends) { return false; }
+  let n = len(starts);
+  if n < 2 { return false; }
+  let i = 0;
+  let non_self_below = 0;
+  while i + 1 < n {
+    let a = x509_empty();
+    let b = x509_empty();
+    let a_start = get(ref starts, i);
+    let a_end = get(ref ends, i);
+    let b_start = get(ref starts, i + 1);
+    let b_end = get(ref ends, i + 1);
+    if !x509_parse_from(ref der, a_start, a_end, ref a) { return false; }
+    if !x509_parse_from(ref der, b_start, b_end, ref b) { return false; }
+    if a.issuer != b.subject { return false; }
+    if !x509_time_ok(ref a, now) || !x509_time_ok(ref b, now) {
+      return false;
+    }
+    if !b.has_ca || !b.ca { return false; }
+    if i >= 1 && a.subject != a.issuer { non_self_below = non_self_below + 1; }
+    if b.has_path_len && non_self_below > b.path_len { return false; }
+    if !x509_verify(der, a, der, b) { return false; }
+    i = i + 1;
+  }
+  return true;
 }

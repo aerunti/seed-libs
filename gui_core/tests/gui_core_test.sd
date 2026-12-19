@@ -1,0 +1,805 @@
+import "../src/gui_core.sd";
+
+fn has(s: string, p: string) -> bool {
+  if len(p) == 0 { return true; }
+  let i = 0;
+  while i + len(p) <= len(s) {
+    let j = 0;
+    while j < len(p) && byte_at(s, i + j) == byte_at(p, j) { j = j + 1; }
+    if j == len(p) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print("gui_core test failed: " + msg);
+    die("gui_core test failed");
+  }
+}
+
+fn value(result: Result[int, string], msg: string) -> int {
+  match result {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(msg + ": " + e); }
+  }
+  return 0;
+}
+
+fn text_of(result: Result[string, string], msg: string) -> string {
+  match result {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(msg + ": " + e); }
+  }
+  return "";
+}
+
+fn bval(result: Result[bool, string], msg: string) -> bool {
+  match result {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(msg + ": " + e); }
+  }
+  return false;
+}
+
+fn rejected(result: Result[int, string], msg: string) {
+  match result {
+    Result.Ok(_) => { die(msg + " was accepted"); }
+    Result.Err(_) => { }
+  }
+}
+
+fn rejected_text(result: Result[string, string], msg: string) {
+  match result {
+    Result.Ok(_) => { die(msg + " was accepted"); }
+    Result.Err(_) => { }
+  }
+}
+
+fn has_text(s: string, needle: string) -> bool {
+  if len(needle) == 0 { return true; }
+  if len(needle) > len(s) { return false; }
+  let i = 0;
+  while i <= len(s) - len(needle) {
+    let j = 0;
+    let matched = true;
+    while j < len(needle) {
+      if byte_at(s, i + j) != byte_at(needle, j) {
+        matched = false;
+        j = len(needle);
+      } else {
+        j = j + 1;
+      }
+    }
+    if matched { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn main() {
+  let state = gui_core_new();
+  check(len(state.windows) == 0 && len(state.widgets) == 0, "empty state");
+
+  rejected(gui_core_window_create(ref state, "bad", 0, 100), "zero width");
+  let window = value(gui_core_window_create(ref state, "Sprout", 1200, 800),
+    "window create");
+  check(window == 1, "first window id");
+
+  let panel = value(gui_core_widget_create(ref state, window, "panel", ""),
+    "panel create");
+  let editor = value(gui_core_widget_create(ref state, panel, "text", "hello"),
+    "child text create");
+  let button = value(gui_core_widget_create(ref state, panel, "button", "Open"),
+    "child button create");
+  let tabs = value(gui_core_widget_create(ref state, panel, "tabs", ""),
+    "tabs kind from Sprout v0.13");
+  rejected(gui_core_widget_create(ref state, editor, "label", "nested"),
+    "non-panel parent");
+  rejected(gui_core_widget_create(ref state, window, "widget", ""),
+    "unknown widget kind");
+
+  // Portable lifecycle/surface (MF1 mobile).
+  let lc = gui_lifecycle_new();
+  check(lc.state == GUI_LIFECYCLE_CREATED && !gui_lifecycle_visible(ref lc),
+    "lifecycle starts created and hidden");
+  check(!gui_lifecycle_transition(ref lc, GUI_LIFECYCLE_RESUMED),
+    "cannot resume before start");
+  check(gui_lifecycle_transition(ref lc, GUI_LIFECYCLE_STARTED), "start");
+  check(gui_lifecycle_transition(ref lc, GUI_LIFECYCLE_RESUMED), "resume");
+  check(gui_lifecycle_visible(ref lc), "resumed is visible");
+  check(gui_lifecycle_state_name(lc.state) == "resumed", "state name");
+  check(gui_lifecycle_resize(ref lc, 1080, 2400, 420), "resize surface");
+  check(gui_lifecycle_set_insets(ref lc, 128, 48, 10, 10), "safe area");
+  check(gui_lifecycle_safe_width(ref lc) == 1060 &&
+        gui_lifecycle_safe_height(ref lc) == 2224, "safe area size");
+  check(!gui_lifecycle_resize(ref lc, 0, 100, 1), "zero width rejected");
+  check(!gui_lifecycle_resize(ref lc, 100, 100, 0), "zero density rejected");
+  check(!gui_lifecycle_set_insets(ref lc, 3000, 0, 0, 0),
+    "inset beyond height rejected");
+  check(gui_lifecycle_transition(ref lc, GUI_LIFECYCLE_PAUSED), "pause");
+  check(!gui_lifecycle_visible(ref lc), "paused is not visible");
+  check(gui_lifecycle_transition(ref lc, GUI_LIFECYCLE_STOPPED), "stop");
+  check(gui_lifecycle_transition(ref lc, GUI_LIFECYCLE_STARTED), "restart");
+  check(gui_lifecycle_transition(ref lc, GUI_LIFECYCLE_DESTROYED), "destroy");
+  check(!gui_lifecycle_transition(ref lc, GUI_LIFECYCLE_STARTED),
+    "destroyed is terminal");
+
+  // Portable touch input (MF1 mobile).
+  let touch = gui_touch_new();
+  check(gui_touch_pointer_count(ref touch) == 0, "no pointers at start");
+  check(gui_touch_down(ref touch, 1, 10, 20, 1080, 2400), "pointer down");
+  check(!gui_touch_down(ref touch, 1, 30, 40, 1080, 2400), "duplicate pointer");
+  check(!gui_touch_down(ref touch, 2, 1080, 20, 1080, 2400), "out of bounds");
+  check(gui_touch_move(ref touch, 1, 15, 25, 1080, 2400), "pointer move");
+  check(!gui_touch_move(ref touch, 9, 15, 25, 1080, 2400), "unknown pointer");
+  check(gui_touch_up(ref touch, 1, 17, 27, 1080, 2400, 8) == GUI_TOUCH_TAP,
+    "small motion is a tap");
+  check(gui_touch_pointer_count(ref touch) == 0, "tap removed the pointer");
+  check(gui_touch_down(ref touch, 3, 100, 100, 1080, 2400), "drag down");
+  check(gui_touch_up(ref touch, 3, 200, 100, 1080, 2400, 8) == GUI_TOUCH_DRAG,
+    "large motion is a drag");
+  check(gui_touch_down(ref touch, 4, 1, 1, 1080, 2400) &&
+        gui_touch_down(ref touch, 5, 2, 2, 1080, 2400), "two pointers");
+  check(gui_touch_pointer_count(ref touch) == 2, "two pointers tracked");
+  check(gui_touch_cancel(ref touch, 4), "cancel one pointer");
+  check(!gui_touch_has(ref touch, 4) && gui_touch_has(ref touch, 5),
+    "cancel removed only that pointer");
+  check(gui_touch_cancel_all(ref touch) == 1, "cancel all");
+  check(gui_touch_pointer_count(ref touch) == 0, "all pointers cancelled");
+
+  // Touch routing: hit test by widget and density conversion.
+  let hs = gui_core_new();
+  let hw = value(gui_core_window_create(ref hs, "Hit", 400, 300), "hit window");
+  let hp = value(gui_core_widget_create(ref hs, hw, "panel", ""), "hit panel");
+  value(gui_core_widget_set_bounds(ref hs, hp, 0, 0, 400, 300), "hit panel bounds");
+  let hb = value(gui_core_widget_create(ref hs, hp, "button", "B"), "hit button");
+  value(gui_core_widget_set_bounds(ref hs, hb, 10, 20, 100, 40), "hit button bounds");
+  check(gui_core_widget_at(ref hs, hw, 15, 25) == hb, "button is hit");
+  check(gui_core_widget_at(ref hs, hw, 5, 5) == hp, "panel is hit outside the button");
+  check(gui_core_widget_at(ref hs, hw, 500, 500) == 0, "outside every widget");
+  check(gui_core_widget_at(ref hs, hw, 410, 25) == 0, "past the button right edge");
+  value(gui_core_widget_set_visible(ref hs, hb, false), "hide button");
+  check(gui_core_widget_at(ref hs, hw, 15, 25) == hp, "hidden widget is skipped");
+  check(gui_touch_to_logical(420, 420) == 160, "physical to logical");
+  check(gui_touch_to_physical(160, 420) == 420, "logical to physical");
+  check(gui_touch_to_logical(10, 0) == 0 - 1, "zero density rejected");
+  // Basic display list: visible widgets in paint order, platform views marked,
+  // hidden widgets excluded.
+  value(gui_core_widget_set_visible(ref hs, hb, true), "show button for display list");
+  value(gui_core_widget_set_platform_view(ref hs, hb, true),
+    "mark button platform view");
+  let dl = gui_core_display_list(ref hs, hw);
+  check(has(dl, "draw 1000 panel 0,0,400,300"),
+    "display list includes the panel");
+  check(has(dl, "draw 1001 button 10,20,100,40") &&
+        has(dl, "platform=1"),
+    "display list marks the platform view");
+  value(gui_core_widget_set_visible(ref hs, hb, false), "hide button again");
+  let dl2 = gui_core_display_list(ref hs, hw);
+  check(!has(dl2, "draw 1001"), "hidden widget omitted");
+  check(!has(gui_core_display_list(ref hs, 99), "draw"),
+    "invalid window has no display list");
+
+  // Basic software rasterizer: clear, clipped fill, z-order and platform view
+  // marker.
+  let cv = gui_canvas_new(20, 10);
+  check(gui_canvas_width(ref cv) == 20 && gui_canvas_height(ref cv) == 10,
+    "canvas size");
+  gui_canvas_clear(ref cv, 0xFFFFFF);
+  check(gui_canvas_pixel(ref cv, 19, 9) == 0xFFFFFF, "clear fills canvas");
+  check(gui_canvas_pixel(ref cv, 20, 0) == 0 - 1, "pixel outside canvas");
+  check(gui_canvas_fill_rect(ref cv, 0 - 5, 0 - 5, 10, 10, 0x112233) == 25,
+    "clipped fill writes the intersection");
+  check(gui_canvas_pixel(ref cv, 0, 0) == 0x112233 &&
+        gui_canvas_pixel(ref cv, 4, 4) == 0x112233 &&
+        gui_canvas_pixel(ref cv, 5, 5) == 0xFFFFFF,
+    "clipped fill pixels");
+  check(gui_canvas_fill_rect(ref cv, 100, 100, 5, 5, 0x445566) == 0,
+    "off-canvas fill writes nothing");
+  let rs = gui_core_new();
+  let rw = value(gui_core_window_create(ref rs, "Render", 20, 10), "render window");
+  let rp = value(gui_core_widget_create(ref rs, rw, "panel", ""), "render panel");
+  value(gui_core_widget_set_bounds(ref rs, rp, 0, 0, 10, 10), "render panel bounds");
+  value(gui_core_widget_set_background(ref rs, rp, 0xFF0000), "render panel bg");
+  let rb = value(gui_core_widget_create(ref rs, rp, "button", "OK"), "render button");
+  value(gui_core_widget_set_bounds(ref rs, rb, 5, 0, 10, 10), "render button bounds");
+  value(gui_core_widget_set_background(ref rs, rb, 0x0000FF), "render button bg");
+  let rh = value(gui_core_widget_create(ref rs, rp, "label", "hidden"), "render hidden");
+  value(gui_core_widget_set_bounds(ref rs, rh, 0, 0, 20, 10), "hidden bounds");
+  value(gui_core_widget_set_background(ref rs, rh, 0x00FF00), "hidden bg");
+  value(gui_core_widget_set_visible(ref rs, rh, false), "hide render label");
+  gui_canvas_clear(ref cv, 0xFFFFFF);
+  check(gui_core_render_tree(ref rs, rw, ref cv, 0xCCCCCC) == 2,
+    "render paints visible widgets only");
+  check(gui_canvas_pixel(ref cv, 0, 0) == 0xFF0000 &&
+        gui_canvas_pixel(ref cv, 4, 0) == 0xFF0000, "panel pixels");
+  check(gui_canvas_pixel(ref cv, 5, 0) == 0x0000FF &&
+        gui_canvas_pixel(ref cv, 14, 0) == 0x0000FF,
+    "later widget paints over earlier one");
+  check(gui_canvas_pixel(ref cv, 15, 0) == 0xFFFFFF,
+    "unpainted area keeps the cleared canvas");
+  check(gui_canvas_pixel(ref cv, 0, 0) != 0x00FF00, "hidden widget not painted");
+  value(gui_core_widget_set_platform_view(ref rs, rb, true), "render platform view");
+  gui_canvas_clear(ref cv, 0xFFFFFF);
+  check(gui_core_render_tree(ref rs, rw, ref cv, 0xCCCCCC) == 2,
+    "platform tree paints");
+  check(gui_canvas_pixel(ref cv, 5, 0) == GUI_RENDER_PLATFORM_COLOR,
+    "platform view gets the marker color");
+  check(gui_core_render_tree(ref rs, 99, ref cv, 0xCCCCCC) == 0 - 1,
+    "invalid window render refused");
+
+  // Embedded 8x9 ASCII font and text pass.
+  check(gui_font_row(65, 0) == 0x30 && gui_font_row(65, 7) == 0,
+    "font glyph rows");
+  check(gui_font_row(31, 0) == 0 && gui_font_row(127, 0) == 0,
+    "font rejects non-printable codes");
+  let tcv = gui_canvas_new(80, 20);
+  gui_canvas_clear(ref tcv, 0xFFFFFF);
+  check(gui_canvas_draw_text(ref tcv, 0, 0, "A", 0x000000) == 28,
+    "glyph A pixel count");
+  check(gui_canvas_pixel(ref tcv, 2, 0) == 0x000000 &&
+        gui_canvas_pixel(ref tcv, 0, 0) == 0xFFFFFF &&
+        gui_canvas_pixel(ref tcv, 1, 1) == 0x000000 &&
+        gui_canvas_pixel(ref tcv, 4, 0) == 0xFFFFFF,
+    "glyph A pixels");
+  gui_canvas_clear(ref tcv, 0xFFFFFF);
+  check(gui_canvas_draw_text(ref tcv, 0, 0, "A\nA", 0x000000) == 56,
+    "newline draws the second line");
+  check(gui_canvas_pixel(ref tcv, 2, 10) == 0x000000, "second line pixel");
+  gui_canvas_clear(ref tcv, 0xFFFFFF);
+  check(gui_canvas_draw_text(ref tcv, 0 - 2, 0, "A", 0xFF0000) >= 0 &&
+        gui_canvas_pixel(ref tcv, 0, 0) == 0xFF0000,
+    "text clips at the canvas edge");
+  let tsc = gui_core_new();
+  let tsw = value(gui_core_window_create(ref tsc, "Text", 80, 20), "text window");
+  let tspp = value(gui_core_widget_create(ref tsc, tsw, "panel", ""), "text panel");
+  value(gui_core_widget_set_bounds(ref tsc, tspp, 0, 0, 80, 20), "text panel bounds");
+  let tsl = value(gui_core_widget_create(ref tsc, tspp, "label", "A"), "text label");
+  value(gui_core_widget_set_bounds(ref tsc, tsl, 2, 3, 20, 12), "text label bounds");
+  value(gui_core_widget_set_background(ref tsc, tsl, 0xFFFFFF), "text label bg");
+  let tsp = value(gui_core_widget_create(ref tsc, tspp, "password", "A"), "text password");
+  value(gui_core_widget_set_bounds(ref tsc, tsp, 30, 3, 20, 12), "text password bounds");
+  value(gui_core_widget_set_background(ref tsc, tsp, 0xFFFFFF), "text password bg");
+  gui_canvas_clear(ref tcv, 0xCCCCCC);
+  check(gui_core_render_tree_text(ref tsc, tsw, ref tcv, 0xCCCCCC, 0x123456) == 3,
+    "text tree paints all visible widgets");
+  check(gui_canvas_pixel(ref tcv, 6, 5) == 0x123456,
+    "label text drawn at widget offset");
+  check(gui_canvas_pixel(ref tcv, 34, 5) == 0xFFFFFF,
+    "password text is never rendered");
+
+  // Touch delivery and composite gestures.
+  let routed = gui_core_touch_dispatch(ref hs, hw, 15, 25, 160);
+  check(routed.widget == hp, "physical touch routes to the visible widget");
+  check(routed.x == 15 && routed.y == 25, "logical coordinates in the event");
+  check(gui_core_touch_dispatch(ref hs, hw, 900, 900, 160).widget == 0,
+    "touch outside every widget has no target");
+  let g = gui_touch_new();
+  check(gui_touch_down(ref g, 1, 100, 100, 400, 300), "gesture pointer a");
+  check(gui_touch_down(ref g, 2, 200, 100, 400, 300), "gesture pointer b");
+  check(gui_touch_pinch_scale(ref g, 1, 2) == 1000, "pinch starts unchanged");
+  check(gui_touch_move(ref g, 2, 300, 100, 400, 300), "pinch spread");
+  check(gui_touch_pinch_scale(ref g, 1, 2) == 2000, "pinch doubles");
+  check(gui_touch_delta_x(ref g, 2) == 100 && gui_touch_delta_y(ref g, 2) == 0,
+    "drag delta");
+  check(gui_touch_long_press(ref g, 1, 700, 500, 8), "held pointer is a long press");
+  check(!gui_touch_long_press(ref g, 1, 300, 500, 8), "short hold is not a long press");
+  check(!gui_touch_long_press(ref g, 2, 700, 500, 8), "moved pointer is not a long press");
+
+  // Text, cursor, attributes.
+  check(text_of(gui_core_widget_get_text(ref state, editor), "initial text") ==
+    "hello", "initial text");
+  value(gui_core_widget_set_text(ref state, editor, "olá\nab"), "set text");
+  check(text_of(gui_core_widget_get_text(ref state, editor), "text") ==
+    "olá\nab", "UTF-8 text round trip");
+  check(value(gui_core_widget_cursor_position(ref state, editor, 0), "line") == 2,
+    "cursor line tracks last newline");
+  check(value(gui_core_widget_cursor_position(ref state, editor, 1), "column") == 3,
+    "cursor column counts characters, not bytes");
+  value(gui_core_widget_set_readonly(ref state, editor, true), "readonly");
+  value(gui_core_widget_set_password(ref state, editor, true), "set password");
+  value(gui_core_widget_set_tooltip(ref state, editor, "hint"), "tooltip");
+  value(gui_core_widget_set_glyph(ref state, button, "O"), "glyph");
+  value(gui_core_widget_set_background(ref state, button, 0xd0d0d0),
+    "background");
+  value(gui_core_widget_set_layout(ref state, editor, "fill", 8, 4, 8, 8),
+    "set layout");
+  value(gui_core_widget_set_layout(ref state, button, "bottom_right", 0, 0, 1, 1),
+    "bottom_right anchor is part of v0.13");
+  rejected(gui_core_widget_set_layout(ref state, editor, "middle", 0, 0, 0, 0),
+    "unknown anchor");
+  value(gui_core_widget_set_bounds(ref state, button, 8, 26, 208, 32),
+    "set bounds");
+  check(value(gui_core_widget_size(ref state, button, 0), "width") == 208,
+    "widget size width");
+  check(value(gui_core_widget_size(ref state, button, 1), "height") == 32,
+    "widget size height");
+  value(gui_core_widget_set_visible(ref state, button, false), "hide widget");
+
+  // List/tab model: 0-based indices and selection, matching the v0.13 backend.
+  let list = value(gui_core_widget_create(ref state, panel, "list", ""),
+    "list create");
+  check(value(gui_core_list_add(ref state, list, "Gate sample.txt"), "add") == 0,
+    "first item index is zero");
+  check(value(gui_core_list_add(ref state, list, "second.txt"), "add two") == 1,
+    "second item index");
+  check(value(gui_core_list_count(ref state, list), "count") == 2, "list count");
+  rejected(gui_core_list_get_selected_index(ref state, list),
+    "no selection yet");
+  value(gui_core_list_set_selected(ref state, list, 0), "select first");
+  check(text_of(gui_core_list_get_selected(ref state, list), "selected") ==
+    "Gate sample.txt", "selected item text");
+  check(value(gui_core_list_get_selected_index(ref state, list), "index") == 0,
+    "selected index");
+  value(gui_core_list_set_item_text(ref state, list, 1, "renamed.txt"),
+    "set item text");
+  value(gui_core_list_remove(ref state, list, 0), "remove first");
+  check(value(gui_core_list_count(ref state, list), "count after remove") == 1,
+    "remove drops one item");
+  rejected(gui_core_list_get_selected(ref state, list),
+    "removing the selected item clears selection");
+  value(gui_core_list_set_selected(ref state, list, 0), "select renamed item");
+  check(text_of(gui_core_list_get_selected(ref state, list), "selected renamed")
+    == "renamed.txt", "remaining item is selectable");
+  rejected(gui_core_list_set_selected(ref state, list, 9), "out of range index");
+  value(gui_core_list_add(ref state, tabs, "Files"), "tabs list add");
+  value(gui_core_list_set_selected(ref state, tabs, 0), "tabs select");
+  check(text_of(gui_core_list_get_selected(ref state, tabs), "tabs selected") ==
+    "Files", "tabs share list operations");
+  value(gui_core_list_clear(ref state, list), "list clear");
+  rejected(gui_core_list_get_selected(ref state, list), "selection after clear");
+
+  // Windows, regions, panel preferences and menus.
+  value(gui_core_window_set_region(ref state, window, "editor", editor),
+    "assign editor region");
+  rejected(gui_core_window_set_region(ref state, window, "editor", button),
+    "region assigned twice");
+  rejected(gui_core_window_set_region(ref state, window, "unknown", editor),
+    "unknown region");
+  check(bval(gui_core_panel_visible(ref state, 1, true), "panel fallback"),
+    "panel falls back before assignment");
+  rejected(gui_core_set_panel_visible(ref state, 9, true), "unknown panel");
+  value(gui_core_set_panel_visible(ref state, 1, false), "hide terminal panel");
+  check(!bval(gui_core_panel_visible(ref state, 1, true), "panel pref"),
+    "panel preference overrides fallback");
+  value(gui_core_menu_set_enabled(ref state, 41, false), "disable menu command");
+  check(!gui_core_menu_enabled(ref state, 41, true), "menu disabled state");
+  check(gui_core_menu_enabled(ref state, 42, true), "menu fallback state");
+
+  // Splitters, layout tree, layout application and focus.
+  let bottom = value(gui_core_splitter_create(ref state, window,
+    "horizontal", "trailing", 180, 80, 500), "bottom splitter");
+  let right = value(gui_core_splitter_create(ref state, window,
+    "vertical", "trailing", 300, 160, 600), "right splitter");
+  rejected(gui_core_splitter_create(ref state, window,
+    "vertical", "trailing", 10, 80, 500), "inconsistent splitter limits");
+  let explorer = value(gui_core_widget_create(ref state, window, "panel", ""),
+    "explorer panel");
+  let explorer_leaf = value(gui_core_layout_leaf(ref state, explorer),
+    "explorer leaf");
+  let editor_leaf = value(gui_core_layout_leaf(ref state, editor), "editor leaf");
+  let workspace = value(gui_core_layout_split(ref state, window, "columns",
+    right, explorer_leaf, editor_leaf), "workspace split");
+  let terminal = value(gui_core_widget_create(ref state, window, "panel", ""),
+    "terminal panel");
+  let terminal_leaf = value(gui_core_layout_leaf(ref state, terminal),
+    "terminal leaf");
+  let workbench = value(gui_core_layout_split(ref state, window, "rows",
+    bottom, workspace, terminal_leaf), "layout split");
+  rejected(gui_core_layout_split(ref state, window, "columns",
+    bottom, explorer_leaf, editor_leaf), "reused layout leaf");
+  rejected(gui_core_layout_split(ref state, window, "rows",
+    bottom, workbench, terminal_leaf), "reused splitter");
+  value(gui_core_layout_set_root(ref state, window, workbench), "set root");
+  rejected(gui_core_layout_set_root(ref state, window, workbench),
+    "second layout root");
+  value(gui_core_layout_apply(ref state, window), "apply layout");
+  check(value(gui_core_widget_size(ref state, explorer, 0), "explorer width") ==
+    900, "columns trailing splitter gives the rest to the first child");
+  check(value(gui_core_widget_size(ref state, editor, 1), "editor height") ==
+    620, "rows trailing splitter gives the rest to the first child");
+  check(value(gui_core_widget_size(ref state, terminal, 1), "terminal height") ==
+    180, "terminal receives the trailing splitter size");
+  check(value(gui_core_window_region_size(ref state, window, "editor", 0),
+    "region width") == 300, "region size uses the layout result");
+  check(value(gui_core_splitter_position(ref state, right), "right pos") == 300,
+    "initial splitter position");
+
+  value(gui_core_splitter_resize(ref state, window, right, -50), "resize");
+  check(value(gui_core_splitter_position(ref state, right), "right pos") == 250,
+    "resize applies the clamped delta");
+  value(gui_core_splitter_set_collapsed(ref state, window, right, true),
+    "collapse right");
+  check(bval(gui_core_splitter_collapsed(ref state, right), "collapsed"),
+    "splitter recorded as collapsed");
+  value(gui_core_layout_apply(ref state, window), "reapply layout");
+  check(value(gui_core_widget_size(ref state, explorer, 0), "collapsed width") ==
+    1200, "collapsed trailing splitter gives all space to the first child");
+  value(gui_core_splitter_toggle(ref state, window, right), "expand right");
+  check(value(gui_core_splitter_position(ref state, right), "restored pos") ==
+    250, "toggle restores the saved position");
+  value(gui_core_splitter_set_auto_collapse(ref state, window, right, 1280),
+    "auto collapse threshold");
+  value(gui_core_layout_apply(ref state, window), "apply under threshold");
+  check(value(gui_core_widget_size(ref state, explorer, 0),
+    "auto collapsed width") == 1200, "auto-collapse hides a narrow panel");
+  rejected(gui_core_splitter_resize(ref state, window, 99, 10),
+    "unknown splitter");
+
+  value(gui_core_widget_focus(ref state, editor), "focus widget");
+  check(value(gui_core_focused(ref state, window), "focused") == editor,
+    "focused widget is recorded on the window");
+  rejected(gui_core_widget_focus(ref state, 999), "unknown focus widget");
+  value(gui_core_widget_set_cursor(ref state, editor, 1, 2), "set cursor");
+  check(value(gui_core_widget_cursor_position(ref state, editor, 0), "line") == 1,
+    "explicit cursor line");
+  rejected(gui_core_widget_set_cursor(ref state, editor, 0, 1),
+    "cursor is 1-based");
+
+  let before = gui_core_snapshot(ref state, window);
+  check(len(before) > 0, "snapshot is not empty");
+  check(gui_core_snapshot(ref state, window) == before, "snapshot is stable");
+
+  // Event catalogue: input and command codes share the v0.13 range.
+  check(gui_core_event_valid(1) && gui_core_event_valid(65), "event range");
+  check(gui_core_event_is_input(1) && gui_core_event_is_input(9),
+    "input events");
+  check(!gui_core_event_is_command(1) && gui_core_event_is_command(10) &&
+    gui_core_event_is_command(65), "command events");
+  value(gui_core_post_event(ref state, window, 1, button), "post button event");
+  value(gui_core_post_event(ref state, window, 3, 0), "post close event");
+  value(gui_core_post_event(ref state, window, 40, 0), "post command event");
+  check(value(gui_core_next_event(ref state, window), "next event") == 1,
+    "first event is button");
+  check(value(gui_core_event_target(ref state, window), "event target") == button,
+    "button event target");
+  check(value(gui_core_next_event(ref state, window), "next event") == 3,
+    "second event is close");
+  check(value(gui_core_next_event(ref state, window), "next event") == 40,
+    "command codes are accepted");
+  check(value(gui_core_next_event(ref state, window), "next event") == 0,
+    "headless queue is non-blocking");
+  rejected(gui_core_post_event(ref state, window, 99, 0), "unknown event kind");
+  rejected(gui_core_post_event(ref state, window, 1, 9999), "unknown target");
+
+  let after = gui_core_snapshot(ref state, window);
+  check(after != before, "snapshot records event state");
+
+  value(gui_core_window_close(ref state, window), "close window");
+  rejected(gui_core_widget_create(ref state, window, "panel", ""),
+    "widget in closed window");
+  check(gui_core_snapshot(ref state, window) != "invalid-window",
+    "closed window still has a snapshot");
+
+
+  // Anchors reflow on window resize (v0.13 geometry rules).
+  let anchor_state = gui_core_new();
+  let anchor_window = value(gui_core_window_create(ref anchor_state,
+    "Anchors", 400, 300), "anchor window");
+  let right_w = value(gui_core_widget_create(ref anchor_state, anchor_window,
+    "label", "right"), "right");
+  value(gui_core_widget_set_layout(ref anchor_state, right_w, "right",
+    10, 20, 100, 30), "right layout");
+  let fill_w = value(gui_core_widget_create(ref anchor_state, anchor_window,
+    "panel", ""), "fill");
+  value(gui_core_widget_set_layout(ref anchor_state, fill_w, "fill",
+    10, 40, 999, 999), "fill layout");
+  let bottom_w = value(gui_core_widget_create(ref anchor_state, anchor_window,
+    "label", "bottom"), "bottom");
+  value(gui_core_widget_set_layout(ref anchor_state, bottom_w, "bottom",
+    5, 10, 50, 20), "bottom layout");
+  let inset_w = value(gui_core_widget_create(ref anchor_state, anchor_window,
+    "label", "inset"), "inset");
+  value(gui_core_widget_set_layout(ref anchor_state, inset_w, "fill_inset",
+    10, 20, 30, 40), "inset layout");
+  let bottom_fill_w = value(gui_core_widget_create(ref anchor_state,
+    anchor_window, "label", "bottom_fill"), "bottom fill");
+  value(gui_core_widget_set_layout(ref anchor_state, bottom_fill_w,
+    "bottom_fill", 5, 10, 20, 25), "bottom fill layout");
+  let horizontal_w = value(gui_core_widget_create(ref anchor_state,
+    anchor_window, "label", "fill_horizontal"), "fill horizontal");
+  value(gui_core_widget_set_layout(ref anchor_state, horizontal_w,
+    "fill_horizontal", 10, 20, 30, 40), "fill horizontal layout");
+  let corner_w = value(gui_core_widget_create(ref anchor_state, anchor_window,
+    "label", "bottom_right"), "bottom right");
+  value(gui_core_widget_set_layout(ref anchor_state, corner_w,
+    "bottom_right", 10, 20, 50, 30), "bottom right layout");
+
+  value(gui_core_window_resize(ref anchor_state, anchor_window, 400, 300),
+    "initial anchor pass");
+  check(value(gui_core_widget_size(ref anchor_state, right_w, 0), "right x") == 100, "right width unchanged");
+  let right_box = get(ref anchor_state.widgets, right_w - GUI_WIDGET_BASE);
+  check(right_box.x == 290 && right_box.y == 20, "right anchor at 400");
+  let fill_box = get(ref anchor_state.widgets, fill_w - GUI_WIDGET_BASE);
+  check(fill_box.width == 390 && fill_box.height == 260, "fill at 400x300");
+  let bottom_box = get(ref anchor_state.widgets, bottom_w - GUI_WIDGET_BASE);
+  check(bottom_box.y == 270 && bottom_box.width == 50, "bottom at 400x300");
+  let inset_box = get(ref anchor_state.widgets, inset_w - GUI_WIDGET_BASE);
+  check(inset_box.width == 360 && inset_box.height == 240, "fill_inset at 400x300");
+  let bottom_fill_box = get(ref anchor_state.widgets, bottom_fill_w - GUI_WIDGET_BASE);
+  check(bottom_fill_box.y == 265 && bottom_fill_box.width == 375, "bottom_fill at 400x300");
+  let horizontal_box = get(ref anchor_state.widgets, horizontal_w - GUI_WIDGET_BASE);
+  check(horizontal_box.width == 360 && horizontal_box.height == 40, "fill_horizontal at 400x300");
+  let corner_box = get(ref anchor_state.widgets, corner_w - GUI_WIDGET_BASE);
+  check(corner_box.x == 340 && corner_box.y == 250, "bottom_right at 400x300");
+
+  value(gui_core_window_resize(ref anchor_state, anchor_window, 600, 500),
+    "anchor resize");
+  right_box = get(ref anchor_state.widgets, right_w - GUI_WIDGET_BASE);
+  fill_box = get(ref anchor_state.widgets, fill_w - GUI_WIDGET_BASE);
+  bottom_box = get(ref anchor_state.widgets, bottom_w - GUI_WIDGET_BASE);
+  inset_box = get(ref anchor_state.widgets, inset_w - GUI_WIDGET_BASE);
+  bottom_fill_box = get(ref anchor_state.widgets, bottom_fill_w - GUI_WIDGET_BASE);
+  horizontal_box = get(ref anchor_state.widgets, horizontal_w - GUI_WIDGET_BASE);
+  corner_box = get(ref anchor_state.widgets, corner_w - GUI_WIDGET_BASE);
+  check(right_box.x == 490, "right anchor moved on resize");
+  check(fill_box.width == 590 && fill_box.height == 460, "fill grew on resize");
+  check(bottom_box.y == 470, "bottom anchor moved on resize");
+  check(inset_box.width == 560 && inset_box.height == 440, "fill_inset grew on resize");
+  check(bottom_fill_box.y == 465 && bottom_fill_box.width == 575, "bottom_fill grew on resize");
+  check(horizontal_box.width == 560, "fill_horizontal grew on resize");
+  check(corner_box.x == 540 && corner_box.y == 450, "bottom_right moved on resize");
+  rejected(gui_core_window_resize(ref anchor_state, anchor_window, 0, 10),
+    "zero width resize");
+
+  // UI5A: semantic roles/labels/actions/focus order and bounded IME pre-edit.
+  let sem_state = gui_core_new();
+  let sem_window = value(gui_core_window_create(ref sem_state,
+    "Semantics", 640, 480), "semantic window");
+  let sem_panel = value(gui_core_widget_create(ref sem_state, sem_window,
+    "panel", ""), "semantic panel");
+  let sem_button = value(gui_core_widget_create(ref sem_state, sem_panel,
+    "button", "Open"), "semantic button");
+  let sem_text = value(gui_core_widget_create(ref sem_state, sem_panel,
+    "text", "hello"), "semantic text");
+  let sem_password = value(gui_core_widget_create(ref sem_state, sem_panel,
+    "password", "secret"), "semantic password");
+  let sem_list = value(gui_core_widget_create(ref sem_state, sem_panel,
+    "list", ""), "semantic list");
+  let sem_hidden = value(gui_core_widget_create(ref sem_state, sem_panel,
+    "button", "Hidden"), "semantic hidden button");
+  value(gui_core_widget_set_visible(ref sem_state, sem_hidden, false),
+    "hide semantic button");
+
+  check(text_of(gui_core_widget_semantic_role(ref sem_state, sem_button),
+    "button role") == "button", "button semantic role");
+  check(text_of(gui_core_widget_semantic_role(ref sem_state, sem_text),
+    "text role") == "textbox", "text semantic role");
+  check(text_of(gui_core_widget_semantic_role(ref sem_state, sem_password),
+    "password role") == "password", "password semantic role");
+  check(text_of(gui_core_widget_semantic_role(ref sem_state, sem_list),
+    "list role") == "list", "list semantic role");
+  value(gui_core_widget_set_semantic_label(ref sem_state, sem_button,
+    "Open folder"), "set semantic label");
+  check(text_of(gui_core_widget_semantic_label(ref sem_state, sem_button),
+    "button label") == "Open folder", "explicit semantic label");
+  check(text_of(gui_core_widget_semantic_label(ref sem_state, sem_text),
+    "text label") == "hello", "default text semantic label");
+  check(text_of(gui_core_widget_semantic_label(ref sem_state, sem_password),
+    "password label") == "Password", "password semantic label does not leak text");
+  value(gui_core_widget_set_semantic_label(ref sem_state, sem_button, ""),
+    "clear semantic label");
+  check(text_of(gui_core_widget_semantic_label(ref sem_state, sem_button),
+    "button fallback label") == "Open", "semantic label falls back to widget text");
+  rejected(gui_core_widget_set_semantic_label(ref sem_state, 999,
+    "invalid"), "invalid widget semantic label");
+
+  check(value(gui_core_widget_semantic_actions(ref sem_state, sem_button),
+    "button actions") ==
+    (GUI_SEMANTIC_ACTION_FOCUS | GUI_SEMANTIC_ACTION_ACTIVATE),
+    "button semantic actions");
+  check(value(gui_core_widget_semantic_actions(ref sem_state, sem_text),
+    "text actions") ==
+    (GUI_SEMANTIC_ACTION_FOCUS | GUI_SEMANTIC_ACTION_SET_TEXT),
+    "editable text semantic actions");
+  value(gui_core_widget_set_readonly(ref sem_state, sem_text, true),
+    "readonly semantic text");
+  check(value(gui_core_widget_semantic_actions(ref sem_state, sem_text),
+    "readonly text actions") == GUI_SEMANTIC_ACTION_FOCUS,
+    "readonly text rejects SET_TEXT");
+  check(value(gui_core_widget_semantic_actions(ref sem_state, sem_hidden),
+    "hidden actions") == 0, "hidden widget has no semantic actions");
+  check(bval(gui_core_widget_focusable(ref sem_state, sem_text),
+    "text focusable"), "text widget is focusable");
+  check(!bval(gui_core_widget_focusable(ref sem_state, sem_panel),
+    "panel focusable"), "panel is not focusable");
+
+  check(value(gui_core_focus_next(ref sem_state, sem_window, 0, false),
+    "first focus") == sem_button, "focus order starts at first focusable");
+  check(value(gui_core_focus_next(ref sem_state, sem_window, sem_button, false),
+    "next focus") == sem_text, "focus order forward step");
+  check(value(gui_core_focus_next(ref sem_state, sem_window, sem_text, false),
+    "next focus two") == sem_password, "focus order skips non-focusables");
+  check(value(gui_core_focus_next(ref sem_state, sem_window, sem_password, false),
+    "next focus three") == sem_list, "focus order reaches list");
+  check(value(gui_core_focus_next(ref sem_state, sem_window, sem_list, false),
+    "focus wrap") == sem_button, "focus order wraps forward");
+  check(value(gui_core_focus_next(ref sem_state, sem_window, sem_button, true),
+    "focus reverse wrap") == sem_list, "focus order wraps backward");
+  check(value(gui_core_focus_next(ref sem_state, sem_window, 0, true),
+    "focus reverse first") == sem_list, "reverse order starts at last focusable");
+
+  value(gui_core_widget_set_readonly(ref sem_state, sem_text, false),
+    "editable semantic text");
+  value(gui_core_widget_ime_set_preedit(ref sem_state, sem_text, "éか", 2),
+    "set IME pre-edit");
+  check(text_of(gui_core_widget_ime_preedit(ref sem_state, sem_text),
+    "IME preedit read") == "éか", "IME pre-edit round trip");
+  check(value(gui_core_widget_ime_cursor(ref sem_state, sem_text),
+    "IME cursor read") == 2, "IME pre-edit cursor");
+  rejected(gui_core_widget_ime_set_preedit(ref sem_state, sem_text, "éか", 1),
+    "IME cursor splitting UTF-8");
+  rejected(gui_core_widget_ime_set_preedit(ref sem_state, sem_text, "éか", 6),
+    "IME cursor past end");
+  rejected(gui_core_widget_ime_set_preedit(ref sem_state, sem_button, "x", 0),
+    "IME pre-edit on button");
+  let overlong = "";
+  let oi = 0;
+  while oi < 260 { overlong = overlong + "a"; oi = oi + 1; }
+  rejected(gui_core_widget_ime_set_preedit(ref sem_state, sem_text, overlong, 0),
+    "overlong IME pre-edit");
+  let committed = "";
+  match gui_core_widget_ime_commit(ref sem_state, sem_text) {
+    Result.Ok(v) => { committed = v; }
+    Result.Err(e) => { die("IME commit: " + e); }
+  }
+  check(committed == "éか", "IME commit returns pre-edit");
+  check(text_of(gui_core_widget_get_text(ref sem_state, sem_text),
+    "IME committed text") == "helloéか", "IME commit appends to widget text");
+  check(text_of(gui_core_widget_ime_preedit(ref sem_state, sem_text),
+    "IME cleared after commit") == "", "IME pre-edit cleared after commit");
+  check(value(gui_core_widget_ime_cursor(ref sem_state, sem_text),
+    "IME cursor after commit") == 0, "IME cursor cleared after commit");
+  value(gui_core_widget_ime_set_preedit(ref sem_state, sem_text, "x", 1),
+    "set IME pre-edit for cancel");
+  value(gui_core_widget_ime_cancel(ref sem_state, sem_text), "cancel IME");
+  check(text_of(gui_core_widget_ime_preedit(ref sem_state, sem_text),
+    "IME cleared after cancel") == "", "IME cancel drops pre-edit");
+  check(text_of(gui_core_widget_get_text(ref sem_state, sem_text),
+    "text after IME cancel") == "helloéか", "IME cancel leaves widget text");
+  rejected_text(gui_core_widget_ime_commit(ref sem_state, sem_button),
+    "IME commit on button");
+  let semantic_snapshot = gui_core_semantic_snapshot(ref sem_state, sem_window);
+  check(has_text(semantic_snapshot, "role=button") &&
+    has_text(semantic_snapshot, "role=password") &&
+    has_text(semantic_snapshot, "label=Password") &&
+    !has_text(semantic_snapshot, "secret") &&
+    !has_text(semantic_snapshot, "Hidden"),
+    "semantic snapshot roles, labels and hidden filtering");
+
+  // UI5 headless text measurement: UTF-8 validation, CJK/emoji width,
+  // combining zero-width, tab stops and wrapping.
+  let tm = GuiTextMetrics { codepoints: 0, display_width: 0, lines: 0,
+    wrapped_lines: 0 };
+  match gui_core_text_measure("Aか🌱e", 4, 20, ref tm) {
+    Result.Ok(_) => {
+      check(tm.codepoints == 4, "metrics codepoints CJK/emoji");
+      check(tm.display_width == 6, "metrics CJK/emoji width");
+      check(tm.lines == 1 && tm.wrapped_lines == 1, "metrics single line");
+    }
+    Result.Err(e) => { die("text measure: " + e); }
+  }
+  match gui_core_text_measure("ab\nかか", 4, 4, ref tm) {
+    Result.Ok(_) => {
+      check(tm.lines == 2, "metrics line count");
+      check(tm.display_width == 4, "metrics max natural line width");
+      check(tm.wrapped_lines == 2, "metrics wrapped lines");
+    }
+    Result.Err(e) => { die("text measure line: " + e); }
+  }
+  match gui_core_text_measure("a\tb", 4, 20, ref tm) {
+    Result.Ok(_) => { check(tm.display_width == 5, "metrics tab stop width"); }
+    Result.Err(e) => { die("text measure tab: " + e); }
+  }
+  match gui_core_text_measure("かかか", 4, 4, ref tm) {
+    Result.Ok(_) => { check(tm.wrapped_lines == 2 && tm.display_width == 6, "metrics CJK wrapping"); }
+    Result.Err(e) => { die("text measure wrap: " + e); }
+  }
+  rejected(gui_core_text_measure("bad", 0, 10, ref tm), "text measure tab width 0");
+  rejected(gui_core_text_measure("bad", 4, 0, ref tm), "text measure max width 0");
+  let bad_bytes = Buf();
+  append_u8(ref bad_bytes, 0xFF);
+  let bad_raw = bytes(bad_bytes);
+  let bad_text = string_from_bytes(bad_raw, len(bad_raw));
+  rejected(gui_core_text_measure(bad_text, 4, 20, ref tm), "text measure invalid UTF-8");
+  // Combining marks, variation selectors and emoji skin-tone modifiers are
+  // zero-width; the base CJK/emoji glyph alone carries two columns.
+  match gui_core_text_measure("é", 4, 20, ref tm) {
+    Result.Ok(_) => {
+      check(tm.codepoints == 2 && tm.display_width == 1, "metrics combining mark");
+    }
+    Result.Err(e) => { die("text measure combining: " + e); }
+  }
+  match gui_core_text_measure("🌱️", 4, 20, ref tm) {
+    Result.Ok(_) => {
+      check(tm.codepoints == 2 && tm.display_width == 2, "metrics emoji selector");
+    }
+    Result.Err(e) => { die("text measure emoji selector: " + e); }
+  }
+  match gui_core_text_measure("👍🏽", 4, 20, ref tm) {
+    Result.Ok(_) => {
+      check(tm.codepoints == 2 && tm.display_width == 2, "metrics emoji modifier");
+    }
+    Result.Err(e) => { die("text measure emoji modifier: " + e); }
+  }
+  // UI5 shaping/bidi/emoji clusters: ZWJ sequences, flags, keycaps,
+  // combining marks, bidi runs and trace output.
+  let sh = GuiTextShape { codepoints: 0, clusters: 0, runs: 0, base_rtl: 0,
+    display_width: 0, lines: 1, wrapped_lines: 1, emoji_clusters: 0,
+    rtl_clusters: 0 };
+  match gui_core_text_shape("👩‍👩‍👧‍👦", 4, 80, ref sh) {
+    Result.Ok(_) => {
+      check(sh.codepoints == 7 && sh.clusters == 1, "shape ZWJ cluster");
+      check(sh.display_width == 2 && sh.emoji_clusters == 1 && sh.runs == 1,
+        "shape ZWJ emoji width");
+    }
+    Result.Err(e) => { die("shape ZWJ: " + e); }
+  }
+  check(text_of(gui_core_text_shape_trace("👩‍👩‍👧‍👦", 4, 80),
+    "shape ZWJ trace") == "0:25:2:L:ejm", "shape ZWJ trace output");
+  match gui_core_text_measure("👩‍👩‍👧‍👦", 4, 80, ref tm) {
+    Result.Ok(_) => {
+      check(tm.codepoints == 7 && tm.display_width == 2,
+        "measure ZWJ emoji width");
+    }
+    Result.Err(e) => { die("measure ZWJ: " + e); }
+  }
+  match gui_core_text_shape("🇧🇷", 4, 80, ref sh) {
+    Result.Ok(_) => {
+      check(sh.clusters == 1 && sh.display_width == 2 && sh.emoji_clusters == 1,
+        "shape flag cluster");
+    }
+    Result.Err(e) => { die("shape flag: " + e); }
+  }
+  check(text_of(gui_core_text_shape_trace("🇧🇷", 4, 80), "shape flag trace") ==
+    "0:8:2:L:ef", "shape flag trace output");
+  match gui_core_text_shape("1️⃣", 4, 80, ref sh) {
+    Result.Ok(_) => {
+      check(sh.clusters == 1 && sh.display_width == 2 && sh.emoji_clusters == 1,
+        "shape keycap cluster");
+    }
+    Result.Err(e) => { die("shape keycap: " + e); }
+  }
+  check(text_of(gui_core_text_shape_trace("1️⃣", 4, 80), "shape keycap trace") ==
+    "0:7:2:L:ekm", "shape keycap trace output");
+  match gui_core_text_shape("é", 4, 80, ref sh) {
+    Result.Ok(_) => {
+      check(sh.clusters == 1 && sh.display_width == 1 && sh.emoji_clusters == 0,
+        "shape combining mark");
+    }
+    Result.Err(e) => { die("shape combining: " + e); }
+  }
+  check(text_of(gui_core_text_shape_trace("é", 4, 80), "shape combining trace") ==
+    "0:3:1:L:m", "shape combining trace output");
+  match gui_core_text_shape("abc مرحبا", 4, 80, ref sh) {
+    Result.Ok(_) => {
+      check(sh.base_rtl == 0 && sh.runs == 2 && sh.rtl_clusters == 5,
+        "shape mixed bidi runs");
+    }
+    Result.Err(e) => { die("shape mixed: " + e); }
+  }
+  let mixed_trace = text_of(gui_core_text_shape_trace("abc مرحبا", 4, 80),
+    "shape mixed trace");
+  check(has_text(mixed_trace, "0:1:1:L:") &&
+    has_text(mixed_trace, "4:2:1:R:"), "shape mixed bidi trace");
+  match gui_core_text_shape("مرحبا", 4, 80, ref sh) {
+    Result.Ok(_) => {
+      check(sh.base_rtl == 1 && sh.runs == 1 && sh.rtl_clusters == 5 &&
+        sh.display_width == 5, "shape RTL paragraph");
+    }
+    Result.Err(e) => { die("shape RTL: " + e); }
+  }
+  let long_trace = "";
+  while len(long_trace) < 16385 { long_trace = long_trace + "a"; }
+  rejected_text(gui_core_text_shape_trace(long_trace, 4, 80),
+    "shape trace limit");
+  rejected_text(gui_core_text_shape_trace(bad_text, 4, 80),
+    "shape trace invalid UTF-8");
+  rejected(gui_core_text_shape("bad", 0, 10, ref sh), "shape tab width 0");
+  rejected(gui_core_text_shape("bad", 4, 0, ref sh), "shape max width 0");
+  rejected(gui_core_text_shape(bad_text, 4, 80, ref sh),
+    "shape invalid UTF-8");
+  print("ok");
+}

@@ -63,6 +63,21 @@ fn hold_task(turns: int, bytes: int) -> int {
   return top;
 }
 
+// Temporary bytes expressions must release their copied content at scope
+// exit, not pin dead arena blocks and exhaust a task's 8 MiB budget.
+fn temp_bytes_task(turns: int) -> int {
+  let i = 0;
+  let total = 0;
+  while i < turns {
+    let b = Buf();
+    append_u8(ref b, 65);
+    let s = str(bytes(b));
+    total = total + len(s);
+    i = i + 1;
+  }
+  return total;
+}
+
 // The reference for `churn`: the same modulo the writer uses, summed outside it.
 fn expect_sum(turns: int) -> int {
   let i = 0;
@@ -109,6 +124,10 @@ fn main() {
   let v = spawn hold_task(200, 70000);
   let both = join(v);
   check(both <= 2 * (70000 + ARENA_HEADER), "task peak with two live 70 KiB buffers");
+
+  // 300k temporary bytes copies would need ~12 MiB of segments if leaked.
+  let w = spawn temp_bytes_task(300000);
+  check(join(w) == 300000, "temporary bytes expression reclaimed each turn");
 
   print("ok");
 }

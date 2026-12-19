@@ -46,11 +46,28 @@ compiles. In particular, `io`, `sync`, `channel`, `task`, `http` and `tls` carry
 Linux-specific event-loop, futex, `openat2`, `signalfd` or `libssl.so.3` paths
 and need real backends before a new platform can claim library support.
 
+The TUI stack (`pty`, `tui_input`, `tui_surface`, `tui_core`, `tui_test`,
+`vtbuf`) cross-compiles for Linux x86-64, macOS arm64/x86-64 and Windows
+x86-64. Its only executed end-to-end gate so far is the Linux PTY smoke in
+`../seed-apps/nib/tests/pty_test.sd`; macOS and Windows still need
+native PTY/ConPTY runs before claiming runtime parity. See `roadmap_tui.md`.
+
 ## Layout
 
 ```
 seed-libs/
   text/src/text.sd     string helpers (lines, trim, join, split, parse int, b64, hex)
+  pty/src/pty.sd       full-screen terminal session over a per-target backend
+  tui_input/src/tui_input.sd  incremental keyboard and resize event parser
+  tui_surface/src/tui_surface.sd  cell grid, styles and ANSI diff rendering
+  tui_layout/src/tui_layout.sd  rects, constraints, viewport and focus chain
+  tui_widgets/src/tui_widgets.sd  status bar, list and help overlay widgets
+  tui_core/src/tui_core.sd  session lifecycle, event source and frame sink
+  tui_test/src/tui_test.sd  synthetic events and ANSI oracle
+  gui_core/src/gui_core.sd portable window/widget model, events and layout tree
+  gui_platform/src/gui_platform.sd window/surface/text/input contract (X11 on Linux, AppKit on macOS)
+  gui_native_bridge/src/gui_native_bridge.sd bounded clipboard bridge over gui_platform (UI6 first slice)
+  vtbuf/src/vtbuf.sd   deterministic ANSI consumer used as the test oracle
   cli/src/cli.sd       argv scanning (flags, options, positionals)
   fs/src/fs.sd         recoverable text read/write/append, fatal wrappers, lines
   sort/src/sort.sd     stable int/string sorts and count/key row ordering
@@ -314,11 +331,12 @@ automation are not implemented yet.
 
 | Package | Use | Status |
 |---|---|---|
-| `text` | byte-based search, trimming, splitting, lines, integer parsing, base64 in both directions and hex | starter |
+| `text` | byte-based search, trimming, splitting, lines, integer parsing, base64 in both directions, hex and shell-style glob matching | starter |
 | `cli` | argv flags, option values, positionals and usage text | starter; schema-free |
-| `fs` | recoverable text I/O, lines and scope-owned output files | starter |
+| `csv` | RFC 4180-shaped rows: quoted cells, doubled quotes, embedded newlines and row formatting | starter; `csv_parse_into` reports malformed input as `Err`, `csv_parse` keeps the die contract |
+| `fs` | recoverable text I/O, lines, scope-owned output files, globbing with `**`, and temporary paths | starter; `fs_glob`/`fs_glob_rec`, `fs_temp_dir`/`fs_temp_file` |
 | `scan` | allocation-free scans over borrowed byte views | specialized |
-| `json` | flat JSON DOM, serializer, bounded syntax validation and safe parse wrapper | experimental; `json_parse_into` reports malformed input as `Err`, `json_parse_into_fatal` keeps the die contract |
+| `json` | flat JSON DOM, serializer, bounded syntax validation and safe parse wrapper | starter; caller checks root type, fields and domain constraints (`tests/json_test.sd`); `json_parse_into` reports malformed input as `Err`, `json_parse_into_fatal` keeps the die contract |
 | `net` | IPv4/IPv6 parsing, TCP/UDP sockets and bounded DNS A/AAAA lookup | experimental; callers choose address family explicitly |
 | `guard` | `host:port` dial-target splitting and a publicly-routable policy over v4 and v6 octets, v4-mapped included | starter; it decides, it never dials — resolve the name with `net` first, or a public name pointing at 127.0.0.1 walks past the check |
 | `log` | one append-only file per caller: UTC millisecond stamps, a 1 MiB cap and a tail-rewriting rotation | starter; the cap is a `const`, a failure is dropped rather than fatal, and it reads the clock with byte reads so it starts as an unprivileged user where `sync` and `channel` cannot |
@@ -452,7 +470,7 @@ distributions, kernel versions and operating systems are not yet validated.
 |---|---|
 | Core, TCP/UDP, HTTP | Linux x86-64 syscall ABI; compiler output is static by default. Task pools require glibc pthread support. macOS arm64 uses the BSD syscall bridge in `../seed-lang/compiler/macos_arm64.sd`, and ad-hoc signing is a separate `codesign` step. |
 | macOS arm64 | The gate runs every package in `tests/units.txt` plus `io` from the overlay, including `db`, `sqlite`, `mysql` and native `postgres`: text, cli, json, i18n, scan, log, asn1, bignum, rsa, ecdsa, x509, crypto, fs, guard, net, http, web, tls, sync, channel, task, markdown, template, mem, io, db, sqlite, mysql and postgres. `sync`/`channel`/`task` run on a cooperative futex scheduler, so they keep their API and ordering but not Linux's parallel speedup. `io` uses `poll(2)` for level-triggered readiness and `EVFILT_SIGNAL` for `signalfd`. the `postgres_ffi` module is opt-in there because Homebrew's `libpq` is keg-only. |
-| Windows library runner | Seed (`run-tests-windows.sd`) driven by the native `build/seedc.exe`; it compiles and runs the portable package tests plus `sortfield` and the net-hostname tool. The current run reports pass=40 fail=0. `io`, `sync`, `channel`, `task` and `mem` are Linux-only; `process` and `build` are opt-in because they wrap commands in `/bin/sh`, `tls`, `rsa`, `ecdsa` and `log` are opt-in, and the libpq Postgres module is opt-in because it needs `libpq.dll` on `PATH`. Shell integration suites are not run. |
+| Windows library runner | Seed (`run-tests-windows.sd`) driven by the native `build/seedc.exe`; it compiles and runs the portable package tests plus `sortfield` and the net-hostname tool. Missing declared DLLs are skipped by default; `--install-deps` (or `SEED_INSTALL_DEPS=yes|no|ask`) asks for authorization, installs MSYS2 UCRT64 through `winget` if needed, installs `openssl`/`libsodium`/`postgresql` packages through `pacman`, and adds `C:\msys64\ucrt64\bin` to the runner PATH, creating the expected `libsodium.dll`, `libssl-3-x64.dll` and `libcrypto-3-x64.dll` aliases. The `seed` project tool (`seed-lang/tools/seed/seed_project.sd`) applies the same authorized dependency flow to a project's `system_requires` before Windows `check`/`build`/`run`/`test`/`pkg verify`/`pkg install`. The current full run with dependencies reports pass=62 fail=0 skip=0; without optional DLLs it reports pass=54 fail=0 skip=8. `io`, `sync`, `channel`, `task` and `mem` are Linux-only; `process` and `build` are opt-in because they wrap commands in `/bin/sh`, `tls`, `rsa`, `ecdsa` and `log` are opt-in. Shell integration suites are not run. |
 | Shared words (`sync`, `channel`, `task`) | `peek64`/`poke64` reach the addresses the program maps itself, so these packages run on stock hosted kernels. The boot-time `[0x1000,0x5000)` window is best-effort on hosted targets (2026-12-09; bare metal keeps the hard failure): a kernel with `vm.mmap_min_addr` above `0x1000` no longer aborts startup. Measured on the Void host (`mmap_min_addr` 65536): the full suite, `sync` included, runs unprivileged. Indexing a `bytes` one element at a time reaches the same values without the window, which is how `log` reads its clock. |
 | HTTP static files | Linux `openat2` (kernel 5.6 or newer) to enforce the document root through symlinks. |
 | DNS system lookup | Linux `/etc/resolv.conf`, `/etc/hosts`, and the `files`/`dns` sources in `/etc/nsswitch.conf`; other NSS modules and non-Linux resolver sources are unsupported. |

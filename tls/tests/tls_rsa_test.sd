@@ -1,0 +1,338 @@
+// tls_rsa_test.sd - loopback TLS 1.3 with RSA leaves in Seed:
+//   - the in-memory QUIC pump (tls_quic_new client/server) completes a
+//     TLS 1.3 handshake with both an rsaEncryption leaf
+//     (rsa_pss_rsae_sha256) and an id-RSASSA-PSS leaf
+//     (rsa_pss_pss_sha256) and both sides export the same traffic secrets;
+//   - a forked copy of this binary runs tls_server_handshake on a
+//     loopback TCP socket with each key and the in-process client verifies
+//     the leaf and moves application data over TLS 1.3.
+import "../src/tls.sd";
+import "../../io/src/io.sd";
+import "../../process/src/process.sd";
+import "../../text/src/text.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print("FAIL: " + msg + "\n");
+    die("tls rsa test failed");
+  }
+}
+
+fn nybble(c: int) -> int {
+  if c >= 97 { return c - 87; }
+  if c >= 65 { return c - 55; }
+  return c - 48;
+}
+
+fn unhex(s: string) -> bytes {
+  let out = buffer(len(s) / 2);
+  let i = 0;
+  while i < len(s) {
+    out[i / 2] = nybble(byte_at(s, i)) * 16 + nybble(byte_at(s, i + 1));
+    i = i + 2;
+  }
+  let r = out[0 .. len(s) / 2];
+  return r;
+}
+
+fn eq_bytes(a: bytes, b: bytes) -> bool {
+  if len(a) != len(b) { return false; }
+  let i = 0;
+  while i < len(b) {
+    if a[i] != b[i] { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn feed_all(ref s: bytes, ref wire: bytes, ref fed: int, total: int) {
+  while fed < total {
+    let n = tls_quic_feed(ref s, ref wire, fed, total - fed);
+    if n <= 0 { return; }
+    fed = fed + n;
+  }
+}
+
+fn rsa_cert() -> bytes {
+  let certhex = "3082032f30820217a00302010202146008fc92c1fa60b3fd17b5592991e4f87db9ead0300d06092a864886f70d01010b0500301431123010" +
+        "06035504030c096c6f63616c686f7374301e170d3236313231383138343031345a170d3336313231353138343031345a3014311230100603" +
+        "5504030c096c6f63616c686f737430820122300d06092a864886f70d01010105000382010f003082010a0282010100d1381bcca793c95317" +
+        "62b10033b441688eb30eceefa6f7e4d1b689c2d5636fc210439271088a2f2f446c8e36ff81a9ccd4848850d7ee6a076948393fd4f9a3ff9f" +
+        "5da4b333a938d882189a5ed97eb0914d3d8b999b11407131500986eb0b6e2489cd4ac598180a6988c718cccaaae9b210a8ed142fe5033ea9" +
+        "543eb6336143143bd23bf6936c7a6b39a08839a7c970ad45fd7ad46a76497b02c0115a40433196a7bbb6cd7b3a9d5dc03dc892911ff335b9" +
+        "b424d00d182991480a8bdd43493719f5d962985f2d93403654c05eda5ed8a4682e02751544310fd38f8ea9e129d553e56f51103c9e72fdcb" +
+        "d56a4b4b9c6f70e32745f9d8198ab0590c5beca329cd650203010001a3793077301d0603551d0e04160414ff45c3d58bea9166b460e7938e" +
+        "a2ce58a4cddc28301f0603551d23041830168014ff45c3d58bea9166b460e7938ea2ce58a4cddc2830140603551d11040d300b82096c6f63" +
+        "616c686f7374300f0603551d130101ff040530030101ff300e0603551d0f0101ff0404030202a4300d06092a864886f70d01010b05000382" +
+        "0101005734215117d6e352196dea0f0db2f5f9c362a2bbee0c8295c17832aaa0312e6d309216b2ea764578a70cd2294e7318209d36a8a10b" +
+        "751bcb73efc2b04515b5966d439792d3152e60c90d84e2a6303976322a120901e7bb41e101e4fe9c970a9b8573b82a7ef0aed08161a5f305" +
+        "d4aaa88569732370aeab2ba50c28242ad92f8bc77c1b87852eca78c50bedd9411bb08ef17c1c03c847469d2bffa0b7fcefcf53e53b6f38a5" +
+        "0a8f7d36adcb199bd1c55a915d9f47268db8015e734ac9ba15aa307216c44dd0bceb7b757a70aa0c587b7fb9f60747189369656e2acea961" +
+        "7ae4ae167eaef6b4e655e513750f7ae7ee49d1a4c5ea5f2ff26539d70e29c79f12da94";
+  return unhex(certhex);
+}
+
+fn rsa_secret() -> bytes {
+  let keyhex = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "000000000000000000000000000000000000000000000000000000000000000000000000d1381bcca793c9531762b10033b441688eb30ece" +
+        "efa6f7e4d1b689c2d5636fc210439271088a2f2f446c8e36ff81a9ccd4848850d7ee6a076948393fd4f9a3ff9f5da4b333a938d882189a5e" +
+        "d97eb0914d3d8b999b11407131500986eb0b6e2489cd4ac598180a6988c718cccaaae9b210a8ed142fe5033ea9543eb6336143143bd23bf6" +
+        "936c7a6b39a08839a7c970ad45fd7ad46a76497b02c0115a40433196a7bbb6cd7b3a9d5dc03dc892911ff335b9b424d00d182991480a8bdd" +
+        "43493719f5d962985f2d93403654c05eda5ed8a4682e02751544310fd38f8ea9e129d553e56f51103c9e72fdcbd56a4b4b9c6f70e32745f9" +
+        "d8198ab0590c5beca329cd650000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005fca66bfff01e52d" +
+        "8c097dacefff59eb3b5ab42efefedd850097a8df71c0034d41110f1d7da177151728f4bc2da3fa507404f23cc180c13eff6f37f707d5fcc6" +
+        "6efafb0ba95d934f5dd151ec977c2fef7703f4c4b180e6966cd38e691d78b0473e68a6116e1fa3b4ca110e43c58f174c95e0221c1a09aac0" +
+        "a7da9093ef565ad5361a0ff2fe85ae361b2ae5e13ac7c0d36e66c8cd86ed26bb9576ed6eebc6c9a8af86c71611fba7226f99930bdad56ac9" +
+        "6899f3f5b44bd0b154586ebb7ff9ad4acbf96e454e2f69c00473068399796075176b5845257059f917408e00e7fb5932ed8221a9fa8e496d" +
+        "c7a7cde33a8ae596d0ef3f495d8d30a1294bb0591ae04649";
+  return unhex(keyhex);
+}
+
+fn pss_cert() -> bytes {
+  let certhex = "308203cb3082027fa00302010202145e0852680bc08286fe4bddcf7cc44788410325b4304106092a864886f70d01010a3034a00f300d0609" +
+        "6086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a20302012030143112301006035504" +
+        "030c096c6f63616c686f7374301e170d3236313231383231323830355a170d3336313231353231323830355a30143112301006035504030c" +
+        "096c6f63616c686f737430820156304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886" +
+        "f70d010108300d06096086480165030402010500a2030201200382010f003082010a0282010100b7afbad4e5c570e500b18da2f8942c1b8f" +
+        "4a841ce22f69ffba1d6835f8adfb6e273fb365e5c686915e98cef48159c8f6c43ae81428ecb2924a980aada4ada6249bc439840bb0a9ada4" +
+        "0c75c793ff3b6af21da75bc7139e811b349d982ae1671336c1b53598045ecb087715f50246c379b49935b135b28276941c12ae7e8a9609d9" +
+        "ae8d42949b200d5fa7e108c60373053c0ce5793efc4da7ac229fa49a3205544417b2f9b5fbc89aa33808639f0cdfcd7b22f757a2825830ec" +
+        "13b92e13d5918b6b5b3c55213e3947409fa74906f3805e092d908a5294c16aa6ca0344d975ca76836b8ad7fafcf7b0d646d9727846c0602c" +
+        "a3c60d9abf487e719ec5084cf636d90203010001a3793077301d0603551d0e041604145fc6294abcc0aee801d76015b2c3b0b463ed8be230" +
+        "1f0603551d230418301680145fc6294abcc0aee801d76015b2c3b0b463ed8be230140603551d11040d300b82096c6f63616c686f7374300f" +
+        "0603551d130101ff040530030101ff300e0603551d0f0101ff0404030202a4304106092a864886f70d01010a3034a00f300d060960864801" +
+        "65030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a20302012003820101002702365c0a329bb1a3" +
+        "4f1ebb32b03dd4d4abfafbcf01e3a779b543ee2ac49a5db89dea18a40b2cec12365bff12952bef23e4ccb35e5d6aa21963d057731a4f5d16" +
+        "7a07241ba42854d6816c08a001e90f0b85bef7c31f477fdee811a962477e1bf749ea49ccd3bae0a81898c72c23141e80ec402dd65e47579d" +
+        "c72ea0a33b6aed4ab67946a337c7a80aa5c92116f2ce795c7d683cd2b6f92d295a3270b128ecc490d45b9f46f1b380268f594a33a01c8496" +
+        "3496aa4bb0337c9b505bb09113c785d5adcfd3ee467d3b2d00c8132e881338909a290751bbcc27558a8679b26638661e57109e04c7f51519" +
+        "990af315640e0e269d29a176b6dfed34f860d6bd7ffebb";
+  return unhex(certhex);
+}
+
+fn pss_secret() -> bytes {
+  let keyhex = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "000000000000000000000000000000000000000000000000000000000000000000000000b7afbad4e5c570e500b18da2f8942c1b8f4a841c" +
+        "e22f69ffba1d6835f8adfb6e273fb365e5c686915e98cef48159c8f6c43ae81428ecb2924a980aada4ada6249bc439840bb0a9ada40c75c7" +
+        "93ff3b6af21da75bc7139e811b349d982ae1671336c1b53598045ecb087715f50246c379b49935b135b28276941c12ae7e8a9609d9ae8d42" +
+        "949b200d5fa7e108c60373053c0ce5793efc4da7ac229fa49a3205544417b2f9b5fbc89aa33808639f0cdfcd7b22f757a2825830ec13b92e" +
+        "13d5918b6b5b3c55213e3947409fa74906f3805e092d908a5294c16aa6ca0344d975ca76836b8ad7fafcf7b0d646d9727846c0602ca3c60d" +
+        "9abf487e719ec5084cf636d90000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000326ccc663b797b27" +
+        "728c4b6c8cbee868dc6a4160487b69a6e929bf7ce97aa18638c214f6892079ba98746c83d4aa982f9de8e9e2f6e51b946b63d7b2997d8e19" +
+        "88a55280bc50d013b9f02db90f18c6eff1ed500f32d460f3e24b0c644489422995239222574c03d5caca1e3df75503be7a6480c7d80cdc21" +
+        "bf4101a3e35b1a1abcf7bb22448497b13c695344854d31b40d65bea0863895d78549c8ebfff79fe9d7c959c62ae9da67eb7777338a0ea787" +
+        "c6f3c76f1fe4a76acd41195a5191638fee3891e9e242218a96ef040b4c51b86183d77eda0b5365af5f3489fc08b84afb75e18ea4f193d1c3" +
+        "ef4b015329e18a1e798d0c39f83f1fe418c45813e119f76d";
+  return unhex(keyhex);
+}
+
+fn quic_roundtrip(cert: bytes, secret: bytes, label: string) {
+  let cli = tls_quic_new();
+  let srv = tls_quic_new();
+  let entropy = buffer(144);
+  let ei = 0;
+  while ei < 144 {
+    entropy[ei] = (ei * 7 + 11) % 251;
+    ei = ei + 1;
+  }
+  let now = 1797800000;
+  let c2s = buffer(131072);
+  let s2c = buffer(262144);
+  let c2s_len = 0;
+  let s2c_len = 0;
+  let fed_srv = 0;
+  let fed_cli = 0;
+  let done_cli = false;
+  let done_srv = false;
+  let rounds = 0;
+  while rounds < 500 && !(done_cli && done_srv) {
+    rounds = rounds + 1;
+    if !done_cli {
+      let rc = tls_net_handshake(ref cli, "localhost", cert, entropy, now);
+      let n = tls_net_out(ref cli, ref c2s, c2s_len, len(c2s) - c2s_len);
+      c2s_len = c2s_len + n;
+      if rc == 0 { done_cli = true; }
+      else if rc != 0 - 2 { die(label + " client handshake failed: " + tls_error(ref cli)); }
+    }
+    feed_all(ref srv, ref c2s, ref fed_srv, c2s_len);
+    if !done_srv {
+      let rc2 = tls_quic_server_handshake(ref srv, cert, secret, buffer(0), now);
+      let n2 = tls_net_out(ref srv, ref s2c, s2c_len, len(s2c) - s2c_len);
+      s2c_len = s2c_len + n2;
+      if rc2 == 0 { done_srv = true; }
+      else if rc2 != 0 - 2 { die(label + " server handshake failed: " + tls_error(ref srv)); }
+    }
+    feed_all(ref cli, ref s2c, ref fed_cli, s2c_len);
+  }
+  check(done_cli, label + " client completed");
+  check(done_srv, label + " server completed");
+  check(tls_is_open(ref cli) && tls_is_open(ref srv), label + " both open");
+  let c_c_hs = buffer(48);
+  let c_s_hs = buffer(48);
+  let c_c_ap = buffer(48);
+  let c_s_ap = buffer(48);
+  let s_c_hs = buffer(48);
+  let s_s_hs = buffer(48);
+  let s_c_ap = buffer(48);
+  let s_s_ap = buffer(48);
+  check(tls_quic_secrets(ref cli, ref c_c_hs, ref c_s_hs, ref c_c_ap,
+                         ref c_s_ap), label + " client secrets");
+  check(tls_quic_secrets(ref srv, ref s_c_hs, ref s_s_hs, ref s_c_ap,
+                         ref s_s_ap), label + " server secrets");
+  check(eq_bytes(c_c_hs, s_c_hs) && eq_bytes(c_s_hs, s_s_hs) &&
+        eq_bytes(c_c_ap, s_c_ap) && eq_bytes(c_s_ap, s_s_ap),
+        label + " traffic secrets agree");
+}
+
+fn run_server() {
+  let a = args();
+  let cert = rsa_cert();
+  let secret = rsa_secret();
+  if len(a) > 1 && get(ref a, 1) == "pss" {
+    cert = pss_cert();
+    secret = pss_secret();
+  }
+  let lfd = io_listen_tcp(0, 16, false);
+  let port = io_listen_port(lfd);
+  print("ready " + str(port) + "\n");
+  let ep = io_epoll_new();
+  io_epoll_add(ep, lfd, true, false, 1);
+  let evs = buffer(12 * 4);
+  let ign_w = io_epoll_wait(ep, ref evs, 4, 15000);
+  let fd = io_accept(ep, lfd, 2);
+  if fd < 0 { die("tls rsa server: accept failed"); }
+  io_close(lfd);
+  io_close(ep);
+  let s = tls_new();
+  let rc = tls_server_handshake(ref s, fd, cert, secret, 15000);
+  if rc != 0 { die("tls rsa server: handshake failed: " + tls_error(ref s)); }
+  let req = tls_read(ref s, 5000);
+  if str(req) != "ping" { die("tls rsa server: unexpected request: " + str(req)); }
+  let resp = bytes("pong");
+  if tls_write(ref s, resp, 5000) != len(resp) {
+    die("tls rsa server: write failed: " + tls_error(ref s));
+  }
+  tls_close(ref s);
+  io_close(fd);
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) {
+    a = a + 1;
+  }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) {
+    b = b - 1;
+  }
+  return s[a .. b];
+}
+
+fn ready_port(log: string) -> int {
+  let tries = 0;
+  while tries < 500 {
+    if file_exists(log) {
+      let txt = read_file(log);
+      let at = text_find(txt, "ready ");
+      if at >= 0 {
+        let rest = txt[at + 6 .. len(txt)];
+        let nl = 0;
+        while nl < len(rest) && byte_at(rest, nl) >= 48 && byte_at(rest, nl) <= 57 {
+          nl = nl + 1;
+        }
+        if nl > 0 { return int(rest[0 .. nl]); }
+      }
+    }
+    let ign = sleep_ms(20);
+    tries = tries + 1;
+  }
+  return 0;
+}
+
+fn tcp_roundtrip(kind: string, cert: bytes, secret: bytes, label: string) {
+  if !psys_spawn_supported() || !file_exists("/proc/self/exe") {
+    print("tcp rsa loopback skipped: no /proc/self/exe\n");
+    return;
+  }
+  let log = "tls_rsa_server_" + label + "_" + str(clock_monotonic_ms()) + ".log";
+  let sp = proc_spawn_options_new();
+  sp.stdout = log;
+  sp.stderr = log;
+  let argv = List[string]();
+  push(ref argv, "/proc/self/exe");
+  push(ref argv, "server");
+  push(ref argv, kind);
+  let pid = 0;
+  match proc_spawn(argv, ref sp) {
+    Result.Ok(v) => { pid = v; }
+    Result.Err(e) => { die("tls rsa test: spawn server failed: " + e); }
+  }
+  let port = ready_port(log);
+  if port <= 0 {
+    let kill_rc = proc_kill(pid, 9);
+    die("tls rsa test: server did not become ready: " + read_file(log));
+  }
+  let fd = 0 - 1;
+  let tries = 0;
+  while tries < 200 && fd < 0 {
+    fd = io_connect_tcp(2130706433, port);
+    if fd < 0 { let ign = sleep_ms(20); }
+    tries = tries + 1;
+  }
+  check(fd >= 0, label + " client connect");
+  let s = tls_new();
+  let rc = tls_handshake(ref s, fd, "localhost", cert, 15000);
+  if rc != 0 {
+    let why = tls_error(ref s);
+    io_close(fd);
+    die(label + " client handshake failed: " + why);
+  }
+  check(tls_is_open(ref s), label + " client open");
+  let req = bytes("ping");
+  check(tls_write(ref s, req, 5000) == len(req), label + " client write");
+  let resp = tls_read(ref s, 5000);
+  check(str(resp) == "pong", label + " client response: " + str(resp));
+  tls_close(ref s);
+  io_close(fd);
+  let st = proc_wait_timeout(pid, 10000);
+  check(st == 0, label + " server exit status " + str(st) + ": " + read_file(log));
+  if file_exists(log) { remove(log); }
+}
+
+fn main() {
+  let a = args();
+  if len(a) > 0 && get(ref a, 0) == "server" {
+    run_server();
+    return;
+  }
+  if !crypto_aesni_available() {
+    print("tls rsa tests skipped: no AES-NI on this target\n");
+    return;
+  }
+  let cert = rsa_cert();
+  let secret = rsa_secret();
+  let pcert = pss_cert();
+  let psecret = pss_secret();
+  check(len(secret) == 1032 && len(psecret) == 1032, "RSA fixture secret lengths");
+  quic_roundtrip(cert, secret, "RSA");
+  quic_roundtrip(pcert, psecret, "RSA-PSS");
+  tcp_roundtrip("rsa", cert, secret, "RSA");
+  tcp_roundtrip("pss", pcert, psecret, "RSA-PSS");
+  print("all tls rsa tests passed\n");
+}

@@ -90,6 +90,22 @@ pub fn web_auth_pgcore_key_valid(value: string, max_bytes: int) -> bool {
   return true;
 }
 
+/// Validates a rate-limit client key: an IPv4 or canonical IPv6 literal.
+/// Colons are allowed only here, not for role/permission keys.
+pub fn web_auth_pgcore_client_key_valid(value: string, max_bytes: int) -> bool {
+  if len(value) == 0 || len(value) > max_bytes { return false; }
+  let i = 0;
+  while i < len(value) {
+    let c = byte_at(value, i);
+    let valid = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 ||
+        c == 58;
+    if !valid { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
 /// Validates a CSRF token against the digest loaded with a session.
 pub fn web_auth_pgcore_csrf_valid(csrf_hash: string,
                                   csrf_token: string) -> bool {

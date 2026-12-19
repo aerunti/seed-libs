@@ -1,0 +1,96 @@
+import "std.os";
+
+extern fn sgp_open() -> int from "libseed_gui_linux.so.1";
+extern fn sgp_close(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_flush(platform: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_create(platform: int, parent: int, x: int, y: int,
+                            width: int, height: int) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_window_destroy(platform: int, window: int) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_window_show(platform: int, window: int, visible: int) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_window_fill(platform: int, window: int, rgb: int) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_window_text(platform: int, window: int, x: int, y: int,
+                          text: ptr u8, length: int) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_window_pixel(platform: int, window: int, x: int, y: int) -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_text_shaping_available() -> int
+  from "libseed_gui_linux.so.1";
+extern fn sgp_text_width(platform: int, text: ptr u8, length: int) -> int
+  from "libseed_gui_linux.so.1";
+
+fn width(platform: int, text: string) -> int {
+  let raw = bytes(text);
+  let width = 0;
+  unsafe {
+    width = sgp_text_width(platform, bytes_ptr(raw), len(raw));
+  }
+  return width;
+}
+
+fn main() {
+  let platform = 0;
+  unsafe { platform = sgp_open(); }
+  if platform == 0 { die("X11 open failed"); }
+  let shaping = 0;
+  unsafe { shaping = sgp_text_shaping_available(); }
+  print("X11_SHAPING=" + str(shaping));
+  if shaping != 1 { die("PangoCairo shaping is not available on Linux X11"); }
+  let latin = width(platform, "abc مرحبا 123");
+  let arabic = width(platform, "مرحبا");
+  let family = width(platform, "👩‍👩‍👧‍👦");
+  let separate = width(platform, "👩👩👧👦");
+  print("WIDTHS latin=" + str(latin) + " arabic=" + str(arabic) +
+    " family=" + str(family) + " separate=" + str(separate));
+  if latin <= 0 || arabic <= 0 || family <= 0 || separate <= 0 {
+    die("shaped text width is empty");
+  }
+  if family > separate {
+    die("ZWJ family shaped wider than separate emoji: " + str(family) +
+      " > " + str(separate));
+  }
+
+  let window = 0;
+  unsafe { window = sgp_window_create(platform, 0, 10, 10, 360, 100); }
+  if window == 0 { die("X11 window create failed"); }
+  let ignored = 0;
+  unsafe {
+    ignored = sgp_window_show(platform, window, 1);
+    ignored = sgp_window_fill(platform, window, 0xFFFFFF);
+  }
+  let sample = "abc مرحبا 👩‍👩‍👧‍👦";
+  let raw = bytes(sample);
+  unsafe {
+    ignored = sgp_window_text(platform, window, 16, 48, bytes_ptr(raw),
+      len(raw));
+    ignored = sgp_flush(platform);
+  }
+  let ink = 0;
+  let x = 10;
+  while x < 340 {
+    let y = 20;
+    while y < 70 {
+      let pixel = 0;
+      unsafe { pixel = sgp_window_pixel(platform, window, x, y); }
+      if pixel >= 0 {
+        let red = (pixel >> 16) & 255;
+        let green = (pixel >> 8) & 255;
+        let blue = pixel & 255;
+        if red < 160 && green < 160 && blue < 160 { ink = ink + 1; }
+      }
+      y = y + 1;
+    }
+    x = x + 1;
+  }
+  print("X11_TEXT_INK=" + str(ink));
+  if ink < 20 { die("PangoCairo shaped text produced too few pixels"); }
+  unsafe {
+    ignored = sgp_window_destroy(platform, window);
+    ignored = sgp_close(platform);
+  }
+  print("PASS: Linux X11 PangoCairo shaping, bidi and emoji pixels/metrics");
+  print("linux-text-native: ok");
+}

@@ -1,0 +1,1724 @@
+// mailauth.sd — SPF (RFC 7208), DKIM (RFC 6376 + RFC 8463) and DMARC
+// (RFC 7489) in Seed. DNS is supplied by a caller callback:
+//   q(name, type) -> records joined by "\n"
+// where type is "A", "AAAA", "MX" ("<pref> <host>"), "TXT", or "PTR".
+// The library itself does no I/O; daemons pass `resolver_lookup`.
+
+import "../../text/src/text.sd";
+import "../../crypto/src/crypto.sd";
+import "../../rsa/src/rsa.sd";
+import "../../ed25519/src/ed25519.sd";
+import "../../asn1/src/asn1.sd";
+import "../../bignum/src/bignum.sd";
+import "../../net/src/net.sd";
+import "../../resolver/src/resolver.sd";
+
+fn ma_lower(s: string) -> string {
+  let b = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    append_u8(ref b, c);
+    i = i + 1;
+  }
+  return str(bytes(b));
+}
+
+fn ma_trim(s: string) -> string { return text_trim(s); }
+
+fn ma_lines(s: string) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  let start = 0;
+  while i <= len(s) {
+    if i == len(s) || byte_at(s, i) == 10 {
+      let e = i;
+      if e > start && byte_at(s, e - 1) == 13 { e = e - 1; }
+      push(ref out, s[start .. e]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ma_b64_decode(s: string) -> bytes {
+  let out = buffer(text_b64_decoded_max_len(len(s)) + 4);
+  let n = 0;
+  if !text_b64_decode(s, ref out, ref n) {
+    let empty = buffer(0);
+    return empty;
+  }
+  let r = out[0 .. n];
+  return r;
+}
+
+fn ma_b64(s: string) -> string {
+  let cleaned = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c != 32 && c != 9 && c != 13 && c != 10 { cleaned = cleaned + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  return cleaned;
+}
+
+fn ma_has_prefix_ci(s: string, p: string) -> bool {
+  if len(s) < len(p) { return false; }
+  return ma_lower(s[0 .. len(p)]) == ma_lower(p);
+}
+
+fn ma_header_split(raw: string) -> int {
+  let i = 0;
+  while i + 3 < len(raw) {
+    if byte_at(raw, i) == 13 && byte_at(raw, i + 1) == 10 &&
+       byte_at(raw, i + 2) == 13 && byte_at(raw, i + 3) == 10 { return i; }
+    i = i + 1;
+  }
+  i = 0;
+  while i + 1 < len(raw) {
+    if byte_at(raw, i) == 10 && byte_at(raw, i + 1) == 10 { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn ma_body_start(raw: string, head: int) -> int {
+  if head < 0 { return len(raw); }
+  if head + 3 < len(raw) && byte_at(raw, head) == 13 { return head + 4; }
+  return head + 2;
+}
+
+// Header fields of head: raws keep original bytes (including trailing CRLF
+// if present); names are lowercased; values are unfolded (no trailing CRLF).
+fn ma_fields(head: string) -> List[string] {
+  // triples: lowercased name, unfolded value, raw header bytes
+  let out = List[string]();
+  let n = len(head);
+  let pos = 0;
+  let cur_name = "";
+  let cur_val = "";
+  let cur_raw_start = 0;
+  let have = false;
+  while pos < n {
+    let ls = pos;
+    while pos < n && byte_at(head, pos) != 10 { pos = pos + 1; }
+    let le = pos;
+    if pos < n { pos = pos + 1; }
+    let te = le;
+    if te > ls && byte_at(head, te - 1) == 13 { te = te - 1; }
+    let line = head[ls .. te];
+    if len(line) > 0 && (byte_at(line, 0) == 32 || byte_at(line, 0) == 9) && have {
+      cur_val = cur_val + " " + ma_trim(line);
+    } else {
+      if have {
+        push(ref out, cur_name);
+        push(ref out, cur_val);
+        push(ref out, head[cur_raw_start .. ls]);
+      }
+      let colon = text_find(line, ":");
+      if colon > 0 {
+        cur_name = ma_lower(ma_trim(line[0 .. colon]));
+        cur_val = ma_trim(line[colon + 1 .. len(line)]);
+        cur_raw_start = ls;
+        have = true;
+      } else {
+        have = false;
+      }
+    }
+  }
+  if have {
+    push(ref out, cur_name);
+    push(ref out, cur_val);
+    push(ref out, head[cur_raw_start .. n]);
+  }
+  return out;
+}
+
+fn ma_field_count(ref f: List[string]) -> int { return len(f) / 3; }
+fn ma_field_name(ref f: List[string], idx: int) -> string { return get(ref f, idx * 3); }
+fn ma_field_val(ref f: List[string], idx: int) -> string { return get(ref f, idx * 3 + 1); }
+fn ma_field_raw(ref f: List[string], idx: int) -> string { return get(ref f, idx * 3 + 2); }
+
+// ---------------------------------------------------------------- DKIM tags
+fn ma_dkim_tags(value: string) -> List[string] {
+  // packed key \n value pairs
+  let out = List[string]();
+  let i = 0;
+  while i < len(value) {
+    let start = i;
+    let eq = 0 - 1;
+    let semi = len(value);
+    let in_q = false;
+    while i < len(value) {
+      let c = byte_at(value, i);
+      if c == 34 { in_q = !in_q; }
+      if !in_q && c == 61 && eq < 0 { eq = i; }
+      if !in_q && c == 59 { semi = i; break; }
+      i = i + 1;
+    }
+    let part = ma_trim(value[start .. semi]);
+    if eq > start {
+      let k = ma_lower(ma_trim(value[start .. eq]));
+      let v = ma_trim(value[eq + 1 .. semi]);
+      // strip folding whitespace inside base64/tag values
+      let vv = "";
+      let j = 0;
+      while j < len(v) {
+        let c = byte_at(v, j);
+        if c != 32 && c != 9 && c != 13 && c != 10 { vv = vv + v[j .. j + 1]; }
+        j = j + 1;
+      }
+      push(ref out, k);
+      push(ref out, vv);
+    }
+    i = semi + 1;
+  }
+  return out;
+}
+
+fn ma_tag_get(ref tags: List[string], key: string) -> string {
+  let i = 0;
+  while i + 1 < len(tags) {
+    if get(ref tags, i) == key { return get(ref tags, i + 1); }
+    i = i + 2;
+  }
+  return "";
+}
+
+fn ma_is_wsp(c: int) -> bool { return c == 32 || c == 9; }
+
+// Header canonicalization for a raw header (trailing CRLF included).
+fn ma_canon_header(raw: string, relaxed: bool) -> string {
+  if !relaxed {
+    // simple: ensure exactly one trailing CRLF
+    let r = raw;
+    while len(r) > 0 && (byte_at(r, len(r) - 1) == 10 || byte_at(r, len(r) - 1) == 13) {
+      r = r[0 .. len(r) - 1];
+    }
+    return r + "\r\n";
+  }
+  let colon = text_find(raw, ":");
+  if colon < 0 { return raw; }
+  let name = ma_lower(ma_trim(raw[0 .. colon]));
+  let rest = raw[colon + 1 .. len(raw)];
+  // unfold: remove CRLF followed by WSP
+  let unfolded = "";
+  let i = 0;
+  while i < len(rest) {
+    let c = byte_at(rest, i);
+    if c == 13 && i + 1 < len(rest) && byte_at(rest, i + 1) == 10 {
+      if i + 2 < len(rest) && (byte_at(rest, i + 2) == 32 || byte_at(rest, i + 2) == 9) {
+        i = i + 2;
+        continue;
+      }
+      i = i + 2;
+      continue;
+    }
+    if c == 10 {
+      if i + 1 < len(rest) && (byte_at(rest, i + 1) == 32 || byte_at(rest, i + 1) == 9) {
+        i = i + 1;
+        continue;
+      }
+      i = i + 1;
+      continue;
+    }
+    unfolded = unfolded + rest[i .. i + 1];
+    i = i + 1;
+  }
+  // trim, compress WSP
+  let b = Buf();
+  let started = false;
+  let prev_wsp = false;
+  i = 0;
+  while i < len(unfolded) {
+    let c = byte_at(unfolded, i);
+    if c == 32 || c == 9 {
+      if started { prev_wsp = true; }
+    } else {
+      if prev_wsp { append_u8(ref b, 32); prev_wsp = false; }
+      append_u8(ref b, c);
+      started = true;
+    }
+    i = i + 1;
+  }
+  let v = str(bytes(b));
+  return name + ":" + v + "\r\n";
+}
+
+fn ma_canon_body(body: string, relaxed: bool) -> string {
+  // split into lines (without EOL), normalize trailing empty lines
+  let lines = List[string]();
+  let i = 0;
+  let start = 0;
+  while i <= len(body) {
+    if i == len(body) || byte_at(body, i) == 10 {
+      let e = i;
+      if e > start && byte_at(body, e - 1) == 13 { e = e - 1; }
+      push(ref lines, body[start .. e]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  // drop trailing empty lines
+  while len(lines) > 0 && get(ref lines, len(lines) - 1) == "" {
+    pop(ref lines);
+  }
+  if len(lines) == 0 { return ""; }
+  let out = Buf();
+  if relaxed {
+    let li = 0;
+    while li < len(lines) {
+      let line = get(ref lines, li);
+      let b = Buf();
+      let started = false;
+      let prev_wsp = false;
+      let k = 0;
+      // trailing WSP ignored: collect, trim end after
+      let tmp = Buf();
+      while k < len(line) {
+        let c = byte_at(line, k);
+        if c == 32 || c == 9 {
+          if started { prev_wsp = true; }
+        } else {
+          if prev_wsp { append_u8(ref tmp, 32); prev_wsp = false; }
+          append_u8(ref tmp, c);
+          started = true;
+        }
+        k = k + 1;
+      }
+      let s = str(bytes(tmp));
+      let q = 0;
+      while q < len(s) { append_u8(ref out, byte_at(s, q)); q = q + 1; }
+      append_u8(ref out, 13);
+      append_u8(ref out, 10);
+      li = li + 1;
+    }
+    return str(bytes(out));
+  }
+  let li = 0;
+  while li < len(lines) {
+    let line = get(ref lines, li);
+    let k = 0;
+    while k < len(line) { append_u8(ref out, byte_at(line, k)); k = k + 1; }
+    append_u8(ref out, 13);
+    append_u8(ref out, 10);
+    li = li + 1;
+  }
+  return str(bytes(out));
+}
+
+// Unwrap SubjectPublicKeyInfo (or accept PKCS#1 directly) into PKCS#1 bytes.
+fn ma_rsa_pubkey(u: bytes) -> bytes {
+  let empty = buffer(0);
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  if !der_read(ref u, ref pos, ref tag, ref val, ref vlen) { return empty; }
+  if tag == DER_SEQUENCE && pos == len(u) {
+    // Inspect first inner element: if it is another SEQUENCE it's SPKI.
+    let p2 = val;
+    let t2 = 0;
+    let v2 = 0;
+    let l2 = 0;
+    if der_read(ref u, ref p2, ref t2, ref v2, ref l2) && t2 == DER_SEQUENCE {
+      // p2 already points at the BIT STRING after AlgorithmIdentifier
+      let bt = 0;
+      let bv = 0;
+      let bl = 0;
+      if !der_read(ref u, ref p2, ref bt, ref bv, ref bl) { return empty; }
+      if bt != DER_BITSTRING || bl < 2 || p2 != val + vlen { return empty; }
+      let inner = buffer(bl - 1);
+      let i = 0;
+      while i < bl - 1 { inner[i] = u[bv + 1 + i]; i = i + 1; }
+      let r = inner[0 .. bl - 1];
+      return r;
+    }
+  }
+  return u;
+}
+
+fn ma_dkim_key_parse(txt: string, alg: string, ref ctx: List[int], ref e: int,
+                     ref ed_pub: bytes, ref out_alg_ok: bool) -> bool {
+  out_alg_ok = false;
+  // txt may contain multiple lines; use the first v=DKIM1 record
+  let lines = ma_lines(txt);
+  let rec = "";
+  let i = 0;
+  while i < len(lines) {
+    let l = ma_trim(get(ref lines, i));
+    if ma_has_prefix_ci(l, "v=DKIM1") || rec == "" { rec = l; }
+    i = i + 1;
+  }
+  if rec == "" { return false; }
+  let tags = ma_dkim_tags(rec);
+  let k = ma_tag_get(ref tags, "k");
+  if k == "" { k = "rsa"; }
+  let p = ma_tag_get(ref tags, "p");
+  if p == "" { return false; }
+  let key = ma_b64_decode(p);
+  if alg == "rsa-sha256" {
+    if k != "rsa" { return false; }
+    let pk = ma_rsa_pubkey(key);
+    if len(pk) == 0 { return false; }
+    let pos = 0;
+    e = 0;
+    let mctx = rsa_read_public(pk, ref pos, ref e);
+    if !bn_valid(ref mctx) { return false; }
+    // copy context list into caller ref (List assignment is a copy)
+    let j = 0;
+    while j < len(mctx) { set(ref ctx, j, get(ref mctx, j)); j = j + 1; }
+    let h = ma_tag_get(ref tags, "h");
+    if h != "" && text_find(h, "sha256") < 0 && text_find(h, "sha1") < 0 { return false; }
+    out_alg_ok = true;
+    return true;
+  }
+  if alg == "ed25519-sha256" {
+    if k != "ed25519" || len(key) != 32 { return false; }
+    let j = 0;
+    while j < 32 { ed_pub[j] = key[j]; j = j + 1; }
+    out_alg_ok = true;
+    return true;
+  }
+  return false;
+}
+
+fn ma_dns(servers: string, ref cache: ResCache, now_ms: int,
+          name: string, rtype: string) -> string {
+  return resolver_lookup_cached_servers(ref cache, servers, name, rtype, now_ms);
+}
+
+// Verify one DKIM-Signature header against the message. Returns
+// "pass". "<d>", "fail", "temperror", "permerror", "neutral" style string
+// packed as "<status> <domain>".
+fn ma_dkim_verify_sig(raw: string, head: string, body: string,
+                      sig_val: string, servers: string, ref cache: ResCache,
+                      now_ms: int) -> string {
+  let tags = ma_dkim_tags(sig_val);
+  let a = ma_tag_get(ref tags, "a");
+  let d = ma_tag_get(ref tags, "d");
+  let s = ma_tag_get(ref tags, "s");
+  let bh = ma_tag_get(ref tags, "bh");
+  let b = ma_tag_get(ref tags, "b");
+  let h = ma_tag_get(ref tags, "h");
+  let c = ma_tag_get(ref tags, "c");
+  if a != "rsa-sha256" && a != "ed25519-sha256" { return "permerror " + d; }
+  if d == "" || s == "" || bh == "" || b == "" || h == "" { return "permerror " + d; }
+  let relaxed_header = true;
+  let relaxed_body = true;
+  if c == "simple/simple" { relaxed_header = false; relaxed_body = false; }
+  else if c == "simple/relaxed" { relaxed_header = false; relaxed_body = true; }
+  else if c == "relaxed/simple" { relaxed_header = true; relaxed_body = false; }
+  // l= body length
+  let l = ma_tag_get(ref tags, "l");
+  let body_use = body;
+  if l != "" {
+    match text_to_int(l) {
+      Option.Some(n) => {
+        if n < 0 || n > len(body_use) { return "permerror " + d; }
+        body_use = body_use[0 .. n];
+      }
+      Option.None => { return "permerror " + d; }
+    }
+  }
+  let canon_body = ma_canon_body(body_use, relaxed_body);
+  let body_hash = text_b64_encode_string(sha256(bytes(canon_body)));
+  if body_hash != bh { return "fail " + d; }
+  let fields = ma_fields(head);
+  let nfields = ma_field_count(ref fields);
+  // h= names: colon separated; select last unused occurrence bottom-up
+  let names = List[string]();
+  let hs = h + ":";
+  let hi = 0;
+  let hstart = 0;
+  while hi <= len(hs) {
+    if hi == len(hs) || byte_at(hs, hi) == 58 {
+      if hi > hstart { push(ref names, ma_lower(ma_trim(hs[hstart .. hi]))); }
+      hstart = hi + 1;
+    }
+    hi = hi + 1;
+  }
+  let used = List[int]();
+  let data = "";
+  let ni = 0;
+  while ni < len(names) {
+    let want = get(ref names, ni);
+    let fi = nfields - 1;
+    let picked = 0 - 1;
+    while fi >= 0 {
+      if ma_field_name(ref fields, fi) == want {
+        let already = false;
+        let u = 0;
+        while u < len(used) { if get(ref used, u) == fi { already = true; } u = u + 1; }
+        if !already { picked = fi; fi = 0 - 1; break; }
+      }
+      fi = fi - 1;
+    }
+    if picked >= 0 {
+      push(ref used, picked);
+      data = data + ma_canon_header(ma_field_raw(ref fields, picked), relaxed_header);
+    }
+    ni = ni + 1;
+  }
+  // DKIM-Signature header itself with b= value emptied
+  let sig_canon = "";
+  {
+    let colon = text_find(sig_val, ":");
+    // rebuild header name from original DKIM-Signature value context
+    let bpos = ma_tag_value_pos(sig_val, "b");
+    let stripped = "";
+    if bpos >= 0 {
+      // find end of b tag value (next ';' or end)
+      let epos = text_find(sig_val[bpos .. len(sig_val)], ";");
+      if epos < 0 { epos = len(sig_val); } else { epos = bpos + epos; }
+      stripped = sig_val[0 .. bpos] + sig_val[epos .. len(sig_val)];
+    } else {
+      stripped = sig_val;
+    }
+    sig_canon = ma_canon_header("DKIM-Signature: " + stripped, relaxed_header);
+    // remove the trailing CRLF (spec: signature header included without it)
+    if len(sig_canon) >= 2 { sig_canon = sig_canon[0 .. len(sig_canon) - 2]; }
+  }
+  let signed_data = data + sig_canon;
+  let digest = sha256(bytes(signed_data));
+  // fetch key
+  let key_domain = s + "._domainkey." + d;
+  let txt = ma_dns(servers, ref cache, now_ms, key_domain, "TXT");
+  if len(txt) == 0 { return "temperror " + d; }
+  let sig_bytes = ma_b64_decode(b);
+  if a == "rsa-sha256" {
+    // parse key locally to get context and exponent
+    let lines = ma_lines(txt);
+    let rec = "";
+    let li = 0;
+    while li < len(lines) {
+      let line = ma_trim(get(ref lines, li));
+      if ma_has_prefix_ci(line, "v=DKIM1") || rec == "" { rec = line; }
+      li = li + 1;
+    }
+    let ktags = ma_dkim_tags(rec);
+    let kk = ma_tag_get(ref ktags, "k");
+    if kk == "" { kk = "rsa"; }
+    if kk != "rsa" { return "permerror " + d; }
+    let kp = ma_tag_get(ref ktags, "p");
+    if kp == "" { return "permerror " + d; }
+    let keybytes = ma_b64_decode(kp);
+    let pk = ma_rsa_pubkey(keybytes);
+    let pos = 0;
+    let e = 0;
+    let rctx = rsa_read_public(pk, ref pos, ref e);
+    if !bn_valid(ref rctx) { return "permerror " + d; }
+    if rsa_verify_sha256(ref rctx, e, digest, sig_bytes) { return "pass " + d; }
+    return "fail " + d;
+  }
+  if a == "ed25519-sha256" {
+    let lines = ma_lines(txt);
+    let rec = "";
+    let li = 0;
+    while li < len(lines) {
+      let line = ma_trim(get(ref lines, li));
+      if ma_has_prefix_ci(line, "v=DKIM1") || rec == "" { rec = line; }
+      li = li + 1;
+    }
+    let ktags = ma_dkim_tags(rec);
+    let kp = ma_tag_get(ref ktags, "p");
+    if kp == "" { return "permerror " + d; }
+    let keybytes = ma_b64_decode(kp);
+    if len(keybytes) != 32 { return "permerror " + d; }
+    if ed25519_verify(keybytes, bytes(signed_data), sig_bytes) { return "pass " + d; }
+    return "fail " + d;
+  }
+  return "permerror " + d;
+}
+
+fn ma_tag_value_pos(value: string, key: string) -> int {
+  // position of the value (after '=') of tag `key` in a DKIM tag list
+  let tags = ma_dkim_tags(value);
+  let i = 0;
+  while i + 1 < len(tags) {
+    if get(ref tags, i) == key {
+      // find "key=" occurrence in value, then skip WSP
+      let kl = key;
+      let pos = 0;
+      while pos < len(value) {
+        let p = text_find(value[pos .. len(value)], kl);
+        if p < 0 { return 0 - 1; }
+        p = pos + p;
+        let after = p + len(kl);
+        while after < len(value) && (byte_at(value, after) == 32 || byte_at(value, after) == 9) { after = after + 1; }
+        if after < len(value) && byte_at(value, after) == 61 {
+          after = after + 1;
+          while after < len(value) && (byte_at(value, after) == 32 || byte_at(value, after) == 9 || byte_at(value, after) == 13 || byte_at(value, after) == 10) { after = after + 1; }
+          return after;
+        }
+        pos = p + len(kl);
+      }
+    }
+    i = i + 2;
+  }
+  return 0 - 1;
+}
+
+// Verify every DKIM-Signature in raw; entries are "<status> <d=domain>".
+// Wrapper uses a fresh cache and the default resolver server list.
+pub fn dkim_verify_all(raw: string) -> List[string] {
+  let cache = resolver_cache_new_capacity(256);
+  return dkim_verify_all_cached(raw, "", ref cache, clock_monotonic_ms());
+}
+
+// Cached/server-list variant for daemons: reuse a caller-owned ResCache and
+// explicit resolver servers across a message check.
+pub fn dkim_verify_all_cached(raw: string, servers: string,
+                              ref cache: ResCache, now_ms: int) -> List[string] {
+  let out = List[string]();
+  let head_len = ma_header_split(raw);
+  if head_len < 0 { return out; }
+  let head = raw[0 .. head_len];
+  let body_start = ma_body_start(raw, head_len);
+  let body = raw[body_start .. len(raw)];
+  let fields = ma_fields(head);
+  let n = ma_field_count(ref fields);
+  let i = 0;
+  while i < n {
+    if ma_field_name(ref fields, i) == "dkim-signature" {
+      let r = ma_dkim_verify_sig(raw, head, body, ma_field_val(ref fields, i), servers, ref cache, now_ms);
+      push(ref out, r);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// Sign raw with DKIM. `alg` is "rsa-sha256" or "ed25519-sha256".
+// key_a/key_b: rsa -> zero-padded modulus (516) and d (516); ed25519 -> seed (32).
+pub fn dkim_sign(raw: string, domain: string, selector: string, alg: string,
+                 key_a: bytes, key_b: bytes) -> string {
+  let head_len = ma_header_split(raw);
+  let head = raw;
+  let body = "";
+  if head_len >= 0 {
+    head = raw[0 .. head_len];
+    body = raw[ma_body_start(raw, head_len) .. len(raw)];
+  }
+  let fields = ma_fields(head);
+  let n = ma_field_count(ref fields);
+  // headers to sign
+  let want = List[string]();
+  let candidates = List[string]();
+  push(ref candidates, "from"); push(ref candidates, "to"); push(ref candidates, "cc");
+  push(ref candidates, "subject"); push(ref candidates, "date"); push(ref candidates, "message-id");
+  push(ref candidates, "mime-version"); push(ref candidates, "content-type");
+  let h = "";
+  let ci = 0;
+  while ci < len(candidates) {
+    let name = get(ref candidates, ci);
+    let fi = 0;
+    let found = false;
+    while fi < n {
+      if ma_field_name(ref fields, fi) == name { found = true; }
+      fi = fi + 1;
+    }
+    if found {
+      if h != "" { h = h + ":"; }
+      h = h + name;
+    }
+    ci = ci + 1;
+  }
+  if h == "" { h = "from"; }
+  let canon_body = ma_canon_body(body, true);
+  let bh = text_b64_encode_string(sha256(bytes(canon_body)));
+  // header data in the same order as h
+  let data = Buf();
+  let names = List[string]();
+  let hs = h + ":";
+  let hi = 0;
+  let hstart = 0;
+  while hi <= len(hs) {
+    if hi == len(hs) || byte_at(hs, hi) == 58 {
+      if hi > hstart { push(ref names, ma_trim(hs[hstart .. hi])); }
+      hstart = hi + 1;
+    }
+    hi = hi + 1;
+  }
+  let ni = 0;
+  while ni < len(names) {
+    let name = get(ref names, ni);
+    let fi = n - 1;
+    while fi >= 0 {
+      if ma_field_name(ref fields, fi) == name {
+        let c = ma_canon_header(ma_field_raw(ref fields, fi), true);
+        let k = 0;
+        while k < len(c) { append_u8(ref data, byte_at(c, k)); k = k + 1; }
+        fi = 0 - 1;
+      }
+      fi = fi - 1;
+    }
+    ni = ni + 1;
+  }
+  let prefix = "DKIM-Signature: v=1; a=" + alg + "; c=relaxed/relaxed; d=" + domain +
+               "; s=" + selector + "; h=" + h + "; bh=" + bh + "; b=";
+  let canon_prefix = ma_canon_header(prefix, true);
+  if len(canon_prefix) >= 2 { canon_prefix = canon_prefix[0 .. len(canon_prefix) - 2]; }
+  let pk = 0;
+  while pk < len(canon_prefix) { append_u8(ref data, byte_at(canon_prefix, pk)); pk = pk + 1; }
+  let digest = sha256(bytes(data));
+  let sig_b64 = "";
+  if alg == "rsa-sha256" {
+    let sig = buffer(516);
+    let slen = 0;
+    if !rsa_sign_sha256(key_a, key_b, digest, ref sig, ref slen) { return raw; }
+    sig_b64 = text_b64_encode_string(sig[0 .. slen]);
+  } else if alg == "ed25519-sha256" {
+    if len(key_a) != 32 { return raw; }
+    let sig = ed25519_sign(key_a, bytes(data));
+    sig_b64 = text_b64_encode_string(sig);
+  } else {
+    return raw;
+  }
+  let dkim_header = prefix + sig_b64 + "\r\n";
+  return dkim_header + raw;
+}
+
+// ------------------------------------------------------------ ARC (RFC 8617)
+// ARC sets consist of ARC-Authentication-Results (AAR),
+// ARC-Message-Signature (AMS) and ARC-Seal (AS).  Signing uses the same
+// relaxed canonicalization and rsa-sha256/ed25519-sha256 primitives as DKIM;
+// AMS signs the message (excluding ARC headers), while AS signs the ordered
+// ARC set headers for instances 1..N with the newest b= emptied.  Validation
+// follows RFC 8617 section 5.2 (contiguous 1..N, cv chain, newest AMS, then
+// all AMS optional oldest-pass, and every ARC-Seal from N down to 1).
+pub struct ArcResult {
+  status: string;       // none | pass | fail
+  instance: int;        // highest ARC instance N (0 when none)
+  oldest_pass: int;     // 0 if all AMS verified, else lowest passing older AMS
+  error: string;
+}
+
+fn ma_arc_empty_result(status: string, instance: int, err: string) -> ArcResult {
+  return ArcResult { status: status, instance: instance, oldest_pass: 0,
+                     error: err };
+}
+
+fn ma_arc_new_strings() -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i <= 50 { push(ref out, ""); i = i + 1; }
+  return out;
+}
+
+fn ma_arc_new_ints() -> List[int] {
+  let out = List[int]();
+  let i = 0;
+  while i <= 50 { push(ref out, 0); i = i + 1; }
+  return out;
+}
+
+struct MaArcChain {
+  aar_raw: List[string];
+  ams_raw: List[string];
+  as_raw: List[string];
+  aar_val: List[string];
+  ams_val: List[string];
+  as_val: List[string];
+  seen_aar: List[int];
+  seen_ams: List[int];
+  seen_as: List[int];
+  max_i: int;
+  total_arc: int;
+  structure_ok: bool;
+}
+
+fn ma_arc_instance(value: string) -> int {
+  let tags = ma_dkim_tags(value);
+  let iv = ma_tag_get(ref tags, "i");
+  if iv == "" { return 0 - 1; }
+  match text_to_int(iv) {
+    Option.Some(n) => {
+      if n < 1 || n > 50 { return 0 - 1; }
+      return n;
+    }
+    Option.None => { return 0 - 1; }
+  }
+  return 0 - 1;
+}
+
+fn ma_arc_scan(raw: string) -> MaArcChain {
+  let aar_raw = ma_arc_new_strings();
+  let ams_raw = ma_arc_new_strings();
+  let as_raw = ma_arc_new_strings();
+  let aar_val = ma_arc_new_strings();
+  let ams_val = ma_arc_new_strings();
+  let as_val = ma_arc_new_strings();
+  let seen_aar = ma_arc_new_ints();
+  let seen_ams = ma_arc_new_ints();
+  let seen_as = ma_arc_new_ints();
+  let max_i = 0;
+  let total_arc = 0;
+  let ok = true;
+  let head_len = ma_header_split(raw);
+  if head_len < 0 {
+    return MaArcChain { aar_raw: aar_raw, ams_raw: ams_raw, as_raw: as_raw,
+                        aar_val: aar_val, ams_val: ams_val, as_val: as_val,
+                        seen_aar: seen_aar, seen_ams: seen_ams,
+                        seen_as: seen_as, max_i: 0, total_arc: 0,
+                        structure_ok: false };
+  }
+  let head = raw[0 .. head_len];
+  let fields = ma_fields(head);
+  let n = ma_field_count(ref fields);
+  let fi = 0;
+  while fi < n {
+    let name = ma_field_name(ref fields, fi);
+    if name == "arc-authentication-results" || name == "arc-message-signature" ||
+       name == "arc-seal" {
+      total_arc = total_arc + 1;
+      let val = ma_field_val(ref fields, fi);
+      let raw_h = ma_field_raw(ref fields, fi);
+      let ii = ma_arc_instance(val);
+      if ii < 1 {
+        ok = false;
+      } else {
+        if ii > max_i { max_i = ii; }
+        if name == "arc-authentication-results" {
+          let c = get(ref seen_aar, ii) + 1;
+          set(ref seen_aar, ii, c);
+          if c > 1 { ok = false; }
+          else {
+            set(ref aar_raw, ii, raw_h);
+            set(ref aar_val, ii, val);
+          }
+        } else if name == "arc-message-signature" {
+          let c = get(ref seen_ams, ii) + 1;
+          set(ref seen_ams, ii, c);
+          if c > 1 { ok = false; }
+          else {
+            set(ref ams_raw, ii, raw_h);
+            set(ref ams_val, ii, val);
+          }
+        } else {
+          let c = get(ref seen_as, ii) + 1;
+          set(ref seen_as, ii, c);
+          if c > 1 { ok = false; }
+          else {
+            set(ref as_raw, ii, raw_h);
+            set(ref as_val, ii, val);
+          }
+        }
+      }
+    }
+    fi = fi + 1;
+  }
+  return MaArcChain { aar_raw: aar_raw, ams_raw: ams_raw, as_raw: as_raw,
+                      aar_val: aar_val, ams_val: ams_val, as_val: as_val,
+                      seen_aar: seen_aar, seen_ams: seen_ams,
+                      seen_as: seen_as, max_i: max_i, total_arc: total_arc,
+                      structure_ok: ok };
+}
+
+fn ma_arc_strip_b_value(value: string) -> string {
+  let bpos = ma_tag_value_pos(value, "b");
+  if bpos < 0 { return value; }
+  let epos_rel = text_find(value[bpos .. len(value)], ";");
+  let epos = len(value);
+  if epos_rel >= 0 { epos = bpos + epos_rel; }
+  return value[0 .. bpos] + value[epos .. len(value)];
+}
+
+fn ma_arc_canon_signature(name: string, value: string, relaxed: bool) -> string {
+  let stripped = ma_arc_strip_b_value(value);
+  let c = ma_canon_header(name + ": " + stripped + "\r\n", relaxed);
+  if len(c) >= 2 { return c[0 .. len(c) - 2]; }
+  return c;
+}
+
+fn ma_arc_h_names(h: string, ref out: List[string]) -> bool {
+  let parts = text_split_all(h, ":");
+  let i = 0;
+  while i < len(parts) {
+    let n = ma_lower(ma_trim(get(ref parts, i)));
+    i = i + 1;
+    if len(n) == 0 { return false; }
+    push(ref out, n);
+  }
+  return true;
+}
+
+fn ma_arc_h_data(ref fields: List[string], h: string, relaxed: bool,
+                 ref out_data: string) -> bool {
+  out_data = "";
+  let names = List[string]();
+  if !ma_arc_h_names(h, ref names) { return false; }
+  let nfields = ma_field_count(ref fields);
+  let used = List[int]();
+  let data = "";
+  let ni = 0;
+  while ni < len(names) {
+    let want = get(ref names, ni);
+    let fi = nfields - 1;
+    let picked = 0 - 1;
+    while fi >= 0 {
+      if ma_field_name(ref fields, fi) == want {
+        let already = false;
+        let ui = 0;
+        while ui < len(used) {
+          if get(ref used, ui) == fi { already = true; }
+          ui = ui + 1;
+        }
+        if !already { picked = fi; fi = 0 - 1; break; }
+      }
+      fi = fi - 1;
+    }
+    if picked < 0 { return false; }
+    push(ref used, picked);
+    data = data + ma_canon_header(ma_field_raw(ref fields, picked), relaxed);
+    ni = ni + 1;
+  }
+  out_data = data;
+  return true;
+}
+
+fn ma_arc_verify_key(alg: string, domain: string, selector: string,
+                     msg: bytes, digest: bytes, sig: bytes,
+                     servers: string, ref cache: ResCache,
+                     now_ms: int) -> string {
+  if domain == "" || selector == "" || len(sig) == 0 { return "permerror"; }
+  let key_domain = selector + "._domainkey." + domain;
+  let txt = ma_dns(servers, ref cache, now_ms, key_domain, "TXT");
+  if len(txt) == 0 { return "temperror"; }
+  let lines = ma_lines(txt);
+  let rec = "";
+  let li = 0;
+  while li < len(lines) {
+    let line = ma_trim(get(ref lines, li));
+    if ma_has_prefix_ci(line, "v=DKIM1") || rec == "" { rec = line; }
+    li = li + 1;
+  }
+  if rec == "" { return "permerror"; }
+  let ktags = ma_dkim_tags(rec);
+  let k = ma_tag_get(ref ktags, "k");
+  if k == "" { k = "rsa"; }
+  let p = ma_tag_get(ref ktags, "p");
+  if p == "" { return "permerror"; }
+  let keybytes = ma_b64_decode(p);
+  if alg == "rsa-sha256" {
+    if k != "rsa" { return "permerror"; }
+    let pk = ma_rsa_pubkey(keybytes);
+    if len(pk) == 0 { return "permerror"; }
+    let pos = 0;
+    let e = 0;
+    let rctx = rsa_read_public(pk, ref pos, ref e);
+    if !bn_valid(ref rctx) { return "permerror"; }
+    if rsa_verify_sha256(ref rctx, e, digest, sig) { return "pass"; }
+    return "fail";
+  }
+  if alg == "ed25519-sha256" {
+    if k != "ed25519" || len(keybytes) != 32 { return "permerror"; }
+    if ed25519_verify(keybytes, msg, sig) { return "pass"; }
+    return "fail";
+  }
+  return "permerror";
+}
+
+fn ma_arc_verify_ams(head: string, body: string, instance: int,
+                     ams_val: string, servers: string, ref cache: ResCache,
+                     now_ms: int) -> string {
+  let tags = ma_dkim_tags(ams_val);
+  let ivals = ma_tag_get(ref tags, "i");
+  match text_to_int(ivals) {
+    Option.Some(iv) => { if iv != instance { return "permerror"; } }
+    Option.None => { return "permerror"; }
+  }
+  let a = ma_tag_get(ref tags, "a");
+  let d = ma_tag_get(ref tags, "d");
+  let s = ma_tag_get(ref tags, "s");
+  let bh = ma_tag_get(ref tags, "bh");
+  let b = ma_tag_get(ref tags, "b");
+  let h = ma_tag_get(ref tags, "h");
+  let c = ma_tag_get(ref tags, "c");
+  if a != "rsa-sha256" && a != "ed25519-sha256" { return "permerror"; }
+  if d == "" || s == "" || bh == "" || b == "" || h == "" { return "permerror"; }
+  let relaxed_header = true;
+  let relaxed_body = true;
+  if c == "simple/simple" { relaxed_header = false; relaxed_body = false; }
+  else if c == "simple/relaxed" { relaxed_header = false; relaxed_body = true; }
+  else if c == "relaxed/simple" { relaxed_header = true; relaxed_body = false; }
+  let hnames = List[string]();
+  if !ma_arc_h_names(h, ref hnames) { return "permerror"; }
+  let hi = 0;
+  while hi < len(hnames) {
+    let hn = get(ref hnames, hi);
+    if hn == "arc-authentication-results" || hn == "arc-message-signature" ||
+       hn == "arc-seal" {
+      return "permerror";
+    }
+    hi = hi + 1;
+  }
+  let canon_body = ma_canon_body(body, relaxed_body);
+  let body_hash = text_b64_encode_string(sha256(bytes(canon_body)));
+  if body_hash != bh { return "fail"; }
+  let fields = ma_fields(head);
+  let hdata = "";
+  if !ma_arc_h_data(ref fields, h, relaxed_header, ref hdata) { return "permerror"; }
+  let sig_canon = ma_arc_canon_signature("ARC-Message-Signature", ams_val,
+                                         relaxed_header);
+  let signed_data = hdata + sig_canon;
+  let digest = sha256(bytes(signed_data));
+  let sig_bytes = ma_b64_decode(b);
+  return ma_arc_verify_key(a, d, s, bytes(signed_data), digest, sig_bytes,
+                           servers, ref cache, now_ms);
+}
+
+fn ma_arc_seal_tag_allowed(k: string) -> bool {
+  return k == "i" || k == "a" || k == "t" || k == "cv" || k == "d" ||
+         k == "s" || k == "b";
+}
+
+fn ma_arc_verify_seal(chain: MaArcChain, upto: int, as_val: string,
+                      servers: string, ref cache: ResCache,
+                      now_ms: int) -> string {
+  let tags = ma_dkim_tags(as_val);
+  let ti = 0;
+  while ti + 1 < len(tags) {
+    if !ma_arc_seal_tag_allowed(get(ref tags, ti)) { return "permerror"; }
+    ti = ti + 2;
+  }
+  let iv = ma_tag_get(ref tags, "i");
+  match text_to_int(iv) {
+    Option.Some(n) => { if n != upto { return "permerror"; } }
+    Option.None => { return "permerror"; }
+  }
+  let a = ma_tag_get(ref tags, "a");
+  let d = ma_tag_get(ref tags, "d");
+  let s = ma_tag_get(ref tags, "s");
+  let b = ma_tag_get(ref tags, "b");
+  if a != "rsa-sha256" && a != "ed25519-sha256" { return "permerror"; }
+  if d == "" || s == "" || b == "" { return "permerror"; }
+  let data = "";
+  let k = 1;
+  while k <= upto {
+    let ar = get(ref chain.aar_raw, k);
+    let mr = get(ref chain.ams_raw, k);
+    let sr = get(ref chain.as_raw, k);
+    if ar == "" || mr == "" || sr == "" { return "permerror"; }
+    data = data + ma_canon_header(ar, true);
+    data = data + ma_canon_header(mr, true);
+    if k == upto {
+      let stripped_header = "ARC-Seal: " + ma_arc_strip_b_value(as_val) + "\r\n";
+      data = data + ma_canon_header(stripped_header, true);
+    } else {
+      data = data + ma_canon_header(sr, true);
+    }
+    k = k + 1;
+  }
+  let digest = sha256(bytes(data));
+  let sig_bytes = ma_b64_decode(b);
+  return ma_arc_verify_key(a, d, s, bytes(data), digest, sig_bytes,
+                           servers, ref cache, now_ms);
+}
+
+pub fn arc_verify_cached(raw: string, servers: string, ref cache: ResCache,
+                         now_ms: int) -> ArcResult {
+  let chain = ma_arc_scan(raw);
+  if chain.total_arc == 0 {
+    return ma_arc_empty_result("none", 0, "");
+  }
+  let N = chain.max_i;
+  if !chain.structure_ok || N < 1 || N > 50 {
+    return ma_arc_empty_result("fail", N, "malformed ARC headers or instance");
+  }
+  let k = 1;
+  while k <= N {
+    if get(ref chain.seen_aar, k) != 1 || get(ref chain.seen_ams, k) != 1 ||
+       get(ref chain.seen_as, k) != 1 {
+      return ma_arc_empty_result("fail", N, "ARC sets are not contiguous 1..N or duplicate");
+    }
+    k = k + 1;
+  }
+  let top_tags = ma_dkim_tags(get(ref chain.as_val, N));
+  let top_cv = ma_tag_get(ref top_tags, "cv");
+  if top_cv == "fail" {
+    return ma_arc_empty_result("fail", N, "highest ARC-Seal has cv=fail");
+  }
+  k = 1;
+  while k <= N {
+    let tags = ma_dkim_tags(get(ref chain.as_val, k));
+    let cv = ma_tag_get(ref tags, "cv");
+    if k == 1 {
+      if cv != "none" {
+        return ma_arc_empty_result("fail", N, "ARC-Seal i=1 must have cv=none");
+      }
+    } else if cv != "pass" {
+      return ma_arc_empty_result("fail", N, "ARC-Seal i>1 must have cv=pass");
+    }
+    k = k + 1;
+  }
+  let head_len = ma_header_split(raw);
+  if head_len < 0 { return ma_arc_empty_result("fail", N, "message headers malformed"); }
+  let head = raw[0 .. head_len];
+  let body = raw[ma_body_start(raw, head_len) .. len(raw)];
+  let top_ams = ma_arc_verify_ams(head, body, N, get(ref chain.ams_val, N),
+                                  servers, ref cache, now_ms);
+  if top_ams != "pass" {
+    return ma_arc_empty_result("fail", N, "newest AMS validation " + top_ams);
+  }
+  let oldest_pass = 0;
+  let m = N - 1;
+  while m >= 1 {
+    let st = ma_arc_verify_ams(head, body, m, get(ref chain.ams_val, m),
+                               servers, ref cache, now_ms);
+    if st != "pass" {
+      oldest_pass = m + 1;
+      m = 0;
+    } else {
+      m = m - 1;
+    }
+  }
+  k = N;
+  while k >= 1 {
+    let st = ma_arc_verify_seal(chain, k, get(ref chain.as_val, k),
+                                servers, ref cache, now_ms);
+    if st != "pass" {
+      return ma_arc_empty_result("fail", N, "ARC-Seal i=" + str(k) + " " + st);
+    }
+    k = k - 1;
+  }
+  return ArcResult { status: "pass", instance: N, oldest_pass: oldest_pass,
+                     error: "" };
+}
+
+pub fn arc_verify_cached_wrapper_free(raw: string) -> ArcResult {
+  let cache = resolver_cache_new_capacity(256);
+  return arc_verify_cached(raw, "", ref cache, clock_monotonic_ms());
+}
+
+pub fn arc_verify(raw: string) -> ArcResult {
+  return arc_verify_cached_wrapper_free(raw);
+}
+
+pub fn arc_next_instance(raw: string) -> int {
+  let chain = ma_arc_scan(raw);
+  if chain.total_arc == 0 { return 1; }
+  if !chain.structure_ok || chain.max_i < 1 || chain.max_i >= 50 { return 0; }
+  return chain.max_i + 1;
+}
+
+fn ma_arc_field_present(ref fields: List[string], name: string) -> bool {
+  let n = ma_field_count(ref fields);
+  let i = 0;
+  while i < n {
+    if ma_field_name(ref fields, i) == name { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn ma_arc_count_field(ref fields: List[string], name: string) -> int {
+  let n = ma_field_count(ref fields);
+  let c = 0;
+  let i = 0;
+  while i < n {
+    if ma_field_name(ref fields, i) == name { c = c + 1; }
+    i = i + 1;
+  }
+  return c;
+}
+
+pub fn arc_sign(raw: string, instance: int, authserv_id: string,
+                auth_results: string, domain: string, selector: string,
+                alg: string, key_a: bytes, key_b: bytes, cv: string,
+                now_sec: int) -> string {
+  if instance < 1 || instance > 50 || len(domain) == 0 || len(selector) == 0 ||
+     len(authserv_id) == 0 || len(auth_results) == 0 ||
+     (alg != "rsa-sha256" && alg != "ed25519-sha256") {
+    return raw;
+  }
+  if instance == 1 {
+    if cv != "none" { return raw; }
+  } else {
+    if cv != "pass" && cv != "fail" { return raw; }
+  }
+  if text_contains(auth_results, "\r") || text_contains(auth_results, "\n") ||
+     text_contains(authserv_id, "\r") || text_contains(authserv_id, "\n") ||
+     text_contains(domain, "\r") || text_contains(domain, "\n") ||
+     text_contains(selector, "\r") || text_contains(selector, "\n") {
+    return raw;
+  }
+  let chain = ma_arc_scan(raw);
+  if instance == 1 && chain.total_arc != 0 { return raw; }
+  if instance > 1 {
+    if chain.max_i != instance - 1 { return raw; }
+    let j = 1;
+    while j < instance {
+      if get(ref chain.aar_raw, j) == "" || get(ref chain.ams_raw, j) == "" ||
+         get(ref chain.as_raw, j) == "" {
+        return raw;
+      }
+      j = j + 1;
+    }
+  }
+  let head_len = ma_header_split(raw);
+  if head_len < 0 { return raw; }
+  let head = raw[0 .. head_len];
+  let body = raw[ma_body_start(raw, head_len) .. len(raw)];
+  let fields = ma_fields(head);
+  let hnames = List[string]();
+  let candidates = List[string]();
+  push(ref candidates, "from"); push(ref candidates, "to"); push(ref candidates, "cc");
+  push(ref candidates, "subject"); push(ref candidates, "date");
+  push(ref candidates, "message-id"); push(ref candidates, "mime-version");
+  push(ref candidates, "content-type");
+  let ci = 0;
+  let h = "";
+  while ci < len(candidates) {
+    let cn = get(ref candidates, ci);
+    if ma_arc_field_present(ref fields, cn) {
+      push(ref hnames, cn);
+      if h != "" { h = h + ":"; }
+      h = h + cn;
+    }
+    ci = ci + 1;
+  }
+  let dcount = ma_arc_count_field(ref fields, "dkim-signature");
+  let di = 0;
+  while di < dcount {
+    push(ref hnames, "dkim-signature");
+    if h != "" { h = h + ":"; }
+    h = h + "dkim-signature";
+    di = di + 1;
+  }
+  if h == "" { h = "from"; push(ref hnames, "from"); }
+  let hdata = "";
+  let fields2 = ma_fields(head);
+  if !ma_arc_h_data(ref fields2, h, true, ref hdata) { return raw; }
+  let canon_body = ma_canon_body(body, true);
+  let bh = text_b64_encode_string(sha256(bytes(canon_body)));
+  let prefix = "ARC-Message-Signature: i=" + str(instance) + "; a=" + alg +
+               "; c=relaxed/relaxed; d=" + domain + "; s=" + selector +
+               "; t=" + str(now_sec) + "; h=" + h + "; bh=" + bh + "; b=";
+  let canon_prefix = ma_canon_header(prefix, true);
+  if len(canon_prefix) >= 2 {
+    canon_prefix = canon_prefix[0 .. len(canon_prefix) - 2];
+  }
+  let ams_signed = hdata + canon_prefix;
+  let ams_digest = sha256(bytes(ams_signed));
+  let ams_b64 = "";
+  if alg == "rsa-sha256" {
+    let sig = buffer(516);
+    let slen = 0;
+    if !rsa_sign_sha256(key_a, key_b, ams_digest, ref sig, ref slen) { return raw; }
+    ams_b64 = text_b64_encode_string(sig[0 .. slen]);
+  } else {
+    if len(key_a) != 32 { return raw; }
+    let sig = ed25519_sign(key_a, bytes(ams_signed));
+    ams_b64 = text_b64_encode_string(sig);
+  }
+  let ams_header = prefix + ams_b64 + "\r\n";
+  let aar_header = "ARC-Authentication-Results: i=" + str(instance) + "; " +
+                   auth_results + "\r\n";
+  let as_prefix = "ARC-Seal: i=" + str(instance) + "; a=" + alg + "; t=" +
+                  str(now_sec) + "; cv=" + cv + "; d=" + domain + "; s=" +
+                  selector + "; b=";
+  let seal_data = "";
+  let start = 1;
+  if cv == "fail" { start = instance; }
+  let j = start;
+  while j <= instance {
+    if j == instance {
+      seal_data = seal_data + ma_canon_header(aar_header, true);
+      seal_data = seal_data + ma_canon_header(ams_header, true);
+      seal_data = seal_data + ma_canon_header(as_prefix + "\r\n", true);
+    } else {
+      let ar = get(ref chain.aar_raw, j);
+      let mr = get(ref chain.ams_raw, j);
+      let sr = get(ref chain.as_raw, j);
+      seal_data = seal_data + ma_canon_header(ar, true);
+      seal_data = seal_data + ma_canon_header(mr, true);
+      seal_data = seal_data + ma_canon_header(sr, true);
+    }
+    j = j + 1;
+  }
+  let seal_digest = sha256(bytes(seal_data));
+  let seal_b64 = "";
+  if alg == "rsa-sha256" {
+    let sig2 = buffer(516);
+    let slen2 = 0;
+    if !rsa_sign_sha256(key_a, key_b, seal_digest, ref sig2, ref slen2) { return raw; }
+    seal_b64 = text_b64_encode_string(sig2[0 .. slen2]);
+  } else {
+    if len(key_a) != 32 { return raw; }
+    let sig2 = ed25519_sign(key_a, bytes(seal_data));
+    seal_b64 = text_b64_encode_string(sig2);
+  }
+  let as_header = as_prefix + seal_b64 + "\r\n";
+  return as_header + ams_header + aar_header + raw;
+}
+
+// ------------------------------------------------------------------- SPF
+fn ma_ip4_parse(s: string) -> int {
+  match net_ipv4_parse(ma_trim(s)) {
+    Result.Ok(ip) => { return ip; }
+    Result.Err(e) => { return 0 - 1; }
+  }
+}
+
+fn ma_ip4_mask_match(a: int, net: int, bits: int) -> bool {
+  if bits < 0 { return false; }
+  if bits > 32 { bits = 32; }
+  let shift = 32 - bits;
+  // 32-bit arithmetic in 64-bit int
+  let mask = 0;
+  if bits == 0 { mask = 0; }
+  else { mask = ((1 << bits) - 1) << shift; }
+  return (a & mask) == (net & mask);
+}
+
+fn ma_ip6_match(ip_text: string, net_text: string, bits: int) -> bool {
+  match net_ipv6_parse(ma_trim(ip_text)) {
+    Result.Ok(a) => {
+      match net_ipv6_parse(ma_trim(net_text)) {
+        Result.Ok(b) => {
+          if bits < 0 { return false; }
+          if bits > 128 { bits = 128; }
+          let full = bits / 16;
+          let rem = bits % 16;
+          let i = 0;
+          while i < full {
+            if get(ref a, i) != get(ref b, i) { return false; }
+            i = i + 1;
+          }
+          if rem > 0 {
+            let mask = (65535 << (16 - rem)) & 65535;
+            if (get(ref a, full) & mask) != (get(ref b, full) & mask) { return false; }
+          }
+          return true;
+        }
+        Result.Err(e) => { return false; }
+      }
+    }
+    Result.Err(e) => { return false; }
+  }
+}
+
+fn ma_is_v6(ip: string) -> bool {
+  let i = 0;
+  while i < len(ip) {
+    if byte_at(ip, i) == 58 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn ma_split_cidr(tok: string) -> string {
+  // returns address part before '/'
+  let sl = text_find(tok, "/");
+  if sl >= 0 { return tok[0 .. sl]; }
+  return tok;
+}
+
+fn ma_parse_ip_spec(spec: string, ref is6: bool, ref bits: int) -> string {
+  let addr = spec;
+  bits = 32;
+  let sl = text_find(spec, "/");
+  if sl >= 0 {
+    addr = spec[0 .. sl];
+    match text_to_int(spec[sl + 1 .. len(spec)]) {
+      Option.Some(n) => { bits = n; }
+      Option.None => { bits = 0 - 1; }
+    }
+  }
+  if ma_is_v6(addr) { is6 = true; if sl < 0 { bits = 128; } }
+  return addr;
+}
+
+fn ma_spf_domain_of(addr: string) -> string {
+  let at = 0;
+  let i = 0;
+  while i < len(addr) {
+    if byte_at(addr, i) == 64 { at = i; }
+    i = i + 1;
+  }
+  if at > 0 { return ma_lower(ma_trim(addr[at + 1 .. len(addr)])); }
+  return ma_lower(ma_trim(addr));
+}
+
+fn ma_spf_expand_macro(macro: string, ip: string, domain: string, sender: string,
+                       helo: string) -> string {
+  // minimal %{x} substitution: s, l, o, d, i, h, v
+  let out = "";
+  let i = 0;
+  while i < len(macro) {
+    if byte_at(macro, i) == 37 && i + 1 < len(macro) && byte_at(macro, i + 1) == 123 {
+      let close = text_find(macro[i + 2 .. len(macro)], "}");
+      if close >= 0 {
+        let name = macro[i + 2 .. i + 2 + close];
+        if name == "s" { out = out + sender; }
+        else if name == "l" { out = out + "postmaster"; }
+        else if name == "o" { out = out + ma_spf_domain_of(sender); }
+        else if name == "d" { out = out + domain; }
+        else if name == "h" { out = out + helo; }
+        else if name == "i" { out = out + ip; }
+        else if name == "ir" {
+          // reverse dotted IP (v4 only)
+          let ipi = ma_ip4_parse(ip);
+          if ipi >= 0 { out = out + str((ipi >> 24) & 255) + "." + str((ipi >> 16) & 255) + "." + str((ipi >> 8) & 255) + "." + str(ipi & 255); }
+        }
+        else if name == "v" { out = out + "ip4"; }
+        else { out = out + macro[i .. i + 2 + close + 1]; }
+        i = i + 2 + close + 1;
+        continue;
+      }
+    }
+    out = out + macro[i .. i + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+// Evaluate SPF for client ip/helo/mailfrom using the TXT/A/AAAA/MX/PTR
+// resolver path. Wrapper uses a fresh cache and the default server list.
+pub fn spf_evaluate(ip: string, helo: string, mailfrom: string) -> string {
+  let cache = resolver_cache_new_capacity(256);
+  return spf_evaluate_cached(ip, helo, mailfrom, "", ref cache, clock_monotonic_ms());
+}
+
+// Cached/server-list SPF evaluation: all TXT/A/AAAA/MX/PTR lookups share the
+// caller-owned TTL cache and try the configured servers in order.
+pub fn spf_evaluate_cached(ip: string, helo: string, mailfrom: string,
+                           servers: string, ref cache: ResCache,
+                           now_ms: int) -> string {
+  let state = List[int]();
+  push(ref state, 0); // total lookups
+  let sender = mailfrom;
+  let cur_domain = ma_spf_domain_of(mailfrom);
+  if cur_domain == "" { cur_domain = ma_lower(ma_trim(helo)); }
+  if cur_domain == "" { return "none"; }
+  let res = ma_spf_eval_domain(ip, helo, sender, cur_domain, servers, ref cache, now_ms, ref state, 0);
+  // redirect is handled inside
+  return res;
+}
+
+fn ma_spf_find_txt(txt: string) -> string {
+  let lines = ma_lines(txt);
+  let i = 0;
+  while i < len(lines) {
+    let l = ma_trim(get(ref lines, i));
+    if ma_has_prefix_ci(l, "v=spf1") && (len(l) == 6 || byte_at(l, 6) == 32 || byte_at(l, 6) == 9) {
+      return l;
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn ma_spf_host_matches(ip: string, host: string, bits: int, servers: string,
+                       ref cache: ResCache, now_ms: int) -> bool {
+  if host == "" { return false; }
+  if !ma_is_v6(ip) {
+    let ips = ma_dns(servers, ref cache, now_ms, host, "A");
+    let lines = ma_lines(ips);
+    let i = 0;
+    while i < len(lines) {
+      let a = ma_ip4_parse(get(ref lines, i));
+      let cl = ma_ip4_parse(ip);
+      if a >= 0 && cl >= 0 && ma_ip4_mask_match(cl, a, bits) { return true; }
+      i = i + 1;
+    }
+  } else {
+    let ips = ma_dns(servers, ref cache, now_ms, host, "AAAA");
+    let lines = ma_lines(ips);
+    let i = 0;
+    while i < len(lines) {
+      if ma_ip6_match(ip, get(ref lines, i), bits) { return true; }
+      i = i + 1;
+    }
+  }
+  return false;
+}
+
+fn ma_spf_eval_domain(ip: string, helo: string, sender: string, domain: string,
+                      servers: string, ref cache: ResCache, now_ms: int,
+                      ref state: List[int], depth: int) -> string {
+  if depth > 5 { return "permerror"; }
+  let txt = ma_dns(servers, ref cache, now_ms, domain, "TXT");
+  let rec = ma_spf_find_txt(txt);
+  if rec == "" { return "none"; }
+  // tokens after v=spf1
+  let rest = ma_trim(rec[6 .. len(rec)]);
+  let toks = List[string]();
+  let i = 0;
+  while i < len(rest) {
+    while i < len(rest) && (byte_at(rest, i) == 32 || byte_at(rest, i) == 9) { i = i + 1; }
+    let s = i;
+    while i < len(rest) && byte_at(rest, i) != 32 && byte_at(rest, i) != 9 { i = i + 1; }
+    if i > s { push(ref toks, rest[s .. i]); }
+  }
+  let redirect = "";
+  let has_all = false;
+  let matched = false;
+  let result = "";
+  let ti = 0;
+  while ti < len(toks) {
+    let tok = get(ref toks, ti);
+    let qual = "+";
+    let body = tok;
+    let c0 = byte_at(tok, 0);
+    if c0 == 43 || c0 == 45 || c0 == 126 || c0 == 63 {
+      qual = tok[0 .. 1];
+      body = tok[1 .. len(tok)];
+    }
+    let low = ma_lower(body);
+    if len(low) >= 8 && low[0 .. 8] == "redirect" && len(low) > 8 && byte_at(low, 8) == 61 {
+      redirect = ma_spf_expand_macro(ma_trim(body[9 .. len(body)]), ip, domain, sender, helo);
+      ti = ti + 1;
+      continue;
+    }
+    if len(low) >= 4 && low[0 .. 4] == "exp=" {
+      ti = ti + 1;
+      continue;
+    }
+    let colon = text_find(body, ":");
+    let mech = low;
+    let arg = "";
+    if colon >= 0 {
+      mech = low[0 .. colon];
+      arg = body[colon + 1 .. len(body)];
+    }
+    // strip /cidr from mech (for a, mx without domain)
+    let bits = 32;
+    if ma_is_v6(ip) { bits = 128; }
+    let slash = text_find(mech, "/");
+    if slash >= 0 {
+      match text_to_int(mech[slash + 1 .. len(mech)]) {
+        Option.Some(n) => { bits = n; }
+        Option.None => { return "permerror"; }
+      }
+      mech = mech[0 .. slash];
+    }
+    let hit = false;
+    let err = false;
+    if mech == "all" {
+      hit = true;
+      has_all = true;
+    } else if mech == "ip4" {
+      if ma_is_v6(ip) { hit = false; }
+      else {
+        let is6 = false;
+        let b2 = 32;
+        let addr = ma_parse_ip_spec(arg, ref is6, ref b2);
+        let a = ma_ip4_parse(addr);
+        let cl = ma_ip4_parse(ip);
+        if a >= 0 && cl >= 0 && b2 >= 0 { hit = ma_ip4_mask_match(cl, a, b2); }
+      }
+    } else if mech == "ip6" {
+      if !ma_is_v6(ip) { hit = false; }
+      else {
+        let is6 = true;
+        let b2 = 128;
+        let addr = ma_parse_ip_spec(arg, ref is6, ref b2);
+        if b2 >= 0 { hit = ma_ip6_match(ip, addr, b2); }
+      }
+    } else if mech == "a" || mech == "mx" || mech == "ptr" || mech == "exists" || mech == "include" {
+      set(ref state, 0, get(ref state, 0) + 1);
+      if get(ref state, 0) > 10 { return "permerror"; }
+      let target = domain;
+      let arg_bits = bits;
+      if arg != "" {
+        let a2 = arg;
+        // optional /cidr in arg
+        let asl = text_find(a2, "/");
+        if asl >= 0 && mech != "include" && mech != "exists" {
+          match text_to_int(a2[asl + 1 .. len(a2)]) {
+            Option.Some(n) => { arg_bits = n; }
+            Option.None => { return "permerror"; }
+          }
+          a2 = a2[0 .. asl];
+        }
+        target = ma_spf_expand_macro(a2, ip, domain, sender, helo);
+        if target == "" || text_find(target, ".") < 0 {
+          target = target + "." + domain;
+        }
+      }
+      if mech == "a" {
+        hit = ma_spf_host_matches(ip, target, arg_bits, servers, ref cache, now_ms);
+      } else if mech == "mx" {
+        let mxs = ma_dns(servers, ref cache, now_ms, target, "MX");
+        let lines = ma_lines(mxs);
+        let mi = 0;
+        while mi < len(lines) && !hit {
+          let l = ma_trim(get(ref lines, mi));
+          if l != "" {
+            let sp = text_find(l, " ");
+            let host = l;
+            if sp >= 0 { host = ma_trim(l[sp + 1 .. len(l)]); }
+            hit = ma_spf_host_matches(ip, host, arg_bits, servers, ref cache, now_ms);
+          }
+          mi = mi + 1;
+        }
+      } else if mech == "ptr" {
+        let ptrs = ma_dns(servers, ref cache, now_ms, ip, "PTR");
+        let lines = ma_lines(ptrs);
+        let pi = 0;
+        while pi < len(lines) && !hit {
+          let h = ma_lower(ma_trim(get(ref lines, pi)));
+          if h == target || text_ends_with(h, "." + target) {
+            let fwd = ma_spf_host_matches(ip, h, 32, servers, ref cache, now_ms);
+            if fwd { hit = true; }
+          }
+          pi = pi + 1;
+        }
+      } else if mech == "exists" {
+        let a = ma_dns(servers, ref cache, now_ms, target, "A");
+        hit = ma_trim(a) != "";
+      } else if mech == "include" {
+        let sub = ma_spf_eval_domain(ip, helo, sender, target, servers, ref cache, now_ms, ref state, depth + 1);
+        if sub == "pass" { hit = true; }
+        else if sub == "temperror" { return "temperror"; }
+        else if sub == "permerror" { err = true; }
+        else { hit = false; }
+      }
+    } else {
+      return "permerror";
+    }
+    if err { return "permerror"; }
+    if hit {
+      if qual == "-" { return "fail"; }
+      if qual == "~" { return "softfail"; }
+      if qual == "?" { return "neutral"; }
+      return "pass";
+    }
+    ti = ti + 1;
+  }
+  if redirect != "" {
+    return ma_spf_eval_domain(ip, helo, sender, ma_lower(redirect), servers, ref cache, now_ms, ref state, depth + 1);
+  }
+  if has_all { return "neutral"; }
+  return "neutral";
+}
+
+// ------------------------------------------------------------------ DMARC
+fn ma_org_domain(domain: string) -> string {
+  // two-label registrable domain, with a small two-level TLD list
+  let parts = text_split_all(ma_lower(domain), ".");
+  let n = len(parts);
+  if n <= 2 { return ma_lower(domain); }
+  let last = get(ref parts, n - 1);
+  let prev = get(ref parts, n - 2);
+  let two = false;
+  if last == "br" || last == "uk" || last == "au" || last == "jp" || last == "pt" || last == "ar" || last == "co" || last == "mx" || last == "nz" || last == "za" {
+    if prev == "com" || prev == "co" || prev == "org" || prev == "net" || prev == "gov" || prev == "edu" || prev == "gob" || prev == "art" { two = true; }
+  }
+  if two && n >= 3 { return get(ref parts, n - 3) + "." + prev + "." + last; }
+  return prev + "." + last;
+}
+
+fn ma_dmarc_record(from_domain: string, servers: string, ref cache: ResCache,
+                   now_ms: int) -> List[string] {
+  let txt = ma_dns(servers, ref cache, now_ms, "_dmarc." + from_domain, "TXT");
+  let lines = ma_lines(txt);
+  let out = List[string]();
+  let i = 0;
+  while i < len(lines) {
+    let l = ma_trim(get(ref lines, i));
+    if ma_has_prefix_ci(l, "v=DMARC1") {
+      let tags = ma_dkim_tags(l);
+      push(ref out, l);
+      return ma_dkim_tags(l);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ma_dmarc_tag(ref tags: List[string], key: string, fallback: string) -> string {
+  let v = ma_tag_get(ref tags, key);
+  if v == "" { return fallback; }
+  return v;
+}
+
+// Return the DMARC policy ("none", "quarantine" or "reject") for a From domain.
+pub fn dmarc_policy(from_domain: string) -> string {
+  let cache = resolver_cache_new_capacity(256);
+  return dmarc_policy_cached(from_domain, "", ref cache, clock_monotonic_ms());
+}
+
+pub fn dmarc_policy_cached(from_domain: string, servers: string,
+                           ref cache: ResCache, now_ms: int) -> string {
+  let tags = ma_dmarc_record(ma_lower(from_domain), servers, ref cache, now_ms);
+  if len(tags) == 0 { return "none"; }
+  return ma_dmarc_tag(ref tags, "p", "none");
+}
+
+// Evaluate DMARC. `spf_domain` is the domain that was SPF-checked,
+// `dkim_entries` are "<status> <d=domain>" entries from dkim_verify_all.
+pub fn dmarc_evaluate(from_domain: string, spf_domain: string, spf_result: string,
+                      dkim_entries: List[string]) -> string {
+  let cache = resolver_cache_new_capacity(256);
+  return dmarc_evaluate_cached(from_domain, spf_domain, spf_result, dkim_entries,
+                               "", ref cache, clock_monotonic_ms());
+}
+
+pub struct DmarcEval {
+  result: string;
+  spf_aligned: bool;
+  dkim_aligned: bool;
+  spf_result: string;
+  dkim_failed: bool;
+}
+
+pub fn dmarc_evaluate_cached(from_domain: string, spf_domain: string,
+                             spf_result: string, dkim_entries: List[string],
+                             servers: string, ref cache: ResCache,
+                             now_ms: int) -> string {
+  let d = dmarc_evaluate_detail_cached(from_domain, spf_domain, spf_result,
+                                      dkim_entries, servers, ref cache, now_ms);
+  return d.result;
+}
+
+// DMARC evaluation with per-mechanism alignment/failure details. `adkim`
+// controls DKIM alignment and `aspf` SPF alignment (RFC 7489 §3.1).
+pub fn dmarc_evaluate_detail_cached(from_domain: string, spf_domain: string,
+                                    spf_result: string, dkim_entries: List[string],
+                                    servers: string, ref cache: ResCache,
+                                    now_ms: int) -> DmarcEval {
+  let fd = ma_lower(from_domain);
+  let tags = ma_dmarc_record(fd, servers, ref cache, now_ms);
+  if len(tags) == 0 {
+    return DmarcEval { result: "none", spf_aligned: false,
+                       dkim_aligned: false, spf_result: spf_result,
+                       dkim_failed: false };
+  }
+  let adkim = ma_dmarc_tag(ref tags, "adkim", "r");
+  let aspf = ma_dmarc_tag(ref tags, "aspf", "r");
+  let spf_aligned = false;
+  if spf_result == "pass" && spf_domain != "" {
+    let sd = ma_lower(spf_domain);
+    if sd == fd { spf_aligned = true; }
+    else if aspf != "s" && ma_org_domain(sd) == ma_org_domain(fd) { spf_aligned = true; }
+  }
+  let dkim_aligned = false;
+  let dkim_failed = false;
+  let i = 0;
+  while i < len(dkim_entries) {
+    let e = get(ref dkim_entries, i);
+    let is_pass = ma_has_prefix_ci(e, "pass ");
+    let is_fail = ma_has_prefix_ci(e, "fail ");
+    if is_pass || is_fail {
+      let d = ma_lower(ma_trim(e[5 .. len(e)]));
+      if is_pass {
+        if d == fd { dkim_aligned = true; }
+        else if adkim != "s" && ma_org_domain(d) == ma_org_domain(fd) { dkim_aligned = true; }
+      } else {
+        dkim_failed = true;
+      }
+    }
+    i = i + 1;
+  }
+  let result = "fail";
+  if spf_aligned || dkim_aligned { result = "pass"; }
+  return DmarcEval { result: result, spf_aligned: spf_aligned,
+                     dkim_aligned: dkim_aligned, spf_result: spf_result,
+                     dkim_failed: dkim_failed };
+}

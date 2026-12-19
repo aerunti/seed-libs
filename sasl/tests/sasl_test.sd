@@ -1,0 +1,108 @@
+import "../src/sasl.sd";
+fn check(ok: bool, msg: string) { if !ok { die("sasl test failed: " + msg); } }
+fn main() {
+  let m = sasl_plain_message("", "alice@example.com", "s3cret");
+  let f = sasl_plain_decode(m);
+  check(len(f) == 3, "plain fields");
+  check(get(ref f, 0) == "", "authzid empty");
+  check(get(ref f, 1) == "alice@example.com", "user roundtrip");
+  check(get(ref f, 2) == "s3cret", "pass roundtrip");
+  check(sasl_b64_decode("VXNlcg==") == "User", "b64 decode");
+  check(sasl_b64_encode("User") == "VXNlcg==", "b64 encode");
+  check(len(sasl_plain_decode("!!!")) == 0, "bad b64 rejected");
+  // PBKDF2-HMAC-SHA256 RFC 7914 style: 2 iterations, 16-byte salt
+  let salt = buffer(16);
+  let i = 0;
+  while i < 16 { salt[i] = 16; i = i + 1; }
+  let dk = sasl_scram_pbkdf2_sha256("password", salt, 2);
+  check(len(dk) == 32, "pbkdf2 len");
+  check(dk[0] != 0, "pbkdf2 non-zero");
+  // PBKDF2-HMAC-SHA256 standard vectors (password/salt, dkLen 32).
+  let spw = "password";
+  let ssalt = bytes("salt");
+  check(text_hex_encode_string(sasl_scram_pbkdf2_sha256(spw, ssalt, 1)) ==
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+        "pbkdf2 vector i=1");
+  check(text_hex_encode_string(sasl_scram_pbkdf2_sha256(spw, ssalt, 2)) ==
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+        "pbkdf2 vector i=2");
+  check(text_hex_encode_string(sasl_scram_pbkdf2_sha256(spw, ssalt, 4096)) ==
+        "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+        "pbkdf2 vector i=4096");
+
+  // RFC 7677 section 3 SCRAM-SHA-256 example (user/pencil, 4096 rounds).
+  let rsalt = sasl_b64_decode_bytes("W22ZaJ0SNY7soEsUEjb6gQ==");
+  check(len(rsalt) == 16, "rfc salt length " + str(len(rsalt)));
+  let client_nonce = "rOprNGfwEbeRWgbNEkqO";
+  let server_suffix = "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+  let rbare = sasl_scram_client_first_bare("user", client_nonce);
+  check(rbare == "n=user,r=rOprNGfwEbeRWgbNEkqO", "client-first-bare");
+  let rfirst = sasl_scram_client_first("user", client_nonce);
+  check(rfirst == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO", "client-first");
+  let rserver_first = sasl_scram_make_server_first(client_nonce, rsalt, 4096, server_suffix);
+  check(rserver_first == "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+        "server-first RFC: " + rserver_first);
+  let rclient_final = "";
+  let rserver_final = "";
+  let rerr = "";
+  check(sasl_scram_client_final("pencil", rbare, rserver_first, ref rclient_final,
+                                ref rserver_final, ref rerr),
+        "client-final build: " + rerr);
+  check(rclient_final == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=",
+        "client-final RFC: " + rclient_final);
+  check(rserver_final == "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=",
+        "server-final RFC client: " + rserver_final);
+  let rsalted = sasl_scram_pbkdf2_sha256("pencil", rsalt, 4096);
+  let parsed_user = "";
+  let parsed_nonce = "";
+  let parsed_bare = "";
+  let parsed_gs2 = "";
+  let perr = "";
+  check(sasl_scram_parse_client_first(rfirst, ref parsed_user, ref parsed_nonce,
+                                      ref parsed_bare, ref parsed_gs2, ref perr),
+        "parse client-first: " + perr);
+  check(parsed_user == "user" && parsed_nonce == client_nonce &&
+        parsed_bare == rbare && parsed_gs2 == "n,,", "parsed client-first fields");
+  let done_final = "";
+  let done_err = "";
+  check(sasl_scram_verify_client_final(rclient_final, rbare, parsed_gs2,
+                                       rserver_first, rsalted, ref done_final,
+                                       ref done_err),
+        "verify client-final: " + done_err);
+  check(done_final == rserver_final, "server-final RFC: " + done_final);
+  check(sasl_scram_verify_server_final(rserver_final, done_final), "verify server-final");
+  // Wrong password/proof must fail closed.
+  let wrong_final = "";
+  let wrong_sfinal = "";
+  let werr = "";
+  check(sasl_scram_client_final("wrong", rbare, rserver_first, ref wrong_final,
+                                ref wrong_sfinal, ref werr), "wrong build");
+  let reject_final = "";
+  let rjerr = "";
+  check(!sasl_scram_verify_client_final(wrong_final, rbare, "n,,", rserver_first,
+                                        rsalted, ref reject_final, ref rjerr),
+        "wrong proof rejected");
+  // Bad channel binding/malformed input rejected.
+  let badcb = "";
+  let badcbsf = "";
+  let err2 = "";
+  check(sasl_scram_client_final("pencil", rbare, rserver_first, ref badcb,
+                                ref badcbsf, ref err2), "badcb build");
+  check(!sasl_scram_verify_client_final(badcb, rbare, "y,,", rserver_first,
+                                        rsalted, ref reject_final, ref rjerr),
+        "channel binding mismatch rejected");
+  let baduser = "n,a=other,n=user,r=abc";
+  check(!sasl_scram_parse_client_first(baduser, ref parsed_user, ref parsed_nonce,
+                                       ref parsed_bare, ref parsed_gs2, ref perr),
+        "mismatched authzid rejected");
+  check(sasl_scram_parse_client_first("n,a=user,n=user,r=abc",
+                                      ref parsed_user, ref parsed_nonce,
+                                      ref parsed_bare, ref parsed_gs2, ref perr),
+        "matching authzid accepted");
+  check(!sasl_scram_parse_client_first("p=tls-unique,,n=user,r=abc",
+                                       ref parsed_user, ref parsed_nonce,
+                                       ref parsed_bare, ref parsed_gs2, ref perr),
+        "channel binding mechanism rejected");
+  check(!sasl_scram_verify_server_final("v=AAAA", done_final), "bad server-final rejected");
+  print("ok");
+}

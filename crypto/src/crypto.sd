@@ -16,6 +16,14 @@ fn rotr(x: int, n: int) -> int {
 // ---------------------------------------------------------------- SHA-256
 
 pub fn sha256(data: bytes) -> bytes {
+  return sha256_core(data, 0);
+}
+
+pub fn sha224(data: bytes) -> bytes {
+  return sha256_core(data, 1);
+}
+
+fn sha256_core(data: bytes, is224: int) -> bytes {
   let k: [64]int = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -27,6 +35,10 @@ pub fn sha256(data: bytes) -> bytes {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
   ];
   let h: [8]int = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  if is224 == 1 {
+    h[0] = 0xc1059ed8; h[1] = 0x367cd507; h[2] = 0x3070dd17; h[3] = 0xf70e5939;
+    h[4] = 0xffc00b31; h[5] = 0x68581511; h[6] = 0x64f98fa7; h[7] = 0xbefa4fa4;
+  }
   let total = len(data);
   let need = 64 - total % 64;
   if need < 9 { need = need + 64; }
@@ -91,9 +103,11 @@ pub fn sha256(data: bytes) -> bytes {
     h[7] = (h[7] + hh) & 0xffffffff;
     b = b + 1;
   }
-  let out = buffer(32);
+  let words = 8;
+  if is224 == 1 { words = 7; }
+  let out = buffer(words * 4);
   let i = 0;
-  while i < 8 {
+  while i < words {
     out[i * 4] = (h[i] >> 24) & 255;
     out[i * 4 + 1] = (h[i] >> 16) & 255;
     out[i * 4 + 2] = (h[i] >> 8) & 255;
@@ -510,7 +524,33 @@ pub fn hmac_sha256(key: bytes, data: bytes) -> bytes {
   let inner = buffer(64);
   i = 0;
   while i < 64 { inner[i] = k[i] ^ 0x36; i = i + 1; }
-  return sha256(cat(o, sha256(cat(inner, data))));   // outer uses opad, not ipad
+  return sha256(cat(o, sha256(cat(inner, data))));
+}
+
+pub fn hmac_sha224(key: bytes, data: bytes) -> bytes {
+  let k = key;
+  if len(k) > 64 { k = sha224(k); }
+  if len(k) < 64 { k = cat(k, buffer(64 - len(k))); }
+  let o = buffer(64);
+  let i = 0;
+  while i < 64 { o[i] = k[i] ^ 0x5c; i = i + 1; }
+  let inner = buffer(64);
+  i = 0;
+  while i < 64 { inner[i] = k[i] ^ 0x36; i = i + 1; }
+  return sha224(cat(o, sha224(cat(inner, data))));
+}
+
+pub fn hmac_sha1(key: bytes, data: bytes) -> bytes {
+  let k = key;
+  if len(k) > 64 { k = sha1(k); }
+  if len(k) < 64 { k = cat(k, buffer(64 - len(k))); }
+  let o = buffer(64);
+  let i = 0;
+  while i < 64 { o[i] = k[i] ^ 0x5c; i = i + 1; }
+  let inner = buffer(64);
+  i = 0;
+  while i < 64 { inner[i] = k[i] ^ 0x36; i = i + 1; }
+  return sha1(cat(o, sha1(cat(inner, data))));
 }
 
 // RFC 5869 2.3 expand on its own. TLS 1.3 calls it with a secret that is already
@@ -534,6 +574,187 @@ fn hkdf_expand(prk: bytes, info: bytes, out_len: int, is384: int) -> bytes {
   let i = 0;
   while i < out_len { res[i] = out[i]; i = i + 1; }
   return res;
+}
+
+
+// ------------------------------------------------------- PBKDF2-HMAC-SHA256
+// Allocation-free PBKDF2 for task-scoped callers (mail password verify/SCRAM):
+// only a fixed handful of buffers/lists are allocated once, then the iteration
+// loop reuses them. Without this every HMAC round allocates and a connection
+// task holding several failed logins hits the task arena cap.
+fn pbkdf2_sha_init(ref h: List[int]) {
+  set(ref h, 0, 0x6a09e667);
+  set(ref h, 1, 0xbb67ae85);
+  set(ref h, 2, 0x3c6ef372);
+  set(ref h, 3, 0xa54ff53a);
+  set(ref h, 4, 0x510e527f);
+  set(ref h, 5, 0x9b05688c);
+  set(ref h, 6, 0x1f83d9ab);
+  set(ref h, 7, 0x5be0cd19);
+}
+
+fn pbkdf2_sha_compress(ref h: List[int], ref w: List[int], ref blk: bytes) {
+  let k: [64]int = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  let i = 0;
+  while i < 16 {
+    let o = i * 4;
+    let v = (int(blk[o]) << 24) | (int(blk[o + 1]) << 16) |
+            (int(blk[o + 2]) << 8) | int(blk[o + 3]);
+    set(ref w, i, v & 0xffffffff);
+    i = i + 1;
+  }
+  i = 16;
+  while i < 64 {
+    let w15 = get(ref w, i - 15);
+    let w2 = get(ref w, i - 2);
+    let s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3);
+    let s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >> 10);
+    set(ref w, i, (get(ref w, i - 16) + s0 + get(ref w, i - 7) + s1) & 0xffffffff);
+    i = i + 1;
+  }
+  let a = get(ref h, 0);
+  let b0 = get(ref h, 1);
+  let c = get(ref h, 2);
+  let d = get(ref h, 3);
+  let e = get(ref h, 4);
+  let f = get(ref h, 5);
+  let g = get(ref h, 6);
+  let hh = get(ref h, 7);
+  i = 0;
+  while i < 64 {
+    let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+    let ch = (e & f) ^ ((e ^ 0xffffffff) & g);
+    let t1 = (hh + s1 + ch + k[i] + get(ref w, i)) & 0xffffffff;
+    let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+    let maj = (a & b0) ^ (a & c) ^ (b0 & c);
+    let t2 = (s0 + maj) & 0xffffffff;
+    hh = g; g = f; f = e; e = (d + t1) & 0xffffffff;
+    d = c; c = b0; b0 = a; a = (t1 + t2) & 0xffffffff;
+    i = i + 1;
+  }
+  set(ref h, 0, (get(ref h, 0) + a) & 0xffffffff);
+  set(ref h, 1, (get(ref h, 1) + b0) & 0xffffffff);
+  set(ref h, 2, (get(ref h, 2) + c) & 0xffffffff);
+  set(ref h, 3, (get(ref h, 3) + d) & 0xffffffff);
+  set(ref h, 4, (get(ref h, 4) + e) & 0xffffffff);
+  set(ref h, 5, (get(ref h, 5) + f) & 0xffffffff);
+  set(ref h, 6, (get(ref h, 6) + g) & 0xffffffff);
+  set(ref h, 7, (get(ref h, 7) + hh) & 0xffffffff);
+}
+
+fn pbkdf2_sha_digest(ref h: List[int], ref out: bytes) {
+  let i = 0;
+  while i < 8 {
+    let v = get(ref h, i);
+    out[i * 4] = (v >> 24) & 255;
+    out[i * 4 + 1] = (v >> 16) & 255;
+    out[i * 4 + 2] = (v >> 8) & 255;
+    out[i * 4 + 3] = v & 255;
+    i = i + 1;
+  }
+}
+
+// SHA-256(prefix_block(64) || data[0..dlen]) into out (32 bytes), no alloc.
+fn pbkdf2_sha_feed_hash(prefix: bytes, data: bytes, dlen: int, ref out: bytes,
+                        ref h: List[int], ref w: List[int], ref blk: bytes) {
+  pbkdf2_sha_init(ref h);
+  let i = 0;
+  while i < 64 { blk[i] = prefix[i]; i = i + 1; }
+  pbkdf2_sha_compress(ref h, ref w, ref blk);
+  let blen = 0;
+  i = 0;
+  while i < dlen {
+    blk[blen] = data[i];
+    blen = blen + 1;
+    i = i + 1;
+    if blen == 64 {
+      pbkdf2_sha_compress(ref h, ref w, ref blk);
+      blen = 0;
+    }
+  }
+  blk[blen] = 128;
+  blen = blen + 1;
+  if blen > 56 {
+    while blen < 64 { blk[blen] = 0; blen = blen + 1; }
+    pbkdf2_sha_compress(ref h, ref w, ref blk);
+    blen = 0;
+  }
+  while blen < 56 { blk[blen] = 0; blen = blen + 1; }
+  let bits = (64 + dlen) * 8;
+  let j = 0;
+  while j < 8 {
+    blk[56 + j] = (bits >> (56 - j * 8)) & 255;
+    j = j + 1;
+  }
+  pbkdf2_sha_compress(ref h, ref w, ref blk);
+  pbkdf2_sha_digest(ref h, ref out);
+}
+
+fn pbkdf2_hmac_into(ipad: bytes, opad: bytes, data: bytes, dlen: int,
+                    ref out: bytes, ref inner: bytes, ref h: List[int],
+                    ref w: List[int], ref blk: bytes) {
+  pbkdf2_sha_feed_hash(ipad, data, dlen, ref inner, ref h, ref w, ref blk);
+  pbkdf2_sha_feed_hash(opad, inner, 32, ref out, ref h, ref w, ref blk);
+}
+
+// PBKDF2-HMAC-SHA256 dkLen=32 into out (must have at least 32 bytes).
+// Returns false on invalid iterations/output length; bytes are zeroed first.
+pub fn pbkdf2_hmac_sha256_into(password: bytes, salt: bytes, iterations: int,
+                               ref out: bytes) -> bool {
+  if iterations < 1 || len(out) < 32 { return false; }
+  let key = password;
+  if len(key) > 64 { key = sha256(key); }
+  let ipad = buffer(64);
+  let opad = buffer(64);
+  let i = 0;
+  while i < 64 {
+    let kb = 0;
+    if i < len(key) { kb = int(key[i]); }
+    ipad[i] = kb ^ 0x36;
+    opad[i] = kb ^ 0x5c;
+    i = i + 1;
+  }
+  let h = List[int]();
+  i = 0;
+  while i < 8 { push(ref h, 0); i = i + 1; }
+  let w = List[int]();
+  i = 0;
+  while i < 64 { push(ref w, 0); i = i + 1; }
+  let blk = buffer(64);
+  let inner = buffer(32);
+  let u = buffer(32);
+  let nextu = buffer(32);
+  let initial = buffer(len(salt) + 4);
+  i = 0;
+  while i < len(salt) { initial[i] = salt[i]; i = i + 1; }
+  initial[len(salt)] = 0;
+  initial[len(salt) + 1] = 0;
+  initial[len(salt) + 2] = 0;
+  initial[len(salt) + 3] = 1;
+  pbkdf2_hmac_into(ipad, opad, initial, len(initial), ref u, ref inner, ref h, ref w, ref blk);
+  i = 0;
+  while i < 32 { out[i] = u[i]; i = i + 1; }
+  let it = 1;
+  while it < iterations {
+    pbkdf2_hmac_into(ipad, opad, u, 32, ref nextu, ref inner, ref h, ref w, ref blk);
+    i = 0;
+    while i < 32 {
+      out[i] = out[i] ^ nextu[i];
+      u[i] = nextu[i];
+      i = i + 1;
+    }
+    it = it + 1;
+  }
+  return true;
 }
 
 pub fn hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, out_len: int) -> bytes {
@@ -807,6 +1028,56 @@ pub fn aes_encrypt_rk_into(ref src: bytes, ref rk: bytes, ref tb: bytes,
   let i = 0;
   while i < 16 { io[i] = src[i]; i = i + 1; }
   aes_block(ref io, ref rk, ref tb);
+  return true;
+}
+
+// Inverse AES block (software tables) for legacy TLS 1.2 CBC record
+// interoperability. shortcut: the inverse S-box lookup is table-indexed and
+// not constant-time; use CBC only for compatibility with old peers.
+pub fn aes_decrypt_rk_into(ref src: bytes, ref rk: bytes, ref tb: bytes,
+                           ref io: bytes) -> bool {
+  if len(src) < 16 { return false; }
+  if len(io) < 16 { return false; }
+  if len(rk) < 176 { return false; }
+  if len(tb) < 256 { return false; }
+  let inv = buffer(256);
+  let i = 0;
+  while i < 256 { inv[tb[i]] = i; i = i + 1; }
+  let st = buffer(16);
+  i = 0;
+  while i < 16 { st[i] = src[i]; i = i + 1; }
+  let rounds = len(rk) / 16 - 1;
+  i = 0;
+  while i < 16 { st[i] = st[i] ^ rk[rounds * 16 + i]; i = i + 1; }
+  let round = rounds - 1;
+  while round >= 0 {
+    let r1 = st[13];
+    st[13] = st[9]; st[9] = st[5]; st[5] = st[1]; st[1] = r1;
+    let r2 = st[2];
+    st[2] = st[10]; st[10] = r2;
+    r2 = st[6]; st[6] = st[14]; st[14] = r2;
+    let r3 = st[7];
+    st[7] = st[11]; st[11] = st[15]; st[15] = st[3]; st[3] = r3;
+    i = 0;
+    while i < 16 { st[i] = inv[st[i]]; i = i + 1; }
+    i = 0;
+    while i < 16 { st[i] = st[i] ^ rk[round * 16 + i]; i = i + 1; }
+    if round > 0 {
+      i = 0;
+      while i < 4 {
+        let a = st[4 * i]; let b = st[4 * i + 1];
+        let c = st[4 * i + 2]; let d = st[4 * i + 3];
+        st[4 * i] = gf_mul(a, 14) ^ gf_mul(b, 11) ^ gf_mul(c, 13) ^ gf_mul(d, 9);
+        st[4 * i + 1] = gf_mul(a, 9) ^ gf_mul(b, 14) ^ gf_mul(c, 11) ^ gf_mul(d, 13);
+        st[4 * i + 2] = gf_mul(a, 13) ^ gf_mul(b, 9) ^ gf_mul(c, 14) ^ gf_mul(d, 11);
+        st[4 * i + 3] = gf_mul(a, 11) ^ gf_mul(b, 13) ^ gf_mul(c, 9) ^ gf_mul(d, 14);
+        i = i + 1;
+      }
+    }
+    round = round - 1;
+  }
+  i = 0;
+  while i < 16 { io[i] = st[i]; i = i + 1; }
   return true;
 }
 

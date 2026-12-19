@@ -1,0 +1,274 @@
+import "../src/mailauth.sd";
+import "../../mime/src/mime.sd";
+import "../../rsa/src/rsa.sd";
+import "../../dns/src/dns.sd";
+import "../../net/src/net.sd";
+import "../../text/src/text.sd";
+import "../../crypto/src/crypto.sd";
+import "../../fs/src/fs.sd";
+
+const TEST_PORT = 15353;
+fn test_key_pem() -> string {
+  return "-----BEGIN RSA PRIVATE KEY-----\r\n" + "\r\n" +
+  "MIIEpAIBAAKCAQEAsiZoRaTHbyV9tEI5ewSO7ViatEFP0zryuTQ4mxlBjep74r2v\r\n" + "\r\n" +
+  "kPgtldn4U49C15kOvkkVestnm5ZLRa2qjKSSpBiI5c3EWGh2gqStvUo/uOaYj02z\r\n" + "\r\n" +
+  "vCWi2vXSyn3kC5UF6YDuhHz6muHN9HvAY30zjo/aJbVkLNXMOoSmb2BmMTAdl/yt\r\n" + "\r\n" +
+  "x0mY+vrtL85/4OEoEdjehsMYi2itqyVK3ab93Xnry0Tf1S0z7He/nUGjlE4HYihU\r\n" + "\r\n" +
+  "URvkrQWHzV7d8PtRSrvjwKT/7IWsskufG/x4KFPTFCxMJx/r/wQsIE2MDoudeH9r\r\n" + "\r\n" +
+  "8XUEZTg3IhryD3MBBjqbranZ8zcXcFkzf4umLwIDAQABAoIBAAxR/v4UrOeGi+X5\r\n" + "\r\n" +
+  "JSkudy/6OQtkROqny1Im8WSQij8P9gIH+j9Sr9xgLFNNt2KvpscJc4nVd/8uQAW7\r\n" + "\r\n" +
+  "7UKNaHLJcOuWSmY5eztXu4g5Z/oX6yRl9vB5GIUqC6o4q0UTHks4FnFlL0j3esXV\r\n" + "\r\n" +
+  "/8fMSHzV0qau9RRAs5S3HceFaYEsjtAG/TRK6Jpo5VF8a6n2FAZkWCXuBlEzkShv\r\n" + "\r\n" +
+  "L1IwgI1UXJZ91AUJn1KLgGfuqnmf7lkh9H2g8qXgsiIJiw4rwTOKkzp2rAPELzbh\r\n" + "\r\n" +
+  "ucDBoa2jOFaP7B5Vpmd5iFcK3jOLGvimoGDtIgA0pJU5CMJ2gXlTfDmpgFxz4TAJ\r\n" + "\r\n" +
+  "nqe1YjkCgYEA1zhbI34ra7C6uW5ElG0RNOx7dgFtcma1zcmAd1mtDoVlnQHkEb0Q\r\n" + "\r\n" +
+  "/47xJmv2pAhT7Amfexdw6JAwN1OjGSeOF4DBMrysZShOiyPxOWcxzgDXQUsH49TZ\r\n" + "\r\n" +
+  "mnn5ReX5kRCUmY2lXJeoBpgm6w7g+nxNiZZ1UjgjM9YNgoAGT1BctwMCgYEA0+fl\r\n" + "\r\n" +
+  "7ZXygKjtBJvXdmXgJHKrV9yXUygwOk+KXkrE2wA3JMWDiDahmOB7dIeFCi/Uhz5i\r\n" + "\r\n" +
+  "dhopyt6IKGzfpibI+IjKp/6vqG3vh84zgEhSjqG9kGLMjobuEasAtIcm7kw7q2wW\r\n" + "\r\n" +
+  "wj0xAhftf7VMRMJQQ/PPvinfegDU/ZGhpWTvJmUCgYEAuBx92t8URgvpsLej81Va\r\n" + "\r\n" +
+  "YuvqsgiGmFdFL8YxH+iXItT7GFWFxab346dkpHm3hJubL1EMHUDwVgMDPFFQNTSh\r\n" + "\r\n" +
+  "WXnLzJua3u6cQmt88J5W/OO7QR/un/h2LrApjqIt3OtSNAn4bD1QgFOo92zDCYVM\r\n" + "\r\n" +
+  "z2bm9m8PrkhvRjQ/MZqNtgECgYBaBhC2aJeHdTyMUrCsigc5NMX6I6reFxq2Cwib\r\n" + "\r\n" +
+  "mmQbLfI/WvHQMnVgfy2zicdJVpyRgD1QMzlCCFwL4IT7D0sd2u9Ng3OYuGukZEOY\r\n" + "\r\n" +
+  "4iDAm5Hu/yor+sK1GtLH3wr4/cXzw42/o0NowkWRlbH7HBoBZFkDTsK0EBpsRyxH\r\n" + "\r\n" +
+  "GaRHyQKBgQCuA3/v8vTk7JR5YqaHImL2Bu3TQEanm8t9bjYnujethUe/jpj9OBib\r\n" + "\r\n" +
+  "TfaZlunI+Ou1o7Iu5emDJdrxLNb66sSOnXTsAuVLunAsdH1VjhaWH8axImEWsm3J\r\n" + "\r\n" +
+  "PgopRh3JIWVp3ztKM7gJ9oOp2ktsbfYN5JkG2kf2T63Cb4zOlBedyw==\r\n" + "\r\n" +
+  "-----END RSA PRIVATE KEY-----\r\n";
+}
+
+fn test_pub_txt() -> string {
+  return "\"v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsiZoRaTHbyV9tEI5ewSO7ViatEFP0zryuTQ4mxlBjep74r2vkPgtldn4U49C15kOvkkVestnm5ZLRa2qjKSSpBiI5c3EWGh2gqStvUo/uOaYj02zvCWi2vXSyn3kC5UF6YDuhHz6mu\" \"HN9HvAY30zjo/aJbVkLNXMOoSmb2BmMTAdl/ytx0mY+vrtL85/4OEoEdjehsMYi2itqyVK3ab93Xnry0Tf1S0z7He/nUGjlE4HYihUURvkrQWHzV7d8PtRSrvjwKT/7IWsskufG/x4KFPTFCxMJx/r/wQsIE2MDoudeH9r8XUEZTg3IhryD3MBBjqbranZ8zcXcFkzf4\" \"umLwIDAQAB\"";
+}
+fn test_spf_txt() -> string {
+  return "\"v=spf1 ip4:203.0.113.0/24 include:inc.example.com -all\"";
+}
+fn test_inc_txt() -> string {
+  return "\"v=spf1 ip4:198.51.100.0/24 -all\"";
+}
+fn test_dmarc_txt() -> string {
+  return "\"v=DMARC1; p=reject; adkim=s; aspf=s\"";
+}
+
+fn check(ok: bool, msg: string) {
+  if !ok { print("FAIL: " + msg); die("mailauth test failed: " + msg); }
+}
+
+fn has_prefix(s: string, p: string) -> bool {
+  if len(s) < len(p) { return false; }
+  let i = 0;
+  while i < len(p) {
+    if byte_at(s, i) != byte_at(p, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn has_entry(ref l: List[string], prefix: string) -> bool {
+  let i = 0;
+  while i < len(l) {
+    if has_prefix(get(ref l, i), prefix) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn count_occ(hay: string, needle: string) -> int {
+  let n = 0;
+  let i = 0;
+  while i < len(hay) {
+    let p = text_find(hay[i .. len(hay)], needle);
+    if p < 0 { break; }
+    n = n + 1;
+    i = i + p + len(needle);
+  }
+  return n;
+}
+
+fn fake_dns(port: int, log_path: string, mode_path: string) -> int {
+  let addr = buffer(4);
+  addr[0] = 127;
+  addr[3] = 1;
+  match net_udp_bind(addr, port) {
+    Result.Ok(udp) => {
+      let total = 0;
+      let ign = net_set_timeout(udp, 20);
+      let t0 = clock_monotonic_ms();
+      while clock_monotonic_ms() - t0 < 1200 {
+        match net_udp_recv_from(udp, 4096) {
+          Result.Ok(packet) => {
+            total = total + 1;
+            let peer = buffer(4);
+            peer[0] = byte_at(packet, 0);
+            peer[1] = byte_at(packet, 1);
+            peer[2] = byte_at(packet, 2);
+            peer[3] = byte_at(packet, 3);
+            let peer_port = int(byte_at(packet, 4)) * 256 + int(byte_at(packet, 5));
+            let qb = buffer(len(packet) - 6);
+            let k = 6;
+            while k < len(packet) { qb[k - 6] = byte_at(packet, k); k = k + 1; }
+            let qm = dns_message_new();
+            match dns_message_parse(qb, ref qm) {
+              Result.Ok(off) => {
+                let ans = List[DnsRecord]();
+                let rcode = 3;
+                let name = qm.qname;
+                let qt = qm.qtype;
+                let ign_log = fs_append_text(log_path, "|" + name + ":" + str(qt) + "|\n");
+                if qt == 16 {
+                  let rdata = "";
+                  if name == "sel._domainkey.example.com" { rdata = test_pub_txt(); }
+                  else if name == "example.com" { rdata = test_spf_txt(); }
+                  else if name == "inc.example.com" { rdata = test_inc_txt(); }
+                  else if name == "_dmarc.example.com" { rdata = test_dmarc_txt(); }
+                  else if name == "dynamic.example.com" {
+                    if file_exists(mode_path) { rdata = "\"v=spf1 -all\""; }
+                    else { rdata = "\"v=spf1 ip4:203.0.113.0/24 -all\""; }
+                  }
+                  if rdata != "" {
+                    push(ref ans, DnsRecord { name: name, rtype: 16, rclass: 1, ttl: 60, rdata: rdata });
+                    rcode = 0;
+                  }
+                } else if qt == 1 && name == "mail.example.com" {
+                  push(ref ans, DnsRecord { name: name, rtype: 1, rclass: 1, ttl: 60, rdata: "203.0.113.5" });
+                  rcode = 0;
+                } else if qt == 15 && name == "mx.example.com" {
+                  push(ref ans, DnsRecord { name: name, rtype: 15, rclass: 1, ttl: 60, rdata: "10 mail.example.com" });
+                  rcode = 0;
+                }
+                let empty1 = List[DnsRecord]();
+                let empty2 = List[DnsRecord]();
+                let out = Buf();
+                match dns_build_response(ref out, qm.id, 0, rcode, qm.qname, qm.qtype, 1, ref ans, ref empty1, ref empty2) {
+                  Result.Ok(n) => {
+                    let resp = bytes(out);
+                    let ign2 = net_udp_send_to(udp, resp, peer, peer_port);
+                  }
+                  Result.Err(e) => { }
+                }
+              }
+              Result.Err(e) => { }
+            }
+          }
+          Result.Err(e) => { }
+        }
+      }
+      return total;
+    }
+    Result.Err(e) => { print("fake dns bind failed: " + e); return 0; }
+  }
+}
+
+fn main() {
+  let log_path = "";
+  match fs_temp_file("mailauth_q_") {
+    Result.Ok(p) => { log_path = p; }
+    Result.Err(e) => { check(false, "temp log: " + e); }
+  }
+  let mode_path = "";
+  match fs_temp_file("mailauth_mode_") {
+    Result.Ok(p) => { mode_path = p; }
+    Result.Err(e) => { check(false, "temp mode: " + e); }
+  }
+  let ignlog = fs_write_text(log_path, "");
+  let ignmode = fs_remove(mode_path);
+  spawn fake_dns(TEST_PORT, log_path, mode_path);
+  sleep_ms(100);
+  let servers = "127.0.0.1:" + str(TEST_PORT);
+  let init_cache = resolver_cache_new_capacity(64);
+  // RSA DKIM sign + verify through the fake resolver
+  let mod = buffer(516);
+  let d = buffer(516);
+  let e = 0;
+  check(rsa_read_private_pem(test_key_pem(), ref mod, ref d, ref e), "parse key");
+  check(e == 65537, "rsa e");
+  let raw = mime_build("Alice <alice@example.com>", "bob@other.example",
+                       "Teste DKIM", "Mon, 01 Jan 2026 00:00:00 +0000",
+                       "<abc@example.com>", "corpo da mensagem", "");
+  let signed = dkim_sign(raw, "example.com", "sel", "rsa-sha256", mod, d);
+  check(has_prefix(signed, "DKIM-Signature:"), "dkim header added");
+  let res = dkim_verify_all_cached(signed, servers, ref init_cache, 1000);
+  check(len(res) == 1, "one dkim result got " + str(len(res)));
+  check(has_entry(ref res, "pass example.com"), "dkim pass: " + get(ref res, 0));
+  // tamper body -> fail
+  let tampered = signed + "x";
+  let res2 = dkim_verify_all_cached(tampered, servers, ref init_cache, 1000);
+  check(len(res2) == 1 && has_entry(ref res2, "fail"), "dkim tamper fails");
+  // SPF
+  check(spf_evaluate_cached("203.0.113.5", "mx.example.com", "user@example.com",
+                            servers, ref init_cache, 1000) == "pass", "spf direct ip4");
+  check(spf_evaluate_cached("198.51.100.7", "mx.example.com", "user@example.com",
+                            servers, ref init_cache, 1000) == "pass", "spf include pass");
+  let rfail = spf_evaluate_cached("192.0.2.1", "mx.example.com", "user@example.com",
+                                  servers, ref init_cache, 1000);
+  check(rfail == "fail", "spf -all");
+  check(spf_evaluate_cached("203.0.113.5", "mx.example.com", "user@unknown.example",
+                            servers, ref init_cache, 1000) == "none", "spf none");
+  // DMARC
+  check(dmarc_policy_cached("example.com", servers, ref init_cache, 1000) == "reject",
+        "dmarc policy");
+  check(dmarc_evaluate_cached("example.com", "example.com", "pass", res, servers,
+                              ref init_cache, 1000) == "pass", "dmarc pass");
+  check(dmarc_evaluate_cached("example.com", "other.example", "fail", res2, servers,
+                              ref init_cache, 1000) == "fail", "dmarc fail");
+  let empty = List[string]();
+  check(dmarc_evaluate_cached("example.com", "other.example", "none", empty, servers,
+                              ref init_cache, 1000) == "fail", "dmarc unaligned fail");
+  check(dmarc_evaluate_cached("example.com", "sub.example.com", "pass", empty, servers,
+                              ref init_cache, 1000) == "fail",
+        "dmarc strict SPF alignment rejects subdomain");
+
+  // Cached/server-list wiring for SPF, DKIM and DMARC (injected cache + clock).
+  let cache = resolver_cache_new_capacity(64);
+  let ign1 = fs_write_text(log_path, "");
+  check(spf_evaluate_cached("198.51.100.7", "mx.example.com", "user@example.com",
+                            servers, ref cache, 1000) == "pass", "cached SPF pass");
+  let q1 = "";
+  match try_read_file(log_path) { Result.Ok(t) => { q1 = t; } Result.Err(e) => { } }
+  check(count_occ(q1, "|example.com:16|") == 1 && count_occ(q1, "|inc.example.com:16|") == 1,
+        "SPF queried TXT once each: " + q1);
+  check(spf_evaluate_cached("198.51.100.7", "mx.example.com", "user@example.com",
+                            servers, ref cache, 2000) == "pass", "cached SPF hit");
+  let q2 = "";
+  match try_read_file(log_path) { Result.Ok(t) => { q2 = t; } Result.Err(e) => { } }
+  check(count_occ(q2, "|example.com:16|") == 1 && count_occ(q2, "|inc.example.com:16|") == 1,
+        "cache hit avoided SPF DNS queries: " + q2);
+  // DMARC evaluate + policy share the cached _dmarc TXT answer.
+  let ign2 = fs_write_text(log_path, "");
+  check(dmarc_evaluate_cached("example.com", "example.com", "pass", empty, servers,
+                              ref cache, 3000) == "pass", "cached DMARC evaluate");
+  check(dmarc_policy_cached("example.com", servers, ref cache, 3000) == "reject",
+        "cached DMARC policy");
+  let dd = dmarc_evaluate_detail_cached("example.com", "sub.example.com", "pass",
+                                        empty, servers, ref cache, 3000);
+  check(dd.result == "fail" && !dd.spf_aligned && !dd.dkim_aligned &&
+        dd.spf_result == "pass" && !dd.dkim_failed,
+        "DMARC detail reports strict SPF alignment failure");
+  let q3 = "";
+  match try_read_file(log_path) { Result.Ok(t) => { q3 = t; } Result.Err(e) => { } }
+  check(count_occ(q3, "|_dmarc.example.com:16|") == 1,
+        "DMARC record fetched once for evaluate+policy: " + q3);
+  // DKIM key TXT lookup shares the same cache/server wiring.
+  let res3 = dkim_verify_all_cached(signed, servers, ref cache, 5000);
+  check(has_entry(ref res3, "pass example.com"), "cached DKIM verify");
+  // SPF TTL expiry: cached pass survives before TTL even after server changes
+  // record, then requeries at expiry and sees the new fail record.
+  let ign3 = fs_write_text(log_path, "");
+  check(spf_evaluate_cached("203.0.113.5", "mx.example.com", "user@dynamic.example.com",
+                            servers, ref cache, 10000) == "pass", "dynamic SPF initial pass");
+  let ign4 = fs_write_text(mode_path, "changed");
+  check(spf_evaluate_cached("203.0.113.5", "mx.example.com", "user@dynamic.example.com",
+                            servers, ref cache, 11000) == "pass", "dynamic SPF cached before ttl");
+  let q4 = "";
+  match try_read_file(log_path) { Result.Ok(t) => { q4 = t; } Result.Err(e) => { } }
+  check(count_occ(q4, "|dynamic.example.com:16|") == 1, "dynamic SPF query count before ttl: " + q4);
+  check(spf_evaluate_cached("203.0.113.5", "mx.example.com", "user@dynamic.example.com",
+                            servers, ref cache, 70001) == "fail", "dynamic SPF expired requery fail");
+  let q5 = "";
+  match try_read_file(log_path) { Result.Ok(t) => { q5 = t; } Result.Err(e) => { } }
+  check(count_occ(q5, "|dynamic.example.com:16|") == 2, "dynamic SPF query count after ttl: " + q5);
+  let ign_rm = fs_remove(log_path);
+  let ign_rm2 = fs_remove(mode_path);
+  print("ok");
+}

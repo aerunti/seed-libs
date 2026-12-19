@@ -1,0 +1,110 @@
+// android_shim_test.sd — pure Seed tests for the Android shim
+// (src/gui_platform/android.sd): lifecycle, surface/insets, touch pointers,
+// key/IME, event queue and bounded clipboard. No C.
+import "../src/gui_platform/android.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("android shim test failed");
+  }
+}
+
+fn main() {
+  let s = gui_android_open();
+  check(s == 1, "open");
+  check(gui_android_lifecycle_state() == 0 && gui_android_visible() == 0,
+    "starts created and hidden");
+  check(gui_android_lifecycle(2) == -1, "resume before start refused");
+  check(gui_android_lifecycle(1) == 0 && gui_android_lifecycle(2) == 0,
+    "start and resume");
+  check(gui_android_lifecycle_state() == 2 && gui_android_visible() == 1,
+    "resumed is visible");
+  check(gui_android_surface(1080, 2400, 420) == 1, "surface change queued");
+  check(gui_android_width() == 1080 && gui_android_height() == 2400 &&
+        gui_android_dpi() == 420, "surface stored");
+  check(gui_android_surface(1080, 2400, 420) == 0, "unchanged surface not queued");
+  check(gui_android_surface(0, 2400, 420) == -1, "zero width refused");
+  check(gui_android_surface(1080, 2400, 0) == -1, "zero dpi refused");
+  check(gui_android_insets(128, 48, 10, 10) == 0, "insets");
+  check(gui_android_safe_width() == 1060 && gui_android_safe_height() == 2224,
+    "safe area");
+  check(gui_android_insets(3000, 0, 0, 0) == -1,
+    "insets beyond surface refused");
+  check(gui_android_insets(-1, 0, 0, 0) == -1, "negative insets refused");
+
+  // Drain lifecycle and surface events.
+  check(gui_android_next_event() == 1 &&
+        gui_android_event_kind() == 1 && gui_android_event_code() == 1,
+    "start event");
+  check(gui_android_next_event() == 1 &&
+        gui_android_event_kind() == 1 && gui_android_event_code() == 2,
+    "resume event");
+  check(gui_android_next_event() == 1 &&
+        gui_android_event_kind() == 5, "surface event queued");
+  check(gui_android_next_event() == 0, "queue empty");
+
+  // Touch: tap/drag relative to press origin, bounds and pointer rules.
+  check(gui_android_touch(0, 1, 100, 100) == 0, "down");
+  check(gui_android_touch(0, 1, 120, 120) == -1, "duplicate pointer refused");
+  check(gui_android_touch(0, 2, 2000, 10) == -1, "out of bounds down refused");
+  check(gui_android_touch(2, 1, 120, 100) == 0, "move");
+  check(gui_android_touch(1, 1, 130, 105) == 0, "up far from origin");
+  check(gui_android_next_event() == 1 && gui_android_event_code() == 0,
+    "down event");
+  check(gui_android_next_event() == 1 && gui_android_event_code() == 2 &&
+        gui_android_event_x() == 120, "move event");
+  check(gui_android_next_event() == 1 && gui_android_event_code() == 1 &&
+        gui_android_event_result() == 1,
+    "far up is a drag against the origin");
+  check(gui_android_touch(0, 3, 50, 50) == 0 &&
+        gui_android_touch(1, 3, 53, 54) == 0, "small tap");
+  check(gui_android_next_event() == 1 && gui_android_next_event() == 1 &&
+        gui_android_event_result() == 0, "small up is a tap");
+
+  // Multiple pointers and pause cancels them.
+  check(gui_android_touch(0, 4, 10, 10) == 0 &&
+        gui_android_touch(0, 5, 20, 20) == 0, "two pointers");
+  check(gui_android_touch(3, 4, 10, 10) == 0, "cancel one pointer");
+  check(gui_android_touch(2, 4, 15, 15) == -1, "cancelled pointer gone");
+  check(gui_android_touch(2, 5, 25, 25) == 0, "other pointer survives");
+  check(gui_android_lifecycle(3) == 0, "pause");
+  check(gui_android_visible() == 0, "paused hidden");
+  check(gui_android_touch(1, 5, 25, 25) == -1, "pause cancelled pointers");
+  while gui_android_next_event() == 1 { }
+
+  // Surface resize also cancels stale pointers.
+  check(gui_android_lifecycle(2) == 0, "resume again");
+  check(gui_android_touch(0, 6, 10, 10) == 0, "pointer before resize");
+  check(gui_android_surface(800, 600, 240) == 1, "resize");
+  check(gui_android_touch(2, 6, 11, 11) == -1, "resize cancelled pointers");
+  check(gui_android_lifecycle(3) == 0, "pause before stop");
+  check(gui_android_lifecycle(4) == 0 &&
+        gui_android_lifecycle(5) == 0, "stop and destroy");
+  check(gui_android_lifecycle(1) == -1, "destroyed is terminal");
+
+  // Key, IME and bounded clipboard.
+  check(gui_android_open() == 1, "reopen");
+  check(gui_android_key(29, 97) == 0 &&
+        gui_android_key(-1, 0) == -1, "key");
+  check(gui_android_ime(3, "にほ") == 0, "ime preedit");
+  let long = "a";
+  while len(long) < 257 { long = long + "a"; }
+  check(gui_android_ime(0, long) == -1, "overlong ime refused");
+  while gui_android_next_event() == 1 { }
+  check(gui_android_key(67, 8) == 0, "backspace");
+  check(gui_android_next_event() == 1 && gui_android_event_kind() == 3 &&
+        gui_android_event_code() == 67 && gui_android_event_x() == 8,
+    "key event payload");
+  check(gui_android_ime(2, "にほ") == 0, "ime again");
+  check(gui_android_next_event() == 1 && gui_android_event_kind() == 4 &&
+        gui_android_event_code() == 2, "ime cursor");
+  check(gui_android_event_text() == "にほ", "ime text");
+  check(gui_android_clipboard_set("olá") == 0, "clipboard set");
+  check(gui_android_clipboard_get() == "olá", "clipboard get");
+  let big = "b";
+  while len(big) < 4097 { big = big + "b"; }
+  check(gui_android_clipboard_set(big) == -1, "overlong clipboard refused");
+  check(gui_android_close() == 0, "close");
+  print("ok");
+}

@@ -1,0 +1,120 @@
+import "../src/mailstore.sd";
+import "../../fs/src/fs.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { print("FAIL: " + msg); die("mailstore test failed: " + msg); }
+}
+
+fn main() {
+  let tmp = "";
+  match fs_temp_dir("ms-test-") {
+    Result.Ok(p) => { tmp = p; }
+    Result.Err(e) => { die("tmp: " + e); }
+  }
+  let db = mailstore_open(tmp, "u1");
+  check(db != 0, "open");
+  let inbox = mailstore_mailbox_id(db, "INBOX");
+  check(inbox >= 0, "inbox exists");
+  let junk = mailstore_mailbox_id(db, "junk");
+  check(junk == mailstore_mailbox_id(db, "Junk"), "mailbox names ci");
+  let raw = "From: a@example.com\r\nTo: b@example.com\r\nSubject: Olá\r\n\r\ncorpo com palavra única xyz\r\n";
+  let u1 = mailstore_append(db, tmp, "u1", inbox, raw, 0, 1700000000);
+  check(u1 == 1, "append uid 1 got " + str(u1));
+  let u2 = mailstore_append(db, tmp, "u1", inbox, raw, 1, 1700000100);
+  check(u2 == 2, "append uid 2");
+  check(mailstore_message_count(db, inbox) == 2, "count 2");
+  let u3 = mailstore_append(db, tmp, "u1", inbox, "Subject: other\r\n\r\nno match here\r\n", 0, 1700000200);
+  check(u3 == 3, "append uid 3");
+  let m = MailstoreMsg { uid: 0, flags: 0, size: 0, internal_date: 0, sha256: "", msg_id: 0, modseq: 0 };
+  check(mailstore_get(db, inbox, 2, ref m), "get 2");
+  check(m.flags == 1 && m.uid == 2, "fields");
+  check(mailstore_read_raw(tmp, "u1", m.sha256) == raw, "blob read");
+  // search
+  let found = List[int]();
+  check(mailstore_search(db, inbox, "única", true, true, ref found), "search");
+  check(len(found) == 2 && get(ref found, 0) == 1 && get(ref found, 1) == 2, "search finds 1,2 got " + str(len(found)));
+  // flags + expunge
+  check(mailstore_set_flags(db, inbox, 2, 8), "mark deleted");
+  let n = mailstore_expunge(db, tmp, "u1", inbox);
+  check(n == 1, "expunge 1 got " + str(n));
+  check(mailstore_message_count(db, inbox) == 2, "count after expunge");
+  // arbitrary keywords persist, copy with the message and can be cleared
+  let kws = List[string]();
+  push(ref kws, "important");
+  push(ref kws, "Project_X");
+  check(mailstore_set_keywords(db, inbox, 1, kws), "set keywords");
+  check(mailstore_has_keyword(db, inbox, 1, "important"), "has keyword");
+  check(!mailstore_has_keyword(db, inbox, 1, "missing"), "missing keyword");
+  let got_kws = List[string]();
+  check(mailstore_keywords(db, inbox, 1, ref got_kws), "get keywords");
+  check(len(got_kws) == 2 && get(ref got_kws, 0) == "Project_X" &&
+        get(ref got_kws, 1) == "important", "keywords sorted");
+  // copy shares blob, refcount remains, and keywords copy with the message
+  let draft = mailstore_mailbox_id(db, "Drafts");
+  let c1 = mailstore_copy(db, tmp, "u1", inbox, 1, draft);
+  check(c1 == 1, "copy uid 1");
+  check(mailstore_message_count(db, draft) == 1, "draft count");
+  let gid_src = mailstore_gid(db, inbox, 1);
+  let gid_copy = mailstore_gid(db, draft, 1);
+  check(gid_src > 0 && gid_copy == gid_src, "copy preserves email gid");
+  let members = List[MailstoreMember]();
+  check(mailstore_email_members(db, gid_src, ref members) && len(members) == 2,
+        "email members count");
+  let c1_kws = List[string]();
+  check(mailstore_keywords(db, draft, 1, ref c1_kws), "copied keywords");
+  check(len(c1_kws) == 2 && get(ref c1_kws, 0) == "Project_X" &&
+        get(ref c1_kws, 1) == "important", "copy preserves keywords");
+  let clear_kws = List[string]();
+  check(mailstore_set_keywords(db, inbox, 1, clear_kws), "clear keywords");
+  check(!mailstore_has_keyword(db, inbox, 1, "important"), "cleared keyword");
+  let still_kws = List[string]();
+  check(mailstore_keywords(db, draft, 1, ref still_kws), "copy keywords remain");
+  check(len(still_kws) == 2, "copy keywords independent");
+  // delete original message; copied blob must remain readable
+  let m1 = MailstoreMsg { uid: 0, flags: 0, size: 0, internal_date: 0, sha256: "", msg_id: 0, modseq: 0 };
+  check(mailstore_get(db, draft, 1, ref m1), "copy get");
+  check(mailstore_read_raw(tmp, "u1", m1.sha256) == raw, "shared blob present");
+  let x = mailstore_delete_message(db, tmp, "u1", inbox, 1);
+  check(x, "delete src");
+  let members2 = List[MailstoreMember]();
+  check(mailstore_email_members(db, gid_src, ref members2) && len(members2) == 1,
+        "email gid survives removing one membership");
+  check(mailstore_read_raw(tmp, "u1", m1.sha256) == raw, "shared blob remains after src delete");
+  // usage
+  let ub = 0;
+  let um = 0;
+  check(mailstore_usage(db, ref ub, ref um), "usage");
+  check(um == 2, "usage msgs got " + str(um));
+  // mailbox create/rename/delete
+  let id = mailstore_mailbox_create(db, "Archive", "");
+  check(id >= 0, "create Archive");
+  check(mailstore_mailbox_create(db, "archive", "") < 0, "create existing refused (ci)");
+  check(mailstore_mailbox_rename(db, "Archive", "Old"), "rename");
+  check(mailstore_mailbox_id(db, "Old") >= 0, "renamed exists");
+  check(mailstore_mailbox_delete(db, tmp, "u1", "Old"), "delete mailbox");
+  check(mailstore_mailbox_id(db, "Old") < 0, "deleted gone");
+  check(!mailstore_mailbox_delete(db, tmp, "u1", "INBOX"), "INBOX protected");
+  // Full-text index beyond the old 64 KiB cap, including COPY preservation.
+  let big = Buf();
+  let bi = 0;
+  while bi < 70000 { append_u8(ref big, 97); bi = bi + 1; }
+  let big_raw = "From: big@example.com\r\nSubject: big\r\n\r\n" +
+                str(bytes(big)) + " TAIL-BEYOND-CAP\r\n";
+  let ubig = mailstore_append(db, tmp, "u1", inbox, big_raw, 0, 1700000300);
+  check(ubig == 4, "append big uid got " + str(ubig));
+  let big_found = List[int]();
+  check(mailstore_search(db, inbox, "tail-beyond-cap", true, true, ref big_found),
+        "search big message");
+  check(len(big_found) == 1 && get(ref big_found, 0) == 4,
+        "search finds marker beyond 64 KiB got " + str(len(big_found)));
+  let big_copy = mailstore_copy(db, tmp, "u1", inbox, 4, draft);
+  check(big_copy == 2, "copy big uid got " + str(big_copy));
+  let big_copy_found = List[int]();
+  check(mailstore_search(db, draft, "tail-beyond-cap", true, true, ref big_copy_found),
+        "search big copy");
+  check(len(big_copy_found) == 1 && get(ref big_copy_found, 0) == 2,
+        "search copy preserves full text index");
+  mailstore_close(db);
+  let ign = fs_remove(tmp + "/accounts/u1/index.db");
+  print("ok");
+}

@@ -1,0 +1,124 @@
+import "std.os";
+
+extern fn sgp_open() -> int from "libseed_gui_windows.dll";
+extern fn sgp_close(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_flush(platform: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_create(platform: int, parent: int, x: int, y: int,
+                            width: int, height: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_window_destroy(platform: int, window: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_window_show(platform: int, window: int, visible: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_window_fill(platform: int, window: int, rgb: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_window_text(platform: int, window: int, x: int, y: int,
+                          text: ptr u8, length: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_window_pixel(platform: int, window: int, x: int, y: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_text_shaping_available() -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_text_directwrite_available() -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_text_width(platform: int, text: ptr u8, length: int) -> int
+  from "libseed_gui_windows.dll";
+
+fn width(platform: int, text: string) -> int {
+  let raw = bytes(text);
+  let width = 0;
+  unsafe {
+    width = sgp_text_width(platform, bytes_ptr(raw), len(raw));
+  }
+  return width;
+}
+
+fn main() {
+  let platform = 0;
+  unsafe { platform = sgp_open(); }
+  if platform == 0 { die("Windows open failed"); }
+  let shaping = 0;
+  unsafe { shaping = sgp_text_shaping_available(); }
+  print("WINDOWS_SHAPING=" + str(shaping));
+  if shaping != 1 { die("Uniscribe shaping is not available on Windows"); }
+  let directwrite = 0;
+  unsafe { directwrite = sgp_text_directwrite_available(); }
+  print("WINDOWS_DIRECTWRITE=" + str(directwrite));
+  if directwrite != 1 {
+    die("DirectWrite/color emoji fallback is not available on Windows");
+  }
+  let latin = width(platform, "abc 123");
+  let arabic = width(platform, "مرحبا");
+  let family = width(platform, "👩‍👩‍👧‍👦");
+  let separate = width(platform, "👩👩👧👦");
+  let isolated = width(platform, "م") + width(platform, "ر") +
+    width(platform, "ح") + width(platform, "ب") + width(platform, "ا");
+  print("WINDOWS_WIDTHS latin=" + str(latin) + " arabic=" + str(arabic) +
+    " isolated=" + str(isolated) + " family=" + str(family) +
+    " separate=" + str(separate));
+  if latin <= 0 || arabic <= 0 {
+    die("Uniscribe shaped text width is empty");
+  }
+  if arabic >= isolated {
+    die("Arabic shaped width did not contract: " + str(arabic) + " >= " +
+      str(isolated));
+  }
+  if family <= 0 || separate <= 0 || family > separate {
+    die("emoji ZWJ shaping width mismatch: " + str(family) + " / " +
+      str(separate));
+  }
+
+  let window = 0;
+  unsafe { window = sgp_window_create(platform, 0, 10, 10, 360, 120); }
+  if window == 0 { die("Windows window create failed"); }
+  let ignored = 0;
+  unsafe {
+    ignored = sgp_window_show(platform, window, 1);
+    ignored = sgp_window_fill(platform, window, 0xFFFFFF);
+  }
+  let sample = "abc مرحبا 👩‍👩‍👧‍👦 🌱";
+  let raw = bytes(sample);
+  unsafe {
+    ignored = sgp_window_text(platform, window, 16, 28, bytes_ptr(raw),
+      len(raw));
+    ignored = sgp_flush(platform);
+  }
+  let ink = 0;
+  let color_pixels = 0;
+  let x = 10;
+  while x < 340 {
+    let y = 10;
+    while y < 80 {
+      let pixel = 0;
+      unsafe { pixel = sgp_window_pixel(platform, window, x, y); }
+      if pixel >= 0 {
+        let red = (pixel >> 16) & 255;
+        let green = (pixel >> 8) & 255;
+        let blue = pixel & 255;
+        if red < 160 && green < 160 && blue < 160 { ink = ink + 1; }
+        let lo = red;
+        if green < lo { lo = green; }
+        if blue < lo { lo = blue; }
+        let hi = red;
+        if green > hi { hi = green; }
+        if blue > hi { hi = blue; }
+        if hi - lo >= 40 { color_pixels = color_pixels + 1; }
+      }
+      y = y + 1;
+    }
+    x = x + 1;
+  }
+  print("WINDOWS_TEXT_INK=" + str(ink));
+  print("WINDOWS_COLOR_PIXELS=" + str(color_pixels));
+  if ink < 20 { die("DirectWrite/Uniscribe shaped text produced too few pixels"); }
+  if color_pixels < 8 {
+    die("DirectWrite color emoji fallback produced too few colored pixels: " +
+      str(color_pixels));
+  }
+  unsafe {
+    ignored = sgp_window_destroy(platform, window);
+    ignored = sgp_close(platform);
+  }
+  print("PASS: Windows DirectWrite/Uniscribe shaping, bidi and color emoji pixels/metrics");
+  print("windows-text-native: ok");
+}

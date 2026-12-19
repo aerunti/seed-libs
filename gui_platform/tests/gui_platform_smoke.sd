@@ -1,0 +1,27 @@
+import "../src/gui_platform.sd";
+
+fn val(result: Result[int, string], msg: string) -> int {
+  match result {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(msg + ": " + e); }
+  }
+  return 0;
+}
+
+fn main() {
+  let p = val(gui_platform_open(), "open");
+  let dpi = val(gui_platform_dpi(p), "dpi");
+  if dpi < 48 || dpi > 300 { die("unexpected dpi " + str(dpi)); }
+  let w = val(gui_platform_window_create(p, 0, 10, 10, 240, 120), "window");
+  val(gui_platform_window_close_protocol(p, w), "close protocol");
+  val(gui_platform_window_show(p, w, true), "show");
+  val(gui_platform_window_fill(p, w, 0x00ff00), "fill");
+  val(gui_platform_window_text(p, w, 4, 18, "Seed"), "text");
+  val(gui_platform_flush(p), "flush");
+  let pixel = val(gui_platform_window_pixel(p, w, 2, 2), "pixel");
+  if pixel != 0x00ff00 {
+    die("pixel was " + str(pixel));
+  }
+  val(gui_platform_close(p), "close");
+  print("ok");
+}

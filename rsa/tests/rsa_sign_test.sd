@@ -1,0 +1,72 @@
+import "../src/rsa.sd";
+import "../../crypto/src/crypto.sd";
+
+fn check(ok: bool, msg: string) { if !ok { die("rsa sign test failed: " + msg); } }
+fn key_pem() -> string {
+  return "-----BEGIN RSA PRIVATE KEY-----\r\n" + "\r\n" +
+    "MIIEpAIBAAKCAQEAsiZoRaTHbyV9tEI5ewSO7ViatEFP0zryuTQ4mxlBjep74r2v\r\n" + "\r\n" +
+    "kPgtldn4U49C15kOvkkVestnm5ZLRa2qjKSSpBiI5c3EWGh2gqStvUo/uOaYj02z\r\n" + "\r\n" +
+    "vCWi2vXSyn3kC5UF6YDuhHz6muHN9HvAY30zjo/aJbVkLNXMOoSmb2BmMTAdl/yt\r\n" + "\r\n" +
+    "x0mY+vrtL85/4OEoEdjehsMYi2itqyVK3ab93Xnry0Tf1S0z7He/nUGjlE4HYihU\r\n" + "\r\n" +
+    "URvkrQWHzV7d8PtRSrvjwKT/7IWsskufG/x4KFPTFCxMJx/r/wQsIE2MDoudeH9r\r\n" + "\r\n" +
+    "8XUEZTg3IhryD3MBBjqbranZ8zcXcFkzf4umLwIDAQABAoIBAAxR/v4UrOeGi+X5\r\n" + "\r\n" +
+    "JSkudy/6OQtkROqny1Im8WSQij8P9gIH+j9Sr9xgLFNNt2KvpscJc4nVd/8uQAW7\r\n" + "\r\n" +
+    "7UKNaHLJcOuWSmY5eztXu4g5Z/oX6yRl9vB5GIUqC6o4q0UTHks4FnFlL0j3esXV\r\n" + "\r\n" +
+    "/8fMSHzV0qau9RRAs5S3HceFaYEsjtAG/TRK6Jpo5VF8a6n2FAZkWCXuBlEzkShv\r\n" + "\r\n" +
+    "L1IwgI1UXJZ91AUJn1KLgGfuqnmf7lkh9H2g8qXgsiIJiw4rwTOKkzp2rAPELzbh\r\n" + "\r\n" +
+    "ucDBoa2jOFaP7B5Vpmd5iFcK3jOLGvimoGDtIgA0pJU5CMJ2gXlTfDmpgFxz4TAJ\r\n" + "\r\n" +
+    "nqe1YjkCgYEA1zhbI34ra7C6uW5ElG0RNOx7dgFtcma1zcmAd1mtDoVlnQHkEb0Q\r\n" + "\r\n" +
+    "/47xJmv2pAhT7Amfexdw6JAwN1OjGSeOF4DBMrysZShOiyPxOWcxzgDXQUsH49TZ\r\n" + "\r\n" +
+    "mnn5ReX5kRCUmY2lXJeoBpgm6w7g+nxNiZZ1UjgjM9YNgoAGT1BctwMCgYEA0+fl\r\n" + "\r\n" +
+    "7ZXygKjtBJvXdmXgJHKrV9yXUygwOk+KXkrE2wA3JMWDiDahmOB7dIeFCi/Uhz5i\r\n" + "\r\n" +
+    "dhopyt6IKGzfpibI+IjKp/6vqG3vh84zgEhSjqG9kGLMjobuEasAtIcm7kw7q2wW\r\n" + "\r\n" +
+    "wj0xAhftf7VMRMJQQ/PPvinfegDU/ZGhpWTvJmUCgYEAuBx92t8URgvpsLej81Va\r\n" + "\r\n" +
+    "YuvqsgiGmFdFL8YxH+iXItT7GFWFxab346dkpHm3hJubL1EMHUDwVgMDPFFQNTSh\r\n" + "\r\n" +
+    "WXnLzJua3u6cQmt88J5W/OO7QR/un/h2LrApjqIt3OtSNAn4bD1QgFOo92zDCYVM\r\n" + "\r\n" +
+    "z2bm9m8PrkhvRjQ/MZqNtgECgYBaBhC2aJeHdTyMUrCsigc5NMX6I6reFxq2Cwib\r\n" + "\r\n" +
+    "mmQbLfI/WvHQMnVgfy2zicdJVpyRgD1QMzlCCFwL4IT7D0sd2u9Ng3OYuGukZEOY\r\n" + "\r\n" +
+    "4iDAm5Hu/yor+sK1GtLH3wr4/cXzw42/o0NowkWRlbH7HBoBZFkDTsK0EBpsRyxH\r\n" + "\r\n" +
+    "GaRHyQKBgQCuA3/v8vTk7JR5YqaHImL2Bu3TQEanm8t9bjYnujethUe/jpj9OBib\r\n" + "\r\n" +
+    "TfaZlunI+Ou1o7Iu5emDJdrxLNb66sSOnXTsAuVLunAsdH1VjhaWH8axImEWsm3J\r\n" + "\r\n" +
+    "PgopRh3JIWVp3ztKM7gJ9oOp2ktsbfYN5JkG2kf2T63Cb4zOlBedyw==\r\n" + "\r\n" +
+    "-----END RSA PRIVATE KEY-----\r\n";
+}
+
+fn main() {
+  let mod = buffer(516);
+  let d = buffer(516);
+  let e = 0;
+  check(rsa_read_private_pem(key_pem(), ref mod, ref d, ref e), "parse pem");
+  check(e == 65537, "e value");
+  let msg = bytes("seed rsa sign vector");
+  let sig = buffer(516);
+  let slen = 0;
+  check(rsa_sign_message(mod, d, msg, ref sig, ref slen), "sign");
+  check(slen == 256, "sig len");
+  let ctx = bn_new(mod);
+  check(bn_valid(ref ctx), "ctx");
+  check(rsa_verify_sha256(ref ctx, e, sha256(msg), sig[0 .. slen]), "verify own signature");
+  let bad = sha256(bytes("other"));
+  check(!rsa_verify_sha256(ref ctx, e, bad, sig[0 .. slen]), "reject other digest");
+  let salt = buffer(32);
+  let i = 0;
+  while i < 32 { salt[i] = (i * 7 + 3) & 255; i = i + 1; }
+  let pss_sig = buffer(516);
+  let pss_len = 0;
+  check(rsa_sign_pss_sha256(mod, d, sha256(msg), salt, ref pss_sig, ref pss_len), "pss sign");
+  check(pss_len == 256, "pss sig len");
+  check(rsa_verify_pss_sha256(ref ctx, e, sha256(msg), pss_sig[0 .. pss_len], 32),
+        "verify pss signature");
+  check(rsa_verify_pss_sha256(ref ctx, e, sha256(msg), pss_sig[0 .. pss_len], 0 - 1),
+        "verify pss with detected salt length");
+  check(!rsa_verify_pss_sha256(ref ctx, e, sha256(bytes("other")),
+                               pss_sig[0 .. pss_len], 32),
+        "reject pss other digest");
+  check(!rsa_verify_pss_sha256(ref ctx, e, sha256(msg), pss_sig[0 .. pss_len], 0),
+        "reject pss wrong salt length");
+  let bad_sig = clone(pss_sig);
+  bad_sig[10] = bad_sig[10] ^ 1;
+  check(!rsa_verify_pss_sha256(ref ctx, e, sha256(msg), bad_sig[0 .. pss_len], 32),
+        "reject tampered pss signature");
+  print("ok");
+}

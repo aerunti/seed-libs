@@ -1,0 +1,165 @@
+// Concurrency worker for PostgreSQL account-status vs session-creation
+// serialization. Driven by seed-apps/seed-web/tools/pg-concurrency-check.sh.
+//
+//   setup     resets the auth tables, migrates, creates race@example.test
+//   toggle N  B. N times deactivate+reactivate the account
+//   create N  B. N times attempt to create a session for the account
+//   finalize  de activates the account and requires zero active sessions
+import "../src/web_auth_persist.sd";
+
+fn race_email() -> string { return "race@example.test"; }
+
+fn check(ok: bool, message: string) {
+  if !ok { die("web_auth_persist concurrency failed: " + message); }
+}
+
+fn reset_tables(ref handle: DbHandle, ref socket: file) {
+  let tables = List[string]();
+  push(ref tables, "seedweb_external_identities");
+  push(ref tables, "seedweb_sessions");
+  push(ref tables, "seedweb_user_roles");
+  push(ref tables, "seedweb_role_permissions");
+  push(ref tables, "seedweb_roles");
+  push(ref tables, "seedweb_oidc_transactions");
+  push(ref tables, "seedweb_oidc_jwks_cache");
+  push(ref tables, "seedweb_users");
+  push(ref tables, "seedweb_migrations");
+  let i = 0;
+  while i < len(tables) {
+    let dropped = db_exec(ref handle, ref socket,
+        "drop table if exists " + get(ref tables, i) + " cascade");
+    let _ok = db_result_ok(ref dropped);
+    i = i + 1;
+  }
+}
+
+fn race_user_id(ref handle: DbHandle, ref socket: file) -> int {
+  let params = List[DbValue]();
+  push(ref params, db_text(race_email()));
+  let result = db_run(ref handle, ref socket,
+      "select id from seedweb_users where email = ?", params);
+  check(db_result_ok(ref result) && db_result_row_count(ref result) == 1,
+      "race user lookup");
+  return db_as_int(db_result_value(ref result, 0, 0));
+}
+
+fn mode_setup(ref handle: DbHandle, ref socket: file) {
+  reset_tables(ref handle, ref socket);
+  match web_auth_persist_migrate_all(ref handle, ref socket, 1000) {
+    Result.Ok(applied) => { check(applied, "migrations apply"); }
+    Result.Err(error) => { die("migration failed: " + error); }
+  }
+  let user_id = 0;
+  match web_auth_persist_user_create(ref handle, ref socket, race_email(),
+      "Race User", "race-pass", 1000, ref user_id) {
+    Result.Ok(created) => { check(created && user_id > 0, "race user created"); }
+    Result.Err(error) => { die("user create failed: " + error); }
+  }
+  print("setup ok");
+}
+
+fn mode_toggle(ref handle: DbHandle, ref socket: file, iterations: int) {
+  let user_id = race_user_id(ref handle, ref socket);
+  let i = 0;
+  while i < iterations {
+    let now = 2000 + i;
+    match web_auth_persist_user_set_active(ref handle, ref socket, user_id,
+        false, now) {
+      Result.Ok(changed) => { check(changed, "deactivation changed state"); }
+      Result.Err(error) => { die("deactivate failed: " + error); }
+    }
+    match web_auth_persist_user_set_active(ref handle, ref socket, user_id,
+        true, now + 1) {
+      Result.Ok(changed) => { check(changed, "reactivation changed state"); }
+      Result.Err(error) => { die("reactivate failed: " + error); }
+    }
+    i = i + 1;
+  }
+  print("toggled=" + str(iterations));
+}
+
+fn mode_create(ref handle: DbHandle, ref socket: file, iterations: int) {
+  let user_id = race_user_id(ref handle, ref socket);
+  let created = 0;
+  let denied = 0;
+  let i = 0;
+  while i < iterations {
+    let session_token = "";
+    match web_auth_token_new() {
+      Result.Ok(value) => { session_token = value; }
+      Result.Err(error) => { die("session token failed: " + error); }
+    }
+    let csrf_token = "";
+    match web_auth_token_new() {
+      Result.Ok(value) => { csrf_token = value; }
+      Result.Err(error) => { die("csrf token failed: " + error); }
+    }
+    match web_auth_persist_session_create(ref handle, ref socket, user_id,
+        session_token, csrf_token, 3000 + i, 600) {
+      Result.Ok(expiry) => {
+        check(expiry == 3000 + i + 600, "session expiry");
+        created = created + 1;
+      }
+      Result.Err(error) => {
+        if error == "session user is missing or inactive" {
+          denied = denied + 1;
+        } else {
+          die("unexpected session creation error: " + error);
+        }
+      }
+    }
+    i = i + 1;
+  }
+  print("created=" + str(created) + " denied=" + str(denied));
+}
+
+fn mode_finalize(ref handle: DbHandle, ref socket: file) {
+  let user_id = race_user_id(ref handle, ref socket);
+  match web_auth_persist_user_set_active(ref handle, ref socket, user_id,
+      false, 9999) {
+    Result.Ok(changed) => { }
+    Result.Err(error) => { die("final deactivate failed: " + error); }
+  }
+  let params = List[DbValue]();
+  push(ref params, db_int(user_id));
+  let active = db_run(ref handle, ref socket,
+      "select count(*) from seedweb_sessions where user_id = ? " +
+      "and revoked_at is null", params);
+  check(db_result_ok(ref active), "active session count query");
+  let active_count = db_as_int(db_result_value(ref active, 0, 0));
+  check(active_count == 0, "active sessions remain after deactivation");
+  let total = db_run(ref handle, ref socket,
+      "select count(*) from seedweb_sessions where user_id = ?", params);
+  check(db_result_ok(ref total), "total session count query");
+  let total_count = db_as_int(db_result_value(ref total, 0, 0));
+  print("active_sessions=" + str(active_count) +
+      " total_sessions=" + str(total_count));
+}
+
+fn main() {
+  let a = args();
+  if len(a) < 1 { die("usage: worker setup|toggle N|create N|finalize"); }
+  let mode = get(ref a, 0);
+  let socket = db_dummy_socket();
+  match db_socket_open_postgres("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_POSTGRES);
+      if mode == "setup" {
+        mode_setup(ref handle, ref socket);
+      } else if mode == "toggle" {
+        if len(a) != 2 { die("toggle needs iterations"); }
+        mode_toggle(ref handle, ref socket, int(get(ref a, 1)));
+      } else if mode == "create" {
+        if len(a) != 2 { die("create needs iterations"); }
+        mode_create(ref handle, ref socket, int(get(ref a, 1)));
+      } else if mode == "finalize" {
+        mode_finalize(ref handle, ref socket);
+      } else {
+        die("unknown mode: " + mode);
+      }
+      let closed = db_close(ref handle, socket);
+      check(closed, "close postgres");
+    }
+    Result.Err(error) => { die("postgres connect failed: " + error); }
+  }
+}

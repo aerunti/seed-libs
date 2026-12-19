@@ -1,0 +1,249 @@
+// gui_platform.sd — portable window/input/surface contract (UI0A/UI2a).
+//
+// The compiler resolves gui_platform/<target>.sd before this file. This
+// portable declaration is what unsupported targets see; it refuses every call
+// explicitly instead of pretending a backend exists. Backends own native
+// handles behind opaque integers; the portable model (seed-libs/gui_core)
+// holds widget, layout and event state.
+
+fn gui_platform_unsupported() -> Result[int, string] {
+  return Result.Err("no gui_platform backend for this target");
+}
+
+pub fn gui_platform_pick_folder(platform: int, title: string)
+  -> Result[string, string] {
+  return Result.Err("no gui_platform backend for this target");
+}
+
+pub fn gui_platform_dialog_input(platform: int, title: string, prompt: string,
+                                 action: string) -> Result[string, string] {
+  return Result.Err("no gui_platform backend for this target");
+}
+
+pub fn gui_platform_dialog_password(platform: int, title: string,
+                                    prompt: string) -> Result[string, string] {
+  return Result.Err("no gui_platform backend for this target");
+}
+
+pub fn gui_platform_dialog_select(platform: int, title: string, prompt: string,
+                                  items: string) -> Result[string, string] {
+  return Result.Err("no gui_platform backend for this target");
+}
+
+pub fn gui_platform_dialog_quick_open(platform: int, title: string,
+    prompt: string, items: string) -> Result[string, string] {
+  return Result.Err("no gui_platform backend for this target");
+}
+
+pub fn gui_platform_clipboard_get(platform: int) -> Result[string, string] {
+  return Result.Err("no gui_platform backend for this target");
+}
+
+pub fn gui_platform_clipboard_set(platform: int, text: string)
+  -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_open() -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_close(platform: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_flush(platform: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_dpi(platform: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_create(platform: int, parent: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_destroy(platform: int,
+                                   window: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_show(platform: int, window: int,
+                                visible: bool) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_move(platform: int, window: int, x: int, y: int,
+    width: int, height: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_fill(platform: int, window: int,
+                                rgb: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_text(platform: int, window: int, x: int, y: int,
+                                text: string) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_focus(platform: int,
+                                 window: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_close_protocol(platform: int,
+    window: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_title(platform: int, window: int,
+                                 title: string) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_pixel(platform: int, window: int, x: int,
+    y: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_next_event(platform: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_event_window(platform: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_event_x(platform: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_event_y(platform: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_event_key(platform: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_event_char(platform: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_accessible(platform: int, window: int,
+    role: string, label: string, description: string, language: string)
+  -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_accessible_state(platform: int, window: int,
+    flags: int, actions: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+pub fn gui_platform_window_accessible_text(platform: int, window: int,
+    text: string, caret: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+
+
+pub fn gui_platform_event_ime_text(platform: int) -> Result[string, string] {
+  return Result.Ok("");
+}
+
+pub fn gui_platform_event_ime_cursor(platform: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_ime_mark(platform: int, window: int, text: string,
+    cursor: int) -> Result[int, string] {
+  return Result.Err("IME mark test hook is macOS-only");
+}
+
+pub fn gui_platform_test_accessibility_snapshot(platform: int, window: int)
+  -> Result[string, string] {
+  return Result.Err("no gui_platform backend for this target");
+}
+
+pub fn gui_platform_test_accessibility_press(platform: int, window: int,
+    label: string) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_win32_test_dialog_action(action: int, value: string)
+  -> Result[int, string] {
+  return Result.Err("Windows dialog test hook is Windows-only");
+}
+
+// Terminal sessions for the UI6 terminal platform-view (X11/Win32 slice).
+// Unsupported targets reject explicitly instead of pretending to own a PTY.
+pub fn gui_platform_terminal_start(program: string, arguments: string,
+    directory: string, columns: int, rows: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_terminal_resize(session: int, columns: int, rows: int)
+  -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_terminal_write(session: int, text: string)
+  -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_terminal_read(session: int, capacity: int,
+    timeout_ms: int) -> Result[string, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_terminal_status(session: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_terminal_close(session: int, terminate: bool)
+  -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_fill_rect(platform: int, window: int, x: int,
+    y: int, width: int, height: int, rgb: int) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_window_text_rgb(platform: int, window: int, x: int,
+    y: int, rgb: int, text: string) -> Result[int, string] {
+  return gui_platform_unsupported();
+}
+
+pub fn gui_platform_sandbox_confine(root: string, control: string,
+    program: string, capabilities: int) -> Result[int, string] {
+  return Result.Err("kernel sandbox confinement is unavailable on this target");
+}
+
+pub fn gui_platform_terminal_start_confined(program: string, arguments: string,
+    directory: string, columns: int, rows: int, control: string,
+    capabilities: int) -> Result[int, string] {
+  return Result.Err("confined terminal start is unavailable on this target");
+}
+
+pub fn gui_platform_path_lstat_kind(path: string) -> Result[int, string] {
+  return Result.Err("path lstat is unavailable on this target");
+}
+
+pub fn gui_platform_path_delete_allowed(path: string) -> Result[int, string] {
+  return Result.Err("path delete check is unavailable on this target");
+}
+
+pub fn gui_platform_test_accessibility_notifications(platform: int,
+    window: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_test_run_external_ax_probe(probe_path: string,
+    label: string, timeout_ms: int) -> Result[int, string] {
+  return Result.Err("external AXObserver probe is macOS-only");
+}

@@ -12,6 +12,21 @@ fn parse_local(ref d: JsonDoc) {
   json_parse_into_fatal(ref d, text);
 }
 
+// Caller-side schema check: root object, exactly two known fields, a string
+// name, a non-negative integer count and no unknown field. The DOM stays
+// schema-free; this test pins the pattern a script uses to validate one.
+fn schema_ok(ref d: JsonDoc) -> bool {
+  if json_kind(ref d, 0) != 6 { return false; }
+  if json_object_len(ref d, 0) != 2 { return false; }
+  let name = json_object_get(ref d, 0, "name");
+  if name < 0 || json_kind(ref d, name) != 4 { return false; }
+  let count = json_object_get(ref d, 0, "count");
+  if count < 0 || json_kind(ref d, count) != 3 { return false; }
+  if json_int(ref d, count) < 0 { return false; }
+  if json_object_get(ref d, 0, "extra") >= 0 { return false; }
+  return true;
+}
+
 fn main() {
   let input = "{\"a\":1.25e+2,\"b\":[true,false,null,\"x\\n\"],\"c\":{\"n\":-2},\"e\":{},\"f\":[],\"k\\u0065y\":\"plain\"}";
   let d = json_new();
@@ -103,5 +118,22 @@ fn main() {
     Result.Err(error) => { check(error == "JSON document is empty",
         "safe parse reports empty documents"); }
   }
+
+  // Schema checks stay with the caller; pin the shapes that pass and fail.
+  let schema = json_new();
+  json_parse_into_fatal(ref schema, "{\"name\":\"seed\",\"count\":2}");
+  check(schema_ok(ref schema), "schema accepts a valid document");
+  let missing = json_new();
+  json_parse_into_fatal(ref missing, "{\"name\":\"seed\"}");
+  check(!schema_ok(ref missing), "schema refuses a missing field");
+  let wrong = json_new();
+  json_parse_into_fatal(ref wrong, "{\"name\":7,\"count\":2}");
+  check(!schema_ok(ref wrong), "schema refuses a wrong field type");
+  let negative = json_new();
+  json_parse_into_fatal(ref negative, "{\"name\":\"seed\",\"count\":-2}");
+  check(!schema_ok(ref negative), "schema refuses a negative count");
+  let extra = json_new();
+  json_parse_into_fatal(ref extra, "{\"name\":\"seed\",\"count\":2,\"extra\":1}");
+  check(!schema_ok(ref extra), "schema refuses an unknown field");
   print("ok");
 }

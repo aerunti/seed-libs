@@ -91,10 +91,23 @@ fn smtp_date(seconds: int) -> string {
        + smtp_two(dt.second) + " +0000";
 }
 
+fn smtp_strip_crlf(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c != 13 && c != 10 { out = out + str(rune(c)); }
+    i = i + 1;
+  }
+  return out;
+}
 // A MIME message: text/plain, or multipart/alternative when an HTML part is
 // given. Headers are CRLF-terminated; the body is base64.
 pub fn mail_build(from_addr: string, to: string, subject: string,
                   text: string, html: string) -> string {
+  let from_addr = smtp_strip_crlf(from_addr);
+  let to = smtp_strip_crlf(to);
+  let subject = smtp_strip_crlf(subject);
   let msg = "From: " + from_addr + "\r\n";
   msg = msg + "To: " + to + "\r\n";
   msg = msg + "Subject: =?UTF-8?B?" + text_b64_encode_string(bytes(subject)) + "?=\r\n";
@@ -248,4 +261,285 @@ pub fn smtp_check(config: SmtpConfig, anchor_der: bytes) -> string {
       return reason;
     }
   }
+}
+
+// --------------------------------------------------------- extended client
+// STARTTLS, AUTH PLAIN/LOGIN, multiple recipients and arbitrary raw messages.
+// Returns 1 = delivered, 0 = temporary failure (defer), 2 = permanent failure.
+// `peer_anchor_der` verifies STARTTLS certificates; empty means TLS is still
+// attempted but verification is not performed by the caller's trust decision
+// (test loopback); production callers pass the CA bundle.
+
+import "../../sasl/src/sasl.sd";
+
+fn smtp_read_reply_file_ex(ref socket: file, ref inbox: string,
+                           ref out_reply: string) -> int {
+  out_reply = "";
+  let code = 0;
+  while true {
+    let nl = smtp_find(inbox, "\n", 0);
+    while nl < 0 {
+      if len(inbox) > SMTP_MAX_REPLY_BYTES { return 0 - 1; }
+      let chunk = net_read(socket, 4096);
+      if len(chunk) == 0 { return 0 - 1; }
+      inbox = inbox + chunk;
+      nl = smtp_find(inbox, "\n", 0);
+    }
+    let line = inbox[0 .. nl];
+    inbox = inbox[nl + 1 .. len(inbox)];
+    out_reply = out_reply + line + "\n";
+    if len(line) < 3 { return 0 - 1; }
+    let c0 = byte_at(line, 0);
+    let c1 = byte_at(line, 1);
+    let c2 = byte_at(line, 2);
+    if c0 < 48 || c0 > 57 || c1 < 48 || c1 > 57 || c2 < 48 || c2 > 57 { return 0 - 1; }
+    code = (c0 - 48) * 100 + (c1 - 48) * 10 + (c2 - 48);
+    if len(line) < 4 || byte_at(line, 3) != 45 { return code; }
+  }
+  return code;
+}
+
+fn smtp_read_reply_file(ref socket: file, ref inbox: string) -> int {
+  let reply = "";
+  return smtp_read_reply_file_ex(ref socket, ref inbox, ref reply);
+}
+
+fn smtp_write_all(ref socket: file, data: string) -> bool {
+  let bytes_data = bytes(data);
+  let written = 0;
+  let spins = 0;
+  while written < len(bytes_data) {
+    match net_try_write(socket, bytes_data[written .. len(bytes_data)]) {
+      Result.Ok(count) => {
+        if count <= 0 { return false; }
+        written = written + count;
+        spins = 0;
+      }
+      Result.Err(e) => {
+        spins = spins + 1;
+        if spins > 200 { return false; }
+        let ign = sleep_ms(5);
+      }
+    }
+  }
+  return true;
+}
+
+fn smtp_send_cmd_file(ref socket: file, ref inbox: string, cmd: string) -> int {
+  if !smtp_write_all(ref socket, cmd + "\r\n") { return 0 - 1; }
+  return smtp_read_reply_file(ref socket, ref inbox);
+}
+
+fn smtp_send_cmd_file_reply(ref socket: file, ref inbox: string, cmd: string,
+                            ref out_reply: string) -> int {
+  if !smtp_write_all(ref socket, cmd + "\r\n") { return 0 - 1; }
+  return smtp_read_reply_file_ex(ref socket, ref inbox, ref out_reply);
+}
+
+fn smtp_class(code: int) -> int {
+  if code >= 200 && code < 300 { return 1; }
+  if code >= 400 && code < 500 { return 0; }
+  return 2;
+}
+
+fn smtp_connect_addr(address: bytes, port: int) -> Result[file, string] {
+  if len(address) == 16 { return net_connect6(address, port); }
+  return net_connect(address, port);
+}
+
+// Send a raw RFC 5322 message to one or more recipients.
+// `address` is four IPv4 octets, `hostname` is used for HELO and SNI.
+// auth_user == "" skips AUTH; otherwise AUTH PLAIN is attempted after TLS.
+// When require_tls is true, delivery fails closed unless STARTTLS is
+// advertised, the handshake verifies against ca_der and server_name, and
+// the session completes over TLS; there is no plaintext fallback.
+pub fn smtp_deliver(address: bytes, port: int, hostname: string,
+                    server_name: string, ca_der: bytes, auth_user: string,
+                    auth_pass: string, from_addr: string,
+                    rcpt_list: List[string], raw_msg: string,
+                    starttls: bool, require_tls: bool,
+                    dane_anchor: bytes, ref tls_failure: string) -> int {
+  tls_failure = "";
+  let empty = buffer(0);
+  let anchor = ca_der;
+  let want_starttls = starttls || require_tls;
+  match smtp_connect_addr(address, port) {
+    Result.Err(e) => { return 0; }
+    Result.Ok(socket) => {
+      let ign = net_set_timeout(socket, 30000);
+      let inbox = "";
+      let code = smtp_read_reply_file(ref socket, ref inbox);
+      if code != 220 { close(socket); return 2; }
+      let ehlo_reply = "";
+      code = smtp_send_cmd_file_reply(ref socket, ref inbox, "EHLO " + hostname, ref ehlo_reply);
+      if code != 250 { close(socket); return 2; }
+      let tls_active = false;
+      if want_starttls && text_contains(ehlo_reply, "STARTTLS") {
+        code = smtp_send_cmd_file(ref socket, ref inbox, "STARTTLS");
+        if code == 220 {
+          let fd = 0;
+          unsafe { fd = file_fd(socket); }
+          let s = tls_new();
+          let rc = 0;
+          let anchor = ca_der;
+          if len(dane_anchor) > 0 { anchor = dane_anchor; }
+          if len(anchor) > 0 {
+            rc = tls_handshake(ref s, fd, server_name, anchor, 15000);
+          } else {
+            // loopback test mode: build a self-signed anchor from the peer is
+            // caller's job; without an anchor TLS is not attempted.
+            rc = 0 - 1;
+          }
+          if rc == 0 {
+            tls_failure = "";
+            tls_active = true;
+            // Use TLS wrappers for the rest of the session.
+            inbox = "";
+            let written = tls_write(ref s, bytes("EHLO " + hostname + "\r\n"), 10000);
+            if written < 0 { tls_close(ref s); close(socket); return 0; }
+            code = smtp_reply(ref s, ref inbox);
+            if code != 250 { tls_close(ref s); close(socket); return 2; }
+            let extra = smtp_send_rest_tls(ref s, hostname, auth_user, auth_pass, from_addr, rcpt_list, raw_msg);
+            tls_close(ref s);
+            close(socket);
+            return extra;
+          } else {
+            tls_failure = "validation-failure";
+            tls_close(ref s);
+            close(socket);
+            return 0;
+          }
+        } else if require_tls {
+          tls_failure = "validation-failure";
+          close(socket);
+          return 0;
+        }
+      } else if require_tls {
+        tls_failure = "starttls-not-supported";
+        close(socket);
+        return 0;
+      }
+      // plaintext path
+      let res = smtp_send_rest_plain(ref socket, hostname, auth_user, auth_pass, from_addr, rcpt_list, raw_msg);
+      close(socket);
+      return res;
+    }
+  }
+  return 0;
+}
+
+fn smtp_auth(authed: string, auth_user: string, auth_pass: string) -> string {
+  if authed == "1" { return "AUTH PLAIN " + sasl_plain_message("", auth_user, auth_pass) + "\r\n"; }
+  return "";
+}
+
+fn smtp_data_blob(raw_msg: string) -> string {
+  // normalize to CRLF, dot-stuff lines starting with '.', add final CRLF
+  let norm = "";
+  let n = 0;
+  let i = 0;
+  let b = Buf();
+  while i < len(raw_msg) {
+    let c = byte_at(raw_msg, i);
+    if c == 13 && i + 1 < len(raw_msg) && byte_at(raw_msg, i + 1) == 10 {
+      append_u8(ref b, 13); append_u8(ref b, 10);
+      i = i + 2;
+      n = 0;
+    } else if c == 10 {
+      append_u8(ref b, 13); append_u8(ref b, 10);
+      i = i + 1;
+      n = 0;
+    } else {
+      // dot-stuff at line start
+      if n == 0 && c == 46 { append_u8(ref b, 46); }
+      append_u8(ref b, c);
+      i = i + 1;
+      n = n + 1;
+    }
+  }
+  let tail = "";
+  if len(raw_msg) >= 2 && byte_at(raw_msg, len(raw_msg) - 2) == 13 && byte_at(raw_msg, len(raw_msg) - 1) == 10 { }
+  else if len(raw_msg) >= 1 && byte_at(raw_msg, len(raw_msg) - 1) == 10 { }
+  else { append_u8(ref b, 13); append_u8(ref b, 10); }
+  append_u8(ref b, 46); append_u8(ref b, 13); append_u8(ref b, 10);
+  return str(bytes(b));
+}
+
+fn smtp_send_rest_plain(ref socket: file, hostname: string, auth_user: string,
+                        auth_pass: string, from_addr: string,
+                        rcpt_list: List[string], raw_msg: string) -> int {
+  let inbox = "";
+  if len(auth_user) > 0 {
+    let code = smtp_send_cmd_file(ref socket, ref inbox, "AUTH PLAIN " + sasl_plain_message("", auth_user, auth_pass));
+    if code != 235 { return 2; }
+  }
+  let code = smtp_send_cmd_file(ref socket, ref inbox, "MAIL FROM:<" + from_addr + ">");
+  if code != 250 { return smtp_class(code); }
+  let i = 0;
+  let accepted = 0;
+  let perm_count = 0;
+  while i < len(rcpt_list) {
+    code = smtp_send_cmd_file(ref socket, ref inbox, "RCPT TO:<" + get(ref rcpt_list, i) + ">");
+    if code == 250 || code == 251 { accepted = accepted + 1; }
+    else if code >= 500 { perm_count = perm_count + 1; }
+    i = i + 1;
+  }
+  if accepted == 0 {
+    let q = smtp_send_cmd_file(ref socket, ref inbox, "QUIT");
+    if perm_count == len(rcpt_list) { return 2; }
+    return 0;
+  }
+  code = smtp_send_cmd_file(ref socket, ref inbox, "DATA");
+  if code != 354 { return smtp_class(code); }
+  let payload = smtp_data_blob(raw_msg);
+  if !smtp_write_all(ref socket, payload) { return 0; }
+  code = smtp_read_reply_file(ref socket, ref inbox);
+  let q = smtp_send_cmd_file(ref socket, ref inbox, "QUIT");
+  if code == 250 { return 1; }
+  return smtp_class(code);
+}
+
+fn smtp_send_rest_tls(ref s: bytes, hostname: string, auth_user: string,
+                      auth_pass: string, from_addr: string,
+                      rcpt_list: List[string], raw_msg: string) -> int {
+  let inbox = "";
+  let code = 0;
+  if len(auth_user) > 0 {
+    let data = bytes("AUTH PLAIN " + sasl_plain_message("", auth_user, auth_pass) + "\r\n");
+    if tls_write(ref s, data, 10000) < 0 { return 0; }
+    code = smtp_reply(ref s, ref inbox);
+    if code != 235 { return 2; }
+  }
+  let data = bytes("MAIL FROM:<" + from_addr + ">\r\n");
+  if tls_write(ref s, data, 10000) < 0 { return 0; }
+  code = smtp_reply(ref s, ref inbox);
+  if code != 250 { return smtp_class(code); }
+  let i = 0;
+  let accepted = 0;
+  let perm_count = 0;
+  while i < len(rcpt_list) {
+    data = bytes("RCPT TO:<" + get(ref rcpt_list, i) + ">\r\n");
+    if tls_write(ref s, data, 10000) < 0 { return 0; }
+    code = smtp_reply(ref s, ref inbox);
+    if code == 250 || code == 251 { accepted = accepted + 1; }
+    else if code >= 500 { perm_count = perm_count + 1; }
+    i = i + 1;
+  }
+  if accepted == 0 {
+    data = bytes("QUIT\r\n");
+    let w = tls_write(ref s, data, 10000);
+    if perm_count == len(rcpt_list) { return 2; }
+    return 0;
+  }
+  data = bytes("DATA\r\n");
+  if tls_write(ref s, data, 10000) < 0 { return 0; }
+  code = smtp_reply(ref s, ref inbox);
+  if code != 354 { return smtp_class(code); }
+  let payload = smtp_data_blob(raw_msg);
+  if tls_write(ref s, bytes(payload), 30000) < 0 { return 0; }
+  code = smtp_reply(ref s, ref inbox);
+  data = bytes("QUIT\r\n");
+  let w = tls_write(ref s, data, 10000);
+  if code == 250 { return 1; }
+  return smtp_class(code);
 }

@@ -1,0 +1,142 @@
+import "../src/web_modules_persist.sd";
+
+fn check(ok: bool, message: string) {
+  if !ok { die("web_modules_persist test failed: " + message); }
+}
+
+fn scenario(ref handle: DbHandle, ref socket: file) {
+  let module_names = List[string]();
+  let versions = List[int]();
+  let keys = List[string]();
+  let starts = List[int]();
+  let counts = List[int]();
+  let statements = List[string]();
+
+  let ops_sql = List[string]();
+  push(ref ops_sql,
+      "create table persist_mod_ops (id bigint primary key, note varchar(32))");
+  check(web_modules_persist_migration_register(ref module_names, ref versions,
+      ref keys, ref starts, ref counts, ref statements, "operations", 1,
+      "operations_initial", ops_sql), "register operations migration");
+  check(!web_modules_persist_migration_register(ref module_names, ref versions,
+      ref keys, ref starts, ref counts, ref statements, "operations", 1,
+      "duplicate", ops_sql), "reject duplicate version");
+  check(!web_modules_persist_migration_register(ref module_names, ref versions,
+      ref keys, ref starts, ref counts, ref statements, "operations", 3,
+      "gap", ops_sql), "reject non-sequential version");
+
+  let demand_sql = List[string]();
+  push(ref demand_sql,
+      "create table persist_mod_demands (id bigint primary key, op_id bigint not null, foreign key (op_id) references persist_mod_ops(id))");
+  check(web_modules_persist_migration_register(ref module_names, ref versions,
+      ref keys, ref starts, ref counts, ref statements, "demands", 1,
+      "demands_initial", demand_sql), "register demands migration");
+
+  let only_ops = List[string]();
+  push(ref only_ops, "operations");
+  match web_modules_persist_migrate(ref handle, ref socket, only_ops,
+      module_names, versions, keys, starts, counts, statements, 100) {
+    Result.Ok(changed) => { die("unenabled module migration accepted"); }
+    Result.Err(error) => {
+      check(len(error) > 0, "unenabled registered module fails closed");
+    }
+  }
+
+  let order = List[string]();
+  push(ref order, "operations");
+  push(ref order, "demands");
+  match web_modules_persist_migrate(ref handle, ref socket, order,
+      module_names, versions, keys, starts, counts, statements, 100) {
+    Result.Ok(changed) => { check(changed, "module migrations apply in order"); }
+    Result.Err(error) => { die("module migration failed: " + error); }
+  }
+  match web_modules_persist_migrate(ref handle, ref socket, order,
+      module_names, versions, keys, starts, counts, statements, 100) {
+    Result.Ok(changed) => { check(!changed, "module migrations are idempotent"); }
+    Result.Err(error) => { die("module reapply failed: " + error); }
+  }
+
+  let insert_op = List[DbValue]();
+  push(ref insert_op, db_int(1));
+  push(ref insert_op, db_text("first"));
+  let op_row = db_run(ref handle, ref socket,
+      "insert into persist_mod_ops (id, note) values (?, ?)", insert_op);
+  check(db_result_ok(ref op_row), "operations table queryable after migration");
+  let insert_demand = List[DbValue]();
+  push(ref insert_demand, db_int(1));
+  push(ref insert_demand, db_int(1));
+  let demand_row = db_run(ref handle, ref socket,
+      "insert into persist_mod_demands (id, op_id) values (?, ?)",
+      insert_demand);
+  check(db_result_ok(ref demand_row), "demands schema and foreign key active");
+
+  let tampered = List[string]();
+  push(ref tampered,
+      "create table persist_mod_ops (id bigint primary key, other varchar(8))");
+  match db_migrate_apply(ref handle, ref socket, "operations", 1, tampered,
+      "100") {
+    Result.Ok(changed) => { die("tampered module migration accepted"); }
+    Result.Err(error) => {
+      check(len(error) > 0, "tampered applied module migration rejected");
+    }
+  }
+}
+
+fn reset_tables(ref handle: DbHandle, ref socket: file) {
+  let drop_demands = db_exec(ref handle, ref socket,
+      "drop table if exists persist_mod_demands");
+  let _d1 = db_result_ok(ref drop_demands);
+  let drop_ops = db_exec(ref handle, ref socket,
+      "drop table if exists persist_mod_ops");
+  let _d2 = db_result_ok(ref drop_ops);
+  let drop_ledger = db_exec(ref handle, ref socket,
+      "drop table if exists seedweb_migrations");
+  let _d3 = db_result_ok(ref drop_ledger);
+}
+
+fn sqlite_live() {
+  let error = "";
+  let handle = db_open_sqlite(":memory:", ref error);
+  check(db_backend_name(handle.backend) == "sqlite", "open sqlite: " + error);
+  let socket = db_dummy_socket();
+  scenario(ref handle, ref socket);
+  let closed = db_close(ref handle, socket);
+  check(closed, "close sqlite");
+}
+
+fn mysql_live() {
+  match db_socket_open_mysql("127.0.0.1", 3306, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_MYSQL);
+      reset_tables(ref handle, ref socket);
+      scenario(ref handle, ref socket);
+      let closed = db_close(ref handle, socket);
+      check(closed, "close mysql");
+    }
+    Result.Err(error) => {
+      print("skip mysql module migration contract (no server): " + error);
+    }
+  }
+}
+
+fn postgres_live() {
+  match db_socket_open_postgres("127.0.0.1", 5432, "seed", "seed", "seed") {
+    Result.Ok(socket) => {
+      let handle = db_handle_for(DB_BACKEND_POSTGRES);
+      reset_tables(ref handle, ref socket);
+      scenario(ref handle, ref socket);
+      let closed = db_close(ref handle, socket);
+      check(closed, "close postgres");
+    }
+    Result.Err(error) => {
+      print("skip postgres module migration contract (no server): " + error);
+    }
+  }
+}
+
+fn main() {
+  sqlite_live();
+  mysql_live();
+  postgres_live();
+  print("ok");
+}

@@ -1,0 +1,603 @@
+// s3.sd — minimal AWS Signature V4 S3-compatible client
+// (PUT/GET/HEAD/DELETE/Range GET/ListObjectsV2). HTTPS uses the pure-Seed
+// tls client and a caller-supplied PEM trust anchor; plain HTTP exists only
+// for loopback tests (cfg.tls_on = 0). No AWS SDK or OpenSSL dependency.
+import "std.os";
+import "../../crypto/src/crypto.sd";
+import "../../text/src/text.sd";
+import "../../tls/src/tls.sd";
+import "../../x509/src/x509.sd";
+import "../../net/src/net.sd";
+import "../../datetime/src/datetime.sd";
+import "../../io/src/io.sd";
+
+pub struct S3Config {
+  endpoint: string;    // host[:port], e.g. s3.us-east-1.amazonaws.com or 127.0.0.1:9000
+  region: string;
+  bucket: string;
+  access_key: string;
+  secret_key: string;
+  path_style: bool;
+  tls_on: int;         // 1 = HTTPS (real S3), 0 = plaintext (loopback test only)
+  ca_pem: string;      // PEM trust anchor for TLS
+}
+
+fn s3_unreserved(c: int) -> bool {
+  if c >= 65 && c <= 90 { return true; }
+  if c >= 97 && c <= 122 { return true; }
+  if c >= 48 && c <= 57 { return true; }
+  return c == 45 || c == 95 || c == 46 || c == 126;
+}
+
+fn s3_uri_encode(s: string, keep_slash: bool) -> string {
+  let b = Buf();
+  let hex = "0123456789ABCDEF";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    let safe = s3_unreserved(int(c));
+    if safe || (keep_slash && c == 47) {
+      append_u8(ref b, c);
+    } else {
+      append_u8(ref b, 37);
+      append_u8(ref b, byte_at(hex, c >> 4));
+      append_u8(ref b, byte_at(hex, c & 15));
+    }
+    i = i + 1;
+  }
+  return str(bytes(b));
+}
+
+// Public for tests: AWS SigV4 signing key derivation (raw bytes).
+pub fn s3_signing_key(secret: string, date_yyyymmdd: string, region: string,
+                      service: string) -> bytes {
+  let kdate = hmac_sha256(bytes("AWS4" + secret), bytes(date_yyyymmdd));
+  let kregion = hmac_sha256(kdate, bytes(region));
+  let kservice = hmac_sha256(kregion, bytes(service));
+  return hmac_sha256(kservice, bytes("aws4_request"));
+}
+
+fn s3_two(n: int) -> string {
+  if n < 10 { return "0" + str(n); }
+  return str(n);
+}
+
+fn s3_amz_dates(epoch_sec: int, ref amzdate: string, ref datestamp: string) -> bool {
+  let dt = datetime_from_unix(epoch_sec);
+  amzdate = str(dt.year) + s3_two(dt.month) + s3_two(dt.day) + "T" +
+            s3_two(dt.hour) + s3_two(dt.minute) + s3_two(dt.second) + "Z";
+  datestamp = str(dt.year) + s3_two(dt.month) + s3_two(dt.day);
+  return true;
+}
+
+fn s3_host_port(cfg: S3Config, ref host: string, ref port: int) -> bool {
+  host = cfg.endpoint;
+  if cfg.tls_on != 0 { port = 443; } else { port = 80; }
+  let colon = text_find(host, ":");
+  if colon >= 0 {
+    let p = 0;
+    match text_to_int(host[colon + 1 .. len(host)]) {
+      Option.Some(n) => { p = n; }
+      Option.None => { return false; }
+    }
+    host = host[0 .. colon];
+    port = p;
+  }
+  return true;
+}
+
+fn s3_resolve_ipv4(host: string, port: int, ref ipbuf: bytes) -> bool {
+  let octs = text_split_all(host, ".");
+  if len(octs) == 4 {
+    let i = 0;
+    while i < 4 {
+      match text_to_int(get(ref octs, i)) {
+        Option.Some(n) => { if n < 0 || n > 255 { return false; } ipbuf[i] = n; }
+        Option.None => { return false; }
+      }
+      i = i + 1;
+    }
+    return true;
+  }
+  let addr = net_resolve(host);
+  if len(addr) != 4 { return false; }
+  ipbuf[0] = addr[0];
+  ipbuf[1] = addr[1];
+  ipbuf[2] = addr[2];
+  ipbuf[3] = addr[3];
+  return true;
+}
+
+// Build the canonical request and Authorization header. Exposed for tests.
+pub fn s3_authorization(ref cfg: S3Config, method: string, uri_path: string,
+                        query: string, host_header: string, content_type: string,
+                        range_hdr: string, amzdate: string, datestamp: string,
+                        payload_hash: string) -> string {
+  let canon_headers = "";
+  let signed = "";
+  if content_type != "" {
+    canon_headers = canon_headers + "content-type:" + text_trim(content_type) + "\n";
+    signed = signed + "content-type;";
+  }
+  canon_headers = canon_headers + "host:" + host_header + "\n";
+  if range_hdr != "" {
+    canon_headers = canon_headers + "range:" + text_trim(range_hdr) + "\n";
+  }
+  canon_headers = canon_headers + "x-amz-content-sha256:" + payload_hash + "\n";
+  canon_headers = canon_headers + "x-amz-date:" + amzdate + "\n";
+  signed = signed + "host;";
+  if range_hdr != "" { signed = signed + "range;"; }
+  signed = signed + "x-amz-content-sha256;x-amz-date";
+  let canon_req = method + "\n" + uri_path + "\n" + query + "\n" + canon_headers + "\n" + signed + "\n" + payload_hash;
+  let scope = datestamp + "/" + cfg.region + "/s3/aws4_request";
+  let string_to_sign = "AWS4-HMAC-SHA256\n" + amzdate + "\n" + scope + "\n" +
+                       text_hex_encode_string(sha256(bytes(canon_req)));
+  let key = s3_signing_key(cfg.secret_key, datestamp, cfg.region, "s3");
+  let sig = hmac_sha256(key, bytes(string_to_sign));
+  let sighex = text_hex_encode_string(sig);
+  return "AWS4-HMAC-SHA256 Credential=" + cfg.access_key + "/" + scope +
+         ", SignedHeaders=" + signed + ", Signature=" + sighex;
+}
+
+fn s3_raw_slice(s: string, start: int, end: int) -> string {
+  if start < 0 { start = 0; }
+  if end > len(s) { end = len(s); }
+  if end <= start { return ""; }
+  let n = end - start;
+  let out = buffer(n);
+  let i = 0;
+  while i < n {
+    out[i] = byte_at(s, start + i);
+    i = i + 1;
+  }
+  return string_from_bytes(out, n);
+}
+
+// Core signed HTTP request. query is the already-canonical query string.
+fn s3_request_once(ref cfg: S3Config, method: string, key: string, query: string,
+                   range_hdr: string, body: bytes, content_type: string,
+                   ref resp_body: string, ref status_out: int, ref err_code: string,
+                   ref resp_headers: string) -> bool {
+  status_out = 0;
+  err_code = "";
+  resp_headers = "";
+  let host = "";
+  let port = 0;
+  if !s3_host_port(cfg, ref host, ref port) { err_code = "transport"; return false; }
+  let host_header = host;
+  if (cfg.tls_on != 0 && port != 443) || (cfg.tls_on == 0 && port != 80) {
+    host_header = host + ":" + str(port);
+  }
+  let actual_host = host;
+  if !cfg.path_style {
+    actual_host = cfg.bucket + "." + host;
+    host_header = actual_host;
+    if (cfg.tls_on != 0 && port != 443) || (cfg.tls_on == 0 && port != 80) {
+      host_header = actual_host + ":" + str(port);
+    }
+  }
+  let enc_key = s3_uri_encode(key, true);
+  let uri_path = "/" + enc_key;
+  if cfg.path_style {
+    if enc_key == "" { uri_path = "/" + s3_uri_encode(cfg.bucket, false); }
+    else { uri_path = "/" + s3_uri_encode(cfg.bucket, false) + "/" + enc_key; }
+  }
+  let now_sec = clock_epoch_ms() / 1000;
+  let amzdate = "";
+  let datestamp = "";
+  let ign = s3_amz_dates(now_sec, ref amzdate, ref datestamp);
+  let payload_hash = text_hex_encode_string(sha256(body));
+  let auth = s3_authorization(ref cfg, method, uri_path, query, host_header, content_type, range_hdr, amzdate, datestamp, payload_hash);
+  let head = method + " " + uri_path;
+  if query != "" { head = head + "?" + query; }
+  head = head + " HTTP/1.1\r\nHost: " + host_header + "\r\n" +
+         "x-amz-content-sha256: " + payload_hash + "\r\n" +
+         "x-amz-date: " + amzdate + "\r\n" +
+         "Authorization: " + auth + "\r\n";
+  if content_type != "" { head = head + "Content-Type: " + content_type + "\r\n"; }
+  if range_hdr != "" { head = head + "Range: " + range_hdr + "\r\n"; }
+  head = head + "Content-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n";
+  let ipbuf = buffer(4);
+  if !s3_resolve_ipv4(actual_host, port, ref ipbuf) { err_code = "transport"; return false; }
+  let addr = clone(ipbuf[0 .. 4]);
+  match net_connect(addr, port) {
+    Result.Err(e) => { err_code = "transport"; return false; }
+    Result.Ok(sock) => {
+      let ign2 = net_set_timeout(sock, 30000);
+      let s = tls_new();
+      let use_tls = cfg.tls_on;
+      if use_tls != 0 {
+        let anchor = buffer(65536);
+        let alen = x509_pem_der(cfg.ca_pem, ref anchor);
+        if alen < 32 { tls_close(ref s); close(sock); err_code = "transport"; return false; }
+        let ader = clone(anchor[0 .. alen]);
+        let fd = 0;
+        unsafe { fd = file_fd(sock); }
+        let rc = tls_handshake(ref s, fd, actual_host, ader, 15000);
+        if rc != 0 { tls_close(ref s); close(sock); err_code = "transport"; return false; }
+      }
+      let okw = true;
+      if use_tls != 0 {
+        if tls_write(ref s, bytes(head), 15000) < 0 { okw = false; }
+        if okw && len(body) > 0 { if tls_write(ref s, body, 30000) < 0 { okw = false; } }
+      } else {
+        if !s3_write_plain(ref sock, head) { okw = false; }
+        if okw && len(body) > 0 {
+          if !s3_write_bytes_plain(ref sock, body) { okw = false; }
+        }
+      }
+      if !okw {
+        if use_tls != 0 { tls_close(ref s); }
+        close(sock);
+        err_code = "transport";
+        return false;
+      }
+      let resp = "";
+      let guard = 0;
+      if use_tls != 0 {
+        while guard < 4000 {
+          guard = guard + 1;
+          let part = tls_read(ref s, 15000);
+          if len(part) == 0 { break; }
+          resp = resp + str(part);
+          if len(resp) > 10485760 { break; }
+        }
+        tls_close(ref s);
+      } else {
+        let idle = 0;
+        while guard < 6000 && idle < 500 {
+          guard = guard + 1;
+          match net_try_read(sock, 8192) {
+            Result.Ok(part) => {
+              if len(part) == 0 { break; }
+              resp = resp + part;
+              idle = 0;
+              if len(resp) > 10485760 { break; }
+            }
+            Result.Err(e) => {
+              idle = idle + 1;
+              let ign3 = sleep_ms(10);
+            }
+          }
+        }
+      }
+      close(sock);
+      let nl = text_find(resp, "\r\n");
+      if nl < 0 { err_code = "malformed_response"; return false; }
+      let status_line = resp[0 .. nl];
+      let sp = text_find(status_line, " ");
+      if sp < 0 { err_code = "malformed_response"; return false; }
+      let rest = text_trim(status_line[sp + 1 .. len(status_line)]);
+      let sp2 = text_find(rest, " ");
+      let code_s = rest;
+      if sp2 >= 0 { code_s = rest[0 .. sp2]; }
+      match text_to_int(code_s) {
+        Option.Some(n) => { status_out = n; }
+        Option.None => { err_code = "malformed_response"; return false; }
+      }
+      let sep = text_find(resp, "\r\n\r\n");
+      if sep < 0 { resp_headers = resp; resp_body = ""; } else { resp_headers = resp[0 .. sep]; resp_body = s3_raw_slice(resp, sep + 4, len(resp)); }
+      if status_out >= 200 && status_out < 300 { return true; }
+      let code = s3_xml_tag(resp_body, "Code");
+      let msg = s3_xml_tag(resp_body, "Message");
+      if status_out == 404 { err_code = "not_found"; }
+      else if status_out == 403 { err_code = "access_denied"; }
+      else if status_out == 400 { err_code = "bad_request"; }
+      else if status_out == 429 { err_code = "slow_down"; }
+      else if status_out >= 500 {
+        if code == "SlowDown" { err_code = "slow_down"; } else { err_code = "server_error"; }
+      } else { err_code = "http_" + str(status_out) + ":" + code + ":" + msg; }
+      return false;
+    }
+  }
+  err_code = "transport";
+  return false;
+}
+
+// Retry wrapper: retries transport errors, 429 SlowDown and 5xx up to 3
+// attempts with a small increasing backoff. 4xx (except 429) fail fast.
+fn s3_request_h(ref cfg: S3Config, method: string, key: string, query: string,
+                 range_hdr: string, body: bytes, content_type: string,
+                 ref resp_body: string, ref status_out: int, ref err_code: string,
+                 ref resp_headers: string) -> bool {
+  let attempt = 0;
+  while attempt < 3 {
+    status_out = 0;
+    err_code = "";
+    resp_body = "";
+    resp_headers = "";
+    let ok = s3_request_once(ref cfg, method, key, query, range_hdr, body,
+                             content_type, ref resp_body, ref status_out,
+                             ref err_code, ref resp_headers);
+    if ok { return true; }
+    let retry = false;
+    if err_code == "transport" || err_code == "slow_down" || err_code == "server_error" { retry = true; }
+    attempt = attempt + 1;
+    if !retry || attempt >= 3 { return false; }
+    let ign = sleep_ms(100 * attempt * attempt);
+  }
+  return false;
+}
+
+fn s3_request(ref cfg: S3Config, method: string, key: string, query: string,
+               range_hdr: string, body: bytes, content_type: string,
+               ref resp_body: string, ref status_out: int, ref err_code: string) -> bool {
+  let hdr = "";
+  return s3_request_h(ref cfg, method, key, query, range_hdr, body, content_type,
+                      ref resp_body, ref status_out, ref err_code, ref hdr);
+}
+
+fn s3_write_plain(ref sock: file, data: string) -> bool {
+  let raw = bytes(data);
+  let off = 0;
+  let spins = 0;
+  while off < len(raw) {
+    match net_try_write(sock, raw[off .. len(raw)]) {
+      Result.Ok(n) => { if n <= 0 { return false; } off = off + n; spins = 0; }
+      Result.Err(e) => { spins = spins + 1; if spins > 400 { return false; } let ign = sleep_ms(5); }
+    }
+  }
+  return true;
+}
+
+fn s3_write_bytes_plain(ref sock: file, data: bytes) -> bool {
+  let off = 0;
+  let spins = 0;
+  while off < len(data) {
+    match net_try_write(sock, data[off .. len(data)]) {
+      Result.Ok(n) => { if n <= 0 { return false; } off = off + n; spins = 0; }
+      Result.Err(e) => { spins = spins + 1; if spins > 400 { return false; } let ign = sleep_ms(5); }
+    }
+  }
+  return true;
+}
+
+fn s3_xml_tag(xml: string, tag: string) -> string {
+  let open = "<" + tag + ">";
+  let close = "</" + tag + ">";
+  let a = text_find(xml, open);
+  if a < 0 { return ""; }
+  a = a + len(open);
+  let b = text_find(xml[a .. len(xml)], close);
+  if b < 0 { return ""; }
+  return xml[a .. a + b];
+}
+
+fn s3_put_impl(ref cfg: S3Config, key: string, body: bytes, content_type: string,
+               ref err: string) -> bool {
+  let resp = "";
+  let status = 0;
+  return s3_request(ref cfg, "PUT", key, "", "", body, content_type, ref resp, ref status, ref err);
+}
+
+pub fn s3_put(ref cfg: S3Config, key: string, body: bytes,
+              content_type: string, ref err: string) -> bool {
+  return s3_put_impl(ref cfg, key, body, content_type, ref err);
+}
+
+pub fn s3_get(ref cfg: S3Config, key: string, ref body: string, ref err: string) -> bool {
+  let resp = "";
+  let status = 0;
+  let empty = buffer(0);
+  let ok = s3_request(ref cfg, "GET", key, "", "", empty, "", ref resp, ref status, ref err);
+  if ok { body = resp; }
+  return ok;
+}
+
+// Range GET: bytes offset..offset+length-1. Response body placed in body.
+pub fn s3_get_range(ref cfg: S3Config, key: string, offset: int, length: int,
+                    ref body: string, ref err: string) -> bool {
+  if offset < 0 || length <= 0 { err = "bad_range"; return false; }
+  let last = offset + length - 1;
+  let range = "bytes=" + str(offset) + "-" + str(last);
+  let resp = "";
+  let status = 0;
+  let empty = buffer(0);
+  let ok = s3_request(ref cfg, "GET", key, "", range, empty, "", ref resp, ref status, ref err);
+  if ok { body = resp; }
+  return ok;
+}
+
+pub fn s3_delete(ref cfg: S3Config, key: string, ref err: string) -> bool {
+  let resp = "";
+  let status = 0;
+  let empty = buffer(0);
+  return s3_request(ref cfg, "DELETE", key, "", "", empty, "", ref resp, ref status, ref err);
+}
+
+pub fn s3_head(ref cfg: S3Config, key: string, ref err: string) -> bool {
+  let resp = "";
+  let status = 0;
+  let empty = buffer(0);
+  return s3_request(ref cfg, "HEAD", key, "", "", empty, "", ref resp, ref status, ref err);
+}
+
+// ListObjectsV2: returns up to 1000 keys under prefix and next continuation
+// token ("" when the listing is complete).
+pub fn s3_list(ref cfg: S3Config, prefix: string, continuation: string,
+               ref keys: List[string], ref next_token: string, ref err: string) -> bool {
+  let query = "list-type=2&prefix=" + s3_uri_encode(prefix, false);
+  if continuation != "" {
+    query = "continuation-token=" + s3_uri_encode(continuation, false) + "&list-type=2&prefix=" + s3_uri_encode(prefix, false);
+  }
+  let resp = "";
+  let status = 0;
+  let empty = buffer(0);
+  let ok = s3_request(ref cfg, "GET", "", query, "", empty, "", ref resp, ref status, ref err);
+  if !ok { return false; }
+  next_token = "";
+  if text_contains(resp, "<IsTruncated>true</IsTruncated>") {
+    next_token = s3_xml_tag(resp, "NextContinuationToken");
+  }
+  let pos = 0;
+  while pos < len(resp) {
+    let a = text_find(resp[pos .. len(resp)], "<Key>");
+    if a < 0 { break; }
+    a = pos + a + 5;
+    let b = text_find(resp[a .. len(resp)], "</Key>");
+    if b < 0 { break; }
+    let k = resp[a .. a + b];
+    // XML-unescape the tiny entity set S3 emits in keys
+    k = s3_unescape(k);
+    push(ref keys, k);
+    pos = a + b + 6;
+  }
+  return true;
+}
+
+fn s3_unescape(s: string) -> string {
+  let out = s;
+  out = s3_replace_all(out, "&amp;", "&");
+  out = s3_replace_all(out, "&lt;", "<");
+  out = s3_replace_all(out, "&gt;", ">");
+  out = s3_replace_all(out, "&quot;", "\"");
+  out = s3_replace_all(out, "&apos;", "'");
+  return out;
+}
+
+fn s3_replace_all(text: string, from: string, to: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    if i + len(from) <= len(text) && text[i .. i + len(from)] == from {
+      out = out + to;
+      i = i + len(from);
+    } else {
+      out = out + text[i .. i + 1];
+      i = i + 1;
+    }
+  }
+  return out;
+}
+
+
+// Create a bucket (useful for MinIO/loopback interop tests and first setup).
+pub fn s3_create_bucket(ref cfg: S3Config, ref err: string) -> bool {
+  let resp = "";
+  let status = 0;
+  let empty = buffer(0);
+  return s3_request(ref cfg, "PUT", "", "", "", empty, "", ref resp, ref status, ref err);
+}
+
+fn s3_header_value(headers: string, name: string) -> string {
+  let lines = text_split_all(headers, "\r\n");
+  let want = lower_ascii(name);
+  let i = 0;
+  while i < len(lines) {
+    let l = get(ref lines, i);
+    let c = text_find(l, ":");
+    if c > 0 && lower_ascii(text_trim(l[0 .. c])) == want {
+      return text_trim(l[c + 1 .. len(l)]);
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn lower_ascii(s: string) -> string {
+  let b = Buf(); let i = 0;
+  while i < len(s) { let c = byte_at(s, i); if c >= 65 && c <= 90 { c = c + 32; } append_u8(ref b, c); i = i + 1; }
+  return str(bytes(b));
+}
+
+fn s3_xml_escape(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 38 { out = out + "&amp;"; }
+    else if c == 60 { out = out + "&lt;"; }
+    else if c == 62 { out = out + "&gt;"; }
+    else { out = out + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn s3_initiate_multipart(ref cfg: S3Config, key: string, content_type: string,
+                         ref upload_id: string, ref err: string) -> bool {
+  let resp = "";
+  let status = 0;
+  let hdr = "";
+  let empty = buffer(0);
+  let ok = s3_request_h(ref cfg, "POST", key, "uploads=", "", empty, content_type,
+                        ref resp, ref status, ref err, ref hdr);
+  upload_id = s3_xml_tag(resp, "UploadId");
+  if !ok || upload_id == "" { err = "multipart_init_failed"; return false; }
+  return true;
+}
+
+fn s3_upload_part(ref cfg: S3Config, key: string, upload_id: string,
+                  part_number: int, data: bytes, ref etag: string, ref err: string) -> bool {
+  let query = "partNumber=" + str(part_number) + "&uploadId=" + s3_uri_encode(upload_id, false);
+  let resp = "";
+  let status = 0;
+  let hdr = "";
+  let ok = s3_request_h(ref cfg, "PUT", key, query, "", data, "",
+                        ref resp, ref status, ref err, ref hdr);
+  etag = s3_header_value(hdr, "ETag");
+  if !ok || etag == "" { err = "multipart_part_failed"; return false; }
+  return true;
+}
+
+fn s3_abort_multipart(ref cfg: S3Config, key: string, upload_id: string, ref err: string) -> bool {
+  let query = "uploadId=" + s3_uri_encode(upload_id, false);
+  let resp = "";
+  let status = 0;
+  let empty = buffer(0);
+  return s3_request(ref cfg, "DELETE", key, query, "", empty, "", ref resp, ref status, ref err);
+}
+
+fn s3_complete_multipart(ref cfg: S3Config, key: string, upload_id: string,
+                         part_numbers: List[int], part_etags: List[string],
+                         ref err: string) -> bool {
+  let xml = "<CompleteMultipartUpload>";
+  let i = 0;
+  while i < len(part_numbers) {
+    xml = xml + "<Part><PartNumber>" + str(get(ref part_numbers, i)) + "</PartNumber><ETag>" +
+          s3_xml_escape(get(ref part_etags, i)) + "</ETag></Part>";
+    i = i + 1;
+  }
+  xml = xml + "</CompleteMultipartUpload>";
+  let query = "uploadId=" + s3_uri_encode(upload_id, false);
+  let resp = "";
+  let status = 0;
+  let body = bytes(xml);
+  return s3_request(ref cfg, "POST", key, query, "", body, "application/xml",
+                    ref resp, ref status, ref err);
+}
+
+// Multipart upload (parts must be >= 5 MiB except the last, per S3 rules;
+// part_size is caller-controlled, e.g. 5*1024*1024 or 8*1024*1024).
+pub fn s3_put_multipart(ref cfg: S3Config, key: string, body: bytes,
+                        content_type: string, part_size: int, ref err: string) -> bool {
+  if part_size < 5242880 { err = "bad_part_size"; return false; }
+  if len(body) == 0 { return s3_put(ref cfg, key, body, content_type, ref err); }
+  let upload_id = "";
+  if !s3_initiate_multipart(ref cfg, key, content_type, ref upload_id, ref err) { return false; }
+  let part_numbers = List[int]();
+  let part_etags = List[string]();
+  let off = 0;
+  let num = 1;
+  while off < len(body) {
+    let end = off + part_size;
+    if end > len(body) { end = len(body); }
+    let chunk = clone(body[off .. end]);
+    let etag = "";
+    if !s3_upload_part(ref cfg, key, upload_id, num, chunk, ref etag, ref err) {
+      let err2 = "";
+      let ign = s3_abort_multipart(ref cfg, key, upload_id, ref err2);
+      return false;
+    }
+    push(ref part_numbers, num);
+    push(ref part_etags, etag);
+    off = end;
+    num = num + 1;
+  }
+  if !s3_complete_multipart(ref cfg, key, upload_id, part_numbers, part_etags, ref err) {
+    let err2 = "";
+    let ign = s3_abort_multipart(ref cfg, key, upload_id, ref err2);
+    return false;
+  }
+  return true;
+}

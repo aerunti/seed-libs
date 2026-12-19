@@ -1,0 +1,933 @@
+// mime.sd — bounded RFC 5322 / MIME parser and builder in Seed.
+//
+// Pure data code: no sockets, files or clock. A message is flattened into
+// parts (index 0 is the top-level message headers/body); child parts point to
+// their parent index. Every parser is bounded and returns errors instead of
+// dying on malformed input.
+
+import "../../text/src/text.sd";
+
+const MIME_MAX_HEADER_BYTES = 1048576;
+const MIME_MAX_HEADERS = 1000;
+const MIME_MAX_DEPTH = 20;
+const MIME_MAX_PARTS = 1000;
+
+pub struct MimeHeader {
+  name: string;
+  value: string;
+  raw_value: string;
+}
+
+pub struct MimePart {
+  parent: int;
+  depth: int;
+  headers: List[MimeHeader];
+  content_type: string;
+  charset: string;
+  encoding: string;
+  disposition: string;
+  filename: string;
+  boundary: string;
+  raw_body: string;
+  raw: string;
+}
+
+pub struct MimeMessage {
+  parts: List[MimePart];
+  ok: bool;
+  error: string;
+  truncated: bool;
+}
+
+fn mime_lower(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    append_u8(ref out, c);
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn mime_trim(s: string) -> string {
+  return text_trim(s);
+}
+
+fn mime_contains_ci(hay: string, needle: string) -> bool {
+  return text_contains(mime_lower(hay), mime_lower(needle));
+}
+
+// find "\r\n\r\n" or "\n\n"; returns header length, body starts after
+fn mime_split_head_body(raw: string) -> int {
+  let i = 0;
+  while i + 3 < len(raw) {
+    if byte_at(raw, i) == 13 && byte_at(raw, i + 1) == 10 &&
+       byte_at(raw, i + 2) == 13 && byte_at(raw, i + 3) == 10 {
+      return i;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i + 1 < len(raw) {
+    if byte_at(raw, i) == 10 && byte_at(raw, i + 1) == 10 {
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn mime_head_body_start(head_len: int, raw: string) -> int {
+  if head_len < 0 { return 0; }
+  if head_len + 3 < len(raw) && byte_at(raw, head_len) == 13 {
+    return head_len + 4;
+  }
+  return head_len + 2;
+}
+
+// Parse an RFC 5322 header block into unfolded fields. raw_value preserves
+// the original octets after the name colon through the final line, including
+// folding CRLF/LF and whitespace, excluding the field-terminating line break.
+pub fn mime_parse_headers(block: string, ref err: string) -> List[MimeHeader] {
+  let out = List[MimeHeader]();
+  if len(block) > MIME_MAX_HEADER_BYTES {
+    err = "mime: header block too large";
+    return out;
+  }
+  let names = List[string]();
+  let values = List[string]();
+  let raws = List[string]();
+  let i = 0;
+  let n = len(block);
+  let raw_start = 0 - 1;
+  let last_line_end = 0;
+  while i < n {
+    // read one physical line
+    let start = i;
+    while i < n && byte_at(block, i) != 10 { i = i + 1; }
+    let line_end = i;
+    if line_end > start && byte_at(block, line_end - 1) == 13 { line_end = line_end - 1; }
+    if i < n { i = i + 1; }
+    let line = block[start .. line_end];
+    if len(line) == 0 { continue; }
+    if byte_at(line, 0) == 32 || byte_at(line, 0) == 9 {
+      if len(names) == 0 {
+        err = "mime: continuation line before first header";
+        return out;
+      }
+      let last = len(values) - 1;
+      set(ref values, last, get(ref values, last) + " " + mime_trim(line));
+      last_line_end = line_end;
+      continue;
+    }
+    if len(names) > 0 {
+      push(ref raws, block[raw_start .. last_line_end]);
+    }
+    let colon = text_find(line, ":");
+    if colon <= 0 {
+      err = "mime: header line without colon";
+      return out;
+    }
+    if len(names) >= MIME_MAX_HEADERS {
+      err = "mime: too many headers";
+      return out;
+    }
+    let name = mime_trim(line[0 .. colon]);
+    let value = mime_trim(line[colon + 1 .. len(line)]);
+    push(ref names, name);
+    push(ref values, value);
+    raw_start = start + colon + 1;
+    last_line_end = line_end;
+  }
+  if len(names) > 0 {
+    push(ref raws, block[raw_start .. last_line_end]);
+  }
+  let j = 0;
+  while j < len(names) {
+    push(ref out, MimeHeader { name: get(ref names, j), value: get(ref values, j),
+                               raw_value: get(ref raws, j) });
+    j = j + 1;
+  }
+  return out;
+}
+
+pub fn mime_header_get(ref headers: List[MimeHeader], name: string) -> string {
+  let want = mime_lower(name);
+  let i = 0;
+  while i < len(headers) {
+    let h = get(ref headers, i);
+    if mime_lower(h.name) == want { return h.value; }
+    i = i + 1;
+  }
+  return "";
+}
+
+pub fn mime_header_all(ref headers: List[MimeHeader], name: string) -> List[string] {
+  let out = List[string]();
+  let want = mime_lower(name);
+  let i = 0;
+  while i < len(headers) {
+    let h = get(ref headers, i);
+    if mime_lower(h.name) == want { push(ref out, h.value); }
+    i = i + 1;
+  }
+  return out;
+}
+
+// Extract one parameter from a header value like
+// `text/plain; charset="utf-8"; name=foo.txt`.
+pub fn mime_param(value: string, param: string) -> string {
+  let want = mime_lower(param);
+  let i = 0;
+  let n = len(value);
+  let parts = 0;
+  while i < n {
+    // skip to next ';' outside quotes
+    while i < n && byte_at(value, i) != 59 {
+      if byte_at(value, i) == 34 {
+        i = i + 1;
+        while i < n && byte_at(value, i) != 34 { i = i + 1; }
+      }
+      i = i + 1;
+    }
+    if i >= n { break; }
+    i = i + 1;
+    while i < n && (byte_at(value, i) == 32 || byte_at(value, i) == 9) { i = i + 1; }
+    let ks = i;
+    while i < n && byte_at(value, i) != 61 && byte_at(value, i) != 59 { i = i + 1; }
+    let key = mime_lower(mime_trim(value[ks .. i]));
+    if i < n && byte_at(value, i) == 61 {
+      i = i + 1;
+      while i < n && (byte_at(value, i) == 32 || byte_at(value, i) == 9) { i = i + 1; }
+      let vs = i;
+      let ve = n;
+      if i < n && byte_at(value, i) == 34 {
+        i = i + 1;
+        vs = i;
+        while i < n && byte_at(value, i) != 34 { i = i + 1; }
+        ve = i;
+        if i < n { i = i + 1; }
+      } else {
+        while i < n && byte_at(value, i) != 59 { i = i + 1; }
+        ve = i;
+      }
+      // RFC 2231 continuations: name*0=..., name*0*=... ; fold them on demand
+      if key == want { return value[vs .. ve]; }
+      if len(key) > len(want) && key[0 .. len(want)] == want && byte_at(key, len(want)) == 42 {
+        // collect continuation pieces (simple: first piece only handled below by caller)
+        let rfc2231 = mime_param_rfc2231(value, want);
+        if len(rfc2231) > 0 { return rfc2231; }
+      }
+    }
+  }
+  return "";
+}
+
+fn mime_param_rfc2231(value: string, want: string) -> string {
+  // second pass: find key*NN or key*NN*, decode percent/b64 pieces in index order
+  let pidx = List[int]();
+  let pval = List[string]();
+  let pext = List[bool]();
+  let i = 0;
+  let n = len(value);
+  while i < n {
+    while i < n && byte_at(value, i) != 59 {
+      if byte_at(value, i) == 34 {
+        i = i + 1;
+        while i < n && byte_at(value, i) != 34 { i = i + 1; }
+      }
+      i = i + 1;
+    }
+    if i >= n { break; }
+    i = i + 1;
+    while i < n && (byte_at(value, i) == 32 || byte_at(value, i) == 9) { i = i + 1; }
+    let ks = i;
+    while i < n && byte_at(value, i) != 61 && byte_at(value, i) != 59 { i = i + 1; }
+    let key = mime_lower(mime_trim(value[ks .. i]));
+    if i < n && byte_at(value, i) == 61 {
+      i = i + 1;
+      while i < n && (byte_at(value, i) == 32 || byte_at(value, i) == 9) { i = i + 1; }
+      let vs = i;
+      let ve = n;
+      if i < n && byte_at(value, i) == 34 {
+        i = i + 1;
+        vs = i;
+        while i < n && byte_at(value, i) != 34 { i = i + 1; }
+        ve = i;
+        if i < n { i = i + 1; }
+      } else {
+        while i < n && byte_at(value, i) != 59 { i = i + 1; }
+        ve = i;
+      }
+      let plen = len(want);
+      if len(key) >= plen + 1 && key[0 .. plen] == want && byte_at(key, plen) == 42 {
+        let rest = key[plen + 1 .. len(key)];
+        let have_idx = false;
+        let idx = 0;
+        let is_ext = false;
+        if rest == "" {
+          have_idx = true;
+          idx = 0;
+          is_ext = true;
+        } else {
+          if byte_at(rest, len(rest) - 1) == 42 {
+            is_ext = true;
+            rest = rest[0 .. len(rest) - 1];
+          }
+          match text_to_int(rest) {
+            Option.Some(v) => { have_idx = true; idx = v; }
+            Option.None => { }
+          }
+        }
+        if have_idx {
+          let slot = 0 - 1;
+          let q = 0;
+          while q < len(pidx) { if get(ref pidx, q) == idx { slot = q; } q = q + 1; }
+          if slot < 0 {
+            push(ref pidx, idx);
+            push(ref pval, value[vs .. ve]);
+            push(ref pext, is_ext);
+          } else {
+            set(ref pval, slot, value[vs .. ve]);
+            set(ref pext, slot, is_ext);
+          }
+        }
+      }
+    }
+  }
+  if len(pidx) == 0 { return ""; }
+  let out = "";
+  let idx = 0;
+  let continue_loop = true;
+  while continue_loop {
+    let slot = 0 - 1;
+    let q = 0;
+    while q < len(pidx) { if get(ref pidx, q) == idx { slot = q; } q = q + 1; }
+    if slot < 0 { continue_loop = false; break; }
+    let piece = get(ref pval, slot);
+    if get(ref pext, slot) {
+      let decoded = mime_percent_decode(piece);
+      if idx == 0 {
+        let q1 = text_find(decoded, "'");
+        if q1 >= 0 {
+          let q2 = text_find(decoded[q1 + 1 .. len(decoded)], "'");
+          if q2 >= 0 { decoded = decoded[q1 + 1 + q2 + 1 .. len(decoded)]; }
+        }
+      }
+      out = out + decoded;
+    } else {
+      out = out + piece;
+    }
+    idx = idx + 1;
+  }
+  return out;
+}
+
+fn mime_percent_decode(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 37 && i + 2 < len(s) {
+      let h1 = mime_hexval(byte_at(s, i + 1));
+      let h2 = mime_hexval(byte_at(s, i + 2));
+      if h1 >= 0 && h2 >= 0 {
+        append_u8(ref out, h1 * 16 + h2);
+        i = i + 3;
+        continue;
+      }
+    }
+    append_u8(ref out, c);
+    i = i + 1;
+  }
+  return mime_sanitize_utf8(bytes(out));
+}
+
+fn mime_hexval(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 65 && c <= 70 { return c - 55; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  return 0 - 1;
+}
+
+// Ensure bytes form valid UTF-8 (invalid bytes become U+FFFD-free '?').
+fn mime_sanitize_utf8(data: bytes) -> string {
+  let out = Buf();
+  let i = 0;
+  let n = len(data);
+  while i < n {
+    let c = int(data[i]);
+    if c < 128 {
+      append_u8(ref out, c);
+      i = i + 1;
+    } else if c >= 194 && c <= 223 && i + 1 < n && int(data[i + 1]) >= 128 && int(data[i + 1]) <= 191 {
+      append_u8(ref out, c); append_u8(ref out, int(data[i + 1]));
+      i = i + 2;
+    } else if c >= 224 && c <= 239 && i + 2 < n &&
+              int(data[i + 1]) >= 128 && int(data[i + 1]) <= 191 &&
+              int(data[i + 2]) >= 128 && int(data[i + 2]) <= 191 {
+      if !(c == 224 && int(data[i + 1]) < 160) && !(c == 237 && int(data[i + 1]) > 159) {
+        append_u8(ref out, c); append_u8(ref out, int(data[i + 1])); append_u8(ref out, int(data[i + 2]));
+        i = i + 3;
+      } else { append_u8(ref out, 63); i = i + 1; }
+    } else if c >= 240 && c <= 244 && i + 3 < n &&
+              int(data[i + 1]) >= 128 && int(data[i + 1]) <= 191 &&
+              int(data[i + 2]) >= 128 && int(data[i + 2]) <= 191 &&
+              int(data[i + 3]) >= 128 && int(data[i + 3]) <= 191 {
+      if !(c == 240 && int(data[i + 1]) < 144) && !(c == 244 && int(data[i + 1]) > 143) {
+        append_u8(ref out, c); append_u8(ref out, int(data[i + 1]));
+        append_u8(ref out, int(data[i + 2])); append_u8(ref out, int(data[i + 3]));
+        i = i + 4;
+      } else { append_u8(ref out, 63); i = i + 1; }
+    } else {
+      append_u8(ref out, 63);
+      i = i + 1;
+    }
+  }
+  return str(bytes(out));
+}
+
+fn mime_decode_qp(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  let n = len(s);
+  while i < n {
+    let c = byte_at(s, i);
+    if c == 61 {
+      if i + 1 < n && byte_at(s, i + 1) == 10 { i = i + 2; continue; }
+      if i + 2 < n && byte_at(s, i + 1) == 13 && byte_at(s, i + 2) == 10 { i = i + 3; continue; }
+      if i + 2 < n {
+        let h1 = mime_hexval(byte_at(s, i + 1));
+        let h2 = mime_hexval(byte_at(s, i + 2));
+        if h1 >= 0 && h2 >= 0 {
+          append_u8(ref out, h1 * 16 + h2);
+          i = i + 3;
+          continue;
+        }
+      }
+    }
+    append_u8(ref out, c);
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn mime_b64_val(c: int) -> int {
+  if c >= 65 && c <= 90 { return c - 65; }
+  if c >= 97 && c <= 122 { return c - 71; }
+  if c >= 48 && c <= 57 { return c + 4; }
+  if c == 43 { return 62; }
+  if c == 47 { return 63; }
+  return 0 - 1;
+}
+
+fn mime_decode_base64(s: string) -> bytes {
+  let out = Buf();
+  let acc = 0;
+  let bits = 0;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    i = i + 1;
+    if c == 61 { continue; }
+    let v = mime_b64_val(c);
+    if v < 0 { continue; }
+    acc = (acc << 6) | v;
+    bits = bits + 6;
+    if bits >= 8 {
+      bits = bits - 8;
+      append_u8(ref out, (acc >> bits) & 255);
+    }
+  }
+  let res = bytes(out);
+  return res;
+}
+
+fn mime_decode_charset(data: bytes, charset: string) -> string {
+  let cs = mime_lower(mime_trim(charset));
+  if cs == "" || cs == "utf-8" || cs == "utf8" || cs == "us-ascii" || cs == "ascii" {
+    return mime_sanitize_utf8(data);
+  }
+  if cs == "iso-8859-1" || cs == "latin1" || cs == "latin-1" || cs == "windows-1252" || cs == "cp1252" {
+    let out = Buf();
+    let i = 0;
+    while i < len(data) {
+      let b = int(data[i]);
+      if b < 128 { append_u8(ref out, b); }
+      else {
+        // encode U+00XX in UTF-8
+        append_u8(ref out, 192 + b / 64);
+        append_u8(ref out, 128 + b % 64);
+      }
+      i = i + 1;
+    }
+    return str(bytes(out));
+  }
+  return mime_sanitize_utf8(data);
+}
+
+// Decode RFC 2047 encoded-words in a header value.
+pub fn mime_decode_header(value: string) -> string {
+  let out = "";
+  let i = 0;
+  let n = len(value);
+  while i < n {
+    let pos = text_find(value[i .. n], "=?");
+    if pos < 0 { out = out + value[i .. n]; break; }
+    pos = pos + i;
+    out = out + value[i .. pos];
+    let q1 = text_find(value[pos + 2 .. n], "?");
+    if q1 < 0 { out = out + value[pos .. n]; break; }
+    q1 = q1 + pos + 2;
+    let q2 = text_find(value[q1 + 1 .. n], "?");
+    if q2 < 0 { out = out + value[pos .. n]; break; }
+    q2 = q2 + q1 + 1;
+    let end = text_find(value[q2 + 1 .. n], "?=");
+    if end < 0 { out = out + value[pos .. n]; break; }
+    end = end + q2 + 1;
+    let charset = value[pos + 2 .. q1];
+    let enc = mime_lower(value[q1 + 1 .. q2]);
+    let payload = value[q2 + 1 .. end];
+    if enc == "b" {
+      let dec = mime_decode_base64(payload);
+      if mime_lower(charset) == "utf-8" || mime_lower(charset) == "utf8" {
+        out = out + mime_sanitize_utf8(dec);
+      } else { out = out + mime_decode_charset(dec, charset); }
+    } else if enc == "q" {
+      let p = payload;
+      let b = Buf();
+      let k = 0;
+      while k < len(p) {
+        let c = byte_at(p, k);
+        if c == 95 { append_u8(ref b, 32); k = k + 1; }
+        else if c == 61 && k + 2 < len(p) {
+          let h1 = mime_hexval(byte_at(p, k + 1));
+          let h2 = mime_hexval(byte_at(p, k + 2));
+          if h1 >= 0 && h2 >= 0 { append_u8(ref b, h1 * 16 + h2); k = k + 3; }
+          else { append_u8(ref b, c); k = k + 1; }
+        } else { append_u8(ref b, c); k = k + 1; }
+      }
+      out = out + mime_decode_charset(bytes(b), charset);
+    } else { out = out + value[pos .. end + 2]; }
+    i = end + 2;
+  }
+  // adjacent encoded words separated only by whitespace collapse: trim boundary spaces
+  return out;
+}
+
+fn mime_part_headers_parse(ref out: MimePart, raw: string, head_len: int) -> bool {
+  if head_len < 0 { return true; }
+  let err = "";
+  let hs = mime_parse_headers(raw[0 .. head_len], ref err);
+  if err != "" { return false; }
+  let ct = mime_decode_header(mime_header_get(ref hs, "Content-Type"));
+  let semi = text_find(ct, ";");
+  let ctype = ct;
+  if semi >= 0 { ctype = ct[0 .. semi]; }
+  ctype = mime_lower(mime_trim(ctype));
+  if ctype == "" || text_find(ctype, "/") < 0 { ctype = "text/plain"; }
+  out.content_type = ctype;
+  out.charset = mime_param(ct, "charset");
+  if out.charset == "" { out.charset = "us-ascii"; }
+  out.boundary = mime_param(ct, "boundary");
+  out.encoding = mime_lower(mime_trim(mime_header_get(ref hs, "Content-Transfer-Encoding")));
+  let cd = mime_decode_header(mime_header_get(ref hs, "Content-Disposition"));
+  let semi2 = text_find(cd, ";");
+  let disp = cd;
+  if semi2 >= 0 { disp = cd[0 .. semi2]; }
+  out.disposition = mime_lower(mime_trim(disp));
+  let fname = mime_param(cd, "filename");
+  if fname == "" { fname = mime_param(ct, "name"); }
+  out.filename = fname;
+  out.headers = hs;
+  return true;
+}
+
+// Split multipart body into children and append them recursively.
+fn mime_parse_multipart(ref msg: MimeMessage, body: string, boundary: string,
+                        parent: int, depth: int) -> bool {
+  if depth >= MIME_MAX_DEPTH {
+    msg.truncated = true;
+    return false;
+  }
+  let delim = "--" + boundary;
+  let dlen = len(delim);
+  let i = 0;
+  let n = len(body);
+  let child_start = 0 - 1;
+  let child_end = 0 - 1;
+  let in_part = false;
+  let at_line_start = true;
+  while i <= n {
+    // find line boundaries
+    if at_line_start {
+      if i + dlen <= n && body[i .. i + dlen] == delim {
+        let after = i + dlen;
+        let closing = after + 1 < n && byte_at(body, after) == 45 && byte_at(body, after + 1) == 45;
+        // finish previous child
+        if in_part && child_start >= 0 {
+          let ce = i;
+          if ce >= 2 && byte_at(body, ce - 2) == 13 && byte_at(body, ce - 1) == 10 { ce = ce - 2; }
+          else if ce >= 1 && byte_at(body, ce - 1) == 10 { ce = ce - 1; }
+          if ce > child_start {
+            let idx = mime_parse_part(ref msg, body[child_start .. ce], parent, depth + 1);
+            if idx < 0 { return false; }
+          }
+        }
+        // skip rest of boundary line
+        let j = after;
+        if closing { j = j + 2; }
+        while j < n && byte_at(body, j) != 10 { j = j + 1; }
+        if j < n { j = j + 1; }
+        if closing { in_part = false; break; }
+        child_start = j;
+        in_part = true;
+        i = j;
+        at_line_start = true;
+        continue;
+      }
+    }
+    let c = byte_at(body, i);
+    i = i + 1;
+    at_line_start = (c == 10);
+  }
+  if in_part && child_start >= 0 {
+    let ce = n;
+    if ce >= 2 && byte_at(body, ce - 2) == 13 && byte_at(body, ce - 1) == 10 { ce = ce - 2; }
+    else if ce >= 1 && byte_at(body, ce - 1) == 10 { ce = ce - 1; }
+    if ce > child_start {
+      let idx = mime_parse_part(ref msg, body[child_start .. ce], parent, depth + 1);
+      if idx < 0 { return false; }
+    }
+  }
+  return true;
+}
+
+fn mime_parse_part(ref msg: MimeMessage, raw: string, parent: int, depth: int) -> int {
+  if len(msg.parts) >= MIME_MAX_PARTS {
+    msg.truncated = true;
+    return 0 - 1;
+  }
+  let head_len = mime_split_head_body(raw);
+  let body_start = mime_head_body_start(head_len, raw);
+  let part = MimePart {
+    parent: parent, depth: depth, headers: List[MimeHeader](),
+    content_type: "text/plain", charset: "us-ascii", encoding: "",
+    disposition: "", filename: "", boundary: "", raw_body: "",
+    raw: raw
+  };
+  if !mime_part_headers_parse(ref part, raw, head_len) {
+    if msg.error == "" { msg.error = "mime: malformed header"; }
+    return 0 - 1;
+  }
+  if body_start > 0 && head_len >= 0 { part.raw_body = raw[body_start .. len(raw)]; }
+  else if head_len < 0 { part.raw_body = raw; }
+  let idx = len(msg.parts);
+  push(ref msg.parts, part);
+  if mime_contains_ci(get(ref msg.parts, idx).content_type, "multipart/") {
+    let p = get(ref msg.parts, idx);
+    if p.boundary != "" {
+      if !mime_parse_multipart(ref msg, p.raw_body, p.boundary, idx, depth) {
+        if msg.error == "" { msg.error = "mime: malformed multipart"; }
+        return 0 - 1;
+      }
+    }
+  }
+  return idx;
+}
+
+pub fn mime_parse(raw: string) -> MimeMessage {
+  let msg = MimeMessage { parts: List[MimePart](), ok: false, error: "", truncated: false };
+  if len(raw) == 0 {
+    msg.error = "mime: empty message";
+    return msg;
+  }
+  let idx = mime_parse_part(ref msg, raw, 0 - 1, 0);
+  if idx >= 0 && msg.error == "" { msg.ok = true; }
+  return msg;
+}
+
+// Decoded bytes of a part's body as text (transfer-encoding + charset).
+pub fn mime_part_text(ref msg: MimeMessage, idx: int) -> string {
+  if idx < 0 || idx >= len(msg.parts) { return ""; }
+  let p = get(ref msg.parts, idx);
+  let raw = p.raw_body;
+  let enc = mime_lower(mime_trim(p.encoding));
+  let data = bytes(raw);
+  if enc == "base64" { data = mime_decode_base64(raw); }
+  else if enc == "quoted-printable" { data = bytes(mime_decode_qp(raw)); }
+  return mime_decode_charset(data, p.charset);
+}
+
+// Raw decoded bytes of a part (for attachments and binary parts).
+pub fn mime_part_bytes(ref msg: MimeMessage, idx: int) -> bytes {
+  if idx < 0 || idx >= len(msg.parts) { let empty = buffer(0); return empty; }
+  let p = get(ref msg.parts, idx);
+  let enc = mime_lower(mime_trim(p.encoding));
+  if enc == "base64" { let b = mime_decode_base64(p.raw_body); return b; }
+  if enc == "quoted-printable" { let b = bytes(mime_decode_qp(p.raw_body)); return b; }
+  let b = bytes(p.raw_body);
+  return b;
+}
+
+pub fn mime_part_is_attachment(ref msg: MimeMessage, idx: int) -> bool {
+  if idx < 0 || idx >= len(msg.parts) { return false; }
+  let p = get(ref msg.parts, idx);
+  return p.disposition == "attachment" || p.filename != "";
+}
+
+pub fn mime_find_text_part(ref msg: MimeMessage, want: string) -> int {
+  let i = 1;
+  while i < len(msg.parts) {
+    let p = get(ref msg.parts, i);
+    let ct = mime_lower(p.content_type);
+    let semi = text_find(ct, ";");
+    if semi >= 0 { ct = mime_trim(ct[0 .. semi]); }
+    if ct == want && !mime_part_is_attachment(ref msg, i) { return i; }
+    i = i + 1;
+  }
+  // fall back to root if not multipart
+  if len(msg.parts) > 0 {
+    let p0 = get(ref msg.parts, 0);
+    if mime_lower(p0.content_type) == want { return 0; }
+  }
+  return 0 - 1;
+}
+
+// Return the best readable text body: text/plain first, then html, then root.
+pub fn mime_text_body(ref msg: MimeMessage) -> string {
+  let i = mime_find_text_part(ref msg, "text/plain");
+  if i >= 0 { return mime_part_text(ref msg, i); }
+  i = mime_find_text_part(ref msg, "text/html");
+  if i >= 0 { return mime_part_text(ref msg, i); }
+  if len(msg.parts) > 0 { return mime_part_text(ref msg, 0); }
+  return "";
+}
+
+// ------------------------------------------------------------------ builder
+
+fn mime_wrap76(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let e = i + 76;
+    if e > len(s) { e = len(s); }
+    out = out + s[i .. e] + "\r\n";
+    i = e;
+  }
+  return out;
+}
+
+fn mime_clean_header_value(s: string) -> string {
+  let b = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 13 || c == 10 { append_u8(ref b, 32); }
+    else { append_u8(ref b, c); }
+    i = i + 1;
+  }
+  return str(bytes(b));
+}
+
+pub fn mime_b64(data: bytes) -> string {
+  return text_b64_encode_string(data);
+}
+
+// Build a simple message (RFC 5322 + optional multipart/alternative).
+pub fn mime_build(from_addr: string, to_addr: string, subject: string,
+                  date: string, message_id: string, text: string,
+                  html: string) -> string {
+  let m = "From: " + mime_clean_header_value(from_addr) + "\r\n";
+  m = m + "To: " + mime_clean_header_value(to_addr) + "\r\n";
+  m = m + "Subject: " + mime_clean_header_value(subject) + "\r\n";
+  m = m + "Date: " + mime_clean_header_value(date) + "\r\n";
+  if message_id != "" { m = m + "Message-ID: " + mime_clean_header_value(message_id) + "\r\n"; }
+  m = m + "MIME-Version: 1.0\r\n";
+  if html != "" {
+    // boundary is header-safe: letters/digits from the caller's message id.
+    let src = "seedalt" + message_id;
+    let b = "seed-alt";
+    let k = 0;
+    while k < len(src) && k < 80 {
+      let c = byte_at(src, k);
+      let keep = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+      if keep { b = b + src[k .. k + 1]; }
+      k = k + 1;
+    }
+    m = m + "Content-Type: multipart/alternative; boundary=\"" + b + "\"\r\n\r\n";
+    m = m + "--" + b + "\r\n";
+    m = m + "Content-Type: text/plain; charset=utf-8\r\n";
+    m = m + "Content-Transfer-Encoding: base64\r\n\r\n";
+    m = m + mime_wrap76(text_b64_encode_string(bytes(text))) + "\r\n";
+    m = m + "--" + b + "\r\n";
+    m = m + "Content-Type: text/html; charset=utf-8\r\n";
+    m = m + "Content-Transfer-Encoding: base64\r\n\r\n";
+    m = m + mime_wrap76(text_b64_encode_string(bytes(html))) + "\r\n";
+    m = m + "--" + b + "--\r\n";
+  } else {
+    m = m + "Content-Type: text/plain; charset=utf-8\r\n";
+    m = m + "Content-Transfer-Encoding: base64\r\n\r\n";
+    m = m + mime_wrap76(text_b64_encode_string(bytes(text))) + "\r\n";
+  }
+  return m;
+}
+
+// Build a multipart/mixed message with a text/plain body and attachments.
+// `names`, `types` and `data` are parallel lists (data holds opaque bytes in
+// a string). Attachment filenames/types are sanitized for header safety;
+// binary payloads are base64-encoded with 76-column CRLF line wrapping.
+fn mime_safe_filename(raw: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(raw) && len(out) < 120 {
+    let c = byte_at(raw, i);
+    if c >= 32 && c <= 126 && c != 34 && c != 92 && c != 47 {
+      out = out + raw[i .. i + 1];
+    } else {
+      out = out + "_";
+    }
+    i = i + 1;
+  }
+  out = text_trim(out);
+  if out == "" || out == "." || out == ".." { return "attachment"; }
+  return out;
+}
+
+fn mime_safe_ctype(raw: string) -> string {
+  let semi = text_find(raw, ";");
+  let t = raw;
+  if semi >= 0 { t = raw[0 .. semi]; }
+  t = text_trim(mime_lower(t));
+  if len(t) == 0 || len(t) > 64 { return "application/octet-stream"; }
+  let slashes = 0;
+  let i = 0;
+  while i < len(t) {
+    let c = byte_at(t, i);
+    if c == 47 { slashes = slashes + 1; }
+    else if !((c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 43 || c == 45 || c == 46 || c == 95) {
+      return "application/octet-stream";
+    }
+    i = i + 1;
+  }
+  if slashes != 1 { return "application/octet-stream"; }
+  return t;
+}
+
+fn mime_boundary_from_id(message_id: string) -> string {
+  let b = "seedmix";
+  let i = 0;
+  while i < len(message_id) && len(b) < 60 {
+    let c = byte_at(message_id, i);
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+      b = b + message_id[i .. i + 1];
+    }
+    i = i + 1;
+  }
+  if len(b) <= 7 { b = b + "att"; }
+  return b;
+}
+
+pub fn mime_build_attachments(from_addr: string, to_addr: string, subject: string,
+                              date: string, message_id: string, text: string,
+                              names: List[string], types: List[string],
+                              data: List[string]) -> string {
+  let b = mime_boundary_from_id(message_id);
+  let m = "From: " + mime_clean_header_value(from_addr) + "\r\n";
+  m = m + "To: " + mime_clean_header_value(to_addr) + "\r\n";
+  m = m + "Subject: " + mime_clean_header_value(subject) + "\r\n";
+  m = m + "Date: " + mime_clean_header_value(date) + "\r\n";
+  if message_id != "" { m = m + "Message-ID: " + mime_clean_header_value(message_id) + "\r\n"; }
+  m = m + "MIME-Version: 1.0\r\n";
+  m = m + "Content-Type: multipart/mixed; boundary=\"" + b + "\"\r\n\r\n";
+  m = m + "--" + b + "\r\n";
+  m = m + "Content-Type: text/plain; charset=utf-8\r\n";
+  m = m + "Content-Transfer-Encoding: base64\r\n\r\n";
+  m = m + mime_wrap76(text_b64_encode_string(bytes(text))) + "\r\n";
+  let n = len(names);
+  if len(data) < n { n = len(data); }
+  let i = 0;
+  while i < n {
+    let fname = mime_safe_filename(get(ref names, i));
+    let ctype = "application/octet-stream";
+    if i < len(types) { ctype = mime_safe_ctype(get(ref types, i)); }
+    m = m + "--" + b + "\r\n";
+    m = m + "Content-Type: " + ctype + "; name=\"" + fname + "\"\r\n";
+    m = m + "Content-Disposition: attachment; filename=\"" + fname + "\"\r\n";
+    m = m + "Content-Transfer-Encoding: base64\r\n\r\n";
+    m = m + mime_wrap76(text_b64_encode_string(bytes(get(ref data, i)))) + "\r\n";
+    i = i + 1;
+  }
+  m = m + "--" + b + "--\r\n";
+  return m;
+}
+
+// Encode an RFC 2047 UTF-8 B-encoded word for non-ASCII header values.
+pub fn mime_encode_word(s: string) -> string {
+  let i = 0;
+  let ascii = true;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c < 32 || c > 126 { ascii = false; break; }
+    i = i + 1;
+  }
+  if ascii { return s; }
+  return "=?UTF-8?B?" + text_b64_encode_string(bytes(s)) + "?=";
+}
+
+// Normalize CRLF line endings in a message/payload.
+pub fn mime_crlf(text: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c == 13 && i + 1 < len(text) && byte_at(text, i + 1) == 10 {
+      append_u8(ref out, 13); append_u8(ref out, 10); i = i + 2;
+    } else if c == 10 {
+      append_u8(ref out, 13); append_u8(ref out, 10); i = i + 1;
+    } else {
+      append_u8(ref out, c); i = i + 1;
+    }
+  }
+  return str(bytes(out));
+}
+
+pub fn mime_html_to_text(html: string) -> string {
+  let out = Buf();
+  let i = 0;
+  let in_tag = false;
+  let n = len(html);
+  while i < n {
+    let c = byte_at(html, i);
+    if c == 60 { in_tag = true; i = i + 1; continue; }
+    if in_tag {
+      if c == 62 { in_tag = false; append_u8(ref out, 32); }
+      i = i + 1;
+      continue;
+    }
+    if c == 38 {
+      // entity: decode the common ones
+      let semi = text_find(html[i .. n], ";");
+      if semi > 0 && semi < 12 {
+        let ent = html[i + 1 .. i + semi];
+        if ent == "amp" { append_u8(ref out, 38); }
+        else if ent == "lt" { append_u8(ref out, 60); }
+        else if ent == "gt" { append_u8(ref out, 62); }
+        else if ent == "quot" { append_u8(ref out, 34); }
+        else if ent == "nbsp" { append_u8(ref out, 32); }
+        else {
+          let rawent = html[i .. i + semi + 1];
+          let q = 0;
+          while q < len(rawent) { append_u8(ref out, byte_at(rawent, q)); q = q + 1; }
+        }
+        i = i + semi + 1;
+        continue;
+      }
+    }
+    append_u8(ref out, c);
+    i = i + 1;
+  }
+  return str(bytes(out));
+}

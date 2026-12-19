@@ -1,0 +1,66 @@
+import "../src/csv.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("csv test failed");
+  }
+}
+
+fn main() {
+  let before = mem_live();
+  {
+    let rows = csv_parse("a,b\nc,d\n");
+    check(len(rows) == 2, "two rows");
+    let first = rows[0];
+    check(len(first) == 2, "first row width");
+    check(first[0] == "a", "first cell");
+    check(first[1] == "b", "second cell");
+    let second = rows[1];
+    check(second[0] == "c" && second[1] == "d", "second row");
+
+    let quoted = csv_parse("a,\"b,c\"\n\"x\"\"y\",z\n");
+    let q0 = quoted[0];
+    check(q0[1] == "b,c", "quoted comma");
+    let q1 = quoted[1];
+    check(q1[0] == "x\"y", "doubled quote");
+
+    let multiline = csv_parse("\"one\ntwo\",z");
+    let m0 = multiline[0];
+    check(m0[0] == "one\ntwo", "quoted newline");
+    check(m0[1] == "z", "quoted newline tail");
+
+    let trailing = csv_parse("a,");
+    let t0 = trailing[0];
+    check(len(t0) == 2 && t0[1] == "", "trailing empty cell");
+    let blank = csv_parse("");
+    check(len(blank) == 0, "empty input");
+    let crlf = csv_parse("a,b\r\nc,d\r\n");
+    check(len(crlf) == 2, "crlf rows");
+    let c0 = crlf[0];
+    check(c0[1] == "b", "crlf cell");
+
+    let bad = List[List[string]]();
+    match csv_parse_into(ref bad, "\"abc") {
+      Result.Ok(done) => { check(false, "unterminated quote accepted"); }
+      Result.Err(e) => { check(len(e) > 0, "unterminated quote error"); }
+    }
+    let bad2 = List[List[string]]();
+    match csv_parse_into(ref bad2, "\"a\"b") {
+      Result.Ok(done) => { check(false, "bytes after quote accepted"); }
+      Result.Err(e) => { check(len(e) > 0, "bytes after quote error"); }
+    }
+
+    let cells = List[string]();
+    push(ref cells, "a");
+    push(ref cells, "b,c");
+    push(ref cells, "x\"y");
+    check(csv_format_row(cells) == "a,\"b,c\",\"x\"\"y\"", "format row");
+    let plain = List[string]();
+    push(ref plain, "plain");
+    push(ref plain, "two");
+    check(csv_format_row(plain) == "plain,two", "format plain");
+  }
+  check(mem_live() == before, "resource leak");
+  print("ok");
+}

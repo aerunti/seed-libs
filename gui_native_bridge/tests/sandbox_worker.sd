@@ -1,0 +1,193 @@
+// sandbox_worker.sd — minimal out-of-process capability broker fixture.
+//
+// Usage: sandbox_worker.sd --root DIR --capabilities MASK --request FILE --response FILE
+// Request lines: op=read|write|sleep, path=..., content=..., ms=...
+// Response: "OK\n<payload>" or "ERR\n<message>".
+import "std.os";
+
+fn worker_no_nul(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 0 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn worker_path_valid(path: string) -> bool {
+  if len(path) < 1 || len(path) > 128 || !worker_no_nul(path) {
+    return false;
+  }
+  let i = 0;
+  let start = 0;
+  let depth = 0;
+  while i <= len(path) {
+    if i == len(path) || byte_at(path, i) == 47 {
+      let part = i - start;
+      if part < 1 || part > 64 { return false; }
+      if part == 1 && byte_at(path, start) == 46 { return false; }
+      if part == 2 && byte_at(path, start) == 46 &&
+         byte_at(path, start + 1) == 46 { return false; }
+      depth = depth + 1;
+      if depth > 8 { return false; }
+      start = i + 1;
+    } else {
+      let b = byte_at(path, i);
+      if b == 0 || b == 92 || b == 58 { return false; }
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn worker_parse_int(text: string) -> int {
+  let value = 0;
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b < 48 || b > 57 { return 0; }
+    value = value * 10 + (b - 48);
+    if value > 100000 { value = 100000; }
+    i = i + 1;
+  }
+  return value;
+}
+
+fn worker_line_value(line: string, key: string) -> string {
+  if len(line) <= len(key) { return ""; }
+  let i = 0;
+  while i < len(key) {
+    if byte_at(line, i) != byte_at(key, i) { return ""; }
+    i = i + 1;
+  }
+  return line[len(key) .. len(line)];
+}
+
+fn worker_write_response(path: string, text: string) {
+  write_file(path, text);
+}
+
+fn main() {
+  let a = args();
+  let root = "";
+  let response_path = "";
+  let request_path = "";
+  let program_path = "";
+  let kernel_confined = 0;
+  let capabilities = 0;
+  let i = 0;
+  while i + 1 < len(a) {
+    if a[i] == "--root" { root = a[i + 1]; i = i + 2; }
+    else if a[i] == "--capabilities" {
+      capabilities = worker_parse_int(a[i + 1]);
+      i = i + 2;
+    } else if a[i] == "--program" { program_path = a[i + 1]; i = i + 2; }
+    else if a[i] == "--kernel-confined" {
+      kernel_confined = worker_parse_int(a[i + 1]);
+      i = i + 2;
+    }
+    else if a[i] == "--request" { request_path = a[i + 1]; i = i + 2; }
+    else if a[i] == "--response" { response_path = a[i + 1]; i = i + 2; }
+    else { i = i + 1; }
+  }
+  if len(root) == 0 || len(request_path) == 0 || len(response_path) == 0 {
+    die("sandbox worker requires --root, --request and --response");
+  }
+  if stat(root) != 1 {
+    worker_write_response(response_path, "ERR\nallowed root is not a directory");
+    return;
+  }
+
+  let request = "";
+  match try_read_file(request_path) {
+    Result.Ok(value) => { request = value; }
+    Result.Err(_) => {
+      worker_write_response(response_path, "ERR\nmalformed request");
+      return;
+    }
+  }
+  if len(request) == 0 || len(request) > 4096 {
+    worker_write_response(response_path, "ERR\nmalformed request");
+    return;
+  }
+  let op = "";
+  let rel_path = "";
+  let content = "";
+  let escape_path = "";
+  let ms = 0;
+  let start = 0;
+  let pos = 0;
+  while pos <= len(request) {
+    if pos == len(request) || byte_at(request, pos) == 10 {
+      let line = request[start .. pos];
+      if len(line) > 0 && byte_at(line, len(line) - 1) == 13 {
+        line = line[0 .. len(line) - 1];
+      }
+      if len(line) > 0 {
+        let value = worker_line_value(line, "op=");
+        if len(value) > 0 { op = value; }
+        value = worker_line_value(line, "path=");
+        if len(value) > 0 { rel_path = value; }
+        value = worker_line_value(line, "content=");
+        if len(value) > 0 { content = value; }
+        value = worker_line_value(line, "ms=");
+        if len(value) > 0 { ms = worker_parse_int(value); }
+        value = worker_line_value(line, "escape=");
+        if len(value) > 0 { escape_path = value; }
+      }
+      start = pos + 1;
+    }
+    pos = pos + 1;
+  }
+  if op == "raw_read" {
+    if kernel_confined == 0 {
+      worker_write_response(response_path, "ERR\nkernel confinement unavailable");
+      return;
+    }
+    match try_read_file(escape_path) {
+      Result.Ok(value) => { worker_write_response(response_path, "OK\n" + value); }
+      Result.Err(_) => { worker_write_response(response_path, "ERR\nkernel denied"); }
+    }
+    return;
+  }
+  if op == "sleep" {
+    if ms < 0 || ms > 5000 { ms = 100; }
+    sleep_ms(ms);
+    worker_write_response(response_path, "OK\nslept");
+    return;
+  }
+  if op != "read" && op != "write" {
+    worker_write_response(response_path, "ERR\nunsupported operation");
+    return;
+  }
+  if !worker_path_valid(rel_path) {
+    worker_write_response(response_path, "ERR\npath outside allowed root");
+    return;
+  }
+  if op == "read" {
+    if (capabilities & 1) == 0 {
+      worker_write_response(response_path, "ERR\ncapability denied: fs read");
+      return;
+    }
+    let text = "";
+    match try_read_file(root + "/" + rel_path) {
+      Result.Ok(value) => { text = value; }
+      Result.Err(_) => {
+        worker_write_response(response_path, "ERR\nfile read failed");
+        return;
+      }
+    }
+    worker_write_response(response_path, "OK\n" + text);
+    return;
+  }
+  if (capabilities & 2) == 0 {
+    worker_write_response(response_path, "ERR\ncapability denied: fs write");
+    return;
+  }
+  write_file(root + "/" + rel_path, content);
+  if stat(root + "/" + rel_path) != 0 {
+    worker_write_response(response_path, "ERR\nfile write failed");
+    return;
+  }
+  worker_write_response(response_path, "OK\nwritten");
+}

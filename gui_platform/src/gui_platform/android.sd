@@ -1,0 +1,611 @@
+// gui_platform/android.sd — pure Seed Android surface/input shim.
+//
+// No C: globals, bounded lists and strings implement the lifecycle state
+// machine, 64-event queue, 10-pointer touch table, key/IME events and a
+// 4096-byte clipboard. The Java activity forwards callbacks to the JNI
+// exports in seed-apps/seed-garden/android/libseedgarden.sd, which call
+// gui_android_* here. Neutral contract operations needing a real Android
+// window/dialog/picker refuse explicitly.
+
+import "std.os";
+
+let G_OPEN = 0;
+let G_LC = 0;
+let G_W = 0;
+let G_H = 0;
+let G_DPI = 160;
+let G_TOP = 0;
+let G_BOTTOM = 0;
+let G_LEFT = 0;
+let G_RIGHT = 0;
+let G_Q_KIND = List[int]();
+let G_Q_CODE = List[int]();
+let G_Q_ID = List[int]();
+let G_Q_X = List[int]();
+let G_Q_Y = List[int]();
+let G_Q_RESULT = List[int]();
+let G_Q_TEXT = List[string]();
+let G_E_KIND = -1;
+let G_E_CODE = -1;
+let G_E_ID = -1;
+let G_E_X = -1;
+let G_E_Y = -1;
+let G_E_RESULT = -1;
+let G_E_TEXTS = List[string]();
+let G_CLIPS = List[string]();
+let G_PID = List[int]();
+let G_PX = List[int]();
+let G_PY = List[int]();
+let G_POX = List[int]();
+let G_POY = List[int]();
+
+pub const GUI_ANDROID_LIFECYCLE_CREATED = 0;
+pub const GUI_ANDROID_LIFECYCLE_STARTED = 1;
+pub const GUI_ANDROID_LIFECYCLE_RESUMED = 2;
+pub const GUI_ANDROID_LIFECYCLE_PAUSED = 3;
+pub const GUI_ANDROID_LIFECYCLE_STOPPED = 4;
+pub const GUI_ANDROID_LIFECYCLE_DESTROYED = 5;
+pub const GUI_ANDROID_TOUCH_DOWN = 0;
+pub const GUI_ANDROID_TOUCH_UP = 1;
+pub const GUI_ANDROID_TOUCH_MOVE = 2;
+pub const GUI_ANDROID_TOUCH_CANCEL = 3;
+pub const GUI_ANDROID_EVENT_LIFECYCLE = 1;
+pub const GUI_ANDROID_EVENT_TOUCH = 2;
+pub const GUI_ANDROID_EVENT_KEY = 3;
+pub const GUI_ANDROID_EVENT_IME = 4;
+pub const GUI_ANDROID_EVENT_SURFACE = 5;
+
+fn gui_android_qpush(kind: int, code: int, id: int, x: int, y: int,
+                     result: int, text: string) -> int {
+  if len(G_Q_KIND) >= 64 { return 0 - 1; }
+  push(ref G_Q_KIND, kind);
+  push(ref G_Q_CODE, code);
+  push(ref G_Q_ID, id);
+  push(ref G_Q_X, x);
+  push(ref G_Q_Y, y);
+  push(ref G_Q_RESULT, result);
+  push(ref G_Q_TEXT, text);
+  return 0;
+}
+
+fn gui_android_pointer_index(id: int) -> int {
+  let i = 0;
+  while i < len(G_PID) {
+    if get(ref G_PID, i) == id { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn gui_android_drop_pointer(i: int) {
+  let last = len(G_PID) - 1;
+  set(ref G_PID, i, get(ref G_PID, last));
+  set(ref G_PX, i, get(ref G_PX, last));
+  set(ref G_PY, i, get(ref G_PY, last));
+  set(ref G_POX, i, get(ref G_POX, last));
+  set(ref G_POY, i, get(ref G_POY, last));
+  let a = pop(ref G_PID);
+  let b = pop(ref G_PX);
+  let c = pop(ref G_PY);
+  let d = pop(ref G_POX);
+  let e = pop(ref G_POY);
+}
+
+fn gui_android_cancel_pointers() {
+  while len(G_PID) > 0 { let a = pop(ref G_PID); }
+  while len(G_PX) > 0 { let b = pop(ref G_PX); }
+  while len(G_PY) > 0 { let c = pop(ref G_PY); }
+  while len(G_POX) > 0 { let d = pop(ref G_POX); }
+  while len(G_POY) > 0 { let e = pop(ref G_POY); }
+}
+
+pub fn gui_android_open() -> int {
+  G_OPEN = 1;
+  G_LC = 0;
+  G_W = 0;
+  G_H = 0;
+  G_DPI = 160;
+  G_TOP = 0; G_BOTTOM = 0; G_LEFT = 0; G_RIGHT = 0;
+  gui_android_clear_queue();
+  gui_android_cancel_pointers();
+  while len(G_CLIPS) > 0 { let c = pop(ref G_CLIPS); }
+  while len(G_E_TEXTS) > 0 { let t = pop(ref G_E_TEXTS); }
+  G_E_KIND = 0 - 1; G_E_CODE = 0 - 1; G_E_ID = 0 - 1;
+  G_E_X = 0 - 1; G_E_Y = 0 - 1; G_E_RESULT = 0 - 1;
+  return 1;
+}
+
+fn gui_android_clear_queue() {
+  while len(G_Q_KIND) > 0 { let a = pop(ref G_Q_KIND); }
+  while len(G_Q_CODE) > 0 { let b = pop(ref G_Q_CODE); }
+  while len(G_Q_ID) > 0 { let c = pop(ref G_Q_ID); }
+  while len(G_Q_X) > 0 { let d = pop(ref G_Q_X); }
+  while len(G_Q_Y) > 0 { let e = pop(ref G_Q_Y); }
+  while len(G_Q_RESULT) > 0 { let f = pop(ref G_Q_RESULT); }
+  while len(G_Q_TEXT) > 0 { let g = pop(ref G_Q_TEXT); }
+}
+
+pub fn gui_android_close() -> int {
+  if G_OPEN == 0 { return 0 - 1; }
+  gui_android_cancel_pointers();
+  G_OPEN = 0;
+  return 0;
+}
+
+pub fn gui_android_is_open() -> int { return G_OPEN; }
+
+pub fn gui_android_lifecycle(event: int) -> int {
+  if G_OPEN == 0 || event < 0 || event > 5 { return 0 - 1; }
+  let cur = G_LC;
+  if event == 0 {
+    if cur != 0 { return 0 - 1; }
+  } else if event == 1 {
+    if cur != 0 && cur != 4 { return 0 - 1; }
+  } else if event == 2 {
+    if cur != 1 && cur != 3 { return 0 - 1; }
+  } else if event == 3 {
+    if cur != 2 { return 0 - 1; }
+  } else if event == 4 {
+    if cur != 1 && cur != 3 { return 0 - 1; }
+  } else if event == 5 {
+    if cur == 5 { return 0 - 1; }
+  }
+  let next = event;
+  if event == 0 { next = 0; }
+  if event == 1 { next = 1; }
+  if event == 2 { next = 2; }
+  if event == 3 { next = 3; }
+  if event == 4 { next = 4; }
+  if event == 5 { next = 5; }
+  G_LC = next;
+  if next == 3 || next == 4 || next == 5 { gui_android_cancel_pointers(); }
+  return gui_android_qpush(GUI_ANDROID_EVENT_LIFECYCLE, event, 0, 0, 0,
+                           next, "");
+}
+
+pub fn gui_android_lifecycle_state() -> int { return G_LC; }
+pub fn gui_android_visible() -> int {
+  if G_OPEN == 1 && G_LC == 2 { return 1; }
+  return 0;
+}
+
+pub fn gui_android_surface(width: int, height: int, dpi: int) -> int {
+  if G_OPEN == 0 || width < 1 || width > 16384 || height < 1 ||
+     height > 16384 || dpi < 1 || dpi > 1000 { return 0 - 1; }
+  if G_LEFT + G_RIGHT >= width || G_TOP + G_BOTTOM >= height {
+    return 0 - 1;
+  }
+  let changed = 0;
+  if width != G_W || height != G_H || dpi != G_DPI { changed = 1; }
+  G_W = width;
+  G_H = height;
+  G_DPI = dpi;
+  gui_android_cancel_pointers();
+  if changed == 1 {
+    let status = gui_android_qpush(GUI_ANDROID_EVENT_SURFACE, width, height,
+      dpi, 0, 0, "");
+    if status != 0 { return 0 - 1; }
+  }
+  return changed;
+}
+
+pub fn gui_android_insets(top: int, bottom: int, left: int, right: int) -> int {
+  if G_OPEN == 0 || top < 0 || bottom < 0 || left < 0 || right < 0 {
+    return 0 - 1;
+  }
+  if G_W > 0 && (left + right >= G_W || top + bottom >= G_H) {
+    return 0 - 1;
+  }
+  G_TOP = top; G_BOTTOM = bottom; G_LEFT = left; G_RIGHT = right;
+  return 0;
+}
+
+pub fn gui_android_width() -> int { return G_W; }
+pub fn gui_android_height() -> int { return G_H; }
+pub fn gui_android_dpi() -> int { return G_DPI; }
+pub fn gui_android_safe_width() -> int { return G_W - G_LEFT - G_RIGHT; }
+pub fn gui_android_safe_height() -> int { return G_H - G_TOP - G_BOTTOM; }
+
+fn gui_android_in_bounds(x: int, y: int) -> bool {
+  return G_W > 0 && G_H > 0 && x >= 0 && y >= 0 && x < G_W && y < G_H;
+}
+
+pub fn gui_android_touch(action: int, id: int, x: int, y: int) -> int {
+  if G_OPEN == 0 || id < 0 || action < 0 || action > 3 { return 0 - 1; }
+  let idx = gui_android_pointer_index(id);
+  if action == 0 {
+    if idx >= 0 || len(G_PID) >= 10 || !gui_android_in_bounds(x, y) {
+      return 0 - 1;
+    }
+    push(ref G_PID, id); push(ref G_PX, x); push(ref G_PY, y);
+    push(ref G_POX, x); push(ref G_POY, y);
+    return gui_android_qpush(GUI_ANDROID_EVENT_TOUCH, action, id, x, y,
+      0 - 1, "");
+  }
+  if idx < 0 { return 0 - 1; }
+  if action == 2 {
+    if !gui_android_in_bounds(x, y) { return 0 - 1; }
+    set(ref G_PX, idx, x);
+    set(ref G_PY, idx, y);
+    return gui_android_qpush(GUI_ANDROID_EVENT_TOUCH, action, id, x, y,
+      0 - 1, "");
+  }
+  let result = 0 - 1;
+  if action == 1 {
+    if !gui_android_in_bounds(x, y) { return 0 - 1; }
+    let dx = x - get(ref G_POX, idx);
+    if dx < 0 { dx = 0 - dx; }
+    let dy = y - get(ref G_POY, idx);
+    if dy < 0 { dy = 0 - dy; }
+    if dx <= 12 && dy <= 12 { result = 0; } else { result = 1; }
+  }
+  gui_android_drop_pointer(idx);
+  return gui_android_qpush(GUI_ANDROID_EVENT_TOUCH, action, id, x, y,
+    result, "");
+}
+
+pub fn gui_android_key(keycode: int, codepoint: int) -> int {
+  if G_OPEN == 0 || keycode < 0 || codepoint < 0 { return 0 - 1; }
+  return gui_android_qpush(GUI_ANDROID_EVENT_KEY, keycode, 0, codepoint, 0,
+    0, "");
+}
+
+pub fn gui_android_ime(cursor: int, text: string) -> int {
+  if G_OPEN == 0 || cursor < 0 || len(text) > 256 { return 0 - 1; }
+  return gui_android_qpush(GUI_ANDROID_EVENT_IME, cursor, 0, 0, 0, 0, text);
+}
+
+pub fn gui_android_next_event() -> int {
+  if len(G_Q_KIND) == 0 { return 0; }
+  G_E_KIND = get(ref G_Q_KIND, 0);
+  G_E_CODE = get(ref G_Q_CODE, 0);
+  G_E_ID = get(ref G_Q_ID, 0);
+  G_E_X = get(ref G_Q_X, 0);
+  G_E_Y = get(ref G_Q_Y, 0);
+  G_E_RESULT = get(ref G_Q_RESULT, 0);
+  let evtext = get(ref G_Q_TEXT, 0);
+  while len(G_E_TEXTS) > 0 { let t = pop(ref G_E_TEXTS); }
+  push(ref G_E_TEXTS, evtext);
+  gui_android_shift_queue();
+  return 1;
+}
+
+fn gui_android_shift_queue() {
+  let i = 0;
+  while i + 1 < len(G_Q_KIND) {
+    set(ref G_Q_KIND, i, get(ref G_Q_KIND, i + 1));
+    set(ref G_Q_CODE, i, get(ref G_Q_CODE, i + 1));
+    set(ref G_Q_ID, i, get(ref G_Q_ID, i + 1));
+    set(ref G_Q_X, i, get(ref G_Q_X, i + 1));
+    set(ref G_Q_Y, i, get(ref G_Q_Y, i + 1));
+    set(ref G_Q_RESULT, i, get(ref G_Q_RESULT, i + 1));
+    set(ref G_Q_TEXT, i, get(ref G_Q_TEXT, i + 1));
+    i = i + 1;
+  }
+  let a = pop(ref G_Q_KIND);
+  let b = pop(ref G_Q_CODE);
+  let c = pop(ref G_Q_ID);
+  let d = pop(ref G_Q_X);
+  let e = pop(ref G_Q_Y);
+  let f = pop(ref G_Q_RESULT);
+  let g = pop(ref G_Q_TEXT);
+}
+
+pub fn gui_android_event_kind() -> int { return G_E_KIND; }
+pub fn gui_android_event_code() -> int { return G_E_CODE; }
+pub fn gui_android_event_id() -> int { return G_E_ID; }
+pub fn gui_android_event_x() -> int { return G_E_X; }
+pub fn gui_android_event_y() -> int { return G_E_Y; }
+pub fn gui_android_event_result() -> int { return G_E_RESULT; }
+pub fn gui_android_event_text() -> string {
+  if len(G_E_TEXTS) == 0 { return ""; }
+  return get(ref G_E_TEXTS, 0);
+}
+
+pub fn gui_android_clipboard_set(text: string) -> int {
+  if G_OPEN == 0 || len(text) > 4096 { return 0 - 1; }
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 0 { return 0 - 1; }
+    i = i + 1;
+  }
+  while len(G_CLIPS) > 0 { let c = pop(ref G_CLIPS); }
+  push(ref G_CLIPS, text);
+  return 0;
+}
+
+pub fn gui_android_clipboard_get() -> string {
+  if len(G_CLIPS) == 0 { return ""; }
+  return get(ref G_CLIPS, 0);
+}
+
+// ---- Public gui_platform wrappers (contract subset) ----------------------
+
+pub fn gui_platform_open() -> Result[int, string] {
+  if gui_android_open() != 1 {
+    return Result.Err("Android platform could not open");
+  }
+  return Result.Ok(1);
+}
+
+pub fn gui_platform_close(platform: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_close() != 0 {
+    return Result.Err("Android platform could not close");
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_dpi(platform: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_is_open() != 1 {
+    return Result.Err("Android platform is not open");
+  }
+  return Result.Ok(gui_android_dpi());
+}
+
+pub fn gui_platform_next_event(platform: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_next_event());
+}
+
+pub fn gui_platform_flush(platform: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_android_lifecycle(platform: int, event: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_lifecycle(event) != 0 {
+    return Result.Err("Android lifecycle event was refused");
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_android_lifecycle_state(platform: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_lifecycle_state());
+}
+
+pub fn gui_platform_android_visible(platform: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_visible());
+}
+
+pub fn gui_platform_android_surface(platform: int, width: int, height: int,
+                                    density: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  let status = gui_android_surface(width, height, density);
+  if status < 0 { return Result.Err("Android surface arguments are invalid"); }
+  return Result.Ok(status);
+}
+
+pub fn gui_platform_android_insets(platform: int, top: int, bottom: int,
+                                   left: int, right: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_insets(top, bottom, left, right) != 0 {
+    return Result.Err("Android insets are invalid");
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_android_width(platform: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_width() < 1 {
+    return Result.Err("Android surface has no width");
+  }
+  return Result.Ok(gui_android_width());
+}
+
+pub fn gui_platform_android_height(platform: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_height() < 1 {
+    return Result.Err("Android surface has no height");
+  }
+  return Result.Ok(gui_android_height());
+}
+
+pub fn gui_platform_android_safe_width(platform: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_safe_width() < 1 {
+    return Result.Err("Android safe area has no width");
+  }
+  return Result.Ok(gui_android_safe_width());
+}
+
+pub fn gui_platform_android_safe_height(platform: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_safe_height() < 1 {
+    return Result.Err("Android safe area has no height");
+  }
+  return Result.Ok(gui_android_safe_height());
+}
+
+pub fn gui_platform_android_touch(platform: int, action: int, pointer: int,
+                                  x: int, y: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_touch(action, pointer, x, y) != 0 {
+    return Result.Err("Android touch event was refused");
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_android_key(platform: int, keycode: int, codepoint: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_key(keycode, codepoint) != 0 {
+    return Result.Err("Android key event was refused");
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_android_ime(platform: int, cursor: int, text: string)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_ime(cursor, text) != 0 {
+    return Result.Err("Android IME event was refused");
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_event_android_kind(platform: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_event_kind());
+}
+
+pub fn gui_platform_event_android_code(platform: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_event_code());
+}
+
+pub fn gui_platform_event_android_id(platform: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_event_id());
+}
+
+pub fn gui_platform_event_android_x(platform: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_event_x());
+}
+
+pub fn gui_platform_event_android_y(platform: int) -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_event_y());
+}
+
+pub fn gui_platform_event_android_result(platform: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_event_result());
+}
+
+pub fn gui_platform_event_ime_text(platform: int)
+  -> Result[string, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_event_text());
+}
+
+pub fn gui_platform_event_ime_cursor(platform: int)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_event_code());
+}
+
+pub fn gui_platform_clipboard_set(platform: int, text: string)
+  -> Result[int, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  if gui_android_clipboard_set(text) != 0 {
+    return Result.Err("Android clipboard text was refused");
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_clipboard_get(platform: int) -> Result[string, string] {
+  if platform != 1 { return Result.Err("unknown Android platform"); }
+  return Result.Ok(gui_android_clipboard_get());
+}
+
+pub fn gui_platform_pick_folder(platform: int, title: string)
+  -> Result[string, string] {
+  return Result.Err("Android folder picker is not implemented");
+}
+
+pub fn gui_platform_dialog_input(platform: int, title: string, prompt: string,
+                                 action: string) -> Result[string, string] {
+  return Result.Err("Android dialogs are not implemented");
+}
+
+pub fn gui_platform_dialog_password(platform: int, title: string,
+                                    prompt: string) -> Result[string, string] {
+  return Result.Err("Android dialogs are not implemented");
+}
+
+pub fn gui_platform_dialog_select(platform: int, title: string, prompt: string,
+                                  items: string) -> Result[string, string] {
+  return Result.Err("Android dialogs are not implemented");
+}
+
+pub fn gui_platform_dialog_quick_open(platform: int, title: string,
+    prompt: string, items: string) -> Result[string, string] {
+  return Result.Err("Android dialogs are not implemented");
+}
+
+pub fn gui_platform_window_create(platform: int, parent: int, x: int, y: int,
+                                  width: int, height: int, title: string)
+  -> Result[int, string] {
+  return Result.Err("Android native window creation is not implemented");
+}
+
+pub fn gui_platform_window_destroy(platform: int, window: int)
+  -> Result[int, string] {
+  return Result.Err("Android native window destruction is not implemented");
+}
+
+pub fn gui_platform_window_show(platform: int, window: int, show: int)
+  -> Result[int, string] {
+  return Result.Err("Android native window show is not implemented");
+}
+
+pub fn gui_platform_window_move(platform: int, window: int, x: int, y: int)
+  -> Result[int, string] {
+  return Result.Err("Android native window move is not implemented");
+}
+
+pub fn gui_platform_window_fill(platform: int, window: int, color: int)
+  -> Result[int, string] {
+  return Result.Err("Android native window fill is not implemented");
+}
+
+pub fn gui_platform_window_text(platform: int, window: int, x: int, y: int,
+                                text: string, color: int)
+  -> Result[int, string] {
+  return Result.Err("Android native window text is not implemented");
+}
+
+pub fn gui_platform_window_focus(platform: int, window: int, focused: int)
+  -> Result[int, string] {
+  return Result.Err("Android native window focus is not implemented");
+}
+
+pub fn gui_platform_window_close_protocol(platform: int, window: int)
+  -> Result[int, string] {
+  return Result.Err("Android native window close is not implemented");
+}
+
+pub fn gui_platform_window_title(platform: int, window: int, title: string)
+  -> Result[int, string] {
+  return Result.Err("Android native window title is not implemented");
+}
+
+pub fn gui_platform_window_pixel(platform: int, window: int, x: int, y: int)
+  -> Result[int, string] {
+  return Result.Err("Android native window pixels are not implemented");
+}
+
+pub fn gui_platform_event_window(platform: int) -> Result[int, string] {
+  return Result.Err("Android native window events are not implemented");
+}
+
+pub fn gui_platform_event_x(platform: int) -> Result[int, string] {
+  return Result.Err("Android native window events are not implemented");
+}
+
+pub fn gui_platform_event_y(platform: int) -> Result[int, string] {
+  return Result.Err("Android native window events are not implemented");
+}
+
+pub fn gui_platform_event_key(platform: int) -> Result[int, string] {
+  return Result.Err("Android native window events are not implemented");
+}
+
+pub fn gui_platform_event_char(platform: int) -> Result[int, string] {
+  return Result.Err("Android native window events are not implemented");
+}

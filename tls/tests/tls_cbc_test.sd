@@ -1,0 +1,296 @@
+// tls_cbc_test.sd — loopback interop drill for legacy TLS 1.2 CBC suites:
+// Seed TLS client against OpenSSL s_server forced to ECDHE-RSA-AES256-SHA384
+// (0xC028), and OpenSSL s_client forced to that suite against a Seed TLS
+// server, verifying encrypted application data in both directions.
+import "../src/tls.sd";
+import "../../io/src/io.sd";
+import "../../fs/src/fs.sd";
+import "../../process/src/process.sd";
+import "../../text/src/text.sd";
+import "../../x509/src/x509.sd";
+import "../../rsa/src/rsa.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print("FAIL: " + msg + "\n");
+    die("tls cbc test failed");
+  }
+}
+
+fn run_cmd(a: List[string], ref out: string, ref err: string) -> int {
+  let o = proc_options_new();
+  let r = proc_capture(a, ref o);
+  out = r.stdout;
+  err = r.stderr;
+  return r.status;
+}
+
+fn trim(s: string) -> string {
+  let a = 0;
+  while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
+                       byte_at(s, a) == 10 || byte_at(s, a) == 13) { a = a + 1; }
+  let b = len(s);
+  while b > a && (byte_at(s, b - 1) == 32 || byte_at(s, b - 1) == 9 ||
+                  byte_at(s, b - 1) == 10 || byte_at(s, b - 1) == 13) { b = b - 1; }
+  return s[a .. b];
+}
+
+fn free_port() -> int {
+  let l = io_listen_tcp(0, 16, false);
+  if l < 0 { return 0; }
+  let p = io_listen_port(l);
+  io_close(l);
+  return p;
+}
+
+fn ready_port(log: string) -> int {
+  let tries = 0;
+  while tries < 500 {
+    if file_exists(log) {
+      let txt = read_file(log);
+      let at = text_find(txt, "ready ");
+      if at >= 0 {
+        let rest = txt[at + 6 .. len(txt)];
+        let nl = 0;
+        while nl < len(rest) && byte_at(rest, nl) >= 48 && byte_at(rest, nl) <= 57 {
+          nl = nl + 1;
+        }
+        if nl > 0 { return int(rest[0 .. nl]); }
+      }
+    }
+    let ign = sleep_ms(20);
+    tries = tries + 1;
+  }
+  return 0;
+}
+
+fn load_cert(path: string, ref out: bytes) -> int {
+  let pem = read_file(path);
+  let n = x509_pem_der(pem, ref out);
+  if n < 32 { return 0; }
+  return n;
+}
+
+fn load_secret(path: string, ref out: bytes) -> bool {
+  let pem = read_file(path);
+  let kder = buffer(8192);
+  let kn = x509_pem_der(pem, ref kder);
+  if kn < 32 { return false; }
+  let mod516 = buffer(516);
+  let d516 = buffer(516);
+  let e = 0;
+  if !rsa_read_private_der(kder[0 .. kn], ref mod516, ref d516, ref e) {
+    return false;
+  }
+  if len(out) < 1032 { return false; }
+  let i = 0;
+  while i < 516 {
+    out[i] = mod516[i];
+    out[516 + i] = d516[i];
+    i = i + 1;
+  }
+  return true;
+}
+
+fn run_server(cert_path: string, key_path: string) {
+  let cbuf = buffer(65536);
+  let cn = load_cert(cert_path, ref cbuf);
+  let secret = buffer(1032);
+  if cn < 32 || !load_secret(key_path, ref secret) {
+    die("tls cbc test: cannot load cert/key");
+  }
+  let cert = clone(cbuf[0 .. cn]);
+  let lfd = io_listen_tcp(0, 16, false);
+  if lfd < 0 { die("tls cbc test: listen failed"); }
+  let port = io_listen_port(lfd);
+  print("ready " + str(port) + "\n");
+  let ep = io_epoll_new();
+  io_epoll_add(ep, lfd, true, false, 1);
+  let evs = buffer(12 * 4);
+  let ign_w = io_epoll_wait(ep, ref evs, 4, 15000);
+  let fd = io_accept(ep, lfd, 2);
+  if fd < 0 { die("tls cbc test: accept failed"); }
+  io_close(lfd);
+  io_close(ep);
+  let s = tls_new();
+  let rc = tls_server_handshake(ref s, fd, cert, secret, 15000);
+  if rc != 0 {
+    die("tls cbc server handshake failed: " + tls_error(ref s));
+  }
+  let req = tls_read(ref s, 5000);
+  if !text_contains(str(req), "ping") {
+    die("tls cbc server unexpected request: " + str(req));
+  }
+  let resp = bytes("pong");
+  if tls_write(ref s, resp, 5000) != len(resp) {
+    die("tls cbc server write failed: " + tls_error(ref s));
+  }
+  tls_close(ref s);
+  io_close(fd);
+}
+
+fn main() -> int {
+  let a = args();
+  if len(a) >= 3 && get(ref a, 0) == "server" {
+    run_server(get(ref a, 1), get(ref a, 2));
+    return 0;
+  }
+  if !crypto_aesni_available() {
+    print("tls cbc test skipped: no AES-NI\n");
+    return 0;
+  }
+  let tmp = "";
+  match fs_temp_dir("tls-cbc-") {
+    Result.Ok(p) => { tmp = p; }
+    Result.Err(e) => { die("tmp: " + e); }
+  }
+  if !text_ends_with(tmp, "/") { tmp = tmp + "/"; }
+  let cert_path = tmp + "cert.pem";
+  let key_path = tmp + "key.pem";
+  let gen = List[string]();
+  push(ref gen, "openssl");
+  push(ref gen, "req");
+  push(ref gen, "-x509");
+  push(ref gen, "-newkey");
+  push(ref gen, "rsa:2048");
+  push(ref gen, "-nodes");
+  push(ref gen, "-keyout");
+  push(ref gen, key_path);
+  push(ref gen, "-out");
+  push(ref gen, cert_path);
+  push(ref gen, "-days");
+  push(ref gen, "2");
+  push(ref gen, "-subj");
+  push(ref gen, "/CN=localhost");
+  push(ref gen, "-addext");
+  push(ref gen, "subjectAltName=DNS:localhost");
+  push(ref gen, "-addext");
+  push(ref gen, "basicConstraints=critical,CA:TRUE");
+  push(ref gen, "-addext");
+  push(ref gen, "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign,cRLSign");
+  let go = ""; let ge = "";
+  check(run_cmd(gen, ref go, ref ge) == 0 && file_exists(cert_path) &&
+        file_exists(key_path),
+        "generate RSA cert/key: " + ge);
+  let cbuf = buffer(65536);
+  let cn = load_cert(cert_path, ref cbuf);
+  check(cn > 32, "certificate DER");
+  let cert = clone(cbuf[0 .. cn]);
+
+  // 1. Seed TLS client -> OpenSSL s_server forced CBC-SHA384.
+  let port = free_port();
+  check(port > 0, "free port");
+  let srv_log = tmp + "s_server.log";
+  let sp = proc_spawn_options_new();
+  sp.stdout = srv_log;
+  sp.stderr = srv_log;
+  let sargs = List[string]();
+  push(ref sargs, "openssl");
+  push(ref sargs, "s_server");
+  push(ref sargs, "-accept");
+  push(ref sargs, "127.0.0.1:" + str(port));
+  push(ref sargs, "-cert");
+  push(ref sargs, cert_path);
+  push(ref sargs, "-key");
+  push(ref sargs, key_path);
+  push(ref sargs, "-tls1_2");
+  push(ref sargs, "-cipher");
+  push(ref sargs, "ECDHE-RSA-AES256-SHA384");
+  push(ref sargs, "-www");
+  let spid = 0;
+  match proc_spawn(sargs, ref sp) {
+    Result.Ok(v) => { spid = v; }
+    Result.Err(e) => { check(false, "spawn s_server: " + e); }
+  }
+  let ign_up = sleep_ms(300);
+  let fd = 0 - 1;
+  let tries = 0;
+  while tries < 100 && fd < 0 {
+    fd = io_connect_tcp(2130706433, port);
+    if fd < 0 { let ign = sleep_ms(30); }
+    tries = tries + 1;
+  }
+  check(fd >= 0, "connect to s_server CBC: " + read_file(srv_log));
+  let s = tls_new();
+  let rc = tls_handshake(ref s, fd, "localhost", cert, 15000);
+  if rc != 0 {
+    let why = tls_error(ref s);
+    io_close(fd);
+    let ign_k = proc_kill(spid, 9);
+    die("Seed client CBC handshake failed: " + why + " log=" + read_file(srv_log));
+  }
+  let req = bytes("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n");
+  check(tls_write(ref s, req, 5000) == len(req), "client CBC write");
+  let got = "";
+  let ri = 0;
+  while ri < 20 && !text_contains(got, "200") {
+    let part = str(tls_read(ref s, 3000));
+    if len(part) == 0 { break; }
+    got = got + part;
+    ri = ri + 1;
+  }
+  check(text_contains(got, "200"), "client CBC got HTTP response: " + got);
+  tls_close(ref s);
+  io_close(fd);
+  let ign_k2 = proc_kill(spid, 9);
+  let ws = proc_wait_timeout(spid, 3000);
+
+  // 2. OpenSSL s_client forced CBC-SHA384 -> Seed TLS server.
+  let srv_log2 = tmp + "seed_server.log";
+  let argv = List[string]();
+  push(ref argv, "/proc/self/exe");
+  push(ref argv, "server");
+  push(ref argv, cert_path);
+  push(ref argv, key_path);
+  let sp2 = proc_spawn_options_new();
+  sp2.stdout = srv_log2;
+  sp2.stderr = srv_log2;
+  let pid2 = 0;
+  match proc_spawn(argv, ref sp2) {
+    Result.Ok(v) => { pid2 = v; }
+    Result.Err(e) => { check(false, "spawn seed server: " + e); }
+  }
+  let sport = ready_port(srv_log2);
+  if sport <= 0 {
+    let ign_kk = proc_kill(pid2, 9);
+    check(false, "seed server ready: " + read_file(srv_log2));
+  }
+  let in_path = tmp + "in.txt";
+  let out_path = tmp + "out.txt";
+  let err_path = tmp + "err.txt";
+  let ign_in = fs_write_text(in_path, "ping\n");
+  let csp = proc_spawn_options_new();
+  csp.stdin = in_path;
+  csp.stdout = out_path;
+  csp.stderr = err_path;
+  let cargs = List[string]();
+  push(ref cargs, "openssl");
+  push(ref cargs, "s_client");
+  push(ref cargs, "-connect");
+  push(ref cargs, "127.0.0.1:" + str(sport));
+  push(ref cargs, "-tls1_2");
+  push(ref cargs, "-cipher");
+  push(ref cargs, "ECDHE-RSA-AES256-SHA384");
+  push(ref cargs, "-CAfile");
+  push(ref cargs, cert_path);
+  push(ref cargs, "-quiet");
+  push(ref cargs, "-ign_eof");
+  let cpid = 0;
+  match proc_spawn(cargs, ref csp) {
+    Result.Ok(v) => { cpid = v; }
+    Result.Err(e) => { check(false, "spawn s_client: " + e); }
+  }
+  let cst = proc_wait_timeout(cpid, 15000);
+  let sst = proc_wait_timeout(pid2, 15000);
+  check(sst == 0, "Seed server CBC exit: " + read_file(srv_log2));
+  let cout = "";
+  if file_exists(out_path) { cout = read_file(out_path); }
+  let cerr = "";
+  if file_exists(err_path) { cerr = read_file(err_path); }
+  check(cst == 0 && text_contains(cout, "pong"),
+        "OpenSSL s_client CBC got pong status=" + str(cst) + " out=" + cout + " err=" + cerr);
+  let ign_rm = remove(tmp);
+  print("ok - TLS 1.2 CBC-SHA384 ECDHE-RSA interop (Seed client -> OpenSSL s_server, OpenSSL s_client -> Seed server)");
+  print("ok");
+  return 0;
+}

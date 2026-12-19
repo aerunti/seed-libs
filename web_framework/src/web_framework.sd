@@ -677,6 +677,298 @@ pub fn web_framework_request_query_positive_integer(
   return 1;
 }
 
+
+/// Reads one unique form field from an
+/// application/x-www-form-urlencoded request body.
+///
+/// Returns 1 when found, 0 when absent, or -1 for duplicates, malformed
+/// escapes, or a non-form content type.
+pub fn web_framework_request_form_parameter(context: WebRequestContext,
+    name: string, ref value: string) -> int {
+  if !web_framework_content_type_is(context.request.headers,
+      "application/x-www-form-urlencoded") {
+    return -1;
+  }
+  return http_form_value_unique(context.request.body, name, ref value);
+}
+
+/// Reads and validates one unique form field as a positive integer.
+///
+/// Returns 1 when found and valid, 0 when absent, or -1 for duplicates,
+/// malformed values, or a non-form content type.
+pub fn web_framework_request_form_positive_integer(
+    context: WebRequestContext, name: string, ref value: int) -> int {
+  let raw = "";
+  let found = web_framework_request_form_parameter(context, name, ref raw);
+  if found != 1 { return found; }
+  if !web_framework_parse_positive_integer(raw, ref value) { return -1; }
+  return 1;
+}
+
+/// Parses a bounded JSON request body as an object.
+///
+/// Returns false for malformed input: the
+/// caller reads fields through the field helpers below, each of which parses
+/// through this bound (1 MiB, depth 64).
+fn web_framework_json_object(body: string, ref doc: JsonDoc) -> bool {
+  match json_try_parse(ref doc, body, 1048576, 64) {
+    Result.Ok(valid) => { }
+    Result.Err(error) => { return false; }
+  }
+  return json_kind(ref doc, 0) == 6;
+}
+
+/// Reads one string field from a JSON object body.
+///
+/// Returns 1 when found as a string, 0 when absent, or -1 for a malformed
+/// body, a non-object document, or a non-string field.
+pub fn web_framework_json_field_string(body: string, key: string,
+    ref value: string) -> int {
+  let doc = json_new();
+  if !web_framework_json_object(body, ref doc) { return -1; }
+  let found = json_object_get(ref doc, 0, key);
+  if found < 0 { return 0; }
+  if json_kind(ref doc, found) != 4 { return -1; }
+  value = json_string(ref doc, found);
+  return 1;
+}
+
+/// Reads one positive integer field from a JSON object body.
+///
+/// Returns 1 when found as an integer greater than zero without overflow,
+/// 0 when absent, or -1 for a malformed body, a non-object document, or a
+/// field that is not a plain positive integer (fractions and exponents are
+/// rejected).
+pub fn web_framework_json_field_positive_integer(body: string, key: string,
+    ref value: int) -> int {
+  let doc = json_new();
+  if !web_framework_json_object(body, ref doc) { return -1; }
+  let found = json_object_get(ref doc, 0, key);
+  if found < 0 { return 0; }
+  if json_kind(ref doc, found) != 3 { return -1; }
+  if !web_framework_parse_positive_integer(
+      json_number_text(ref doc, found), ref value) {
+    return -1;
+  }
+  return 1;
+}
+
+/// Reads one boolean field from a JSON object body.
+///
+/// Returns 1 when found, 0 when absent, or -1 for a malformed body, a
+/// non-object document, or a non-boolean field.
+pub fn web_framework_json_field_bool(body: string, key: string,
+    ref value: bool) -> int {
+  let doc = json_new();
+  if !web_framework_json_object(body, ref doc) { return -1; }
+  let found = json_object_get(ref doc, 0, key);
+  if found < 0 { return 0; }
+  let kind = json_kind(ref doc, found);
+  if kind == 2 { value = true; return 1; }
+  if kind == 1 { value = false; return 1; }
+  return -1;
+}
+
+/// Appends a required-field error when `value` is empty.
+///
+/// `fields` and `messages` are the aligned accumulator lists consumed by
+/// `web_framework_validation_errors_json`. Returns true when valid.
+pub fn web_framework_validate_required(value: string, field: string,
+    message: string, ref fields: List[string],
+    ref messages: List[string]) -> bool {
+  if len(value) != 0 { return true; }
+  push(ref fields, field);
+  push(ref messages, message);
+  return false;
+}
+
+/// Appends an error when `value` is not a strictly positive integer.
+///
+/// Returns true when valid. See `web_framework_parse_positive_integer`.
+pub fn web_framework_validate_positive_integer(value: string, field: string,
+    message: string, ref fields: List[string],
+    ref messages: List[string]) -> bool {
+  let parsed = 0;
+  if web_framework_parse_positive_integer(value, ref parsed) {
+    return true;
+  }
+  push(ref fields, field);
+  push(ref messages, message);
+  return false;
+}
+
+/// Appends an error when `value` exceeds `max_bytes` bytes.
+pub fn web_framework_validate_max_length(value: string, max_bytes: int,
+    field: string, message: string, ref fields: List[string],
+    ref messages: List[string]) -> bool {
+  if max_bytes >= 0 && len(value) <= max_bytes { return true; }
+  push(ref fields, field);
+  push(ref messages, message);
+  return false;
+}
+
+/// Builds a structured validation error document from aligned field/message
+/// accumulator lists: `{"errors":{"field":"message",...}}`.
+///
+/// Returns an empty string when the lists are misaligned or a field repeats,
+/// so callers fail closed instead of emitting an ambiguous document.
+pub fn web_framework_validation_errors_json(fields: List[string],
+    messages: List[string]) -> string {
+  if len(fields) != len(messages) { return ""; }
+  let i = 0;
+  while i < len(fields) {
+    let j = 0;
+    while j < i {
+      if get(ref fields, j) == get(ref fields, i) { return ""; }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  let out = "{\"errors\":{";
+  i = 0;
+  while i < len(fields) {
+    if i > 0 { out = out + ","; }
+    out = out + json_quote_string(get(ref fields, i)) + ":" +
+        json_quote_string(get(ref messages, i));
+    i = i + 1;
+  }
+  return out + "}}";
+}
+
+fn web_framework_find_from(text: string, needle: string, from: int) -> int {
+  let i = from;
+  if i < 0 { i = 0; }
+  while i + len(needle) <= len(text) {
+    let j = 0; let matched = true;
+    while j < len(needle) {
+      if byte_at(text, i + j) != byte_at(needle, j) {
+        matched = false; break;
+      }
+      j = j + 1;
+    }
+    if matched { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn web_framework_contains_from(text: string, needle: string,
+    from: int) -> bool {
+  return web_framework_find_from(text, needle, from) >= 0;
+}
+
+/// Reads one bounded multipart/form-data text field by part name.
+///
+/// `boundary` is the parameter value without the leading `--`. The part
+/// value must fit in `max_bytes`; duplicate part names, an unterminated
+/// body, or more than 64 parts fail closed. Only CRLF framing is accepted,
+/// matching `seed-libs/http` request parsing.
+pub fn web_framework_multipart_field(body: string, boundary: string,
+    name: string, max_bytes: int, ref value: string) -> bool {
+  if len(boundary) == 0 || len(boundary) > 70 || len(name) == 0 ||
+     max_bytes < 0 {
+    return false;
+  }
+  let marker = "--" + boundary;
+  let crlf = str(rune(13)) + "\n";
+  let header_end = crlf + crlf;
+  let wanted = "name=\"" + name + "\"";
+  let found = "";
+  let seen = false;
+  let pos = web_framework_find_from(body, marker, 0);
+  if pos < 0 { return false; }
+  let parts = 0;
+  while pos >= 0 {
+    parts = parts + 1;
+    if parts > 64 { return false; }
+    let part_start = pos + len(marker);
+    if part_start + 1 < len(body) && body[part_start..part_start + 2] == "--" {
+      break;
+    }
+    let next = web_framework_find_from(body, marker, part_start);
+    let part_end = len(body);
+    if next >= 0 { part_end = next; }
+    let hend = web_framework_find_from(body, header_end, part_start);
+    if hend < 0 || hend + 4 > part_end { return false; }
+    let headers = body[part_start..hend];
+    if web_framework_contains_from(headers, wanted, 0) {
+      if seen { return false; }
+      seen = true;
+      let vstart = hend + 4;
+      let vend = part_end;
+      if vend >= vstart + 2 && body[vend - 2..vend] == crlf {
+        vend = vend - 2;
+      }
+      if vend < vstart || vend - vstart > max_bytes { return false; }
+      found = body[vstart..vend];
+    }
+    pos = next;
+  }
+  if !seen { return false; }
+  value = found;
+  return true;
+}
+
+/// Checks that every unique handler key in an aligned route table has an
+/// application dispatch case, with no empty or duplicate dispatch entries.
+///
+/// `dispatched` is the list of handler keys the application's named dispatch
+/// function handles. Registration-time routes and dispatch cases that drift
+/// apart fail here instead of producing a runtime 500 per request.
+pub fn web_framework_dispatch_complete(handlers: List[string],
+    dispatched: List[string]) -> bool {
+  let i = 0;
+  while i < len(dispatched) {
+    let entry = get(ref dispatched, i);
+    if entry == "" { return false; }
+    let j = 0;
+    while j < i {
+      if get(ref dispatched, j) == entry { return false; }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(handlers) {
+    let handler = get(ref handlers, i);
+    if handler == "" { return false; }
+    let seen = false;
+    let j = 0;
+    while j < len(dispatched) {
+      if get(ref dispatched, j) == handler { seen = true; break; }
+      j = j + 1;
+    }
+    if !seen { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Checks dispatch completeness for an aligned route table
+/// (methods/paths/handlers/permissions) against the application's cases.
+pub fn web_framework_routes_dispatch_complete(methods: List[string],
+    paths: List[string], handlers: List[string],
+    permissions: List[string], dispatched: List[string]) -> bool {
+  if len(methods) != len(paths) || len(methods) != len(handlers) ||
+     len(methods) != len(permissions) {
+    return false;
+  }
+  let unique = List[string]();
+  let i = 0;
+  while i < len(handlers) {
+    let handler = get(ref handlers, i);
+    let seen = false;
+    let j = 0;
+    while j < len(unique) {
+      if get(ref unique, j) == handler { seen = true; break; }
+      j = j + 1;
+    }
+    if !seen { push(ref unique, handler); }
+    i = i + 1;
+  }
+  return web_framework_dispatch_complete(unique, dispatched);
+}
+
 /// Resolves an exact route and stores its named handler or an HTTP error status.
 /// The application runs authentication middleware first and passes its grants.
 pub fn web_framework_request_resolve(ref context: WebRequestContext,
@@ -753,6 +1045,66 @@ pub fn web_framework_middleware_add(ref chain: WebMiddlewareChain,
   }
   push(ref chain.stages, key);
   return true;
+}
+
+/// Runs the standard middleware chain stages over a request context.
+///
+/// Recognized stages are `request_id` (rejects an empty request id with 500),
+/// `locale` (Accept-Language selection against `locales` and
+/// `fallback_locale`), and `route.authorization` (exact route resolution with
+/// the caller's `granted` permissions). An unknown stage rejects with 500 so
+/// an application cannot silently skip a configured stage. Returns the
+/// resulting context status (0 when the request resolved).
+pub fn web_framework_middleware_run(ref context: WebRequestContext,
+    chain: WebMiddlewareChain, methods: List[string], paths: List[string],
+    handlers: List[string], permissions: List[string], granted: List[string],
+    locales: List[string], fallback_locale: string) -> int {
+  while true {
+    let stage = web_framework_middleware_next(chain, ref context);
+    if stage == "" { break; }
+    if stage == "request_id" {
+      if context.request_id == "" {
+        web_framework_request_reject(ref context, 500,
+            "request id middleware is not configured");
+      }
+    } else if stage == "locale" {
+      web_framework_request_set_locale(ref context, locales, fallback_locale);
+    } else if stage == "route.authorization" {
+      web_framework_request_resolve(ref context, methods, paths, handlers,
+          permissions, granted);
+    } else {
+      web_framework_request_reject(ref context, 500,
+          "unknown middleware stage");
+    }
+  }
+  return context.status;
+}
+
+/// Builds a request context for tests: parses nothing from the socket, uses
+/// the fixed request id `req-test-1`, and runs the standard middleware chain
+/// (request id, locale, route authorization) exactly as a server would.
+///
+/// `headers` use the HTTP parser's CRLF framing. Returns the resolved
+/// context: `status` 0 with a handler on success, 400 for malformed input,
+/// 403 for denied permissions, or 404 for an unknown route.
+pub fn web_framework_test_context(method: string, target: string,
+    headers: string, body: string, methods: List[string],
+    paths: List[string], handlers: List[string], permissions: List[string],
+    granted: List[string], locales: List[string],
+    fallback_locale: string) -> WebRequestContext {
+  let request = HttpRequest { method: method, target: target,
+      version: "HTTP/1.1", headers: headers, body: body };
+  let context = web_framework_request_context(request, "req-test-1");
+  let chain = web_framework_middleware_chain();
+  if !web_framework_middleware_add(ref chain, "request_id") ||
+     !web_framework_middleware_add(ref chain, "locale") ||
+     !web_framework_middleware_add(ref chain, "route.authorization") {
+    web_framework_request_reject(ref context, 500, "invalid test chain");
+    return context;
+  }
+  let _status = web_framework_middleware_run(ref context, chain, methods,
+      paths, handlers, permissions, granted, locales, fallback_locale);
+  return context;
 }
 
 /// Rejects a request and stops remaining middleware stages.
@@ -854,6 +1206,104 @@ pub fn web_framework_response_header(ref response: WebResponse,
   }
   push(ref response.headers, line);
   return true;
+}
+
+/// Adds conservative secure default headers to a response.
+///
+/// Always: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+/// `Referrer-Policy: no-referrer`, and a CSP that pins `frame-ancestors`,
+/// `base-uri`, and `object-src` without restricting scripts/styles (apps add
+/// their own policy). With `secure` (HTTPS deployments), also adds HSTS for
+/// one year without `includeSubDomains`. Returns false when a header is
+/// rejected (for example because the application already set it).
+pub fn web_framework_response_security_headers(ref response: WebResponse,
+    secure: bool) -> bool {
+  if !web_framework_response_header(ref response,
+      "X-Content-Type-Options", "nosniff") { return false; }
+  if !web_framework_response_header(ref response, "X-Frame-Options",
+      "DENY") { return false; }
+  if !web_framework_response_header(ref response, "Referrer-Policy",
+      "no-referrer") { return false; }
+  if !web_framework_response_header(ref response, "Content-Security-Policy",
+      "frame-ancestors 'none'; base-uri 'none'; object-src 'none'") {
+    return false;
+  }
+  if secure && !web_framework_response_header(ref response,
+      "Strict-Transport-Security", "max-age=31536000") {
+    return false;
+  }
+  return true;
+}
+
+/// Validates response metadata and starts a chunked streaming response.
+///
+/// The caller writes chunks through `web_framework_stream_write` and must call
+/// `web_framework_stream_end` exactly once. `body` must be empty; statuses
+/// 204/205/304 are refused because they cannot carry a streamed body. Header
+/// names/values, duplicates (except Set-Cookie) and reserved framing headers
+/// are validated before any bytes are sent.
+pub fn web_framework_response_stream_head(response: WebResponse) -> Result[string, string] {
+  if response.status < 200 || response.status > 599 ||
+     len(response.reason) > 128 || len(response.content_type) > 256 ||
+     len(response.body) > 0 || len(response.headers) > 64 {
+    return Result.Err("web streaming response is outside configured limits");
+  }
+  if response.status == 204 || response.status == 205 ||
+     response.status == 304 {
+    return Result.Err("web response status does not allow a streamed body");
+  }
+  let i = 0;
+  while i < len(response.reason) {
+    let c = byte_at(response.reason, i);
+    if c == 127 || c == 13 || c == 10 || (c < 32 && c != 9) {
+      return Result.Err("invalid response reason phrase");
+    }
+    i = i + 1;
+  }
+  if !http_header_line_valid("Content-Type: " + response.content_type) {
+    return Result.Err("invalid response content type");
+  }
+  i = 0;
+  while i < len(response.headers) {
+    let line = get(ref response.headers, i);
+    let name = http_header_line_name(line);
+    let lower = web_framework_header_lower(name);
+    if !http_header_line_valid(line) ||
+       web_framework_response_reserved_header(name) {
+      return Result.Err("invalid or reserved response header");
+    }
+    if lower != "set-cookie" {
+      let j = 0;
+      while j < i {
+        if web_framework_header_lower(http_header_line_name(
+            get(ref response.headers, j))) == lower {
+          return Result.Err("duplicate response header");
+        }
+        j = j + 1;
+      }
+    }
+    i = i + 1;
+  }
+  return Result.Ok(http_stream_response_headers(response.status,
+      response.reason, response.content_type, response.headers,
+      response.keep_alive));
+}
+
+/// Writes one validated chunk (at most 64 KiB) while enforcing the total body
+/// limit and write timeout. Returns the new total body bytes sent.
+pub fn web_framework_stream_write(ref socket: file, data: string,
+    timeout_ms: int, limit: int, sent_total: int) -> Result[int, string] {
+  if len(data) > 65536 {
+    return Result.Err("web stream chunk exceeds 64 KiB");
+  }
+  return http_stream_write_limited(ref socket, data, timeout_ms, limit,
+      sent_total);
+}
+
+/// Ends a chunked streaming response under the write timeout.
+pub fn web_framework_stream_end(ref socket: file,
+    timeout_ms: int) -> Result[int, string] {
+  return http_stream_end(ref socket, timeout_ms);
 }
 
 /// Serializes a bounded response, returning validation failures as Result errors.

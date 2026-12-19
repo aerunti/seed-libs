@@ -1,0 +1,25 @@
+import "../src/gui_native_bridge.sd";
+
+// Cross-process fixture: places argv[0] on the clipboard and stays alive
+// pumping platform events so another application can request it on X11.
+fn main() {
+  let arguments = args();
+  if len(arguments) == 0 { die("clipboard_serve needs text"); }
+  let text = get(ref arguments, 0);
+  let platform = 0;
+  match native_bridge_open() {
+    Result.Ok(value) => { platform = value; }
+    Result.Err(error) => { die(error); }
+  }
+  match native_bridge_clipboard_set(platform, text) {
+    Result.Ok(_) => { }
+    Result.Err(error) => { die(error); }
+  }
+  print("READY");
+  while true {
+    match gui_platform_next_event(platform) {
+      Result.Ok(_) => { }
+      Result.Err(_) => { }
+    }
+  }
+}

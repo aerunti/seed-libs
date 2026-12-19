@@ -1,0 +1,146 @@
+// minio_interop.sd — live MinIO interop for s3 + mailstore S3 backend.
+// Set MINIO_BIN or have `minio` on PATH (or /tmp/opencode/bin/minio).
+import "std.os";
+import "../src/s3.sd";
+import "../../mailstore/src/mailstore.sd";
+import "../../fs/src/fs.sd";
+import "../../net/src/net.sd";
+import "../../text/src/text.sd";
+import "../../process/src/process.sd";
+import "../../io/src/io.sd";
+import "../../crypto/src/crypto.sd";
+
+fn check(ok: bool, msg: string) { if !ok { print("FAIL: " + msg); die("minio interop failed: " + msg); } }
+
+fn find_minio() -> string {
+  let given = env("MINIO_BIN");
+  if len(given) > 0 && file_exists(given) { return given; }
+  let cands = List[string]();
+  push(ref cands, "/tmp/opencode/bin/minio");
+  push(ref cands, "/usr/local/bin/minio");
+  push(ref cands, "/usr/bin/minio");
+  let i = 0;
+  while i < len(cands) {
+    if file_exists(get(ref cands, i)) { return get(ref cands, i); }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn tcp_up(port: int) -> bool {
+  let a = buffer(4); a[0] = 127; a[3] = 1;
+  match net_connect(a, port) {
+    Result.Ok(f) => { close(f); return true; }
+    Result.Err(e) => { return false; }
+  }
+  return false;
+}
+
+fn main() -> int {
+  let minio = find_minio();
+  if minio == "" { print("skip: minio binary not found"); return 0; }
+  let tmp = "";
+  match fs_temp_dir("minio-interop-") {
+    Result.Ok(p) => { tmp = p + "/"; }
+    Result.Err(e) => { die("tmp: " + e); }
+  }
+  let base = 24000 + (pid() % 8000);
+  let port = base;
+  let cport = base + 1;
+  let data_dir = tmp + "data";
+  let ign = mkdir(data_dir);
+  let o = proc_spawn_options_new();
+  o.stdout = tmp + "minio.log";
+  o.stderr = tmp + "minio.log";
+  let envs = List[string]();
+  push(ref envs, "MINIO_ROOT_USER=minioadmin");
+  push(ref envs, "MINIO_ROOT_PASSWORD=minioadmin");
+  push(ref envs, "MINIO_BROWSER=off");
+  o.env = envs;
+  let argv = List[string]();
+  push(ref argv, minio);
+  push(ref argv, "server");
+  push(ref argv, data_dir);
+  push(ref argv, "--address");
+  push(ref argv, "127.0.0.1:" + str(port));
+  push(ref argv, "--console-address");
+  push(ref argv, "127.0.0.1:" + str(cport));
+  let pid = 0;
+  match proc_spawn(argv, ref o) {
+    Result.Ok(p) => { pid = p; }
+    Result.Err(e) => { die("spawn minio: " + e); }
+  }
+  let ready = false;
+  let tries = 0;
+  while tries < 100 && !ready {
+    tries = tries + 1;
+    if tcp_up(port) { ready = true; } else { let ign2 = sleep_ms(100); }
+  }
+  if !ready {
+    let log = "";
+    match try_read_file(tmp + "minio.log") { Result.Ok(t) => { log = t; } Result.Err(e) => { } }
+    let ign3 = proc_terminate(pid);
+    die("minio did not start: " + log);
+  }
+  let err = "";
+  let cfg = S3Config { endpoint: "127.0.0.1:" + str(port), region: "us-east-1", bucket: "test-bucket", access_key: "minioadmin", secret_key: "minioadmin", path_style: true, tls_on: 0, ca_pem: "" };
+  check(s3_create_bucket(ref cfg, ref err), "create bucket: " + err);
+  // basic PUT/GET/HEAD/Range/List/DELETE
+  let payload = bytes("hello minio object");
+  check(s3_put(ref cfg, "dir/a.txt", payload, "text/plain", ref err), "put: " + err);
+  check(s3_head(ref cfg, "dir/a.txt", ref err), "head: " + err);
+  let got = "";
+  check(s3_get(ref cfg, "dir/a.txt", ref got, ref err), "get: " + err);
+  check(got == "hello minio object", "get bytes");
+  let part = "";
+  check(s3_get_range(ref cfg, "dir/a.txt", 6, 5, ref part, ref err), "range: " + err);
+  check(part == "minio", "range bytes got [" + part + "]");
+  let keys = List[string](); let next = "";
+  check(s3_list(ref cfg, "dir/", "", ref keys, ref next, ref err), "list: " + err);
+  check(len(keys) == 1 && get(ref keys, 0) == "dir/a.txt", "list keys got " + str(len(keys)));
+  // wrong credentials
+  let badcfg = S3Config { endpoint: "127.0.0.1:" + str(port), region: "us-east-1", bucket: "test-bucket", access_key: "wrongkey", secret_key: "wrongsecret", path_style: true, tls_on: 0, ca_pem: "" };
+  let ebad = "";
+  let badres = s3_put(ref badcfg, "denied.txt", bytes("no"), "text/plain", ref ebad);
+  check(badres == false, "wrong creds rejected");
+  check(ebad == "access_denied", "wrong creds code " + ebad);
+  // multipart: 6 MiB + 17 bytes with 5 MiB part size (2 parts)
+  let sz = 6 * 1024 * 1024 + 17;
+  let big = buffer(sz);
+  let i = 0;
+  while i < sz { big[i] = (i * 31 + 7) & 255; i = i + 1; }
+  let bigbytes = clone(big[0 .. sz]);
+  check(s3_put_multipart(ref cfg, "big.bin", bigbytes, "application/octet-stream", 5242880, ref err), "multipart put: " + err);
+  let biggot = "";
+  check(s3_get(ref cfg, "big.bin", ref biggot, ref err), "multipart get: " + err);
+  check(len(biggot) == sz, "multipart size " + str(len(biggot)) + " want " + str(sz));
+  check(text_hex_encode_string(sha256(bytes(biggot))) == text_hex_encode_string(sha256(bigbytes)), "multipart hash matches");
+  // mailstore on MinIO
+  let ak = tmp + "ak"; let sk = tmp + "sk";
+  let ig1 = fs_write_text(ak, "minioadmin\n");
+  let ig2 = fs_write_text(sk, "minioadmin\n");
+  let db = mailstore_open_with_backend(tmp + "store", "u1", "s3", "127.0.0.1:" + str(port), "us-east-1", "test-bucket", ak, sk, 1, 0, "", tmp + "cache", 1048576);
+  check(db != 0, "mailstore open");
+  let inbox = mailstore_mailbox_id(db, "INBOX");
+  let raw = "From: a@example.com\r\nSubject: MinIO message\r\n\r\ncorpo real no MinIO\r\n";
+  let uid = mailstore_append(db, tmp + "store", "u1", inbox, raw, 0, 1700000000);
+  check(uid == 1, "mailstore append to minio");
+  let sha = mailstore_sha(raw);
+  let obj = "";
+  check(s3_get(ref cfg, "accounts/u1/" + sha[0 .. 2] + "/" + sha, ref obj, ref err), "object in minio: " + err);
+  check(obj == raw, "object bytes");
+  let ign4 = fs_remove(tmp + "cache/u1/" + sha[0 .. 2] + "/" + sha);
+  check(mailstore_read_raw(tmp + "store", "u1", sha) == raw, "read back from minio");
+  let okdel = mailstore_delete_message(db, tmp + "store", "u1", inbox, 1);
+  check(okdel, "delete message");
+  let gone = "";
+  let e2 = "";
+  let gone_ok = s3_get(ref cfg, "accounts/u1/" + sha[0 .. 2] + "/" + sha, ref gone, ref e2);
+  check(gone_ok == false, "object removed from minio");
+  mailstore_close(db);
+  let termsig = 15;
+  let ign5 = proc_kill(pid, termsig);
+  let ign6 = proc_wait_timeout(pid, 3000);
+  print("ok");
+  return 0;
+}

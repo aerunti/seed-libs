@@ -1,0 +1,468 @@
+// spam.sd — tokenizer and integer Bayesian score for the mail filter.
+// Token counts and training live in the caller (mail-filter's SQLite);
+// this library is deterministic and does no I/O.
+import "../../text/src/text.sd";
+
+fn sp_is_word_char(c: int) -> bool {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128;
+}
+
+// Lowercase ASCII word tokens of length >= 3, at most 65536 source bytes.
+pub fn spam_tokenize(text: string) -> List[string] {
+  let out = List[string]();
+  let n = len(text);
+  if n > 65536 { n = 65536; }
+  let i = 0;
+  while i < n {
+    while i < n && !sp_is_word_char(byte_at(text, i)) { i = i + 1; }
+    let s = i;
+    while i < n && sp_is_word_char(byte_at(text, i)) { i = i + 1; }
+    if i - s >= 3 {
+      let b = Buf();
+      let k = s;
+      while k < i {
+        let c = byte_at(text, k);
+        if c >= 65 && c <= 90 { c = c + 32; }
+        append_u8(ref b, c);
+        k = k + 1;
+      }
+      let w = str(bytes(b));
+      // deduplicate within a message to bound work
+      let dup = false;
+      let j = 0;
+      while j < len(out) {
+        if get(ref out, j) == w { dup = true; break; }
+        j = j + 1;
+        if j >= 2000 { break; }
+      }
+      if !dup && len(out) < 2000 { push(ref out, w); }
+    }
+  }
+  return out;
+}
+
+// Score in 0..1000 from token ham/spam counts. Tokens with fewer than
+// min_count total occurrences are ignored. A token seen only in ham pushes
+// toward 0; only in spam toward 1000; unseen tokens are neutral.
+pub fn spam_bayes_score(tokens: List[string], ham_counts: List[int],
+                        spam_counts: List[int], min_count: int) -> int {
+  let n = len(tokens);
+  if n == 0 { return 500; }
+  let sum = 0;
+  let used = 0;
+  let i = 0;
+  while i < n {
+    let h = 0;
+    let s = 0;
+    if i < len(ham_counts) { h = get(ref ham_counts, i); }
+    if i < len(spam_counts) { s = get(ref spam_counts, i); }
+    let total = h + s;
+    if total >= min_count && total > 0 {
+      // Laplace-smoothed spam probability scaled to 0..1000
+      let p = ((s + 1) * 1000) / (total + 2);
+      sum = sum + p;
+      used = used + 1;
+    }
+    i = i + 1;
+  }
+  if used == 0 { return 500; }
+  return sum / used;
+}
+
+// Small rules returning score contributions (0 when nothing matched).
+pub fn spam_rule_score(subject: string, from_addr: string, text: string) -> int {
+  let score = 0;
+  let sub = text_lower_ascii(subject);
+  if text_contains(sub, "viagra") || text_contains(sub, "casino") || text_contains(sub, "lottery") { score = score + 300; }
+  if text_contains(sub, "winner") || text_contains(sub, "prêmio") || text_contains(sub, "premio") { score = score + 150; }
+  if text_contains(sub, "urgent") || text_contains(sub, "urgente") { score = score + 80; }
+  let body = text_lower_ascii(text);
+  if text_contains(body, "click here") || text_contains(body, "clique aqui") { score = score + 100; }
+  if text_contains(body, "unsubscribe") { score = score + 50; }
+  if text_contains(from_addr, "no-reply") || text_contains(from_addr, "noreply") { score = score + 20; }
+  if score > 1000 { score = 1000; }
+  return score;
+}
+
+fn text_lower_ascii(s: string) -> string {
+  let b = Buf();
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    append_u8(ref b, c);
+    i = i + 1;
+  }
+  return str(bytes(b));
+}
+
+
+// ---------------------------------------------------------------- URL/HTML/attachment heuristics
+fn sp_add_sym(ref out: List[string], sym: string) {
+  let i = 0;
+  while i < len(out) {
+    if get(ref out, i) == sym { return; }
+    i = i + 1;
+  }
+  if len(out) < 24 { push(ref out, sym); }
+}
+
+fn sp_is_digit_c(c: int) -> bool { return c >= 48 && c <= 57; }
+
+fn sp_ipv4_host(host: string) -> bool {
+  let parts = text_split_all(host, ".");
+  if len(parts) != 4 { return false; }
+  let i = 0;
+  while i < 4 {
+    let p = get(ref parts, i);
+    if len(p) == 0 || len(p) > 3 { return false; }
+    let j = 0;
+    while j < len(p) { if !sp_is_digit_c(byte_at(p, j)) { return false; } j = j + 1; }
+    match text_to_int(p) {
+      Option.Some(n) => { if n < 0 || n > 255 { return false; } }
+      Option.None => { return false; }
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn sp_host_is(host: string, name: string) -> bool {
+  let h = host;
+  if text_starts_with(h, "www.") { h = h[4 .. len(h)]; }
+  return h == name;
+}
+
+fn sp_host_shortener(host: string) -> bool {
+  return sp_host_is(host, "bit.ly") || sp_host_is(host, "tinyurl.com") ||
+         sp_host_is(host, "t.co") || sp_host_is(host, "goo.gl") ||
+         sp_host_is(host, "ow.ly") || sp_host_is(host, "is.gd") ||
+         sp_host_is(host, "buff.ly") || sp_host_is(host, "cutt.ly") ||
+         sp_host_is(host, "rebrand.ly") || sp_host_is(host, "rb.gy") ||
+         sp_host_is(host, "shorturl.at") || sp_host_is(host, "t.ly");
+}
+
+fn sp_tld_bad(tld: string) -> bool {
+  return tld == "zip" || tld == "mov" || tld == "top" || tld == "xyz" ||
+         tld == "click" || tld == "link" || tld == "work" || tld == "loan" ||
+         tld == "tk" || tld == "ml" || tld == "ga" || tld == "cf" ||
+         tld == "gq" || tld == "country" || tld == "stream" || tld == "download" ||
+         tld == "racing" || tld == "win" || tld == "bid" || tld == "accountant" ||
+         tld == "science" || tld == "party" || tld == "gdn" || tld == "review";
+}
+
+fn sp_ext_bad(ext: string) -> bool {
+  return ext == "exe" || ext == "scr" || ext == "bat" || ext == "cmd" ||
+         ext == "com" || ext == "pif" || ext == "vbs" || ext == "vbe" ||
+         ext == "js" || ext == "jse" || ext == "wsf" || ext == "wsh" ||
+         ext == "hta" || ext == "ps1" || ext == "psm1" || ext == "jar" ||
+         ext == "msi" || ext == "msp" || ext == "lnk" || ext == "reg" ||
+         ext == "iso" || ext == "img" || ext == "vhd" || ext == "vhdx" ||
+         ext == "zip" || ext == "rar" || ext == "7z" || ext == "docm" ||
+         ext == "xlsm" || ext == "pptm" || ext == "dotm" || ext == "xltm" ||
+         ext == "potm" || ext == "apk";
+}
+
+fn sp_url_flags(raw: string) -> int {
+  let u = text_lower_ascii(text_trim(raw));
+  let se = text_find(u, "://");
+  if se < 0 { return 0; }
+  let flags = 0;
+  let rest = u[se + 3 .. len(u)];
+  let slash = text_find(rest, "/");
+  let auth = rest;
+  if slash >= 0 { auth = rest[0 .. slash]; }
+  if text_find(auth, "@") >= 0 { flags = flags | 1; }
+  let host = auth;
+  let at = text_find(auth, "@");
+  if at >= 0 { host = auth[at + 1 .. len(auth)]; }
+  let colon = text_find(host, ":");
+  if colon >= 0 { host = host[0 .. colon]; }
+  if sp_ipv4_host(host) { flags = flags | 2; }
+  if text_starts_with(host, "xn--") || text_find(host, ".xn--") >= 0 { flags = flags | 4; }
+  if sp_host_shortener(host) { flags = flags | 8; }
+  let dot = 0 - 1;
+  let hi = 0;
+  while hi < len(host) { if byte_at(host, hi) == 46 { dot = hi; } hi = hi + 1; }
+  if dot >= 0 {
+    let tld = host[dot + 1 .. len(host)];
+    if sp_tld_bad(tld) { flags = flags | 16; }
+  }
+  let path = "";
+  if slash >= 0 { path = rest[slash .. len(rest)]; }
+  let pq = text_find(path, "?");
+  if pq >= 0 { path = path[0 .. pq]; }
+  let ph = text_find(path, "#");
+  if ph >= 0 { path = path[0 .. ph]; }
+  let lastdot = 0 - 1;
+  let pi = 0;
+  while pi < len(path) { if byte_at(path, pi) == 46 { lastdot = pi; } pi = pi + 1; }
+  if lastdot >= 0 {
+    let ext = path[lastdot + 1 .. len(path)];
+    if sp_ext_bad(ext) { flags = flags | 32; }
+  }
+  if len(u) > 120 { flags = flags | 64; }
+  return flags;
+}
+
+fn sp_find_url_end(text: string, start: int) -> int {
+  let i = start;
+  while i < len(text) {
+    let c = byte_at(text, i);
+    if c <= 32 || c == 34 || c == 39 || c == 60 || c == 62 ||
+       c == 41 || c == 93 || c == 125 { break; }
+    i = i + 1;
+  }
+  while i > start {
+    let c = byte_at(text, i - 1);
+    if c == 46 || c == 44 || c == 59 || c == 58 || c == 33 || c == 63 {
+      i = i - 1;
+    } else { break; }
+  }
+  return i;
+}
+
+fn sp_choose_scheme(low: string, from: int, ref out_off: int) -> int {
+  let rem = low[from .. len(low)];
+  let p1 = text_find(rem, "http://");
+  let p2 = text_find(rem, "https://");
+  let p3 = text_find(rem, "ftp://");
+  let p = 0 - 1;
+  out_off = 0;
+  if p1 >= 0 { p = p1; out_off = 7; }
+  if p2 >= 0 && (p < 0 || p2 < p) { p = p2; out_off = 8; }
+  if p3 >= 0 && (p < 0 || p3 < p) { p = p3; out_off = 6; }
+  if p < 0 { return 0 - 1; }
+  return from + p;
+}
+
+// Extract deduplicated http/https/ftp URLs (capped 64, <=2048 bytes each).
+pub fn spam_extract_urls(text: string) -> List[string] {
+  let out = List[string]();
+  let low = text_lower_ascii(text);
+  let i = 0;
+  while i < len(text) && len(out) < 64 {
+    let off = 0;
+    let p = sp_choose_scheme(low, i, ref off);
+    if p < 0 { break; }
+    let start = p;
+    let end = sp_find_url_end(text, start);
+    if end > start && end - start <= 2048 {
+      let u = text[start .. end];
+      let dup = false;
+      let j = 0;
+      while j < len(out) {
+        if sp_ascii_eq(get(ref out, j), u) { dup = true; }
+        j = j + 1;
+      }
+      if !dup { push(ref out, u); }
+      i = end;
+    } else {
+      i = start + 1;
+    }
+    if i <= start { i = start + 1; }
+  }
+  return out;
+}
+
+fn sp_ascii_eq(a: string, b: string) -> bool {
+  if len(a) != len(b) { return false; }
+  let i = 0;
+  while i < len(a) {
+    let ca = byte_at(a, i);
+    let cb = byte_at(b, i);
+    if ca >= 65 && ca <= 90 { ca = ca + 32; }
+    if cb >= 65 && cb <= 90 { cb = cb + 32; }
+    if ca != cb { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn spam_url_score(urls: List[string]) -> int {
+  let score = 0;
+  let i = 0;
+  while i < len(urls) && i < 64 {
+    let f = sp_url_flags(get(ref urls, i));
+    if (f & 1) != 0 { score = score + 800; }
+    if (f & 2) != 0 { score = score + 700; }
+    if (f & 4) != 0 { score = score + 600; }
+    if (f & 8) != 0 { score = score + 600; }
+    if (f & 16) != 0 { score = score + 700; }
+    if (f & 32) != 0 { score = score + 800; }
+    if (f & 64) != 0 { score = score + 300; }
+    i = i + 1;
+  }
+  if score > 1000 { score = 1000; }
+  return score;
+}
+
+pub fn spam_url_symbols(urls: List[string]) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i < len(urls) && i < 64 {
+    let f = sp_url_flags(get(ref urls, i));
+    if (f & 1) != 0 { sp_add_sym(ref out, "URL_USERINFO"); }
+    if (f & 2) != 0 { sp_add_sym(ref out, "URL_IP"); }
+    if (f & 4) != 0 { sp_add_sym(ref out, "URL_PUNYCODE"); }
+    if (f & 8) != 0 { sp_add_sym(ref out, "URL_SHORTENER"); }
+    if (f & 16) != 0 { sp_add_sym(ref out, "URL_BAD_TLD"); }
+    if (f & 32) != 0 { sp_add_sym(ref out, "URL_EXEC"); }
+    if (f & 64) != 0 { sp_add_sym(ref out, "URL_LONG"); }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn sp_html_flags(html: string) -> int {
+  let n = len(html);
+  if n > 262144 { n = 262144; }
+  let h = text_lower_ascii(html[0 .. n]);
+  let flags = 0;
+  if text_contains(h, "<script") { flags = flags | 1; }
+  if text_contains(h, "<iframe") || text_contains(h, "<frame") { flags = flags | 2; }
+  if text_contains(h, "<object") || text_contains(h, "<embed") || text_contains(h, "<applet") { flags = flags | 4; }
+  if text_contains(h, "<form") { flags = flags | 8; }
+  if text_contains(h, "javascript:") { flags = flags | 16; }
+  if text_contains(h, "data:text/html") || text_contains(h, "data:image/svg") || text_contains(h, "data:application/") { flags = flags | 32; }
+  if text_contains(h, "<meta") && text_contains(h, "http-equiv") && text_contains(h, "refresh") { flags = flags | 64; }
+  if text_contains(h, "onclick=") || text_contains(h, "onload=") || text_contains(h, "onerror=") ||
+     text_contains(h, "onmouseover=") || text_contains(h, "onfocus=") || text_contains(h, "onsubmit=") ||
+     text_contains(h, "oninput=") { flags = flags | 128; }
+  if text_contains(h, "expression(") || text_contains(h, "url(javascript:") { flags = flags | 256; }
+  if text_contains(h, "display:none") || text_contains(h, "display: none") { flags = flags | 512; }
+  if text_contains(h, "hxxp://") || text_contains(h, "hxxps://") { flags = flags | 1024; }
+  return flags;
+}
+
+pub fn spam_html_score(html: string) -> int {
+  let f = sp_html_flags(html);
+  let score = 0;
+  if (f & 1) != 0 { score = score + 800; }
+  if (f & 2) != 0 { score = score + 600; }
+  if (f & 4) != 0 { score = score + 500; }
+  if (f & 8) != 0 { score = score + 350; }
+  if (f & 16) != 0 { score = score + 700; }
+  if (f & 32) != 0 { score = score + 600; }
+  if (f & 64) != 0 { score = score + 500; }
+  if (f & 128) != 0 { score = score + 500; }
+  if (f & 256) != 0 { score = score + 400; }
+  if (f & 512) != 0 { score = score + 150; }
+  if (f & 1024) != 0 { score = score + 400; }
+  if score > 1000 { score = 1000; }
+  return score;
+}
+
+pub fn spam_html_symbols(html: string) -> List[string] {
+  let f = sp_html_flags(html);
+  let out = List[string]();
+  if (f & 1) != 0 { sp_add_sym(ref out, "HTML_SCRIPT"); }
+  if (f & 2) != 0 { sp_add_sym(ref out, "HTML_FRAME"); }
+  if (f & 4) != 0 { sp_add_sym(ref out, "HTML_OBJECT"); }
+  if (f & 8) != 0 { sp_add_sym(ref out, "HTML_FORM"); }
+  if (f & 16) != 0 { sp_add_sym(ref out, "HTML_JS_URI"); }
+  if (f & 32) != 0 { sp_add_sym(ref out, "HTML_DATA_URI"); }
+  if (f & 64) != 0 { sp_add_sym(ref out, "HTML_REFRESH"); }
+  if (f & 128) != 0 { sp_add_sym(ref out, "HTML_EVENT"); }
+  if (f & 256) != 0 { sp_add_sym(ref out, "HTML_CSS"); }
+  if (f & 512) != 0 { sp_add_sym(ref out, "HTML_HIDDEN"); }
+  if (f & 1024) != 0 { sp_add_sym(ref out, "HTML_OBFUSCATED"); }
+  return out;
+}
+
+fn sp_att_ext(name: string) -> string {
+  let f = text_lower_ascii(text_trim(name));
+  let last = 0 - 1;
+  let i = 0;
+  while i < len(f) { if byte_at(f, i) == 46 { last = i; } i = i + 1; }
+  if last < 0 { return ""; }
+  return f[last + 1 .. len(f)];
+}
+
+fn sp_att_dangerous_ext(ext: string) -> bool {
+  return ext == "exe" || ext == "scr" || ext == "bat" || ext == "cmd" ||
+         ext == "com" || ext == "pif" || ext == "vbs" || ext == "vbe" ||
+         ext == "js" || ext == "jse" || ext == "wsf" || ext == "wsh" ||
+         ext == "hta" || ext == "ps1" || ext == "psm1" || ext == "jar" ||
+         ext == "msi" || ext == "msp" || ext == "lnk" || ext == "reg" ||
+         ext == "sh" || ext == "apk";
+}
+
+fn sp_att_archive_ext(ext: string) -> bool {
+  return ext == "zip" || ext == "rar" || ext == "7z" || ext == "iso" ||
+         ext == "img" || ext == "vhd" || ext == "vhdx";
+}
+
+fn sp_att_macro_ext(ext: string) -> bool {
+  return ext == "docm" || ext == "xlsm" || ext == "pptm" || ext == "dotm" ||
+         ext == "xltm" || ext == "potm";
+}
+
+fn sp_att_active_ext(ext: string) -> bool {
+  return ext == "html" || ext == "htm" || ext == "xhtml" || ext == "svg" ||
+         ext == "mht" || ext == "mhtml";
+}
+
+fn sp_att_flags(name: string, content_type: string) -> int {
+  let f = text_lower_ascii(text_trim(name));
+  let ct = text_lower_ascii(text_trim(content_type));
+  let ext = sp_att_ext(f);
+  let flags = 0;
+  if sp_att_dangerous_ext(ext) { flags = flags | 1; }
+  if sp_att_macro_ext(ext) { flags = flags | 2; }
+  if sp_att_archive_ext(ext) { flags = flags | 4; }
+  if sp_att_active_ext(ext) { flags = flags | 32; }
+  if sp_att_dangerous_ext(ext) || sp_att_macro_ext(ext) || sp_att_archive_ext(ext) {
+    // double extension: a second dot before the final extension
+    let last = 0 - 1;
+    let i = 0;
+    while i < len(f) { if byte_at(f, i) == 46 { last = i; } i = i + 1; }
+    let prev = 0 - 1;
+    i = 0;
+    while i < last { if byte_at(f, i) == 46 { prev = i; } i = i + 1; }
+    if prev > 0 && prev < last - 1 { flags = flags | 8; }
+  }
+  if ct != "" {
+    if text_contains(ct, "x-msdownload") || text_contains(ct, "x-dosexec") ||
+       text_contains(ct, "x-msdos-program") || text_contains(ct, "javascript") ||
+       text_contains(ct, "x-sh") || text_contains(ct, "x-shellscript") ||
+       text_contains(ct, "hta") || text_contains(ct, "vbs") ||
+       text_contains(ct, "x-msi") {
+      flags = flags | 1;
+    }
+    if text_contains(ct, "macroenabled") || text_contains(ct, "vba") {
+      flags = flags | 2;
+    }
+    if ct == "text/html" || text_contains(ct, "svg") {
+      flags = flags | 32;
+    }
+  }
+  return flags;
+}
+
+pub fn spam_attachment_name_score(name: string) -> int {
+  return spam_attachment_score(name, "");
+}
+
+pub fn spam_attachment_score(name: string, content_type: string) -> int {
+  let f = sp_att_flags(name, content_type);
+  let score = 0;
+  if (f & 1) != 0 { score = score + 800; }
+  if (f & 2) != 0 { score = score + 600; }
+  if (f & 4) != 0 { score = score + 300; }
+  if (f & 8) != 0 { score = score + 500; }
+  if (f & 32) != 0 { score = score + 600; }
+  if score > 1000 { score = 1000; }
+  return score;
+}
+
+pub fn spam_attachment_symbols(name: string, content_type: string) -> List[string] {
+  let f = sp_att_flags(name, content_type);
+  let out = List[string]();
+  if (f & 1) != 0 { sp_add_sym(ref out, "ATTACH_EXEC"); }
+  if (f & 2) != 0 { sp_add_sym(ref out, "ATTACH_MACRO"); }
+  if (f & 4) != 0 { sp_add_sym(ref out, "ATTACH_ARCHIVE"); }
+  if (f & 8) != 0 { sp_add_sym(ref out, "ATTACH_DOUBLE_EXT"); }
+  if (f & 32) != 0 { sp_add_sym(ref out, "ATTACH_ACTIVE"); }
+  return out;
+}

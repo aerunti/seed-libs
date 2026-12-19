@@ -2,8 +2,8 @@
 //
 // Scope: the constructs the site's docs need and nothing more — ATX headings
 // (#..######), fenced code blocks (```) with no language inference, unordered
-// (-, *) and ordered (1.) lists, blockquotes (>), and paragraphs with inline
-// code (`x`), bold (**x**), italic (*x*) and links ([text](url)). Raw text is
+// (-, *) and ordered (1.) lists, blockquotes (>), pipe tables, and paragraphs
+// with inline code (`x`), bold (**x**), italic (*x*) and links ([text](url)). Raw text is
 // HTML-escaped, and every slice is taken at an ASCII marker or rune boundary so
 // multibyte UTF-8 is preserved byte-for-byte.
 //
@@ -102,7 +102,8 @@ fn md_inline(s: string) -> string {
     } else if c == 42 {
       let close = md_indexof_byte(s, 42, i + 1);
       if close > i {
-        out = out + s[seg .. i] + "<em>" + s[i + 1 .. close] + "</em>";
+        out = out + s[seg .. i] + "<em>" +
+            md_inline(s[i + 1 .. close]) + "</em>";
         i = close + 1; seg = i; continue;
       }
     } else if c == 91 {
@@ -111,7 +112,7 @@ fn md_inline(s: string) -> string {
         let rp = md_indexof_byte(s, 41, rb + 2);
         if rp > rb {
           out = out + s[seg .. i] + "<a href=\"" + s[rb + 2 .. rp] + "\">"
-              + s[i + 1 .. rb] + "</a>";
+              + md_inline(s[i + 1 .. rb]) + "</a>";
           i = rp + 1; seg = i; continue;
         }
       }
@@ -174,7 +175,69 @@ fn md_is_ordered(line: string) -> bool {
 fn md_is_block_start(line: string) -> bool {
   return md_starts(line, "#") || md_starts(line, "```") ||
          md_starts(line, "- ") || md_starts(line, "* ") ||
-         md_starts(line, "> ") || md_is_ordered(line);
+         md_starts(line, "> ") || md_starts(line, "|") ||
+         md_is_ordered(line);
+}
+
+// ---- tables -----------------------------------------------------------------
+fn md_trim(s: string) -> string {
+  let start = 0;
+  let end = len(s);
+  while start < end && (byte_at(s, start) == 32 || byte_at(s, start) == 9) {
+    start = start + 1;
+  }
+  while end > start && (byte_at(s, end - 1) == 32 || byte_at(s, end - 1) == 9) {
+    end = end - 1;
+  }
+  return s[start .. end];
+}
+
+fn md_table_cells(line: string) -> List[string] {
+  let s = md_trim(line);
+  if len(s) > 0 && byte_at(s, 0) == 124 { s = s[1 .. len(s)]; }
+  if len(s) > 0 && byte_at(s, len(s) - 1) == 124 { s = s[0 .. len(s) - 1]; }
+  let cells = List[string]();
+  let start = 0;
+  let i = 0;
+  while i <= len(s) {
+    if i == len(s) || byte_at(s, i) == 124 {
+      push(ref cells, md_trim(s[start .. i]));
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return cells;
+}
+
+fn md_table_separator(cells: List[string]) -> bool {
+  if len(cells) == 0 { return false; }
+  let c = 0;
+  while c < len(cells) {
+    let cell = get(ref cells, c);
+    if len(cell) == 0 { return false; }
+    let dashes = 0;
+    let i = 0;
+    while i < len(cell) {
+      let b = byte_at(cell, i);
+      if b == 45 { dashes = dashes + 1; }
+      else if b != 58 { return false; }
+      i = i + 1;
+    }
+    if dashes == 0 { return false; }
+    c = c + 1;
+  }
+  return true;
+}
+
+fn md_table_row(cells: List[string], tag: string) -> string {
+  let row = "<tr>";
+  let i = 0;
+  while i < len(cells) {
+    row = row + "<" + tag + ">" +
+        md_inline(md_escape(get(ref cells, i))) + "</" + tag + ">";
+    i = i + 1;
+  }
+  return row + "</tr>";
 }
 
 // ---- block pass ------------------------------------------------------------
@@ -186,6 +249,27 @@ pub fn md_render(src: string) -> string {
   while i < n {
     let line = get(ref lines, i);
     if md_is_blank(line) { i = i + 1; continue; }
+
+    if md_starts(line, "|") && i + 1 < n &&
+       md_starts(get(ref lines, i + 1), "|") {
+      let header = md_table_cells(line);
+      let separator = md_table_cells(get(ref lines, i + 1));
+      if len(header) > 0 && len(separator) == len(header) &&
+         md_table_separator(separator) {
+        out = out + "<div class=\"table-wrap\"><table><thead>" +
+            md_table_row(header, "th") + "</thead><tbody>";
+        i = i + 2;
+        while i < n && md_starts(get(ref lines, i), "|") {
+          let cells = md_table_cells(get(ref lines, i));
+          if len(cells) == len(header) {
+            out = out + md_table_row(cells, "td");
+          }
+          i = i + 1;
+        }
+        out = out + "</tbody></table></div>";
+        continue;
+      }
+    }
 
     if md_starts(line, "```") {
       i = i + 1;

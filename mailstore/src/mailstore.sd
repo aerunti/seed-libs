@@ -1,0 +1,1566 @@
+// mailstore.sd — mailbox metadata (SQLite WAL) + immutable content-addressed
+// message blobs (local filesystem). Owned by mail-imap; one database per
+// account at <root>/accounts/<account>/index.db, blobs at
+// <root>/blobs/<account>/<aa>/<sha256>.
+import "std.os";
+import "../../sqlite/src/sqlite.sd";
+import "../../db/src/db.sd";
+import "../../fs/src/fs.sd";
+import "../../text/src/text.sd";
+import "../../crypto/src/crypto.sd";
+import "../../mime/src/mime.sd";
+import "../../s3/src/s3.sd";
+
+const MS_SEEN = 1;
+const MS_ANSWERED = 2;
+const MS_FLAGGED = 4;
+const MS_DELETED = 8;
+const MS_DRAFT = 16;
+
+struct MailstoreMsg {
+  uid: int;
+  flags: int;
+  size: int;
+  internal_date: int;
+  sha256: string;
+  msg_id: int;
+  modseq: int;
+}
+
+struct MailstoreMember {
+  mailbox_id: int;
+  uid: int;
+  flags: int;
+  size: int;
+  internal_date: int;
+  sha256: string;
+  msg_id: int;
+  modseq: int;
+}
+
+fn ms_ok_db(r: DbResult) -> bool {
+  return db_result_ok(ref r);
+}
+
+fn ms_mkdir_p(path: string) {
+  if len(path) == 0 { return; }
+  let buf = Buf();
+  let i = 0;
+  while i <= len(path) {
+    if i == len(path) || byte_at(path, i) == 47 {
+      if len(buf) > 0 {
+        let p = str(bytes(buf));
+        let ign = mkdir(p);
+      }
+    }
+    if i < len(path) { append_u8(ref buf, byte_at(path, i)); }
+    i = i + 1;
+  }
+}
+
+fn ms_join3(a: string, b: string, c: string) -> string {
+  return fs_join(fs_join(a, b), c);
+}
+
+fn ms_db_path(root: string, account: string) -> string {
+  let base = ms_join3(root, "accounts", account);
+  ms_mkdir_p(base);
+  return fs_join(base, "index.db");
+}
+
+fn ms_blob_path(root: string, account: string, sha: string) -> string {
+  let base = ms_join3(root, "blobs", account);
+  let aa = "00";
+  if len(sha) >= 2 { aa = sha[0 .. 2]; }
+  let d = fs_join(base, aa);
+  ms_mkdir_p(d);
+  return fs_join(d, sha);
+}
+
+fn ms_init_schema(db: int) -> bool {
+  let r = sqlite_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
+  if !ms_ok_db(r) { return false; }
+  r = sqlite_exec(db,
+    "CREATE TABLE IF NOT EXISTS mailboxes (" +
+    "id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, " +
+    "uidvalidity INTEGER NOT NULL, uidnext INTEGER NOT NULL DEFAULT 1, " +
+    "subscribed INTEGER NOT NULL DEFAULT 1, special_use TEXT, created_at INTEGER NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS blobs (sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, refs INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS messages (" +
+    "id INTEGER PRIMARY KEY, mailbox_id INTEGER NOT NULL, uid INTEGER NOT NULL, " +
+    "sha256 TEXT NOT NULL, size INTEGER NOT NULL, internal_date INTEGER NOT NULL, " +
+    "flags INTEGER NOT NULL DEFAULT 0, modseq INTEGER NOT NULL, " +
+    "UNIQUE(mailbox_id, uid));" +
+    "CREATE TABLE IF NOT EXISTS message_keywords (message_id INTEGER NOT NULL, keyword TEXT NOT NULL, PRIMARY KEY(message_id, keyword));" +
+    "CREATE TABLE IF NOT EXISTS text_index (message_id INTEGER PRIMARY KEY, text TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0);" +
+    "CREATE TABLE IF NOT EXISTS expunged (mailbox_id INTEGER NOT NULL, uid INTEGER NOT NULL, modseq INTEGER NOT NULL, PRIMARY KEY(mailbox_id, uid));" +
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS mailbox_parents (mailbox_id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS message_groups (gid INTEGER PRIMARY KEY AUTOINCREMENT);" +
+    "CREATE TABLE IF NOT EXISTS message_gids (message_id INTEGER PRIMARY KEY, gid INTEGER NOT NULL);" +
+    "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '2');" +
+    "INSERT OR IGNORE INTO meta(key, value) VALUES('modseq', '1');");
+  return ms_ok_db(r);
+}
+
+// ---------------------------------------------------------------- backend
+// Backend selection lives in <root>/accounts/<account>/backend.conf; secret
+// values stay in files referenced by path, never in the database or config.
+struct MsBackend {
+  kind: string;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  access_key_file: string;
+  secret_key_file: string;
+  path_style: int;
+  tls_on: int;
+  ca_file: string;
+  cache_dir: string;
+  cache_bytes: int;
+}
+
+fn ms_cfg_get(text: string, key: string, fallback: string) -> string {
+  let lines = text_lines(text);
+  let i = 0;
+  while i < len(lines) {
+    let l = text_trim(get(ref lines, i));
+    let eq = text_find(l, "=");
+    if eq > 0 && text_trim(l[0 .. eq]) == key {
+      return text_trim(l[eq + 1 .. len(l)]);
+    }
+    i = i + 1;
+  }
+  return fallback;
+}
+
+fn ms_backend_conf_path(root: string, account: string) -> string {
+  return ms_join3(root, "accounts", account) + "/backend.conf";
+}
+
+fn ms_backend_load(root: string, account: string) -> MsBackend {
+  let def = MsBackend { kind: "fs", endpoint: "", region: "", bucket: "", access_key_file: "", secret_key_file: "", path_style: 1, tls_on: 1, ca_file: "", cache_dir: "", cache_bytes: 0 };
+  let path = ms_backend_conf_path(root, account);
+  if !file_exists(path) { return def; }
+  match try_read_file(path) {
+    Result.Ok(t) => {
+      let ps = 0;
+      if ms_cfg_get(t, "path_style", "1") != "0" { ps = 1; }
+      let tls = 0;
+      if ms_cfg_get(t, "tls_on", "1") != "0" { tls = 1; }
+      let cb = 0;
+      match text_to_int(ms_cfg_get(t, "cache_bytes", "0")) { Option.Some(n) => { cb = n; } Option.None => { } }
+      let kind = ms_cfg_get(t, "kind", "fs");
+      let cache_dir = ms_cfg_get(t, "cache_dir", "");
+      if cache_dir == "" { cache_dir = root + "/blob-cache"; }
+      return MsBackend {
+        kind: kind,
+        endpoint: ms_cfg_get(t, "endpoint", ""),
+        region: ms_cfg_get(t, "region", ""),
+        bucket: ms_cfg_get(t, "bucket", ""),
+        access_key_file: ms_cfg_get(t, "access_key_file", ""),
+        secret_key_file: ms_cfg_get(t, "secret_key_file", ""),
+        path_style: ps,
+        tls_on: tls,
+        ca_file: ms_cfg_get(t, "ca_file", ""),
+        cache_dir: cache_dir,
+        cache_bytes: cb
+      };
+    }
+    Result.Err(e) => { return def; }
+  }
+}
+
+fn ms_s3_key(account: string, sha: string) -> string {
+  let aa = "00";
+  if len(sha) >= 2 { aa = sha[0 .. 2]; }
+  return "accounts/" + account + "/" + aa + "/" + sha;
+}
+
+fn ms_s3_cfg(be: MsBackend) -> S3Config {
+  let ak = "";
+  if be.access_key_file != "" {
+    match try_read_file(be.access_key_file) {
+      Result.Ok(t) => { ak = text_trim(t); }
+      Result.Err(e) => { ak = ""; }
+    }
+  }
+  let sk = "";
+  if be.secret_key_file != "" {
+    match try_read_file(be.secret_key_file) {
+      Result.Ok(t) => { sk = text_trim(t); }
+      Result.Err(e) => { sk = ""; }
+    }
+  }
+  let ca = "";
+  if be.ca_file != "" {
+    match try_read_file(be.ca_file) {
+      Result.Ok(t) => { ca = t; }
+      Result.Err(e) => { ca = ""; }
+    }
+  }
+  let ps = false;
+  if be.path_style != 0 { ps = true; }
+  return S3Config {
+    endpoint: be.endpoint, region: be.region, bucket: be.bucket,
+    access_key: ak, secret_key: sk, path_style: ps,
+    tls_on: be.tls_on, ca_pem: ca
+  };
+}
+
+fn ms_cache_path(be: MsBackend, account: string, sha: string) -> string {
+  let aa = "00";
+  if len(sha) >= 2 { aa = sha[0 .. 2]; }
+  let d = fs_join(fs_join(be.cache_dir, account), aa);
+  ms_mkdir_p(d);
+  return fs_join(d, sha);
+}
+
+fn ms_cache_walk(dir: string, ref files: List[string], ref sizes: List[int], ref total: int) {
+  match read_dir(dir) {
+    Result.Ok(text) => {
+      let lines = text_lines(text);
+      let i = 0;
+      while i < len(lines) {
+        let line = get(ref lines, i);
+        if len(line) > 0 {
+          let cols = text_split_all(line, "	");
+          if len(cols) >= 3 {
+            let name = get(ref cols, 0);
+            let sz = 0;
+            match text_to_int(text_trim(get(ref cols, 1))) { Option.Some(n) => { sz = n; } Option.None => { } }
+            let kind = text_trim(get(ref cols, 2));
+            let path = fs_join(dir, name);
+            if kind == "d" {
+              ms_cache_walk(path, ref files, ref sizes, ref total);
+            } else {
+              push(ref files, path);
+              push(ref sizes, sz);
+              total = total + sz;
+            }
+          }
+        }
+        i = i + 1;
+      }
+    }
+    Result.Err(e) => { }
+  }
+}
+
+fn ms_cache_evict(be: MsBackend) {
+  if be.cache_bytes <= 0 { return; }
+  let files = List[string]();
+  let sizes = List[int]();
+  let total = 0;
+  ms_cache_walk(be.cache_dir, ref files, ref sizes, ref total);
+  let i = 0;
+  while total > be.cache_bytes && i < len(files) {
+    let p = get(ref files, i);
+    let sz = get(ref sizes, i);
+    let ign = fs_remove(p);
+    total = total - sz;
+    i = i + 1;
+  }
+}
+
+fn ms_cache_put(be: MsBackend, account: string, sha: string, raw: string) {
+  if be.cache_bytes <= 0 { return; }
+  let path = ms_cache_path(be, account, sha);
+  if fs_is_file(path) { return; }
+  match fs_write_text(path, raw) {
+    Result.Ok(n) => { ms_cache_evict(be); }
+    Result.Err(e) => { }
+  }
+}
+
+// ---------------------------------------------------------- offline migration
+// Copies every blob row of one account between the filesystem and S3
+// backends, verifies content hashes, switches backend.conf atomically, and
+// only then (optionally) removes source blobs. A failure before the switch
+// leaves the source backend intact; retrying is safe because both target
+// writes are content-addressed/idempotent.
+
+fn ms_collect_blobs(db: int, ref shas: List[string], ref sizes: List[int],
+                    ref err: string) -> bool {
+  let r = sqlite_query(db, "SELECT sha256, size FROM blobs ORDER BY sha256");
+  if !ms_ok_db(r) { err = "cannot list blobs"; return false; }
+  let n = db_result_row_count(ref r);
+  let i = 0;
+  while i < n {
+    let sha = db_as_text(db_result_value(ref r, i, 0));
+    let size = db_as_int(db_result_value(ref r, i, 1));
+    if len(sha) != 64 || size < 0 {
+      err = "corrupt blobs row";
+      return false;
+    }
+    push(ref shas, sha);
+    push(ref sizes, size);
+    i = i + 1;
+  }
+  return true;
+}
+
+fn ms_backend_conf_write(root: string, account: string, text: string,
+                         ref err: string) -> bool {
+  let dir = ms_join3(root, "accounts", account);
+  ms_mkdir_p(dir);
+  let path = ms_backend_conf_path(root, account);
+  let tmp = path + ".migrate-tmp";
+  match fs_write_text(tmp, text) {
+    Result.Ok(n) => {
+      if fs_rename(tmp, path) != 0 {
+        let ign = fs_remove(tmp);
+        err = "cannot rename backend.conf";
+        return false;
+      }
+      return true;
+    }
+    Result.Err(e) => { err = "cannot write backend.conf: " + e; return false; }
+  }
+  return false;
+}
+
+fn ms_fs_blob_write_atomic(root: string, account: string, sha: string,
+                           raw: string, ref err: string) -> bool {
+  let path = ms_blob_path(root, account, sha);
+  if fs_is_file(path) {
+    match try_read_file(path) {
+      Result.Ok(t) => {
+        if mailstore_sha(t) == sha { return true; }
+        err = "target fs blob hash mismatch: " + sha;
+        return false;
+      }
+      Result.Err(e) => { err = "cannot read existing target blob: " + e; return false; }
+    }
+  }
+  let tmp = path + ".migrate-tmp";
+  match fs_write_text(tmp, raw) {
+    Result.Ok(n) => {
+      if fs_rename(tmp, path) != 0 {
+        let ign = fs_remove(tmp);
+        err = "cannot rename target blob " + sha;
+        return false;
+      }
+      return true;
+    }
+    Result.Err(e) => { err = "cannot write target blob " + sha + ": " + e; return false; }
+  }
+  return false;
+}
+
+pub fn mailstore_migrate_fs_to_s3(root: string, account: string,
+                                  endpoint: string, region: string,
+                                  bucket: string, access_key_file: string,
+                                  secret_key_file: string, path_style: int,
+                                  tls_on: int, ca_file: string,
+                                  cache_dir: string, cache_bytes: int,
+                                  delete_source: bool,
+                                  ref out_migrated: int, ref out_deleted: int,
+                                  ref out_err: string) -> bool {
+  out_migrated = 0;
+  out_deleted = 0;
+  out_err = "";
+  let cur = ms_backend_load(root, account);
+  if cur.kind != "fs" {
+    out_err = "account backend is " + cur.kind + ", expected fs";
+    return false;
+  }
+  if !file_exists(ms_join3(root, "accounts", account) + "/index.db") {
+    out_err = "account store not found: " + account;
+    return false;
+  }
+  let db = mailstore_open(root, account);
+  if db == 0 { out_err = "cannot open account store"; return false; }
+  let shas = List[string]();
+  let sizes = List[int]();
+  let list_err = "";
+  if !ms_collect_blobs(db, ref shas, ref sizes, ref list_err) {
+    mailstore_close(db);
+    out_err = list_err;
+    return false;
+  }
+  let target = MsBackend {
+    kind: "s3", endpoint: endpoint, region: region, bucket: bucket,
+    access_key_file: access_key_file, secret_key_file: secret_key_file,
+    path_style: path_style, tls_on: tls_on, ca_file: ca_file,
+    cache_dir: cache_dir, cache_bytes: cache_bytes
+  };
+  if target.cache_dir == "" { target.cache_dir = root + "/blob-cache"; }
+  let cfg = ms_s3_cfg(target);
+  let i = 0;
+  let failed = false;
+  while i < len(shas) && !failed {
+    let sha = get(ref shas, i);
+    let size = get(ref sizes, i);
+    let path = ms_blob_path(root, account, sha);
+    let raw = "";
+    match try_read_file(path) {
+      Result.Ok(t) => { raw = t; }
+      Result.Err(e) => { out_err = "read source fs blob " + sha + ": " + e; failed = true; }
+    }
+    if !failed {
+      if mailstore_sha(raw) != sha || len(raw) != size {
+        out_err = "source fs blob integrity mismatch: " + sha;
+        failed = true;
+      }
+    }
+    if !failed {
+      let body = bytes(raw);
+      let perr = "";
+      let ok = false;
+      if len(raw) > 8388608 {
+        ok = s3_put_multipart(ref cfg, ms_s3_key(account, sha), body,
+                              "message/rfc822", 8388608, ref perr);
+      } else {
+        ok = s3_put(ref cfg, ms_s3_key(account, sha), body,
+                    "message/rfc822", ref perr);
+      }
+      if !ok { out_err = "put s3 object " + sha + ": " + perr; failed = true; }
+      else { out_migrated = out_migrated + 1; }
+    }
+    i = i + 1;
+  }
+  if failed { mailstore_close(db); return false; }
+  let conf = "kind=s3\n" +
+             "endpoint=" + target.endpoint + "\n" +
+             "region=" + target.region + "\n" +
+             "bucket=" + target.bucket + "\n" +
+             "access_key_file=" + target.access_key_file + "\n" +
+             "secret_key_file=" + target.secret_key_file + "\n" +
+             "path_style=" + str(target.path_style) + "\n" +
+             "tls_on=" + str(target.tls_on) + "\n" +
+             "ca_file=" + target.ca_file + "\n" +
+             "cache_dir=" + target.cache_dir + "\n" +
+             "cache_bytes=" + str(target.cache_bytes) + "\n";
+  let werr = "";
+  if !ms_backend_conf_write(root, account, conf, ref werr) {
+    mailstore_close(db);
+    out_err = werr;
+    return false;
+  }
+  if delete_source {
+    let di = 0;
+    while di < len(shas) {
+      let sha = get(ref shas, di);
+      let path = ms_blob_path(root, account, sha);
+      if fs_is_file(path) && fs_remove(path) == 0 {
+        out_deleted = out_deleted + 1;
+      }
+      di = di + 1;
+    }
+  }
+  mailstore_close(db);
+  return true;
+}
+
+pub fn mailstore_migrate_s3_to_fs(root: string, account: string,
+                                  delete_source: bool,
+                                  ref out_migrated: int, ref out_deleted: int,
+                                  ref out_err: string) -> bool {
+  out_migrated = 0;
+  out_deleted = 0;
+  out_err = "";
+  let cur = ms_backend_load(root, account);
+  if cur.kind != "s3" {
+    out_err = "account backend is " + cur.kind + ", expected s3";
+    return false;
+  }
+  let cfg = ms_s3_cfg(cur);
+  if !file_exists(ms_join3(root, "accounts", account) + "/index.db") {
+    out_err = "account store not found: " + account;
+    return false;
+  }
+  let db = mailstore_open(root, account);
+  if db == 0 { out_err = "cannot open account store"; return false; }
+  let shas = List[string]();
+  let sizes = List[int]();
+  let list_err = "";
+  if !ms_collect_blobs(db, ref shas, ref sizes, ref list_err) {
+    mailstore_close(db);
+    out_err = list_err;
+    return false;
+  }
+  let i = 0;
+  let failed = false;
+  while i < len(shas) && !failed {
+    let sha = get(ref shas, i);
+    let size = get(ref sizes, i);
+    let raw = "";
+    let gerr = "";
+    if !s3_get(ref cfg, ms_s3_key(account, sha), ref raw, ref gerr) {
+      out_err = "read source s3 object " + sha + ": " + gerr;
+      failed = true;
+    }
+    if !failed {
+      if mailstore_sha(raw) != sha || len(raw) != size {
+        out_err = "source s3 object integrity mismatch: " + sha;
+        failed = true;
+      }
+    }
+    if !failed {
+      let werr = "";
+      if !ms_fs_blob_write_atomic(root, account, sha, raw, ref werr) {
+        out_err = werr;
+        failed = true;
+      } else {
+        out_migrated = out_migrated + 1;
+      }
+    }
+    i = i + 1;
+  }
+  if failed { mailstore_close(db); return false; }
+  let werr2 = "";
+  if !ms_backend_conf_write(root, account, "kind=fs\n", ref werr2) {
+    mailstore_close(db);
+    out_err = werr2;
+    return false;
+  }
+  if delete_source {
+    let di = 0;
+    while di < len(shas) {
+      let sha = get(ref shas, di);
+      let derr = "";
+      if s3_delete(ref cfg, ms_s3_key(account, sha), ref derr) {
+        out_deleted = out_deleted + 1;
+      }
+      di = di + 1;
+    }
+  }
+  mailstore_close(db);
+  return true;
+}
+
+// ---------------------------------------------------- mailbox backup/restore
+// Offline/online snapshot helpers: export every blob row to a neutral local
+// tree (blobs/<account>/<aa>/<sha>) from either fs or S3, and import it back
+// into the backend selected by the restored backend.conf (fs or S3). Hashing
+// is checked in both directions so a corrupt backup/restore fails closed.
+
+fn ms_snapshot_write_blob(dest_dir: string, sha: string, raw: string,
+                          ref err: string) -> bool {
+  let aa = sha[0 .. 2];
+  let dir = fs_join(dest_dir, aa);
+  ms_mkdir_p(dir);
+  let path = fs_join(dir, sha);
+  if fs_is_file(path) {
+    match try_read_file(path) {
+      Result.Ok(t) => {
+        if mailstore_sha(t) == sha { return true; }
+        err = "snapshot blob hash mismatch: " + sha;
+        return false;
+      }
+      Result.Err(e) => { err = "cannot read existing snapshot blob: " + e; return false; }
+    }
+  }
+  let tmp = path + ".snapshot-tmp";
+  match fs_write_text(tmp, raw) {
+    Result.Ok(n) => {
+      if fs_rename(tmp, path) != 0 {
+        let ign = fs_remove(tmp);
+        err = "cannot rename snapshot blob " + sha;
+        return false;
+      }
+      return true;
+    }
+    Result.Err(e) => { err = "cannot write snapshot blob " + sha + ": " + e; return false; }
+  }
+  return false;
+}
+
+pub fn mailstore_snapshot_blobs(root: string, account: string,
+                                dest_dir: string, ref out_blobs: int,
+                                ref out_err: string) -> bool {
+  out_blobs = 0;
+  out_err = "";
+  let dbp = ms_join3(root, "accounts", account) + "/index.db";
+  if !file_exists(dbp) {
+    out_err = "account store not found: " + account;
+    return false;
+  }
+  let db = sqlite_open_readonly(dbp);
+  if db == 0 {
+    out_err = "cannot open account index.db: " + sqlite_open_error();
+    return false;
+  }
+  let shas = List[string]();
+  let sizes = List[int]();
+  let lerr = "";
+  if !ms_collect_blobs(db, ref shas, ref sizes, ref lerr) {
+    let ign = sqlite_close(db);
+    out_err = lerr;
+    return false;
+  }
+  let ignc = sqlite_close(db);
+  let i = 0;
+  let failed = false;
+  while i < len(shas) && !failed {
+    let sha = get(ref shas, i);
+    let size = get(ref sizes, i);
+    let raw = mailstore_read_raw(root, account, sha);
+    if mailstore_sha(raw) != sha || len(raw) != size {
+      out_err = "source blob read or integrity mismatch: " + sha;
+      failed = true;
+    } else {
+      let werr = "";
+      if !ms_snapshot_write_blob(dest_dir, sha, raw, ref werr) {
+        out_err = werr;
+        failed = true;
+      } else {
+        out_blobs = out_blobs + 1;
+      }
+    }
+    i = i + 1;
+  }
+  return !failed;
+}
+
+pub fn mailstore_restore_blobs(root: string, account: string,
+                               src_dir: string, ref out_blobs: int,
+                               ref out_err: string) -> bool {
+  out_blobs = 0;
+  out_err = "";
+  let dbp = ms_join3(root, "accounts", account) + "/index.db";
+  if !file_exists(dbp) {
+    out_err = "restored account store not found: " + account;
+    return false;
+  }
+  let db = sqlite_open_readonly(dbp);
+  if db == 0 {
+    out_err = "cannot open restored index.db: " + sqlite_open_error();
+    return false;
+  }
+  let shas = List[string]();
+  let sizes = List[int]();
+  let lerr = "";
+  if !ms_collect_blobs(db, ref shas, ref sizes, ref lerr) {
+    let ign = sqlite_close(db);
+    out_err = lerr;
+    return false;
+  }
+  let ignc = sqlite_close(db);
+  let be = ms_backend_load(root, account);
+  let cfg = ms_s3_cfg(be);
+  let to_s3 = be.kind == "s3";
+  let i = 0;
+  let failed = false;
+  while i < len(shas) && !failed {
+    let sha = get(ref shas, i);
+    let size = get(ref sizes, i);
+    let aa = sha[0 .. 2];
+    let src = fs_join(fs_join(src_dir, aa), sha);
+    let raw = "";
+    match try_read_file(src) {
+      Result.Ok(t) => { raw = t; }
+      Result.Err(e) => { out_err = "read snapshot blob " + sha + ": " + e; failed = true; }
+    }
+    if !failed && (mailstore_sha(raw) != sha || len(raw) != size) {
+      out_err = "snapshot blob integrity mismatch: " + sha;
+      failed = true;
+    }
+    if !failed {
+      if to_s3 {
+        let body = bytes(raw);
+        let perr = "";
+        let ok = false;
+        if len(raw) > 8388608 {
+          ok = s3_put_multipart(ref cfg, ms_s3_key(account, sha), body,
+                                "message/rfc822", 8388608, ref perr);
+        } else {
+          ok = s3_put(ref cfg, ms_s3_key(account, sha), body,
+                      "message/rfc822", ref perr);
+        }
+        if !ok { out_err = "put restored s3 blob " + sha + ": " + perr; failed = true; }
+        else { out_blobs = out_blobs + 1; }
+      } else {
+        let werr = "";
+        if !ms_fs_blob_write_atomic(root, account, sha, raw, ref werr) {
+          out_err = werr;
+          failed = true;
+        } else {
+          out_blobs = out_blobs + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return !failed;
+}
+
+// Open with explicit backend selection; kind "fs" keeps the default, "s3"
+// configures object storage (credentials are file paths, not inline secrets).
+pub fn mailstore_open_with_backend(root: string, account: string, kind: string,
+                                  endpoint: string, region: string, bucket: string,
+                                  access_key_file: string, secret_key_file: string,
+                                  path_style: int, tls_on: int, ca_file: string,
+                                  cache_dir: string, cache_bytes: int) -> int {
+  let db = mailstore_open(root, account);
+  if db == 0 { return 0; }
+  if cache_dir == "" { cache_dir = root + "/blob-cache"; }
+  let conf = "kind=" + kind + "\n" +
+             "endpoint=" + endpoint + "\n" +
+             "region=" + region + "\n" +
+             "bucket=" + bucket + "\n" +
+             "access_key_file=" + access_key_file + "\n" +
+             "secret_key_file=" + secret_key_file + "\n" +
+             "path_style=" + str(path_style) + "\n" +
+             "tls_on=" + str(tls_on) + "\n" +
+             "ca_file=" + ca_file + "\n" +
+             "cache_dir=" + cache_dir + "\n" +
+             "cache_bytes=" + str(cache_bytes) + "\n";
+  let path = ms_backend_conf_path(root, account);
+  match fs_write_text(path, conf) {
+    Result.Ok(n) => { return db; }
+    Result.Err(e) => { let c = sqlite_close(db); return 0; }
+  }
+}
+
+// Open (creating if needed) an account store; returns 0 on failure.
+pub fn mailstore_open(root: string, account: string) -> int {
+  ms_mkdir_p(root);
+  let path = ms_db_path(root, account);
+  match sqlite_open_task(path) {
+    Result.Ok(db) => {
+      if !ms_init_schema(db) {
+        let c = sqlite_close(db);
+        return 0;
+      }
+      if !ms_ensure_message_gids(db) {
+        let c = sqlite_close(db);
+        return 0;
+      }
+      // ensure the standard mailboxes exist
+      let ign1 = mailstore_mailbox_ensure(db, "INBOX", "");
+      let ign2 = mailstore_mailbox_ensure(db, "Sent", "\\Sent");
+      let ign3 = mailstore_mailbox_ensure(db, "Drafts", "\\Drafts");
+      let ign4 = mailstore_mailbox_ensure(db, "Trash", "\\Trash");
+      let ign5 = mailstore_mailbox_ensure(db, "Junk", "\\Junk");
+      let ign6 = mailstore_mailbox_ensure(db, "Quarantine", "");
+      return db;
+    }
+    Result.Err(e) => { return 0; }
+  }
+}
+
+pub fn mailstore_close(db: int) {
+  if db != 0 { let ign = sqlite_close(db); }
+}
+
+fn ms_query_int(db: int, sql: string) -> int {
+  let r = sqlite_query(db, sql);
+  if !ms_ok_db(r) { return 0 - 1; }
+  if db_result_row_count(ref r) < 1 || db_result_column_count(ref r) < 1 { return 0 - 1; }
+  return db_as_int(db_result_value(ref r, 0, 0));
+}
+
+pub fn mailstore_mailbox_id(db: int, name: string) -> int {
+  let cleaned = ms_clean_name(name);
+  let params = List[DbValue]();
+  push(ref params, db_text(cleaned));
+  let r = sqlite_run(db, "SELECT id FROM mailboxes WHERE name = ?1", params);
+  if !ms_ok_db(r) { return 0 - 1; }
+  if db_result_row_count(ref r) < 1 { return 0 - 1; }
+  return db_as_int(db_result_value(ref r, 0, 0));
+}
+
+fn ms_clean_name(name: string) -> string {
+  let t = text_trim(name);
+  if len(t) == 0 { return t; }
+  // INBOX is case-insensitive by spec; other names keep their case
+  let low = "";
+  let i = 0;
+  while i < len(t) {
+    let c = byte_at(t, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    low = low + str(rune(c));
+    i = i + 1;
+  }
+  if low == "inbox" { return "INBOX"; }
+  return t;
+}
+
+pub fn mailstore_mailbox_ensure(db: int, name: string, special_use: string) -> int {
+  let nm = ms_clean_name(name);
+  if len(nm) == 0 { return 0 - 1; }
+  let existing = mailstore_mailbox_id(db, nm);
+  if existing >= 0 { return existing; }
+  let now = clock_epoch_ms() / 1000;
+  let uidv = now * 1000 + (pid() & 1023) + 1;
+  let params = List[DbValue]();
+  push(ref params, db_text(nm));
+  push(ref params, db_int(uidv));
+  push(ref params, db_text(special_use));
+  push(ref params, db_int(now));
+  let sr = "";
+  if special_use == "" { sr = "NULL"; }
+  let sql = "INSERT INTO mailboxes(name, uidvalidity, uidnext, subscribed, special_use, created_at) VALUES(?1, ?2, 1, 1, " + sr + ", ?3)";
+  if special_use != "" {
+    params = List[DbValue]();
+    push(ref params, db_text(nm));
+    push(ref params, db_int(uidv));
+    push(ref params, db_text(special_use));
+    push(ref params, db_int(now));
+    sql = "INSERT INTO mailboxes(name, uidvalidity, uidnext, subscribed, special_use, created_at) VALUES(?1, ?2, 1, 1, ?3, ?4)";
+  }
+  let r = sqlite_run(db, sql, params);
+  if !ms_ok_db(r) { return 0 - 1; }
+  return mailstore_mailbox_id(db, nm);
+}
+
+pub fn mailstore_mailbox_create(db: int, name: string, special_use: string) -> int {
+  if mailstore_mailbox_id(db, name) >= 0 { return 0 - 1; }
+  return mailstore_mailbox_ensure(db, name, special_use);
+}
+
+pub fn mailstore_mailbox_uidvalidity(db: int, mb: int) -> int {
+  return ms_query_int(db, "SELECT uidvalidity FROM mailboxes WHERE id = " + str(mb));
+}
+
+pub fn mailstore_mailbox_uidnext(db: int, mb: int) -> int {
+  return ms_query_int(db, "SELECT uidnext FROM mailboxes WHERE id = " + str(mb));
+}
+
+// CONDSTORE/QRESYNC: highest mod-sequence visible in the mailbox (live rows
+// and expunge tombstones). Always at least 1.
+pub fn mailstore_mailbox_highestmodseq(db: int, mailbox_id: int) -> int {
+  let hm = ms_query_int(db, "SELECT COALESCE(MAX(modseq), 0) FROM messages WHERE mailbox_id = " + str(mailbox_id));
+  let he = ms_query_int(db, "SELECT COALESCE(MAX(modseq), 0) FROM expunged WHERE mailbox_id = " + str(mailbox_id));
+  if he > hm { hm = he; }
+  if hm < 1 { hm = 1; }
+  return hm;
+}
+
+// UIDs expunged from mailbox after since_modseq (strictly greater), ascending.
+pub fn mailstore_tombstones(db: int, mailbox_id: int, since_modseq: int,
+                            ref out_uids: List[int]) -> bool {
+  let r = sqlite_query(db, "SELECT uid FROM expunged WHERE mailbox_id = " +
+                          str(mailbox_id) + " AND modseq > " + str(since_modseq) +
+                          " ORDER BY uid");
+  if !ms_ok_db(r) { return false; }
+  let rows = db_result_row_count(ref r);
+  let i = 0;
+  while i < rows {
+    push(ref out_uids, db_as_int(db_result_value(ref r, i, 0)));
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn mailstore_mailbox_special_use(db: int, mb: int) -> string {
+  let r = sqlite_query(db, "SELECT COALESCE(special_use, '') FROM mailboxes WHERE id = " + str(mb));
+  if !ms_ok_db(r) || db_result_row_count(ref r) < 1 { return ""; }
+  return db_as_text(db_result_value(ref r, 0, 0));
+}
+
+pub fn mailstore_mailbox_parent(db: int, mb: int) -> int {
+  if db <= 0 || mb <= 0 { return 0; }
+  let r = sqlite_query(db, "SELECT parent_id FROM mailbox_parents WHERE mailbox_id = " + str(mb));
+  if !ms_ok_db(r) || db_result_row_count(ref r) < 1 { return 0; }
+  let p = db_as_int(db_result_value(ref r, 0, 0));
+  if p < 0 { return 0; }
+  return p;
+}
+
+pub fn mailstore_mailbox_set_parent(db: int, mb: int, parent: int) -> bool {
+  if db <= 0 || mb <= 0 || parent < 0 || parent == mb { return false; }
+  let params = List[DbValue]();
+  push(ref params, db_int(mb));
+  push(ref params, db_int(parent));
+  if parent == 0 {
+    let r = sqlite_run(db, "DELETE FROM mailbox_parents WHERE mailbox_id = ?1", params);
+    return ms_ok_db(r);
+  }
+  let r = sqlite_run(db, "INSERT OR REPLACE INTO mailbox_parents(mailbox_id, parent_id) VALUES(?1, ?2)", params);
+  return ms_ok_db(r);
+}
+
+pub fn mailstore_mailbox_children_count(db: int, mb: int) -> int {
+  if db <= 0 || mb <= 0 { return 0; }
+  let r = sqlite_query(db, "SELECT COUNT(*) FROM mailbox_parents WHERE parent_id = " + str(mb));
+  if !ms_ok_db(r) || db_result_row_count(ref r) < 1 { return 0; }
+  return db_as_int(db_result_value(ref r, 0, 0));
+}
+
+pub fn mailstore_mailbox_subscribed(db: int, mb: int) -> bool {
+  return ms_query_int(db, "SELECT subscribed FROM mailboxes WHERE id = " + str(mb)) != 0;
+}
+
+pub fn mailstore_mailbox_set_subscribed(db: int, name: string, sub: bool) -> bool {
+  let id = mailstore_mailbox_id(db, name);
+  if id < 0 { return false; }
+  let v = 0;
+  if sub { v = 1; }
+  let params = List[DbValue]();
+  push(ref params, db_int(v));
+  push(ref params, db_int(id));
+  let r = sqlite_run(db, "UPDATE mailboxes SET subscribed = ?1 WHERE id = ?2", params);
+  return ms_ok_db(r);
+}
+
+pub fn mailstore_mailbox_list(db: int, ref out_names: List[string], ref out_ids: List[int]) -> bool {
+  let r = sqlite_query(db, "SELECT id, name FROM mailboxes ORDER BY id");
+  if !ms_ok_db(r) { return false; }
+  let rows = db_result_row_count(ref r);
+  let i = 0;
+  while i < rows {
+    push(ref out_ids, db_as_int(db_result_value(ref r, i, 0)));
+    push(ref out_names, db_as_text(db_result_value(ref r, i, 1)));
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn mailstore_mailbox_rename(db: int, old_name: string, new_name: string) -> bool {
+  let id = mailstore_mailbox_id(db, old_name);
+  if id < 0 { return false; }
+  if mailstore_mailbox_id(db, new_name) >= 0 { return false; }
+  let params = List[DbValue]();
+  push(ref params, db_text(ms_clean_name(new_name)));
+  push(ref params, db_int(id));
+  let r = sqlite_run(db, "UPDATE mailboxes SET name = ?1 WHERE id = ?2", params);
+  return ms_ok_db(r);
+}
+
+// Delete a mailbox and its messages/blobs. Refuses to delete INBOX.
+pub fn mailstore_mailbox_delete(db: int, root: string, account: string, name: string) -> bool {
+  if ms_clean_name(name) == "INBOX" { return false; }
+  let id = mailstore_mailbox_id(db, name);
+  if id < 0 { return false; }
+  // collect blobs, delete rows, gc blobs
+  let r = sqlite_query(db, "SELECT sha256 FROM messages WHERE mailbox_id = " + str(id));
+  let pairs = List[string]();
+  if ms_ok_db(r) {
+    let rows = db_result_row_count(ref r);
+    let i = 0;
+    while i < rows {
+      push(ref pairs, db_as_text(db_result_value(ref r, i, 0)));
+      i = i + 1;
+    }
+  }
+  let params = List[DbValue]();
+  push(ref params, db_int(id));
+  let d1 = sqlite_run(db, "DELETE FROM message_keywords WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?1)", params);
+  let d2 = sqlite_run(db, "DELETE FROM text_index WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?1)", params);
+  let dg = sqlite_run(db, "DELETE FROM message_gids WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id = ?1)", params);
+  let d3 = sqlite_run(db, "DELETE FROM messages WHERE mailbox_id = ?1", params);
+  let de = sqlite_run(db, "DELETE FROM expunged WHERE mailbox_id = ?1", params);
+  let dp = sqlite_run(db, "DELETE FROM mailbox_parents WHERE mailbox_id = ?1", params);
+  let d4 = sqlite_run(db, "DELETE FROM mailboxes WHERE id = ?1", params);
+  if !ms_ok_db(d4) { return false; }
+  let bi = 0;
+  while bi < len(pairs) {
+    ms_gc_blob(db, root, account, get(ref pairs, bi));
+    bi = bi + 1;
+  }
+  return true;
+}
+
+fn ms_blob_decrement(db: int, root: string, account: string, sha: string) {
+  let params = List[DbValue]();
+  push(ref params, db_text(sha));
+  let r = sqlite_run(db, "UPDATE blobs SET refs = refs - 1 WHERE sha256 = ?1", params);
+  let refs = ms_query_int(db, "SELECT COALESCE(MIN(refs), 0) FROM blobs WHERE sha256 = '" + sha + "'");
+  if refs <= 0 {
+    let d = sqlite_run(db, "DELETE FROM blobs WHERE sha256 = ?1", params);
+    let path = ms_blob_path(root, account, sha);
+    let ign = fs_remove(path);
+  }
+}
+
+fn ms_gc_blob(db: int, root: string, account: string, sha: string) {
+  // delete blob row/file/object only if no message references it
+  let params = List[DbValue]();
+  push(ref params, db_text(sha));
+  let r = sqlite_query(db, "SELECT COUNT(*) FROM messages WHERE sha256 = '" + sha + "'");
+  let cnt = 0;
+  if ms_ok_db(r) && db_result_row_count(ref r) > 0 { cnt = db_as_int(db_result_value(ref r, 0, 0)); }
+  if cnt == 0 {
+    let d = sqlite_run(db, "DELETE FROM blobs WHERE sha256 = ?1", params);
+    let be = ms_backend_load(root, account);
+    if be.kind == "s3" {
+      let cfg = ms_s3_cfg(be);
+      let err = "";
+      let ok = s3_delete(ref cfg, ms_s3_key(account, sha), ref err);
+      let cp = ms_cache_path(be, account, sha);
+      let ign = fs_remove(cp);
+    } else {
+      let path = ms_blob_path(root, account, sha);
+      let ign = fs_remove(path);
+    }
+  }
+}
+
+fn ms_extract_text(raw: string) -> string {
+  let msg = mime_parse(raw);
+  let body = mime_text_body(ref msg);
+  // prepend subject and from for header search
+  let hdrs = "";
+  if len(msg.parts) > 0 {
+    let p0 = get(ref msg.parts, 0);
+    let hs = p0.headers;
+    hdrs = mime_decode_header(mime_header_get(ref hs, "Subject")) + " " +
+           mime_decode_header(mime_header_get(ref hs, "From")) + " " +
+           mime_decode_header(mime_header_get(ref hs, "To")) + " ";
+  }
+  
+  return hdrs + body;
+}
+
+pub fn mailstore_sha(raw: string) -> string {
+  return text_hex_encode_string(sha256(bytes(raw)));
+}
+
+fn ms_store_blob(root: string, account: string, sha: string, raw: string) -> bool {
+  let be = ms_backend_load(root, account);
+  if be.kind == "s3" {
+    let cfg = ms_s3_cfg(be);
+    let err = "";
+    let body = bytes(raw);
+    let ok = false;
+    if len(raw) > 8388608 {
+      ok = s3_put_multipart(ref cfg, ms_s3_key(account, sha), body, "message/rfc822", 8388608, ref err);
+    } else {
+      ok = s3_put(ref cfg, ms_s3_key(account, sha), body, "message/rfc822", ref err);
+    }
+    if !ok { return false; }
+    ms_cache_put(be, account, sha, raw);
+    return true;
+  }
+  let path = ms_blob_path(root, account, sha);
+  if fs_is_file(path) { return true; }
+  match fs_write_text(path, raw) {
+    Result.Ok(n) => { return true; }
+    Result.Err(e) => { return false; }
+  }
+}
+
+// Stage an uploaded blob in the account backend (fs or S3) without creating
+// a message row; Email/import/add later references it. Returns sha256 or "".
+pub fn mailstore_store_blob(root: string, account: string, raw: string) -> string {
+  let sha = mailstore_sha(raw);
+  if len(sha) != 64 { return ""; }
+  if !ms_store_blob(root, account, sha, raw) { return ""; }
+  return sha;
+}
+
+pub fn mailstore_read_raw(root: string, account: string, sha: string) -> string {
+  let be = ms_backend_load(root, account);
+  if be.kind == "s3" {
+    let cp = ms_cache_path(be, account, sha);
+    if fs_is_file(cp) {
+      match try_read_file(cp) {
+        Result.Ok(t) => { return t; }
+        Result.Err(e) => { }
+      }
+    }
+    let cfg = ms_s3_cfg(be);
+    let err = "";
+    let body = "";
+    if !s3_get(ref cfg, ms_s3_key(account, sha), ref body, ref err) { return ""; }
+    // content-addressed integrity check
+    if mailstore_sha(body) != sha { return ""; }
+    ms_cache_put(be, account, sha, body);
+    return body;
+  }
+  let path = ms_blob_path(root, account, sha);
+  match try_read_file(path) {
+    Result.Ok(t) => { return t; }
+    Result.Err(e) => { return ""; }
+  }
+}
+
+// Delete objects under accounts/<account>/ that no blobs row references.
+// Returns the number of deleted orphan objects (S3 backend only).
+pub fn mailstore_gc_orphans(root: string, account: string) -> int {
+  let be = ms_backend_load(root, account);
+  if be.kind != "s3" { return 0; }
+  let db = mailstore_open(root, account);
+  if db == 0 { return 0; }
+  let refs = List[string]();
+  let r = sqlite_query(db, "SELECT sha256 FROM blobs");
+  if ms_ok_db(r) {
+    let i = 0;
+    while i < db_result_row_count(ref r) {
+      push(ref refs, db_as_text(db_result_value(ref r, i, 0)));
+      i = i + 1;
+    }
+  }
+  let cfg = ms_s3_cfg(be);
+  let keys = List[string]();
+  let next = "";
+  let err = "";
+  let ok = s3_list(ref cfg, "accounts/" + account + "/", "", ref keys, ref next, ref err);
+  let deleted = 0;
+  if ok {
+    let ki = 0;
+    while ki < len(keys) {
+      let key = get(ref keys, ki);
+      let slash = 0;
+      let j = 0;
+      while j < len(key) { if byte_at(key, j) == 47 { slash = j; } j = j + 1; }
+      let sha = key[slash + 1 .. len(key)];
+      let known = false;
+      let ri = 0;
+      while ri < len(refs) { if get(ref refs, ri) == sha { known = true; } ri = ri + 1; }
+      if !known && len(sha) == 64 {
+        let err2 = "";
+        let okd = s3_delete(ref cfg, key, ref err2);
+        if okd {
+          deleted = deleted + 1;
+          let cp = ms_cache_path(be, account, sha);
+          let ign = fs_remove(cp);
+        }
+      }
+      ki = ki + 1;
+    }
+  }
+  let c = sqlite_close(db);
+  return deleted;
+}
+
+fn ms_next_modseq(db: int) -> int {
+  let cur = ms_query_int(db, "SELECT value FROM meta WHERE key = 'modseq'");
+  if cur < 1 { cur = 1; }
+  let nxt = cur + 1;
+  let params = List[DbValue]();
+  push(ref params, db_text(str(nxt)));
+  let r = sqlite_run(db, "UPDATE meta SET value = ?1 WHERE key = 'modseq'", params);
+  return nxt;
+}
+
+fn ms_usage(db: int, ref out_bytes: int, ref out_msgs: int) -> bool {
+  let r = sqlite_query(db, "SELECT COALESCE(SUM(size), 0), COUNT(*) FROM messages");
+  if !ms_ok_db(r) || db_result_row_count(ref r) < 1 { return false; }
+  out_bytes = db_as_int(db_result_value(ref r, 0, 0));
+  out_msgs = db_as_int(db_result_value(ref r, 0, 1));
+  return true;
+}
+
+pub fn mailstore_usage(db: int, ref out_bytes: int, ref out_msgs: int) -> bool {
+  return ms_usage(db, ref out_bytes, ref out_msgs);
+}
+
+// Read-only quota usage for administration/reporting: never creates a missing
+// store or touches schema, returns 0/0 when the account has no store yet.
+pub fn mailstore_usage_readonly(root: string, account: string,
+                                ref out_bytes: int, ref out_msgs: int) -> bool {
+  out_bytes = 0;
+  out_msgs = 0;
+  let path = ms_join3(root, "accounts", account) + "/index.db";
+  if !file_exists(path) { return true; }
+  let db = sqlite_open_readonly(path);
+  if db == 0 { return false; }
+  let ok = ms_usage(db, ref out_bytes, ref out_msgs);
+  let ign = sqlite_close(db);
+  return ok;
+}
+
+// Stable account-wide email identity shared by mailbox copies. The group
+// table's AUTOINCREMENT id is the gid; message_gids maps each physical
+// mailbox row to its logical Email.
+fn ms_new_gid(db: int) -> int {
+  let r = sqlite_exec(db, "INSERT INTO message_groups DEFAULT VALUES");
+  if !ms_ok_db(r) { return 0; }
+  return r.last_id;
+}
+
+fn ms_bind_gid(db: int, msg_id: int, gid: int) -> bool {
+  if msg_id <= 0 || gid <= 0 { return false; }
+  let p = List[DbValue]();
+  push(ref p, db_int(msg_id));
+  push(ref p, db_int(gid));
+  let r = sqlite_run(db, "INSERT OR REPLACE INTO message_gids(message_id, gid) VALUES(?1, ?2)", p);
+  return ms_ok_db(r);
+}
+
+fn ms_gid_of_msg(db: int, msg_id: int) -> int {
+  if msg_id <= 0 { return 0; }
+  let p = List[DbValue]();
+  push(ref p, db_int(msg_id));
+  let r = sqlite_run(db, "SELECT gid FROM message_gids WHERE message_id = ?1", p);
+  if !ms_ok_db(r) || db_result_row_count(ref r) < 1 { return 0; }
+  return db_as_int(db_result_value(ref r, 0, 0));
+}
+
+fn ms_ensure_message_gids(db: int) -> bool {
+  let r = sqlite_query(db, "SELECT m.id FROM messages m LEFT JOIN message_gids g ON g.message_id = m.id WHERE g.message_id IS NULL ORDER BY m.id");
+  if !ms_ok_db(r) { return false; }
+  let rows = db_result_row_count(ref r);
+  if rows == 0 { return true; }
+  let tx = sqlite_exec(db, "BEGIN IMMEDIATE");
+  if !ms_ok_db(tx) { return false; }
+  let i = 0;
+  while i < rows {
+    let msg_id = db_as_int(db_result_value(ref r, i, 0));
+    let gid = ms_new_gid(db);
+    if gid <= 0 || !ms_bind_gid(db, msg_id, gid) {
+      let rb = sqlite_exec(db, "ROLLBACK");
+      return false;
+    }
+    i = i + 1;
+  }
+  let c = sqlite_exec(db, "COMMIT");
+  if !ms_ok_db(c) { let rb = sqlite_exec(db, "ROLLBACK"); return false; }
+  return true;
+}
+
+pub fn mailstore_gid(db: int, mailbox_id: int, uid: int) -> int {
+  let p = List[DbValue]();
+  push(ref p, db_int(mailbox_id));
+  push(ref p, db_int(uid));
+  let r = sqlite_run(db, "SELECT g.gid FROM message_gids g JOIN messages m ON m.id = g.message_id WHERE m.mailbox_id = ?1 AND m.uid = ?2", p);
+  if !ms_ok_db(r) || db_result_row_count(ref r) < 1 { return 0; }
+  return db_as_int(db_result_value(ref r, 0, 0));
+}
+
+pub fn mailstore_email_members(db: int, gid: int,
+                               ref out: List[MailstoreMember]) -> bool {
+  if gid <= 0 { return false; }
+  let p = List[DbValue]();
+  push(ref p, db_int(gid));
+  let r = sqlite_run(db, "SELECT m.mailbox_id, m.uid, m.flags, m.size, m.internal_date, m.sha256, m.id, m.modseq FROM message_gids g JOIN messages m ON m.id = g.message_id WHERE g.gid = ?1 ORDER BY m.mailbox_id, m.uid", p);
+  if !ms_ok_db(r) { return false; }
+  let rows = db_result_row_count(ref r);
+  let i = 0;
+  while i < rows {
+    push(ref out, MailstoreMember {
+      mailbox_id: db_as_int(db_result_value(ref r, i, 0)),
+      uid: db_as_int(db_result_value(ref r, i, 1)),
+      flags: db_as_int(db_result_value(ref r, i, 2)),
+      size: db_as_int(db_result_value(ref r, i, 3)),
+      internal_date: db_as_int(db_result_value(ref r, i, 4)),
+      sha256: db_as_text(db_result_value(ref r, i, 5)),
+      msg_id: db_as_int(db_result_value(ref r, i, 6)),
+      modseq: db_as_int(db_result_value(ref r, i, 7))
+    });
+    i = i + 1;
+  }
+  return true;
+}
+
+// Append a raw message to mailbox_id; returns the new UID or -1 on error.
+pub fn mailstore_append(db: int, root: string, account: string, mailbox_id: int,
+                        raw: string, flags: int, internal_date: int) -> int {
+  let uidv = mailstore_mailbox_uidvalidity(db, mailbox_id);
+  if uidv < 0 { return 0 - 1; }
+  let sha = mailstore_sha(raw);
+  let size = len(raw);
+  if !ms_store_blob(root, account, sha, raw) { return 0 - 1; }
+  let text = ms_extract_text(raw);
+  let tx = sqlite_exec(db, "BEGIN IMMEDIATE");
+  if !ms_ok_db(tx) { return 0 - 1; }
+  let uid = mailstore_mailbox_uidnext(db, mailbox_id);
+  if uid < 1 {
+    let rb = sqlite_exec(db, "ROLLBACK");
+    return 0 - 1;
+  }
+  let modseq = ms_next_modseq(db);
+  // update mailbox uidnext
+  let p1 = List[DbValue]();
+  push(ref p1, db_int(uid + 1));
+  push(ref p1, db_int(mailbox_id));
+  let ru = sqlite_run(db, "UPDATE mailboxes SET uidnext = ?1 WHERE id = ?2", p1);
+  // blob row
+  let p2 = List[DbValue]();
+  push(ref p2, db_text(sha));
+  push(ref p2, db_int(size));
+  push(ref p2, db_int(clock_epoch_ms() / 1000));
+  let rb1 = sqlite_run(db, "INSERT OR IGNORE INTO blobs(sha256, size, refs, created_at) VALUES(?1, ?2, 0, ?3)", p2);
+  let p3 = List[DbValue]();
+  push(ref p3, db_text(sha));
+  let rb2 = sqlite_run(db, "UPDATE blobs SET refs = refs + 1 WHERE sha256 = ?1", p3);
+  // message row
+  let p4 = List[DbValue]();
+  push(ref p4, db_int(mailbox_id));
+  push(ref p4, db_int(uid));
+  push(ref p4, db_text(sha));
+  push(ref p4, db_int(size));
+  push(ref p4, db_int(internal_date));
+  push(ref p4, db_int(flags));
+  push(ref p4, db_int(modseq));
+  let rm = sqlite_run(db, "INSERT INTO messages(mailbox_id, uid, sha256, size, internal_date, flags, modseq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)", p4);
+  let msgid = 0;
+  if ms_ok_db(rm) { msgid = rm.last_id; }
+  let p5 = List[DbValue]();
+  push(ref p5, db_int(msgid));
+  push(ref p5, db_text(text));
+  let rt = sqlite_run(db, "INSERT OR REPLACE INTO text_index(message_id, text, truncated) VALUES(?1, ?2, 0)", p5);
+  let gid = ms_new_gid(db);
+  let rg = ms_bind_gid(db, msgid, gid);
+  if !ms_ok_db(ru) || !ms_ok_db(rb1) || !ms_ok_db(rb2) || !ms_ok_db(rm) || !ms_ok_db(rt) || !rg {
+    let rb = sqlite_exec(db, "ROLLBACK");
+    return 0 - 1;
+  }
+  let commit = sqlite_exec(db, "COMMIT");
+  if !ms_ok_db(commit) {
+    let rb = sqlite_exec(db, "ROLLBACK");
+    return 0 - 1;
+  }
+  return uid;
+}
+
+pub fn mailstore_messages(db: int, mailbox_id: int, ref out: List[MailstoreMsg]) -> bool {
+  let r = sqlite_query(db, "SELECT id, uid, flags, size, internal_date, sha256, modseq FROM messages WHERE mailbox_id = " + str(mailbox_id) + " ORDER BY uid");
+  if !ms_ok_db(r) { return false; }
+  let rows = db_result_row_count(ref r);
+  let i = 0;
+  while i < rows {
+    push(ref out, MailstoreMsg {
+      uid: db_as_int(db_result_value(ref r, i, 1)),
+      flags: db_as_int(db_result_value(ref r, i, 2)),
+      size: db_as_int(db_result_value(ref r, i, 3)),
+      internal_date: db_as_int(db_result_value(ref r, i, 4)),
+      sha256: db_as_text(db_result_value(ref r, i, 5)),
+      msg_id: db_as_int(db_result_value(ref r, i, 0)),
+      modseq: db_as_int(db_result_value(ref r, i, 6))
+    });
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn mailstore_message_count(db: int, mailbox_id: int) -> int {
+  return ms_query_int(db, "SELECT COUNT(*) FROM messages WHERE mailbox_id = " + str(mailbox_id));
+}
+
+pub fn mailstore_get(db: int, mailbox_id: int, uid: int, ref out: MailstoreMsg) -> bool {
+  let p = List[DbValue]();
+  push(ref p, db_int(mailbox_id));
+  push(ref p, db_int(uid));
+  let r = sqlite_run(db, "SELECT id, uid, flags, size, internal_date, sha256, modseq FROM messages WHERE mailbox_id = ?1 AND uid = ?2", p);
+  if !ms_ok_db(r) || db_result_row_count(ref r) < 1 { return false; }
+  out = MailstoreMsg {
+    uid: db_as_int(db_result_value(ref r, 0, 1)),
+    flags: db_as_int(db_result_value(ref r, 0, 2)),
+    size: db_as_int(db_result_value(ref r, 0, 3)),
+    internal_date: db_as_int(db_result_value(ref r, 0, 4)),
+    sha256: db_as_text(db_result_value(ref r, 0, 5)),
+    msg_id: db_as_int(db_result_value(ref r, 0, 0)),
+    modseq: db_as_int(db_result_value(ref r, 0, 6))
+  };
+  return true;
+}
+
+pub fn mailstore_set_flags(db: int, mailbox_id: int, uid: int, flags: int) -> bool {
+  let modseq = ms_next_modseq(db);
+  let p = List[DbValue]();
+  push(ref p, db_int(flags));
+  push(ref p, db_int(modseq));
+  push(ref p, db_int(mailbox_id));
+  push(ref p, db_int(uid));
+  let r = sqlite_run(db, "UPDATE messages SET flags = ?1, modseq = ?2 WHERE mailbox_id = ?3 AND uid = ?4", p);
+  return ms_ok_db(r);
+}
+
+// Arbitrary (non-system) keywords attached to one message, ordered.
+pub fn mailstore_keywords(db: int, mailbox_id: int, uid: int,
+                          ref out: List[string]) -> bool {
+  let p = List[DbValue]();
+  push(ref p, db_int(mailbox_id));
+  push(ref p, db_int(uid));
+  let r = sqlite_run(db, "SELECT k.keyword FROM message_keywords k JOIN messages m ON m.id = k.message_id WHERE m.mailbox_id = ?1 AND m.uid = ?2 ORDER BY k.keyword", p);
+  if !ms_ok_db(r) { return false; }
+  let rows = db_result_row_count(ref r);
+  let i = 0;
+  while i < rows {
+    push(ref out, db_as_text(db_result_value(ref r, i, 0)));
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn mailstore_has_keyword(db: int, mailbox_id: int, uid: int,
+                             keyword: string) -> bool {
+  let p = List[DbValue]();
+  push(ref p, db_int(mailbox_id));
+  push(ref p, db_int(uid));
+  push(ref p, db_text(keyword));
+  let r = sqlite_run(db, "SELECT 1 FROM message_keywords k JOIN messages m ON m.id = k.message_id WHERE m.mailbox_id = ?1 AND m.uid = ?2 AND k.keyword = ?3 LIMIT 1", p);
+  if !ms_ok_db(r) { return false; }
+  return db_result_row_count(ref r) > 0;
+}
+
+pub fn mailstore_set_keywords(db: int, mailbox_id: int, uid: int,
+                              keywords: List[string]) -> bool {
+  let m = MailstoreMsg { uid: 0, flags: 0, size: 0, internal_date: 0, sha256: "", msg_id: 0, modseq: 0 };
+  if !mailstore_get(db, mailbox_id, uid, ref m) { return false; }
+  let modseq = ms_next_modseq(db);
+  let tx = sqlite_exec(db, "BEGIN IMMEDIATE");
+  if !ms_ok_db(tx) { return false; }
+  let p = List[DbValue]();
+  push(ref p, db_int(m.msg_id));
+  let d = sqlite_run(db, "DELETE FROM message_keywords WHERE message_id = ?1", p);
+  if !ms_ok_db(d) { let rb = sqlite_exec(db, "ROLLBACK"); return false; }
+  let i = 0;
+  while i < len(keywords) {
+    let pi = List[DbValue]();
+    push(ref pi, db_int(m.msg_id));
+    push(ref pi, db_text(get(ref keywords, i)));
+    let ri = sqlite_run(db, "INSERT OR IGNORE INTO message_keywords(message_id, keyword) VALUES(?1, ?2)", pi);
+    if !ms_ok_db(ri) { let rb = sqlite_exec(db, "ROLLBACK"); return false; }
+    i = i + 1;
+  }
+  let pu = List[DbValue]();
+  push(ref pu, db_int(modseq));
+  push(ref pu, db_int(m.msg_id));
+  let u = sqlite_run(db, "UPDATE messages SET modseq = ?1 WHERE id = ?2", pu);
+  if !ms_ok_db(u) { let rb = sqlite_exec(db, "ROLLBACK"); return false; }
+  let c = sqlite_exec(db, "COMMIT");
+  if !ms_ok_db(c) { let rb = sqlite_exec(db, "ROLLBACK"); return false; }
+  return true;
+}
+
+pub fn mailstore_delete_message(db: int, root: string, account: string, mailbox_id: int, uid: int) -> bool {
+  let m = MailstoreMsg { uid: 0, flags: 0, size: 0, internal_date: 0, sha256: "", msg_id: 0, modseq: 0 };
+  if !mailstore_get(db, mailbox_id, uid, ref m) { return false; }
+  let modseq = ms_next_modseq(db);
+  let p = List[DbValue]();
+  push(ref p, db_int(m.msg_id));
+  let d1 = sqlite_run(db, "DELETE FROM message_keywords WHERE message_id = ?1", p);
+  let d2 = sqlite_run(db, "DELETE FROM text_index WHERE message_id = ?1", p);
+  let dg = sqlite_run(db, "DELETE FROM message_gids WHERE message_id = ?1", p);
+  let d3 = sqlite_run(db, "DELETE FROM messages WHERE id = ?1", p);
+  if !ms_ok_db(d3) { return false; }
+  let pt = List[DbValue]();
+  push(ref pt, db_int(mailbox_id));
+  push(ref pt, db_int(uid));
+  push(ref pt, db_int(modseq));
+  let dt = sqlite_run(db, "INSERT OR REPLACE INTO expunged(mailbox_id, uid, modseq) VALUES(?1, ?2, ?3)", pt);
+  if !ms_ok_db(dt) { return false; }
+  ms_gc_blob(db, root, account, m.sha256);
+  return true;
+}
+
+pub fn mailstore_expunge(db: int, root: string, account: string, mailbox_id: int) -> int {
+  let r = sqlite_query(db, "SELECT uid FROM messages WHERE mailbox_id = " + str(mailbox_id) + " AND (flags & 8) != 0 ORDER BY uid");
+  if !ms_ok_db(r) { return 0; }
+  let rows = db_result_row_count(ref r);
+  let uids = List[int]();
+  let i = 0;
+  while i < rows {
+    push(ref uids, db_as_int(db_result_value(ref r, i, 0)));
+    i = i + 1;
+  }
+  let n = 0;
+  i = 0;
+  while i < len(uids) {
+    if mailstore_delete_message(db, root, account, mailbox_id, get(ref uids, i)) { n = n + 1; }
+    i = i + 1;
+  }
+  return n;
+}
+
+pub fn mailstore_copy(db: int, root: string, account: string, src_mb: int,
+                      src_uid: int, dst_mb: int) -> int {
+  let m = MailstoreMsg { uid: 0, flags: 0, size: 0, internal_date: 0, sha256: "", msg_id: 0, modseq: 0 };
+  if !mailstore_get(db, src_mb, src_uid, ref m) { return 0 - 1; }
+  let src_gid = ms_gid_of_msg(db, m.msg_id);
+  let tx = sqlite_exec(db, "BEGIN IMMEDIATE");
+  if !ms_ok_db(tx) { return 0 - 1; }
+  if src_gid <= 0 {
+    src_gid = ms_new_gid(db);
+    if src_gid <= 0 || !ms_bind_gid(db, m.msg_id, src_gid) {
+      let rb = sqlite_exec(db, "ROLLBACK");
+      return 0 - 1;
+    }
+  }
+  let uid = mailstore_mailbox_uidnext(db, dst_mb);
+  if uid < 1 { let rb = sqlite_exec(db, "ROLLBACK"); return 0 - 1; }
+  let modseq = ms_next_modseq(db);
+  let p1 = List[DbValue]();
+  push(ref p1, db_int(uid + 1));
+  push(ref p1, db_int(dst_mb));
+  let ru = sqlite_run(db, "UPDATE mailboxes SET uidnext = ?1 WHERE id = ?2", p1);
+  let p2 = List[DbValue]();
+  push(ref p2, db_text(m.sha256));
+  let rb = sqlite_run(db, "UPDATE blobs SET refs = refs + 1 WHERE sha256 = ?1", p2);
+  let p3 = List[DbValue]();
+  push(ref p3, db_int(dst_mb));
+  push(ref p3, db_int(uid));
+  push(ref p3, db_text(m.sha256));
+  push(ref p3, db_int(m.size));
+  push(ref p3, db_int(clock_epoch_ms() / 1000));
+  push(ref p3, db_int(m.flags));
+  push(ref p3, db_int(modseq));
+  let rm = sqlite_run(db, "INSERT INTO messages(mailbox_id, uid, sha256, size, internal_date, flags, modseq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)", p3);
+  if !ms_ok_db(rm) {
+    let rb2 = sqlite_exec(db, "ROLLBACK");
+    return 0 - 1;
+  }
+  let pk = List[DbValue]();
+  push(ref pk, db_int(rm.last_id));
+  push(ref pk, db_int(m.msg_id));
+  let rk = sqlite_run(db, "INSERT OR IGNORE INTO message_keywords(message_id, keyword) SELECT ?1, keyword FROM message_keywords WHERE message_id = ?2", pk);
+  let rtx = sqlite_run(db, "INSERT OR REPLACE INTO text_index(message_id, text, truncated) SELECT ?1, text, truncated FROM text_index WHERE message_id = ?2", pk);
+  let rg = ms_bind_gid(db, rm.last_id, src_gid);
+  if !ms_ok_db(ru) || !ms_ok_db(rb) || !ms_ok_db(rk) || !ms_ok_db(rtx) || !rg {
+    let rb2 = sqlite_exec(db, "ROLLBACK");
+    return 0 - 1;
+  }
+  let commit = sqlite_exec(db, "COMMIT");
+  if !ms_ok_db(commit) {
+    let rb2 = sqlite_exec(db, "ROLLBACK");
+    return 0 - 1;
+  }
+  return uid;
+}
+
+fn ms_ci_find(hay: string, low_needle: string) -> bool {
+  if len(low_needle) == 0 { return true; }
+  if len(low_needle) > len(hay) { return false; }
+  let last = len(hay) - len(low_needle);
+  let i = 0;
+  while i <= last {
+    let j = 0;
+    let ok = true;
+    while j < len(low_needle) {
+      let h = byte_at(hay, i + j);
+      if h >= 65 && h <= 90 { h = h + 32; }
+      if h != byte_at(low_needle, j) { ok = false; break; }
+      j = j + 1;
+    }
+    if ok { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// Search all messages of a mailbox by substring (case-insensitive ASCII) in
+// visible headers or the full text_index. Returns matching UIDs ascending.
+pub fn mailstore_search(db: int, mailbox_id: int, needle: string, in_body: bool,
+                        in_headers: bool, ref out: List[int]) -> bool {
+  let low_buf = Buf();
+  let i = 0;
+  while i < len(needle) {
+    let c = byte_at(needle, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    append_u8(ref low_buf, c);
+    i = i + 1;
+  }
+  let low = str(bytes(low_buf));
+  let r = sqlite_query(db, "SELECT uid, COALESCE((SELECT text FROM text_index WHERE message_id = messages.id), '') FROM messages WHERE mailbox_id = " + str(mailbox_id) + " ORDER BY uid");
+  if !ms_ok_db(r) { return false; }
+  let rows = db_result_row_count(ref r);
+  let k = 0;
+  while k < rows {
+    let uid = db_as_int(db_result_value(ref r, k, 0));
+    let text = db_as_text(db_result_value(ref r, k, 1));
+    if ms_ci_find(text, low) { push(ref out, uid); }
+    k = k + 1;
+  }
+  return true;
+}
+
+// Expose a small SQL escape for identifiers used in generated statements
+// (values are always passed as parameters).
+pub fn mailstore_escape_text(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 39 {
+      let q = "";
+      out = out + "''";
+    } else { out = out + s[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}

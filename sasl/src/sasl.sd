@@ -1,0 +1,381 @@
+// sasl.sd — SASL PLAIN and LOGIN helpers (RFC 4616) and base64 for AUTH.
+import "../../text/src/text.sd";
+import "../../crypto/src/crypto.sd";
+import "../../io/src/io.sd";
+
+fn sasl_b64_val(c: int) -> int {
+  if c >= 65 && c <= 90 { return c - 65; }
+  if c >= 97 && c <= 122 { return c - 71; }
+  if c >= 48 && c <= 57 { return c + 4; }
+  if c == 43 { return 62; }
+  if c == 47 { return 63; }
+  return 0 - 1;
+}
+
+pub fn sasl_b64_decode(s: string) -> string {
+  let out = Buf();
+  let acc = 0;
+  let bits = 0;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    i = i + 1;
+    if c == 61 { continue; }
+    let v = sasl_b64_val(c);
+    if v < 0 { continue; }
+    acc = (acc << 6) | v;
+    bits = bits + 6;
+    if bits >= 8 {
+      bits = bits - 8;
+      append_u8(ref out, (acc >> bits) & 255);
+    }
+  }
+  // SASL fields are UTF-8/ASCII; sanitize invalid bytes to '?'
+  let b = bytes(out);
+  let clean = Buf();
+  let j = 0;
+  while j < len(b) {
+    let c = b[j];
+    if c < 128 { append_u8(ref clean, c); }
+    else { append_u8(ref clean, 63); }
+    j = j + 1;
+  }
+  return str(bytes(clean));
+}
+
+pub fn sasl_b64_encode(s: string) -> string {
+  return text_b64_encode_string(bytes(s));
+}
+
+pub fn sasl_plain_message(authzid: string, authcid: string, password: string) -> string {
+  return sasl_b64_encode(authzid + "\0" + authcid + "\0" + password);
+}
+
+// Decode a base64 PLAIN response into [authzid, authcid, password].
+// Missing fields are returned as ""; malformed input yields an empty list.
+pub fn sasl_plain_decode(b64: string) -> List[string] {
+  let out = List[string]();
+  let raw = sasl_b64_decode(b64);
+  let fields = List[string]();
+  let cur = Buf();
+  let i = 0;
+  while i < len(raw) {
+    let c = byte_at(raw, i);
+    if c == 0 {
+      push(ref fields, str(bytes(cur)));
+      cur = Buf();
+    } else {
+      append_u8(ref cur, c);
+    }
+    i = i + 1;
+  }
+  push(ref fields, str(bytes(cur)));
+  if len(fields) < 3 { return out; }
+  push(ref out, get(ref fields, 0));
+  push(ref out, get(ref fields, 1));
+  // password may contain NULs; rejoin remaining fields
+  let pw = get(ref fields, 2);
+  let k = 3;
+  while k < len(fields) {
+    pw = pw + str(rune(0)) + get(ref fields, k);
+    k = k + 1;
+  }
+  push(ref out, pw);
+  return out;
+}
+
+pub fn sasl_scram_pbkdf2_sha256(password: string, salt: bytes, iterations: int) -> bytes {
+  // PBKDF2-HMAC-SHA256 with dkLen = 32 (one block), allocation-free loop.
+  let out = buffer(32);
+  if !pbkdf2_hmac_sha256_into(bytes(password), salt, iterations, ref out) {
+    let empty = buffer(0);
+    return empty;
+  }
+  return out;
+}
+
+
+// ---------------------------------------------------------------- base64 bytes
+pub fn sasl_b64_encode_bytes(data: bytes) -> string {
+  return text_b64_encode_string(data);
+}
+
+// Strict standard base64 into raw bytes (no sanitizing, invalid -> empty).
+pub fn sasl_b64_decode_bytes(s: string) -> bytes {
+  let out = Buf();
+  let acc = 0;
+  let bits = 0;
+  let pad = false;
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c == 61 { pad = true; i = i + 1; continue; }
+    if pad {
+      let empty = buffer(0);
+      return empty;
+    }
+    let v = sasl_b64_val(c);
+    if v < 0 {
+      let empty = buffer(0);
+      return empty;
+    }
+    acc = ((acc << 6) | v) & 16777215;
+    bits = bits + 6;
+    if bits >= 8 {
+      bits = bits - 8;
+      append_u8(ref out, (acc >> bits) & 255);
+    }
+    i = i + 1;
+  }
+  let result = bytes(out);
+  return result;
+}
+
+// ---------------------------------------------------------------- SCRAM-SHA-256
+// RFC 5802 / RFC 7677 helpers. The server verifies the client proof from the
+// stored PBKDF2 salt/iterations/SaltedPassword (the accounts password_hash
+// already stores that tuple), and returns the server-final v= signature.
+pub fn sasl_scram_attr(message: string, name: string) -> string {
+  let start = 0;
+  let i = 0;
+  while i <= len(message) {
+    if i == len(message) || byte_at(message, i) == 44 {
+      let part = message[start .. i];
+      if text_starts_with(part, name + "=") {
+        return part[len(name) + 1 .. len(part)];
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+pub fn sasl_scram_escape_user(name: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(name) {
+    let c = byte_at(name, i);
+    if c == 61 { out = out + "=3D"; }
+    else if c == 44 { out = out + "=2C"; }
+    else { out = out + name[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn sasl_scram_unescape_user(name: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(name) {
+    let c = byte_at(name, i);
+    if c == 61 {
+      if i + 2 >= len(name) { return ""; }
+      let a = byte_at(name, i + 1);
+      let b = byte_at(name, i + 2);
+      if a == 50 && b == 67 { out = out + ","; i = i + 3; continue; }
+      if a == 51 && b == 68 { out = out + "="; i = i + 3; continue; }
+      return "";
+    }
+    out = out + name[i .. i + 1];
+    i = i + 1;
+  }
+  return out;
+}
+
+fn sasl_scram_nonce_ok(nonce: string) -> bool {
+  if len(nonce) == 0 || len(nonce) > 512 { return false; }
+  let i = 0;
+  while i < len(nonce) {
+    let c = byte_at(nonce, i);
+    if c < 33 || c > 126 || c == 44 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn sasl_scram_nonce() -> string {
+  let b = buffer(18);
+  io_random(ref b);
+  return text_hex_encode_string(b);
+}
+
+pub fn sasl_scram_client_first(username: string, client_nonce: string) -> string {
+  return "n,,n=" + sasl_scram_escape_user(username) + ",r=" + client_nonce;
+}
+
+pub fn sasl_scram_client_first_bare(username: string, client_nonce: string) -> string {
+  return "n=" + sasl_scram_escape_user(username) + ",r=" + client_nonce;
+}
+
+pub fn sasl_scram_make_server_first(client_nonce: string, salt: bytes,
+                                    iterations: int, server_nonce: string) -> string {
+  return "r=" + client_nonce + server_nonce + ",s=" +
+         text_b64_encode_string(salt) + ",i=" + str(iterations);
+}
+
+// Parse client-first-message. gs2_header is stored for client-final c=.
+pub fn sasl_scram_parse_client_first(client_first: string,
+                                     ref out_user: string,
+                                     ref out_nonce: string,
+                                     ref out_bare: string,
+                                     ref out_gs2: string,
+                                     ref err: string) -> bool {
+  if len(client_first) < 5 || len(client_first) > 4096 {
+    err = "bad client-first length";
+    return false;
+  }
+  let c1 = text_find(client_first, ",");
+  if c1 < 0 { err = "bad gs2 header"; return false; }
+  let tail = client_first[c1 + 1 .. len(client_first)];
+  let c2r = text_find(tail, ",");
+  if c2r < 0 { err = "bad gs2 header"; return false; }
+  let c2 = c1 + 1 + c2r;
+  let flag = client_first[0 .. c1];
+  if flag != "n" && flag != "y" && !text_starts_with(flag, "p=") {
+    err = "bad gs2 cbind flag";
+    return false;
+  }
+  if flag != "n" && flag != "y" {
+    err = "channel binding not supported";
+    return false;
+  }
+  let authzid = "";
+  let mid = client_first[c1 + 1 .. c2];
+  if len(mid) > 0 {
+    if !text_starts_with(mid, "a=") { err = "bad gs2 authzid"; return false; }
+    authzid = mid[2 .. len(mid)];
+  }
+  let gs2 = client_first[0 .. c2 + 1];
+  let bare = client_first[c2 + 1 .. len(client_first)];
+  if len(bare) == 0 { err = "empty client-first-bare"; return false; }
+  if sasl_scram_attr(bare, "m") != "" {
+    err = "mandatory extension not supported";
+    return false;
+  }
+  let raw_user = sasl_scram_attr(bare, "n");
+  let nonce = sasl_scram_attr(bare, "r");
+  if raw_user == "" || nonce == "" { err = "missing n or r"; return false; }
+  let user = sasl_scram_unescape_user(raw_user);
+  if user == "" { err = "bad username escape"; return false; }
+  if authzid != "" && authzid != user { err = "authzid not authorized"; return false; }
+  if !sasl_scram_nonce_ok(nonce) { err = "bad client nonce"; return false; }
+  out_user = user;
+  out_nonce = nonce;
+  out_bare = bare;
+  out_gs2 = gs2;
+  return true;
+}
+
+fn sasl_scram_xor32(left: bytes, right: bytes) -> bytes {
+  let out = buffer(32);
+  let i = 0;
+  while i < 32 { out[i] = left[i] ^ right[i]; i = i + 1; }
+  return out;
+}
+
+// Verify client-final-message using the stored SaltedPassword. On success
+// out_server_final is "v=<base64(HMAC(ServerKey, AuthMessage))>".
+pub fn sasl_scram_verify_client_final(client_final: string,
+                                      client_first_bare: string,
+                                      gs2_header: string,
+                                      server_first: string,
+                                      salted_password: bytes,
+                                      ref out_server_final: string,
+                                      ref err: string) -> bool {
+  if len(salted_password) != 32 { err = "bad salted password length"; return false; }
+  if len(client_final) == 0 || len(client_final) > 4096 { err = "bad client-final length"; return false; }
+  let pidx = text_find(client_final, ",p=");
+  if pidx < 0 { err = "missing proof"; return false; }
+  let proof_b64 = client_final[pidx + 3 .. len(client_final)];
+  if len(proof_b64) == 0 || text_find(proof_b64, ",") >= 0 {
+    err = "bad proof field";
+    return false;
+  }
+  let proof = sasl_b64_decode_bytes(proof_b64);
+  if len(proof) != 32 { err = "bad proof encoding"; return false; }
+  let without_proof = client_final[0 .. pidx];
+  let cbind = sasl_scram_attr(without_proof, "c");
+  let expected_c = text_b64_encode_string(bytes(gs2_header));
+  if cbind == "" || cbind != expected_c { err = "channel binding mismatch"; return false; }
+  let nonce = sasl_scram_attr(without_proof, "r");
+  let expected_nonce = sasl_scram_attr(server_first, "r");
+  if nonce == "" || expected_nonce == "" || nonce != expected_nonce {
+    err = "nonce mismatch";
+    return false;
+  }
+  if sasl_scram_attr(without_proof, "m") != "" {
+    err = "mandatory extension not supported";
+    return false;
+  }
+  let auth_message = client_first_bare + "," + server_first + "," + without_proof;
+  let client_key = hmac_sha256(salted_password, bytes("Client Key"));
+  let stored_key = sha256(client_key);
+  let client_sig = hmac_sha256(stored_key, bytes(auth_message));
+  let expected_proof = sasl_scram_xor32(client_key, client_sig);
+  let diff = 0;
+  let i = 0;
+  while i < 32 {
+    diff = diff | (int(expected_proof[i]) ^ int(proof[i]));
+    i = i + 1;
+  }
+  if diff != 0 { err = "proof mismatch"; return false; }
+  let server_key = hmac_sha256(salted_password, bytes("Server Key"));
+  let server_sig = hmac_sha256(server_key, bytes(auth_message));
+  out_server_final = "v=" + text_b64_encode_string(server_sig);
+  return true;
+}
+
+// Client side (RFC 7677 vector tests and future SMTP/IMAP client use).
+pub fn sasl_scram_client_final(password: string, client_first_bare: string,
+                               server_first: string,
+                               ref out_client_final: string,
+                               ref out_server_final: string,
+                               ref err: string) -> bool {
+  let client_nonce = sasl_scram_attr(client_first_bare, "r");
+  let nonce = sasl_scram_attr(server_first, "r");
+  let salt_b64 = sasl_scram_attr(server_first, "s");
+  let iter_text = sasl_scram_attr(server_first, "i");
+  if client_nonce == "" || nonce == "" || salt_b64 == "" || iter_text == "" {
+    err = "bad server-first";
+    return false;
+  }
+  if !text_starts_with(nonce, client_nonce) || len(nonce) <= len(client_nonce) {
+    err = "server nonce mismatch";
+    return false;
+  }
+  let salt = sasl_b64_decode_bytes(salt_b64);
+  if len(salt) == 0 { err = "bad salt"; return false; }
+  let iterations = 0;
+  match text_to_int(iter_text) {
+    Option.Some(n) => { iterations = n; }
+    Option.None => { err = "bad iterations"; return false; }
+  }
+  if iterations < 1 || iterations > 1000000 { err = "bad iterations"; return false; }
+  let salted = sasl_scram_pbkdf2_sha256(password, salt, iterations);
+  let client_key = hmac_sha256(salted, bytes("Client Key"));
+  let stored_key = sha256(client_key);
+  let without_proof = "c=biws,r=" + nonce;
+  let auth_message = client_first_bare + "," + server_first + "," + without_proof;
+  let client_sig = hmac_sha256(stored_key, bytes(auth_message));
+  let proof = sasl_scram_xor32(client_key, client_sig);
+  out_client_final = without_proof + ",p=" + text_b64_encode_string(proof);
+  let server_key = hmac_sha256(salted, bytes("Server Key"));
+  let server_sig = hmac_sha256(server_key, bytes(auth_message));
+  out_server_final = "v=" + text_b64_encode_string(server_sig);
+  return true;
+}
+
+pub fn sasl_scram_verify_server_final(server_final: string,
+                                      expected_server_final: string) -> bool {
+  let got = sasl_scram_attr(server_final, "v");
+  let want = sasl_scram_attr(expected_server_final, "v");
+  if got == "" || want == "" || len(got) != len(want) { return false; }
+  let diff = 0;
+  let i = 0;
+  while i < len(got) {
+    diff = diff | (int(byte_at(got, i)) ^ int(byte_at(want, i)));
+    i = i + 1;
+  }
+  return diff == 0;
+}

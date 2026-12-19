@@ -1,0 +1,109 @@
+import "../src/mime.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("mime test failed: " + msg); }
+}
+
+fn main() {
+  let raw = "From: Alice <alice@example.com>\r\n" +
+            "To: bob@example.com\r\n" +
+            "Subject: =?UTF-8?B?" + text_b64_encode_string(bytes("Olá mundo")) + "?=\r\n" +
+            "Content-Type: multipart/alternative; boundary=\"bnd\"\r\n" +
+            "\r\n" +
+            "--bnd\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Transfer-Encoding: quoted-printable\r\n" +
+            "\r\n" +
+            "Hello =C3=A9 world\r\n" +
+            "--bnd\r\n" +
+            "Content-Type: text/html; charset=utf-8\r\n" +
+            "Content-Transfer-Encoding: base64\r\n" +
+            "\r\n" +
+            "PGI+SGk8L2I+\r\n" +
+            "--bnd--\r\n";
+  let msg = mime_parse(raw);
+  check(msg.ok, "parse ok: " + msg.error);
+  check(len(msg.parts) == 3, "three parts, got " + str(len(msg.parts)));
+  let root = get(ref msg.parts, 0);
+  let hs0 = root.headers;
+  let h0 = get(ref hs0, 0);
+  check(h0.raw_value == " Alice <alice@example.com>", "raw header leading space: " + h0.raw_value);
+  let fold_msg = mime_parse("X-Fold: first\r\n  second\r\nX-Empty:\r\n\r\nbody");
+  check(fold_msg.ok, "folded raw parse: " + fold_msg.error);
+  let fpart = get(ref fold_msg.parts, 0);
+  let fhs = fpart.headers;
+  let fh0 = get(ref fhs, 0);
+  check(fh0.raw_value == " first\r\n  second", "raw folded CRLF preserved: " + fh0.raw_value);
+  let fh1 = get(ref fhs, 1);
+  check(fh1.value == "" && fh1.raw_value == "", "empty header raw/value");
+  let subj = mime_decode_header(mime_header_get(ref hs0, "Subject"));
+  check(subj == "Olá mundo", "encoded subject: " + subj);
+  check(mime_header_get(ref hs0, "content-type") != "", "case-insensitive header get");
+  let p1 = get(ref msg.parts, 1);
+  check(p1.content_type == "text/plain", "part1 type: " + p1.content_type);
+  check(mime_part_text(ref msg, 1) == "Hello é world", "qp decoded: " + mime_part_text(ref msg, 1));
+  let p2 = get(ref msg.parts, 2);
+  check(p2.content_type == "text/html", "part2 type");
+  check(mime_part_text(ref msg, 2) == "<b>Hi</b>", "base64 html: " + mime_part_text(ref msg, 2));
+  check(mime_find_text_part(ref msg, "text/plain") == 1, "plain index");
+  check(mime_text_body(ref msg) == "Hello é world", "text body");
+
+  // simple build + parse roundtrip
+  let built = mime_build("a@example.com", "b@example.com", "Assunto ç",
+                         "Mon, 01 Jan 2026 00:00:00 +0000", "<id1@example.com>",
+                         "corpo de teste ção", "<p>html</p>");
+  let m2 = mime_parse(built);
+  check(m2.ok, "built parse ok: " + m2.error);
+  let r2 = get(ref m2.parts, 0);
+  let hs2 = r2.headers;
+  check(mime_header_get(ref hs2, "Subject") == "Assunto ç", "plain subject");
+  check(mime_text_body(ref m2) == "corpo de teste ção", "roundtrip text: " + mime_text_body(ref m2));
+  check(mime_find_text_part(ref m2, "text/html") >= 0, "html part exists");
+
+  // malformed header must error, not die
+  let bad = mime_parse("no colon line\r\n\r\nbody");
+  check(!bad.ok, "bad header rejected");
+
+  // attachment disposition and RFC 2231/param
+  let att = "Content-Type: multipart/mixed; boundary=x\r\n\r\nignored\r\n" +
+            "--x\r\nContent-Type: application/octet-stream; name=\"a.txt\"\r\n" +
+            "Content-Disposition: attachment; filename*=utf-8''caf%C3%A9.txt\r\n" +
+            "Content-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--x--\r\n";
+  let m3 = mime_parse(att);
+  check(m3.ok, "att parse: " + m3.error);
+  let p3 = get(ref m3.parts, 1);
+  check(p3.disposition == "attachment", "attachment flag");
+  check(p3.filename == "café.txt", "rfc2231 filename: " + p3.filename);
+  let bytes3 = mime_part_bytes(ref m3, 1);
+  check(len(bytes3) == 3 && bytes3[0] == 65 && bytes3[1] == 66 && bytes3[2] == 67, "attachment bytes");
+
+  // build multipart/mixed with attachments (binary payload preserved, headers safe)
+  let anames = List[string]();
+  push(ref anames, "report.txt");
+  push(ref anames, "../../evil\"name.txt");
+  let atypes = List[string]();
+  push(ref atypes, "TEXT/PLAIN; charset=utf-8");
+  push(ref atypes, "text/html\r\nX-Evil: 1");
+  let adata = List[string]();
+  push(ref adata, "attachment body");
+  let rawb = buffer(3);
+  rawb[0] = 65; rawb[1] = 0; rawb[2] = 255;
+  push(ref adata, string_from_bytes(rawb, 3));
+  let built_att = mime_build_attachments("a@example.com", "b@example.com", "With attach",
+                                          "Mon, 01 Jan 2026 00:00:00 +0000", "<id2@example.com>",
+                                          "body text", anames, atypes, adata);
+  let m4 = mime_parse(built_att);
+  check(m4.ok, "built attachments parse: " + m4.error);
+  check(mime_text_body(ref m4) == "body text", "attachments body text: " + mime_text_body(ref m4));
+  check(len(m4.parts) == 4, "root + text + 2 attachments, got " + str(len(m4.parts)));
+  let ba1 = get(ref m4.parts, 2);
+  check(ba1.disposition == "attachment" && ba1.filename == "report.txt" &&
+        ba1.content_type == "text/plain", "attachment 1 meta: " + ba1.filename + " " + ba1.content_type);
+  check(mime_part_text(ref m4, 2) == "attachment body", "attachment 1 body: " + mime_part_text(ref m4, 2));
+  let ba2 = get(ref m4.parts, 3);
+  check(ba2.disposition == "attachment" && ba2.filename == ".._.._evil_name.txt" &&
+        ba2.content_type == "application/octet-stream", "attachment 2 sanitized: " + ba2.filename + " " + ba2.content_type);
+  let bbytes = mime_part_bytes(ref m4, 3);
+  check(len(bbytes) == 3 && bbytes[0] == 65 && bbytes[1] == 0 && bbytes[2] == 255, "attachment 2 binary bytes");
+  print("ok");
+}
