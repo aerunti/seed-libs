@@ -514,7 +514,7 @@ fn s3_xml_escape(s: string) -> string {
   return out;
 }
 
-fn s3_initiate_multipart(ref cfg: S3Config, key: string, content_type: string,
+pub fn s3_initiate_multipart(ref cfg: S3Config, key: string, content_type: string,
                          ref upload_id: string, ref err: string) -> bool {
   let resp = "";
   let status = 0;
@@ -527,7 +527,7 @@ fn s3_initiate_multipart(ref cfg: S3Config, key: string, content_type: string,
   return true;
 }
 
-fn s3_upload_part(ref cfg: S3Config, key: string, upload_id: string,
+pub fn s3_upload_part(ref cfg: S3Config, key: string, upload_id: string,
                   part_number: int, data: bytes, ref etag: string, ref err: string) -> bool {
   let query = "partNumber=" + str(part_number) + "&uploadId=" + s3_uri_encode(upload_id, false);
   let resp = "";
@@ -540,7 +540,7 @@ fn s3_upload_part(ref cfg: S3Config, key: string, upload_id: string,
   return true;
 }
 
-fn s3_abort_multipart(ref cfg: S3Config, key: string, upload_id: string, ref err: string) -> bool {
+pub fn s3_abort_multipart(ref cfg: S3Config, key: string, upload_id: string, ref err: string) -> bool {
   let query = "uploadId=" + s3_uri_encode(upload_id, false);
   let resp = "";
   let status = 0;
@@ -548,7 +548,7 @@ fn s3_abort_multipart(ref cfg: S3Config, key: string, upload_id: string, ref err
   return s3_request(ref cfg, "DELETE", key, query, "", empty, "", ref resp, ref status, ref err);
 }
 
-fn s3_complete_multipart(ref cfg: S3Config, key: string, upload_id: string,
+pub fn s3_complete_multipart(ref cfg: S3Config, key: string, upload_id: string,
                          part_numbers: List[int], part_etags: List[string],
                          ref err: string) -> bool {
   let xml = "<CompleteMultipartUpload>";
