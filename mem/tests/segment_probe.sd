@@ -1,25 +1,22 @@
 // segment_probe.sd — who returns a task's arena segments.
 //
 // The runtime gives a task its arena as a chain of segments carved from the
-// parent, each `max(64 KiB, round_up(request + 16, 4096))` bytes, and the chain
-// goes back to the parent only when the task EXITS (runtime.sd, N5.2 S11). A task
-// that never exits -- a pool worker, the shape every server runs -- therefore
-// had a life budget of 8 MiB of carved segments, and the panic
-// `seedc: out of memory or invalid size` was that budget and not the machine: the
-// worker died at a 23 MB resident set after about 41 minutes.
+// parent, each `max(64 KiB, round_up(request + 48, 4096))` bytes.
 //
-// `rt_alloc` now walks the headers of the CURRENT segment before it carves, and
-// rewinds the cursor when they are all dead (the same proof the scope scan uses).
-// This probe is what measures that, and where it still stops short:
+// `rt_alloc` walks the headers of the CURRENT segment before it carves, and
+// rewinds the cursor when they are all dead (the same proof the scope scan
+// uses). Before a grow would exceed the task budget it also returns older
+// segments whose blocks are all dead to the parent free list and releases
+// their `used` count, so the 8 MiB cap measures the live working set rather
+// than the task's lifetime churn. This probe measures the peak and the live
+// accounting under that run:
 //
-//   segment_probe [iterations] [bytes] [report_every] [prime_bytes] [copies]
+//   segment_probe [iterations] [bytes] [report_every] [prime_or_negative_copies]
 //
 // Read the numbers as:
 //   one dead buffer per turn   -> peak == bytes        (the walk rewinds each turn)
 //   a second buffer held live  -> peak == bytes+prime  (two segments, correct)
-//   `copies` dead buffers/turn -> what the single-segment walk cannot prove
-// If a run dies with `seedc: out of memory or invalid size`, the turns it
-// reached times `bytes` is what the 8 MiB budget was really worth for that shape.
+//   negative fourth argument   -> that many dead buffers per turn
 fn burn(tag: string, iters: int, size: int, every: int, prime: int, copies: int) -> int {
   let keep = 3;
   let pb = buffer(16);

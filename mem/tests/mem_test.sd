@@ -78,6 +78,39 @@ fn temp_bytes_task(turns: int) -> int {
   return total;
 }
 
+// A turn that needs several segments beside a buffer held live: after the turn
+// its old segments are all dead and must go back to the parent free list and
+// release their `used` budget, or 300 turns of ~210 KiB would trip the 8 MiB
+// task cap long before the loop ends.
+fn multi_task(turns: int) -> int {
+  let keep = buffer(300000);
+  keep[0] = 7;
+  let seen = 0;
+  let i = 0;
+  while i < turns {
+    let a = buffer(70000);
+    let b = buffer(70000);
+    let c = buffer(70000);
+    a[0] = i % 251;
+    b[0] = (i + 1) % 251;
+    c[0] = (i + 2) % 251;
+    seen = seen + a[0] + b[0] + c[0];
+    i = i + 1;
+  }
+  seen = seen + keep[0];
+  return seen;
+}
+
+fn expect_multi(turns: int) -> int {
+  let i = 0;
+  let seen = 0;
+  while i < turns {
+    seen = seen + i % 251 + (i + 1) % 251 + (i + 2) % 251;
+    i = i + 1;
+  }
+  return seen + 7;
+}
+
 // The reference for `churn`: the same modulo the writer uses, summed outside it.
 fn expect_sum(turns: int) -> int {
   let i = 0;
@@ -92,7 +125,7 @@ fn expect_sum(turns: int) -> int {
 fn main() {
   check(arena_chunk(0) == ARENA_CHUNK, "chunk floor");
   check(arena_chunk(1000) == ARENA_CHUNK, "chunk small");
-  check(arena_chunk(ARENA_CHUNK - ARENA_HEADER) == ARENA_CHUNK, "chunk at floor");
+  check(arena_chunk(ARENA_CHUNK - ARENA_HEADER - ARENA_SEGMENT_HEADER) == ARENA_CHUNK, "chunk at floor");
   check(arena_chunk(ARENA_CHUNK) == 69632, "chunk pushed a page over by the header");
   check(arena_chunk(60000) == ARENA_CHUNK, "chunk under floor");
   check(arena_chunk(70000) == 73728, "chunk one page over");
@@ -100,7 +133,7 @@ fn main() {
   check(arena_chunk(0 - 1) == ARENA_CHUNK, "chunk negative");
 
   check(arena_fits(70000), "fits 70 KiB");
-  check(arena_fits(ARENA_BUDGET - ARENA_HEADER), "fits the budget");
+  check(arena_fits(ARENA_BUDGET - ARENA_HEADER - ARENA_SEGMENT_HEADER), "fits the budget");
   check(!arena_fits(ARENA_BUDGET), "does not fit over the budget");
   check(arena_slots(70000) == 113, "slots of 70 KiB");
   check(arena_slots(1000) == 128, "slots of a small request");
@@ -128,6 +161,12 @@ fn main() {
   // 300k temporary bytes copies would need ~12 MiB of segments if leaked.
   let w = spawn temp_bytes_task(300000);
   check(join(w) == 300000, "temporary bytes expression reclaimed each turn");
+
+  // A live 300 KiB buffer plus 300 turns of three 70 KiB buffers (~84 MiB of
+  // segment churn) must stay inside the 8 MiB budget once dead segments are
+  // returned to the parent free list.
+  let x = spawn multi_task(300);
+  check(join(x) == expect_multi(300), "dead task segments reclaimed beside a live buffer");
 
   print("ok");
 }

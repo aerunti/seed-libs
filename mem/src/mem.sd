@@ -5,20 +5,25 @@ import "std.isa";
 // on demand, so a long-lived main flow cannot run out as long as the machine
 // has address space. A task desk cannot mmap: it is given a CHAIN OF SEGMENTS
 // carved out of its parent's arena, one segment per request that does not fit
-// the current one, each `max(64 KiB, round_up(bytes + 16, 4096))`, and the whole
-// chain goes back to the parent only when the task EXITS. A task that exits is
-// fine. A pool worker that never exits has a life budget of `ARENA_BUDGET` bytes
-// of carved segments, and when the budget is spent the program does not get an
-// error -- it panics with `seedc: out of memory or invalid size` at a resident
-// set far below what the machine has. That panic is the budget, not the machine,
-// and it is what killed a long-lived pool worker on a 41-minute cycle.
+// the current one, each `max(64 KiB, round_up(bytes + 48, 4096))`, and the
+// remaining chain goes back to the parent when the task EXITS. A task that
+// exits is fine. A pool worker that never exits used to have a life budget of
+// `ARENA_BUDGET` bytes of carved segments, and when the budget was spent the
+// program did not get an error -- it panicked with `seedc: out of memory or
+// invalid size` at a resident set far below what the machine has. That panic
+// is the budget, not the machine, and it is what killed a long-lived pool
+// worker on a 41-minute cycle.
 //
-// The runtime now reuses a segment whose allocations are all dead before it
+// The runtime reuses a segment whose allocations are all dead before it
 // carves another one (a header-by-header walk of the current segment, the same
 // proof the scope scan uses, in `rt_alloc`), so a loop that allocates a
 // segment-sized buffer per turn and lets it die at the end of the turn holds ONE
-// segment for its whole life. What this library adds is the arithmetic to plan
-// around the cases that walk cannot prove: buffers held live at the same time.
+// segment for its whole life. Before a grow would exceed a task's budget, it
+// also returns older task segments whose allocations are all dead to the
+// parent's free list and subtracts them from the task's used count, so the
+// budget measures the live working set even when a turn needs several segments.
+// What this library adds is the arithmetic to plan around the cases that walk
+// cannot prove: buffers held live at the same time.
 //
 //   arena_chunk(n)   bytes of segment a request of n needs
 //   arena_fits(n)    whether one request alone stays inside a task's budget
@@ -34,19 +39,21 @@ import "std.isa";
 // of a budget of 8 MiB, while one buffer in a loop is nothing at all.
 
 // The numbers mirror the runtime: TASK_CHUNK and TASK_CHUNK_MAX in
-// `seed/lang/compiler/runtime.sd`, and the 16-byte allocation header the bump
-// allocator puts in front of every payload.
+// `seed/lang/compiler/runtime.sd`, the 16-byte allocation header the bump
+// allocator puts in front of every payload, and the 32-byte task-segment
+// header {link, size, saved cursor}.
 const ARENA_CHUNK = 65536;
 const ARENA_PAGE = 4096;
 const ARENA_HEADER = 16;
+const ARENA_SEGMENT_HEADER = 32;
 // A task's segment budget on a hosted target. A bare-metal image caps lower.
 const ARENA_BUDGET = 8388608;
 
-// The size of the segment a request of `bytes` needs: the header, rounded up to
-// a page, never below the 64 KiB chunk. A 1000-byte request and a 60000-byte
+// The size of the segment a request of `bytes` needs: both headers, rounded up
+// to a page, never below the 64 KiB chunk. A 1000-byte request and a 60000-byte
 // request cost the same; a 70000-byte request costs one page more than itself.
 pub fn arena_chunk(bytes: int) -> int {
-  let need = bytes + ARENA_HEADER;
+  let need = bytes + ARENA_HEADER + ARENA_SEGMENT_HEADER;
   need = (need + ARENA_PAGE - 1) & (0 - ARENA_PAGE);
   if need < ARENA_CHUNK { return ARENA_CHUNK; }
   return need;
