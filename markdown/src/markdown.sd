@@ -13,6 +13,12 @@
 // md_render_hard_breaks turns each line break into <br>, for consumers such as
 // SeedPress whose WYSIWYG editor round-trips <br> as a newline.
 //
+// Output is linear in the input: escaping and generated tags have a constant
+// expansion factor and no construct expands recursively. There is deliberately
+// no output truncation (cutting HTML mid-tag is worse than the risk); callers
+// that need a hard response bound must cap the input, as SeedPress does with
+// CMS_BODY_MAX.
+//
 // No imports: this module is self-contained, so a program may import it
 // alongside the http framework without any flattened-name collision.
 
@@ -103,7 +109,13 @@ fn md_safe_url(url: string) -> bool {
          md_starts(url, "mailto:");
 }
 
-fn md_inline(s: string) -> string {
+// Inline nesting is bounded: a task stack is 64 KiB and a `die` in a task ends
+// the process, so a pathological input must never recurse without a ceiling.
+// Past MD_INLINE_MAX_DEPTH the already-escaped text is emitted verbatim.
+const MD_INLINE_MAX_DEPTH = 8;
+
+fn md_inline_depth(s: string, depth: int) -> string {
+  if depth > MD_INLINE_MAX_DEPTH { return s; }
   let out = Buf();
   let seg = 0;
   let i = 0;
@@ -132,7 +144,7 @@ fn md_inline(s: string) -> string {
       if close > i {
         append_bytes(ref out, s[seg .. i]);
         append_bytes(ref out, "<em>");
-        append_bytes(ref out, md_inline(s[i + 1 .. close]));
+        append_bytes(ref out, md_inline_depth(s[i + 1 .. close], depth + 1));
         append_bytes(ref out, "</em>");
         i = close + 1; seg = i; continue;
       }
@@ -158,8 +170,8 @@ fn md_inline(s: string) -> string {
           append_bytes(ref out, s[seg .. i]);
           append_bytes(ref out, "<a href=\"");
           append_bytes(ref out, s[rb + 2 .. rp]);
-          append_bytes(ref out, "\">");
-          append_bytes(ref out, md_inline(s[i + 1 .. rb]));
+          append_bytes(ref out, "\" rel=\"noopener\">");
+          append_bytes(ref out, md_inline_depth(s[i + 1 .. rb], depth + 1));
           append_bytes(ref out, "</a>");
           i = rp + 1; seg = i; continue;
         }
@@ -169,6 +181,10 @@ fn md_inline(s: string) -> string {
   }
   append_bytes(ref out, s[seg .. len(s)]);
   return str(bytes(out));
+}
+
+fn md_inline(s: string) -> string {
+  return md_inline_depth(s, 0);
 }
 
 // ---- lines -----------------------------------------------------------------
@@ -245,6 +261,29 @@ fn md_trim(s: string) -> string {
   return s[start .. end];
 }
 
+fn md_escaped_pipe(s: string, i: int) -> bool {
+  let n = 0;
+  let k = i - 1;
+  while k >= 0 && byte_at(s, k) == 92 { n = n + 1; k = k - 1; }
+  return n % 2 == 1;
+}
+
+fn md_unescape_pipe(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 92 && i + 1 < len(s) && byte_at(s, i + 1) == 124 {
+      append_u8(ref out, 124);
+      i = i + 2;
+    } else {
+      append_u8(ref out, b);
+      i = i + 1;
+    }
+  }
+  return str(bytes(out));
+}
+
 fn md_table_cells(line: string) -> List[string] {
   let s = md_trim(line);
   if len(s) > 0 && byte_at(s, 0) == 124 { s = s[1 .. len(s)]; }
@@ -252,9 +291,18 @@ fn md_table_cells(line: string) -> List[string] {
   let cells = List[string]();
   let start = 0;
   let i = 0;
+  // A pipe splits a cell unless it is escaped or inside a `code span`; GFM
+  // requires the escape, but the docs also carry raw pipes in code spans.
+  let in_code = false;
   while i <= len(s) {
-    if i == len(s) || byte_at(s, i) == 124 {
-      push(ref cells, md_trim(s[start .. i]));
+    let split = i == len(s);
+    if i < len(s) {
+      let b = byte_at(s, i);
+      if b == 96 { in_code = !in_code; }
+      else if b == 124 && !in_code && !md_escaped_pipe(s, i) { split = true; }
+    }
+    if split {
+      push(ref cells, md_unescape_pipe(md_trim(s[start .. i])));
       start = i + 1;
     }
     i = i + 1;

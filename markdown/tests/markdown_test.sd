@@ -19,13 +19,15 @@ fn main() {
   expect(http_contains(html, "<ol><li>a</li><li>b</li></ol>"), "ol");
   expect(http_contains(html, "<pre><code>"), "fence");
   expect(http_contains(html, "&quot;hi&quot;"), "fence escape");
-  expect(http_contains(html, "<a href=\"/\">home</a>"), "link");
+  expect(http_contains(html, "<a href=\"/\" rel=\"noopener\">home</a>"), "link");
   expect(http_contains(html, "<blockquote>"), "blockquote");
 
   let table_doc = "| Project | Link |\n|---|---|\n| **One** | [`aerunti/demo`](https://example.test) |\n";
   let table = md_render(table_doc);
   expect(http_contains(table, "<div class=\"table-wrap\"><table><thead><tr><th>Project</th><th>Link</th></tr></thead><tbody>"), "table head");
-  expect(http_contains(table, "<tr><td><strong>One</strong></td><td><a href=\"https://example.test\"><code>aerunti/demo</code></a></td></tr></tbody></table></div>"), "table row and inline code in link");
+  expect(http_contains(table, "<tr><td><strong>One</strong></td><td><a href=\"https://example.test\" rel=\"noopener\"><code>aerunti/demo</code></a></td></tr></tbody></table></div>"), "table row and inline code in link");
+  let pipes = md_render("| a | b |\n|---|---|\n| `x|y` | c\\|d |\n");
+  expect(http_contains(pipes, "<td><code>x|y</code></td><td>c|d</td>"), "pipes in code and escaped pipes");
   expect(http_contains(html, "bold"), "bold text");
 
   let image = md_render("![diagram](/media/a.png)\n");
@@ -36,6 +38,8 @@ fn main() {
   expect(http_contains(soft, "<p>one two</p>"), "soft break joins lines");
   let hard = md_render_hard_breaks("one\ntwo\n");
   expect(http_contains(hard, "<p>one<br>two</p>"), "hard break keeps br");
+  let nested = md_render("*[n](/u)*\n");
+  expect(http_contains(nested, "<em><a href=\"/u\" rel=\"noopener\">n</a></em>"), "nested inline");
   let rule = md_render("a\n\n---\n\nb\n");
   expect(http_contains(rule, "<hr>"), "horizontal rule");
 
