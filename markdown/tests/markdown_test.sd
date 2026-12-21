@@ -28,6 +28,17 @@ fn main() {
   expect(http_contains(table, "<tr><td><strong>One</strong></td><td><a href=\"https://example.test\"><code>aerunti/demo</code></a></td></tr></tbody></table></div>"), "table row and inline code in link");
   expect(http_contains(html, "bold"), "bold text");
 
+  let image = md_render("![diagram](/media/a.png)\n");
+  expect(http_contains(image, "<img src=\"/media/a.png\" alt=\"diagram\" loading=\"lazy\">"), "image");
+  let bad_urls = md_render("[x](javascript:alert(1)) and ![y](data:text/html,boom)\n");
+  expect(!http_contains(bad_urls, "href=\"javascript") && !http_contains(bad_urls, "<img"), "unsafe urls dropped");
+  let soft = md_render("one\ntwo\n");
+  expect(http_contains(soft, "<p>one two</p>"), "soft break joins lines");
+  let hard = md_render_hard_breaks("one\ntwo\n");
+  expect(http_contains(hard, "<p>one<br>two</p>"), "hard break keeps br");
+  let rule = md_render("a\n\n---\n\nb\n");
+  expect(http_contains(rule, "<hr>"), "horizontal rule");
+
   print("ok");
 }
 
