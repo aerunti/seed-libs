@@ -518,19 +518,10 @@ pub fn backend_user_recovery_status() -> int {
 pub fn backend_user_recovery_contains(key: string) -> bool {
   return false;
 }
-pub fn backend_pick_folder(window: int) -> Result[string, string] {
-  return Result.Err("not implemented on the Windows surface yet");
-}
-pub fn backend_dialog_input(window: int, title: string, prompt: string, action: string) -> Result[string, string] {
-  return Result.Err("not implemented on the Windows surface yet");
-}
 pub fn backend_dialog_password(window: int, title: string, prompt: string) -> Result[string, string] {
   return Result.Err("not implemented on the Windows surface yet");
 }
 pub fn backend_dialog_select(window: int, title: string, prompt: string, items: string) -> Result[string, string] {
-  return Result.Err("not implemented on the Windows surface yet");
-}
-pub fn backend_dialog_quick_open(window: int, title: string, prompt: string, items: string) -> Result[string, string] {
   return Result.Err("not implemented on the Windows surface yet");
 }
 pub fn backend_clipboard_get() -> Result[string, string] {
@@ -1260,4 +1251,187 @@ pub fn backend_widget_clear_text_styles(widget: int) -> Result[int, string] {
 }
 pub fn backend_widget_text_style_count(widget: int) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
+}
+
+fn win_require(result: Result[int, string], message: string) -> int {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(message + ": " + error); }
+  }
+  return 0;
+}
+
+// --- Seed modal dialogs -----------------------------------------------------
+// Built from the same widgets as the app, so they work on any surface target.
+// A test hook injects the answer for the gate (the portable backend keeps its
+// native dialogs and reports no Seed dialogs).
+
+let G_DIALOG = List[int]();
+let G_DIALOG_ANSWERS = List[string]();
+
+fn win_dialog_at(index: int) -> int {
+  if index >= 0 && index < len(G_DIALOG) { return get(ref G_DIALOG, index); }
+  return 0;
+}
+
+fn win_dialog_create(window: int) {
+  if len(G_DIALOG) > 0 { return; }
+  let panel = win_require(backend_widget_create(window, GUI_PANEL, ""),
+    "dialog panel");
+  let title = win_require(backend_widget_create(panel, GUI_LABEL, ""),
+    "dialog title");
+  let prompt = win_require(backend_widget_create(panel, GUI_LABEL, ""),
+    "dialog prompt");
+  let input = win_require(backend_widget_create(panel, GUI_TEXT, ""),
+    "dialog input");
+  let list = win_require(backend_widget_create(panel, GUI_LIST, ""),
+    "dialog list");
+  let ok = win_require(backend_widget_create(panel, GUI_BUTTON, "OK"),
+    "dialog ok");
+  let cancel = win_require(backend_widget_create(panel, GUI_BUTTON, "Cancel"),
+    "dialog cancel");
+  push(ref G_DIALOG, panel);
+  push(ref G_DIALOG, title);
+  push(ref G_DIALOG, prompt);
+  push(ref G_DIALOG, input);
+  push(ref G_DIALOG, list);
+  push(ref G_DIALOG, ok);
+  push(ref G_DIALOG, cancel);
+  win_require(backend_widget_set_layout(panel, GUI_FILL_INSET, 60, 60, 60, 60),
+    "dialog panel layout");
+  win_require(backend_widget_set_layout(title, GUI_FILL_HORIZONTAL, 12, 10, 12,
+    24), "dialog title layout");
+  win_require(backend_widget_set_layout(prompt, GUI_FILL_HORIZONTAL, 12, 34, 12,
+    20), "dialog prompt layout");
+  win_require(backend_widget_set_layout(input, GUI_FILL_HORIZONTAL, 12, 58, 12,
+    28), "dialog input layout");
+  win_require(backend_widget_set_layout(list, GUI_FILL_INSET, 12, 58, 12, 48),
+    "dialog list layout");
+  win_require(backend_widget_set_layout(ok, GUI_BOTTOM_RIGHT, 12, 12, 80, 28),
+    "dialog ok layout");
+  win_require(backend_widget_set_layout(cancel, GUI_BOTTOM_RIGHT, 100, 12, 80,
+    28), "dialog cancel layout");
+  win_require(backend_widget_set_visible(panel, false), "dialog hide");
+}
+
+fn win_dialog_run(window: int, mode: int, title_text: string,
+                  prompt_text: string, items: string)
+  -> Result[string, string] {
+  win_dialog_create(window);
+  let panel = win_dialog_at(0);
+  let title = win_dialog_at(1);
+  let prompt = win_dialog_at(2);
+  let input = win_dialog_at(3);
+  let list = win_dialog_at(4);
+  let ok = win_dialog_at(5);
+  let cancel = win_dialog_at(6);
+  win_require(backend_widget_set_text(title, title_text), "dialog title text");
+  win_require(backend_widget_set_text(prompt, prompt_text),
+    "dialog prompt text");
+  win_require(backend_widget_set_text(input, ""), "dialog input reset");
+  win_require(backend_list_clear(list), "dialog list clear");
+  if mode != 0 {
+    let lines = text_lines(items);
+    let i = 0;
+    while i < len(lines) {
+      win_require(backend_list_add(list, get(ref lines, i)), "dialog list item");
+      i = i + 1;
+    }
+    match backend_list_set_selected(list, 0) {
+      Result.Ok(_) => { }
+      Result.Err(_) => { }
+    }
+  }
+  let show_input = mode == 0;
+  win_require(backend_widget_set_visible(input, show_input),
+    "dialog input visible");
+  win_require(backend_widget_set_visible(list, !show_input),
+    "dialog list visible");
+  win_require(backend_widget_set_visible(panel, true), "dialog show");
+  if len(G_DIALOG_ANSWERS) > 0 {
+    let answer = get(ref G_DIALOG_ANSWERS, 0);
+    pop(ref G_DIALOG_ANSWERS);
+    win_require(backend_widget_set_visible(panel, false), "dialog hide");
+    return Result.Ok(answer);
+  }
+  let accepted = false;
+  let running = true;
+  while running {
+    match backend_window_next_event(window) {
+      Result.Ok(event) => {
+        if event == GUI_EVENT_CLOSED {
+          running = false;
+        } else if event == GUI_EVENT_BUTTON_CLICK {
+          let target = 0;
+          match backend_window_event_target(window) {
+            Result.Ok(value) => { target = value; }
+            Result.Err(_) => { }
+          }
+          if target == ok { accepted = true; running = false; }
+          else if target == cancel { running = false; }
+        }
+      }
+      Result.Err(_) => { running = false; }
+    }
+  }
+  let answer = "";
+  if accepted {
+    if mode == 0 {
+      match backend_widget_get_text(input) {
+        Result.Ok(value) => { answer = value; }
+        Result.Err(_) => { }
+      }
+    } else {
+      match backend_list_get_selected(list) {
+        Result.Ok(value) => { answer = value; }
+        Result.Err(_) => { }
+      }
+    }
+  }
+  win_require(backend_widget_set_visible(panel, false), "dialog hide");
+  if !accepted { return Result.Err("dialog cancelled"); }
+  return Result.Ok(answer);
+}
+
+pub fn backend_dialog_input(window: int, title: string, prompt: string,
+    action: string) -> Result[string, string] {
+  return win_dialog_run(window, 0, title, prompt, "");
+}
+
+pub fn backend_dialog_quick_open(window: int, title: string, prompt: string,
+    items: string) -> Result[string, string] {
+  return win_dialog_run(window, 1, title, prompt, items);
+}
+
+pub fn backend_pick_folder(window: int) -> Result[string, string] {
+  let base = env("USERPROFILE");
+  let entries = "";
+  match fs_list(base) {
+    Result.Ok(names) => {
+      let i = 0;
+      while i < len(names) {
+        let name = get(ref names, i);
+        if fs_is_dir(fs_join(base, name)) {
+          if len(entries) > 0 { entries = entries + str(rune(10)); }
+          entries = entries + name;
+        }
+        i = i + 1;
+      }
+    }
+    Result.Err(_) => { }
+  }
+  match win_dialog_run(window, 2, "Open Folder", base, entries) {
+    Result.Ok(name) => { return Result.Ok(fs_join(base, name)); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("folder picker cancelled");
+}
+
+pub fn backend_test_seed_dialogs() -> bool {
+  return true;
+}
+
+pub fn backend_test_dialog_answer(text: string) -> Result[int, string] {
+  push(ref G_DIALOG_ANSWERS, text);
+  return Result.Ok(0);
 }
