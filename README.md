@@ -101,7 +101,8 @@ seed-libs/
   task/src/task.sd     a worker-slot table over those queues and one answer queue
   mem/src/mem.sd       task arena budget arithmetic and this desk's live/peak
   crypto/src/crypto.sd SHA-256, HMAC, HKDF, MGF1, AES-256-GCM, X25519, SHA-384
-  password/src/password.sd Argon2id password hashing through system libsodium
+  crypto/src/argon2.sd BLAKE2b and Argon2id over kernel-only memory
+  password/src/password.sd Argon2id password hashing with pure-Seed crypto and getrandom
   asn1/src/asn1.sd     strict DER tag-length-value reader
   bignum/src/bignum.sd Montgomery modular arithmetic
   rsa/src/rsa.sd       RSA public key reader, PKCS#1 v1.5 and PSS verifiers
@@ -449,11 +450,10 @@ The supported target is Linux x86-64. The full library suite, including installe
 integrations, reported **90 pass / 0 fail / 0 skip** on the 2026-12-10 Linux
 run (Void Linux, kernel 7.2.15_1) with the runner rebuilt from `run-tests.sd`.
 The earlier **84 pass / 0 fail / 5 skip** used a runner binary built before
-`ad50144`, which fixed the `system_requires` probe to accept any installed
-libsodium major (the compiler remaps the declared SONAME to the host's major);
-that stale binary still reports six skips here. Rebuild `run-tests` after
-editing the runner source. Earlier runs passed 51/51, 45/45 and 37/37 as the
-suite grew; the records remain in git. The configurations were:
+`ad50144`, which fixed the `system_requires` probe; that stale binary still
+reports six skips here. Rebuild `run-tests` after editing the runner source.
+Earlier runs passed 51/51, 45/45 and 37/37 as the suite grew; the records remain
+in git. The configurations were:
 
 | Userspace | Kernel | Runtime |
 |---|---|---|

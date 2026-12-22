@@ -4,7 +4,7 @@ Optional local-authentication helpers for Seed web applications. The package
 builds on `seed-libs/password`, `seed-libs/crypto` and `seed-libs/text`.
 
 - Hash/verify local passwords with the bounded Argon2id profile.
-- Generate 256-bit opaque session and CSRF tokens using libsodium randomness.
+- Generate 256-bit opaque session and CSRF tokens using kernel `getrandom` randomness.
 - Store only SHA-256 token digests; compare token digests in constant time.
 - Extract exactly one Bearer token from a parsed HTTP header block; duplicate
   `Authorization` headers and malformed opaque credentials fail closed.
@@ -18,8 +18,9 @@ Set the cookie `Secure` flag for HTTPS deployments. CSRF tokens must be bound
 to the server-side session and checked on state-changing requests; this package
 only generates their random value.
 
-`libsodium.so.23` is required on Linux. See the password package for its Argon2id
-profile and password-storage tradeoffs.
+No system cryptography library is required: the password package uses pure-Seed
+Argon2id and `getrandom`. See the password package for its profile and
+password-storage tradeoffs.
 
 
 ## Independent consumer example

@@ -1,0 +1,519 @@
+// argon2.sd — BLAKE2b and Argon2id (v1.3) in pure Seed.
+//
+// No external library is linked: the only boundary is the kernel, with an
+// anonymous private mmap for the memory matrix (returned before the call
+// ends, so no task-arena budget is charged) and getrandom for salts by the
+// caller. Published vectors: RFC 7693 (BLAKE2b) and RFC 9106 section 5.3
+// (Argon2id), plus libsodium-compatible raw output for the password profile.
+import "std.isa";
+
+fn argon2_cat(a: bytes, b: bytes) -> bytes {
+  let out = buffer(len(a) + len(b));
+  let i = 0;
+  while i < len(a) { out[i] = a[i]; i = i + 1; }
+  let j = 0;
+  while j < len(b) { out[len(a) + j] = b[j]; j = j + 1; }
+  return out;
+}
+
+// ---------------------------------------------------------------- BLAKE2b
+struct Blake2State {
+  v: [16]int;
+}
+
+fn argon2_rotr64(x: int, n: int) -> int {
+  return (x >> n) | (x << (64 - n));
+}
+
+fn argon2_blake2_g(ref s: Blake2State, a: int, b: int, c: int, d: int,
+    x: int, y: int) {
+  let va = s.v[a];
+  let vb = s.v[b];
+  let vc = s.v[c];
+  let vd = s.v[d];
+  va = va + vb + x;
+  vd = argon2_rotr64(vd ^ va, 32);
+  vc = vc + vd;
+  vb = argon2_rotr64(vb ^ vc, 24);
+  va = va + vb + y;
+  vd = argon2_rotr64(vd ^ va, 16);
+  vc = vc + vd;
+  vb = argon2_rotr64(vb ^ vc, 63);
+  s.v[a] = va;
+  s.v[b] = vb;
+  s.v[c] = vc;
+  s.v[d] = vd;
+}
+
+// One-shot unkeyed BLAKE2b with digest length 1..64 bytes (RFC 7693).
+fn argon2_blake2b(data: bytes, out_len: int) -> bytes {
+  let h: [8]int = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b,
+                   0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+                   0x510e527fade682d1, 0x9b05688c2b3e6c1f,
+                   0x1f83d9abfb41bd6b, 0x5be0cd19137e2179];
+  h[0] = h[0] ^ (0x01010000 ^ out_len);
+  let iv: [8]int = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b,
+                    0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+                    0x510e527fade682d1, 0x9b05688c2b3e6c1f,
+                    0x1f83d9abfb41bd6b, 0x5be0cd19137e2179];
+  let sigma: [160]int = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+    13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+    10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+  ];
+  let m: [16]int = [0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0];
+  let st = Blake2State { v: [0, 0, 0, 0, 0, 0, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, 0] };
+  let blk = buffer(128);
+  let total = len(data);
+  let blocks = total / 128;
+  if total % 128 != 0 { blocks = blocks + 1; }
+  if blocks == 0 { blocks = 1; }
+  let b = 0;
+  while b < blocks {
+    let off = b * 128;
+    let take = total - off;
+    if take > 128 { take = 128; }
+    if take < 0 { take = 0; }
+    let j = 0;
+    while j < 128 { blk[j] = 0; j = j + 1; }
+    j = 0;
+    while j < take {
+      blk[j] = data[off + j];
+      j = j + 1;
+    }
+    j = 0;
+    while j < 16 {
+      m[j] = load64le(blk, j * 8);
+      j = j + 1;
+    }
+    let t = off + take;
+    j = 0;
+    while j < 8 {
+      st.v[j] = h[j];
+      st.v[j + 8] = iv[j];
+      j = j + 1;
+    }
+    st.v[12] = st.v[12] ^ t;
+    if b == blocks - 1 { st.v[14] = st.v[14] ^ (0 - 1); }
+    let r = 0;
+    while r < 12 {
+      let si = r;
+      if si >= 10 { si = si - 10; }
+      let so = si * 16;
+      argon2_blake2_g(ref st, 0, 4, 8, 12, m[sigma[so + 0]], m[sigma[so + 1]]);
+      argon2_blake2_g(ref st, 1, 5, 9, 13, m[sigma[so + 2]], m[sigma[so + 3]]);
+      argon2_blake2_g(ref st, 2, 6, 10, 14, m[sigma[so + 4]], m[sigma[so + 5]]);
+      argon2_blake2_g(ref st, 3, 7, 11, 15, m[sigma[so + 6]], m[sigma[so + 7]]);
+      argon2_blake2_g(ref st, 0, 5, 10, 15, m[sigma[so + 8]], m[sigma[so + 9]]);
+      argon2_blake2_g(ref st, 1, 6, 11, 12, m[sigma[so + 10]], m[sigma[so + 11]]);
+      argon2_blake2_g(ref st, 2, 7, 8, 13, m[sigma[so + 12]], m[sigma[so + 13]]);
+      argon2_blake2_g(ref st, 3, 4, 9, 14, m[sigma[so + 14]], m[sigma[so + 15]]);
+      r = r + 1;
+    }
+    j = 0;
+    while j < 8 {
+      h[j] = h[j] ^ st.v[j] ^ st.v[j + 8];
+      j = j + 1;
+    }
+    b = b + 1;
+  }
+  let out = buffer(out_len);
+  let i = 0;
+  while i < out_len {
+    out[i] = (h[i / 8] >> ((i % 8) * 8)) & 255;
+    i = i + 1;
+  }
+  return out;
+}
+
+fn argon2_le32(v: int) -> bytes {
+  let out = buffer(4);
+  out[0] = v & 255;
+  out[1] = (v >> 8) & 255;
+  out[2] = (v >> 16) & 255;
+  out[3] = (v >> 24) & 255;
+  return out;
+}
+
+// H'^T(A): BLAKE2b with digest length T (RFC 9106 section 3.3).
+fn argon2_blake2b_long(data: bytes, out_len: int) -> bytes {
+  let input = argon2_cat(argon2_le32(out_len), data);
+  if out_len <= 64 { return argon2_blake2b(input, out_len); }
+  let r = (out_len + 31) / 32 - 2;
+  let out = buffer(out_len);
+  let v = argon2_blake2b(input, 64);
+  let i = 1;
+  while i < r {
+    let off = (i - 1) * 32;
+    let j = 0;
+    while j < 32 { out[off + j] = v[j]; j = j + 1; }
+    v = argon2_blake2b(v, 64);
+    i = i + 1;
+  }
+  let off = (r - 1) * 32;
+  let j = 0;
+  while j < 32 { out[off + j] = v[j]; j = j + 1; }
+  let last_len = out_len - 32 * r;
+  v = argon2_blake2b(v, last_len);
+  j = 0;
+  while j < last_len {
+    out[r * 32 + j] = v[j];
+    j = j + 1;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------- raw memory
+fn argon2_load64(addr: int) -> int {
+  let v = 0;
+  unsafe { v = peek64(addr); }
+  return v;
+}
+
+fn argon2_store64(addr: int, v: int) {
+  unsafe { poke64(addr, v); }
+}
+
+// ----------------------------------------------------------------- Argon2
+struct Argon2Ctx {
+  base: int;
+  memory_blocks: int;
+  lane_length: int;
+  segment_length: int;
+  passes: int;
+  lanes: int;
+  zero_block: int;
+  input_block: int;
+  address_block: int;
+  scratch1: int;
+  scratch2: int;
+}
+
+// The GB gadget of the Argon2 permutation P (RFC 9106 section 3.6).
+fn argon2_gb(addr: int, a: int, b: int, c: int, d: int) {
+  let pa = addr + a * 8;
+  let pb = addr + b * 8;
+  let pc = addr + c * 8;
+  let pd = addr + d * 8;
+  let va = 0;
+  let vb = 0;
+  let vc = 0;
+  let vd = 0;
+  unsafe {
+    va = peek64(pa);
+    vb = peek64(pb);
+    vc = peek64(pc);
+    vd = peek64(pd);
+  }
+  va = va + vb + 2 * (va & 4294967295) * (vb & 4294967295);
+  vd = argon2_rotr64(vd ^ va, 32);
+  vc = vc + vd + 2 * (vc & 4294967295) * (vd & 4294967295);
+  vb = argon2_rotr64(vb ^ vc, 24);
+  va = va + vb + 2 * (va & 4294967295) * (vb & 4294967295);
+  vd = argon2_rotr64(vd ^ va, 16);
+  vc = vc + vd + 2 * (vc & 4294967295) * (vd & 4294967295);
+  vb = argon2_rotr64(vb ^ vc, 63);
+  unsafe {
+    poke64(pa, va);
+    poke64(pb, vb);
+    poke64(pc, vc);
+    poke64(pd, vd);
+  }
+}
+
+fn argon2_round_row(addr: int, base: int) {
+  argon2_gb(addr, base + 0, base + 4, base + 8, base + 12);
+  argon2_gb(addr, base + 1, base + 5, base + 9, base + 13);
+  argon2_gb(addr, base + 2, base + 6, base + 10, base + 14);
+  argon2_gb(addr, base + 3, base + 7, base + 11, base + 15);
+  argon2_gb(addr, base + 0, base + 5, base + 10, base + 15);
+  argon2_gb(addr, base + 1, base + 6, base + 11, base + 12);
+  argon2_gb(addr, base + 2, base + 7, base + 8, base + 13);
+  argon2_gb(addr, base + 3, base + 4, base + 9, base + 14);
+}
+
+fn argon2_round_col(addr: int, i: int) {
+  let b = i * 2;
+  argon2_gb(addr, b + 0, b + 32, b + 64, b + 96);
+  argon2_gb(addr, b + 1, b + 33, b + 65, b + 97);
+  argon2_gb(addr, b + 16, b + 48, b + 80, b + 112);
+  argon2_gb(addr, b + 17, b + 49, b + 81, b + 113);
+  argon2_gb(addr, b + 0, b + 33, b + 80, b + 113);
+  argon2_gb(addr, b + 1, b + 48, b + 81, b + 96);
+  argon2_gb(addr, b + 16, b + 49, b + 64, b + 97);
+  argon2_gb(addr, b + 17, b + 32, b + 65, b + 112);
+}
+
+// G(prev, ref) -> dst, with optional XOR of dst's previous contents.
+fn argon2_fill_block(ref c: Argon2Ctx, prev: int, refb: int, dst: int,
+    with_xor: int) {
+  let w = 0;
+  while w < 128 {
+    let r = 0;
+    unsafe {
+      r = peek64(prev + w * 8) ^ peek64(refb + w * 8);
+      poke64(c.scratch1 + w * 8, r);
+      if with_xor != 0 { r = r ^ peek64(dst + w * 8); }
+      poke64(c.scratch2 + w * 8, r);
+    }
+    w = w + 1;
+  }
+  let i = 0;
+  while i < 8 {
+    argon2_round_row(c.scratch1, i * 16);
+    i = i + 1;
+  }
+  i = 0;
+  while i < 8 {
+    argon2_round_col(c.scratch1, i);
+    i = i + 1;
+  }
+  w = 0;
+  while w < 128 {
+    unsafe {
+      poke64(dst + w * 8,
+          peek64(c.scratch2 + w * 8) ^ peek64(c.scratch1 + w * 8));
+    }
+    w = w + 1;
+  }
+}
+
+fn argon2_next_addresses(ref c: Argon2Ctx) {
+  argon2_store64(c.input_block + 6 * 8,
+      argon2_load64(c.input_block + 6 * 8) + 1);
+  argon2_fill_block(ref c, c.zero_block, c.input_block, c.address_block, 0);
+  argon2_fill_block(ref c, c.zero_block, c.address_block, c.address_block, 0);
+}
+
+fn argon2_index_alpha(pass: int, slice: int, index: int, lane_length: int,
+    segment_length: int, pseudo_low: int, same_lane: int) -> int {
+  let reference_area_size = 0;
+  if pass == 0 {
+    if slice == 0 {
+      reference_area_size = index - 1;
+    } else if same_lane != 0 {
+      reference_area_size = slice * segment_length + index - 1;
+    } else {
+      reference_area_size = slice * segment_length;
+      if index == 0 { reference_area_size = reference_area_size - 1; }
+    }
+  } else if same_lane != 0 {
+    reference_area_size = lane_length - segment_length + index - 1;
+  } else {
+    reference_area_size = lane_length - segment_length;
+    if index == 0 { reference_area_size = reference_area_size - 1; }
+  }
+  let relative_position = pseudo_low;
+  relative_position = (relative_position * relative_position) >> 32;
+  relative_position = reference_area_size - 1 -
+      ((reference_area_size * relative_position) >> 32);
+  let start_position = 0;
+  if pass != 0 {
+    if slice != 3 { start_position = (slice + 1) * segment_length; }
+  }
+  return (start_position + relative_position) % lane_length;
+}
+
+fn argon2_fill_segment(ref c: Argon2Ctx, pass: int, lane: int, slice: int) {
+  let data_independent = 0;
+  if pass == 0 && slice < 2 { data_independent = 1; }
+  if data_independent != 0 {
+    argon2_store64(c.input_block + 0 * 8, pass);
+    argon2_store64(c.input_block + 1 * 8, lane);
+    argon2_store64(c.input_block + 2 * 8, slice);
+    argon2_store64(c.input_block + 3 * 8, c.memory_blocks);
+    argon2_store64(c.input_block + 4 * 8, c.passes);
+    argon2_store64(c.input_block + 5 * 8, 2);
+    argon2_store64(c.input_block + 6 * 8, 0);
+  }
+  let starting_index = 0;
+  if pass == 0 && slice == 0 {
+    starting_index = 2;
+    if data_independent != 0 { argon2_next_addresses(ref c); }
+  }
+  let curr_offset = lane * c.lane_length + slice * c.segment_length +
+      starting_index;
+  let prev_offset = 0;
+  if curr_offset % c.lane_length == 0 {
+    prev_offset = curr_offset + c.lane_length - 1;
+  } else {
+    prev_offset = curr_offset - 1;
+  }
+  let i = starting_index;
+  while i < c.segment_length {
+    if curr_offset % c.lane_length == 1 { prev_offset = curr_offset - 1; }
+    let pseudo_rand = 0;
+    if data_independent != 0 {
+      if i % 128 == 0 { argon2_next_addresses(ref c); }
+      pseudo_rand = argon2_load64(c.address_block + (i % 128) * 8);
+    } else {
+      pseudo_rand = argon2_load64(c.base + prev_offset * 1024);
+    }
+    let low = pseudo_rand & 4294967295;
+    let ref_lane = (pseudo_rand >> 32) % c.lanes;
+    if pass == 0 && slice == 0 { ref_lane = lane; }
+    let same_lane = 0;
+    if ref_lane == lane { same_lane = 1; }
+    let ref_index = argon2_index_alpha(pass, slice, i, c.lane_length,
+        c.segment_length, low, same_lane);
+    let prev_addr = c.base + prev_offset * 1024;
+    let ref_addr = c.base + (ref_lane * c.lane_length + ref_index) * 1024;
+    let curr_addr = c.base + curr_offset * 1024;
+    let with_xor = 0;
+    if pass != 0 { with_xor = 1; }
+    argon2_fill_block(ref c, prev_addr, ref_addr, curr_addr, with_xor);
+    i = i + 1;
+    curr_offset = curr_offset + 1;
+    prev_offset = prev_offset + 1;
+  }
+}
+
+fn argon2_store_block(addr: int, data: bytes) {
+  let i = 0;
+  while i < 128 {
+    argon2_store64(addr + i * 8, load64le(data, i * 8));
+    i = i + 1;
+  }
+}
+
+fn argon2_put_u64(ref dst: bytes, off: int, v: int) {
+  let k = 0;
+  while k < 8 {
+    dst[off + k] = (v >> (k * 8)) & 255;
+    k = k + 1;
+  }
+}
+
+/// Raw Argon2id v1.3 (RFC 9106 section 3) with explicit parameters.
+/// Bounds keep the memory matrix at most 256 MiB and the other inputs small;
+/// callers with a fixed profile must validate their own encoded parameters.
+/// Invalid parameters or a failed mapping terminate the process (die).
+pub fn argon2id_raw(password: bytes, salt: bytes, secret: bytes, ad: bytes,
+    passes: int, memory_kib: int, lanes: int, tag_len: int) -> bytes {
+  if passes < 1 || passes > 64 {
+    die("argon2id: passes must be 1..64");
+  }
+  if lanes < 1 || lanes > 64 {
+    die("argon2id: lanes must be 1..64");
+  }
+  if memory_kib < 8 * lanes || memory_kib > 262144 {
+    die("argon2id: memory_kib out of range");
+  }
+  if tag_len < 4 || tag_len > 64 {
+    die("argon2id: tag_len must be 4..64");
+  }
+  if len(salt) < 8 || len(salt) > 64 {
+    die("argon2id: salt length must be 8..64");
+  }
+  if len(password) > 65536 || len(secret) > 65536 || len(ad) > 65536 {
+    die("argon2id: input too long");
+  }
+  let segment_length = memory_kib / (4 * lanes);
+  let lane_length = segment_length * 4;
+  let memory_blocks = lane_length * lanes;
+  let total_bytes = (memory_blocks + 5) * 1024;
+  let base = 0;
+  unsafe {
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, fd=-1, offset=0.
+    base = syscall(9, 0, total_bytes, 3, 34, 0 - 1, 0);
+  }
+  if base <= 0 {
+    die("argon2id: memory map failed");
+  }
+  let zero_block = base + memory_blocks * 1024;
+  let input_block = zero_block + 1024;
+  let address_block = zero_block + 2048;
+  let scratch1 = zero_block + 3072;
+  let scratch2 = zero_block + 4096;
+  let c = Argon2Ctx {
+    base: base,
+    memory_blocks: memory_blocks,
+    lane_length: lane_length,
+    segment_length: segment_length,
+    passes: passes,
+    lanes: lanes,
+    zero_block: zero_block,
+    input_block: input_block,
+    address_block: address_block,
+    scratch1: scratch1,
+    scratch2: scratch2,
+  };
+  let seed = argon2_le32(lanes);
+  seed = argon2_cat(seed, argon2_le32(tag_len));
+  seed = argon2_cat(seed, argon2_le32(memory_kib));
+  seed = argon2_cat(seed, argon2_le32(passes));
+  seed = argon2_cat(seed, argon2_le32(19));
+  seed = argon2_cat(seed, argon2_le32(2));
+  seed = argon2_cat(seed, argon2_le32(len(password)));
+  seed = argon2_cat(seed, password);
+  seed = argon2_cat(seed, argon2_le32(len(salt)));
+  seed = argon2_cat(seed, salt);
+  seed = argon2_cat(seed, argon2_le32(len(secret)));
+  seed = argon2_cat(seed, secret);
+  seed = argon2_cat(seed, argon2_le32(len(ad)));
+  seed = argon2_cat(seed, ad);
+  let h0 = argon2_blake2b(seed, 64);
+  let lane = 0;
+  while lane < lanes {
+    let in0 = argon2_cat(h0, argon2_le32(0));
+    in0 = argon2_cat(in0, argon2_le32(lane));
+    argon2_store_block(base + (lane * lane_length) * 1024,
+        argon2_blake2b_long(in0, 1024));
+    let in1 = argon2_cat(h0, argon2_le32(1));
+    in1 = argon2_cat(in1, argon2_le32(lane));
+    argon2_store_block(base + (lane * lane_length + 1) * 1024,
+        argon2_blake2b_long(in1, 1024));
+    lane = lane + 1;
+  }
+  let pass = 0;
+  while pass < passes {
+    let slice = 0;
+    while slice < 4 {
+      lane = 0;
+      while lane < lanes {
+        argon2_fill_segment(ref c, pass, lane, slice);
+        lane = lane + 1;
+      }
+      slice = slice + 1;
+    }
+    pass = pass + 1;
+  }
+  let last_index = lane_length - 1;
+  let w = 0;
+  while w < 128 {
+    let acc = 0;
+    unsafe { acc = peek64(base + last_index * 1024 + w * 8); }
+    let l = 1;
+    while l < lanes {
+      unsafe {
+        acc = acc ^
+            peek64(base + (l * lane_length + last_index) * 1024 + w * 8);
+      }
+      l = l + 1;
+    }
+    unsafe { poke64(scratch1 + w * 8, acc); }
+    w = w + 1;
+  }
+  let final_block = buffer(1024);
+  let i = 0;
+  while i < 128 {
+    let fw = 0;
+    unsafe { fw = peek64(scratch1 + i * 8); }
+    argon2_put_u64(ref final_block, i * 8, fw);
+    i = i + 1;
+  }
+  let tag = argon2_blake2b_long(final_block, tag_len);
+  let rc = 0;
+  unsafe { rc = syscall(11, base, total_bytes, 0, 0, 0, 0); }
+  if rc != 0 { die("argon2id: memory unmap failed"); }
+  return tag;
+}
