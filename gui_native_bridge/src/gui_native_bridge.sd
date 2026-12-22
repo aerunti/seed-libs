@@ -10,6 +10,8 @@ import "../../zstd/src/zstd.sd";
 import "../../crypto/src/crypto.sd";
 import "../../ed25519/src/ed25519.sd";
 import "../../x509/src/x509.sd";
+import "../../gui_core/src/gui_core.sd";
+import "gui_state_file.sd";
 
 pub const NATIVE_BRIDGE_CLIPBOARD_MAX = 4096;
 
@@ -4681,4 +4683,17 @@ pub fn native_bridge_plugin_policy_apply_ocsp_delegated(
     return Result.Err("plugin OCSP signature is not trusted");
   }
   return Result.Ok(native_bridge_ocsp_revoke(ref ocsp_data, ref ocsp));
+}
+
+// ---- GuiStateStore file persistence (MF2/MP4) ------------------------------
+pub const NATIVE_BRIDGE_STATE_PATH_MAX = GUI_STATE_FILE_PATH_MAX;
+
+pub fn native_bridge_state_save(path: string, ref st: GuiStateStore)
+  -> Result[int, string] {
+  return gui_state_file_save(path, ref st);
+}
+
+pub fn native_bridge_state_load(path: string, ref st: GuiStateStore)
+  -> Result[int, string] {
+  return gui_state_file_load(path, ref st);
 }

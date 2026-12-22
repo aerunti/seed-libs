@@ -1,0 +1,51 @@
+// gui_state_file.sd — bounded file persistence for GuiStateStore.
+import "std.os";
+import "../../gui_core/src/gui_core.sd";
+
+pub const GUI_STATE_FILE_PATH_MAX = 1024;
+
+fn gui_state_file_no_nul(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 0 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn gui_state_file_path_ok(path: string) -> bool {
+  return len(path) > 0 && len(path) <= GUI_STATE_FILE_PATH_MAX &&
+    gui_state_file_no_nul(path);
+}
+
+pub fn gui_state_file_save(path: string, ref st: GuiStateStore)
+  -> Result[int, string] {
+  if !gui_state_file_path_ok(path) {
+    return Result.Err("state store path is invalid");
+  }
+  let content = gui_state_store_encode(ref st);
+  if len(content) > GUI_STATE_SNAPSHOT_MAX {
+    return Result.Err("state snapshot exceeds the 160000-byte bridge limit");
+  }
+  write_file(path, content);
+  if stat(path) != 0 {
+    return Result.Err("state store could not be written");
+  }
+  return Result.Ok(gui_state_store_count(ref st));
+}
+
+pub fn gui_state_file_load(path: string, ref st: GuiStateStore)
+  -> Result[int, string] {
+  if !gui_state_file_path_ok(path) {
+    return Result.Err("state store path is invalid");
+  }
+  let content = "";
+  match try_read_file(path) {
+    Result.Ok(value) => { content = value; }
+    Result.Err(e) => { return Result.Err("state store read failed: " + e); }
+  }
+  if len(content) > GUI_STATE_SNAPSHOT_MAX {
+    return Result.Err("state snapshot exceeds the 160000-byte bridge limit");
+  }
+  return gui_state_store_load(ref st, content);
+}

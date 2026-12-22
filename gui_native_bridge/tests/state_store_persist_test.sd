@@ -1,0 +1,112 @@
+import "std.os";
+import "../src/gui_state_file.sd";
+import "../../gui_core/src/gui_core.sd";
+
+fn int_ok(result: Result[int, string], label: string) -> int {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(label + " failed: " + error); }
+  }
+  return 0;
+}
+
+fn bool_ok(result: Result[bool, string], label: string) -> bool {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(label + " failed: " + error); }
+  }
+  return false;
+}
+
+fn text_ok(result: Result[string, string], label: string) -> string {
+  match result {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { die(label + " failed: " + error); }
+  }
+  return "";
+}
+
+fn expect_err(result: Result[int, string], error: string, label: string) {
+  match result {
+    Result.Ok(_) => { die(label + " was accepted"); }
+    Result.Err(why) => {
+      if why != error { die(label + " returned [" + why + "]"); }
+    }
+  }
+}
+
+fn expect_load_err(result: Result[int, string], label: string) {
+  match result {
+    Result.Ok(_) => { die(label + " was accepted"); }
+    Result.Err(_) => { }
+  }
+}
+
+fn slash_text(text: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b == 92 { out = out + "/"; }
+    else { out = out + text[i .. i + 1]; }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn main() {
+  let base = env("TMPDIR");
+  if len(base) == 0 { base = env("TEMP"); }
+  if len(base) == 0 { base = env("TMP"); }
+  if len(base) == 0 { base = "/tmp"; }
+  base = slash_text(base);
+  let root = base + "/seed-state-file-" + str(clock_epoch_ms());
+  let made = mkdir(root);
+  if stat(root) != 1 { die("cannot create state temp dir: " + str(made)); }
+  let path = root + "/state.snap";
+  let st = gui_state_store_new();
+  int_ok(gui_state_set_int(ref st, "count", 0 - 42), "set int");
+  int_ok(gui_state_set_bool(ref st, "enabled", true), "set bool");
+  int_ok(gui_state_set_text(ref st, "title", "olá\nmundo"), "set text");
+  if int_ok(gui_state_file_save(path, ref st), "state save") != 3 {
+    die("state save count mismatch");
+  }
+  let rd = gui_state_store_new();
+  if int_ok(gui_state_file_load(path, ref rd), "state load") != 3 {
+    die("state load count mismatch");
+  }
+  if int_ok(gui_state_get_int(ref rd, "count"), "get int") != 0 - 42 ||
+     !bool_ok(gui_state_get_bool(ref rd, "enabled"), "get bool") ||
+     text_ok(gui_state_get_text(ref rd, "title"), "get text") != "olá\nmundo" {
+    die("state file round-trip mismatch");
+  }
+  // Malformed file fails closed and leaves the destination intact.
+  write_file(path, "bad\n");
+  expect_load_err(gui_state_file_load(path, ref rd), "malformed state file");
+  if int_ok(gui_state_get_int(ref rd, "count"), "preserved int") != 0 - 42 {
+    die("malformed state load mutated destination");
+  }
+  // Overwriting with an empty store clears the persisted snapshot on reload.
+  let empty = gui_state_store_new();
+  if int_ok(gui_state_file_save(path, ref empty), "empty save") != 0 {
+    die("empty save count");
+  }
+  if int_ok(gui_state_file_load(path, ref rd), "empty load") != 0 ||
+     gui_state_store_count(ref rd) != 0 {
+    die("empty snapshot did not clear destination");
+  }
+  expect_err(gui_state_file_save("", ref st),
+    "state store path is invalid", "empty save path");
+  expect_err(gui_state_file_load("", ref rd),
+    "state store path is invalid", "empty load path");
+  let long_path = "";
+  let i = 0;
+  while i < 1025 { long_path = long_path + "p"; i = i + 1; }
+  expect_err(gui_state_file_save(long_path, ref st),
+    "state store path is invalid", "long save path");
+  let missing = root + "/missing.snap";
+  expect_load_err(gui_state_file_load(missing, ref rd), "missing file");
+  let ignored_a = remove(path);
+  let ignored_b = remove(root);
+  print("state-store-persist: ok");
+}
