@@ -1,0 +1,785 @@
+// geoip.sd - MaxMind DB (.mmdb) reader for IP geolocation.
+//
+// The data file is not part of this package: the caller points geoip_open
+// at a MaxMind-format database (GeoLite2-City, DB-IP City Lite,
+// IP2Location, ...) and gets coarse fields back (country/region/city/
+// postal). The address itself is never stored or returned.
+//
+// The raw file is carried as `string` (tasks can share a string without
+// copying it; `bytes` cannot cross a spawn boundary) and is only ever read
+// with byte_at, the language's explicit byte door. Text fields are copied
+// out through a strict UTF-8 filter, so a corrupt database yields "?" bytes
+// instead of a fatal invalid-UTF-8 panic.
+//
+// shortcut: only the City record fields the dashboard shows are decoded
+// (country.iso_code, subdivisions[0].iso_code, city.names.<locale>,
+// postal.code); other record fields are skipped without following pointers.
+
+const GEOIP_OK = 0;
+const GEOIP_ERR_OPEN = 1;
+const GEOIP_ERR_FORMAT = 2;
+
+struct GeoLocation {
+  found: bool;
+  country: string;
+  region: string;
+  city: string;
+  postal: string;
+  has_coords: bool;
+  lat_tenths: int;
+  lon_tenths: int;
+}
+
+struct GeoIp {
+  path: string;
+  data: string;
+  node_count: int;
+  record_size: int;
+  ip_version: int;
+  tree_size: int;
+  data_start: int;
+  ok: bool;
+}
+
+pub fn geoip_new() -> GeoIp {
+  return GeoIp {
+    path: "", data: "", node_count: 0, record_size: 0, ip_version: 0,
+    tree_size: 0, data_start: 0, ok: false
+  };
+}
+
+pub fn geoip_error_text(code: int) -> string {
+  if code == GEOIP_OK { return "ok"; }
+  if code == GEOIP_ERR_OPEN { return "cannot open the geoip database"; }
+  if code == GEOIP_ERR_FORMAT { return "not a MaxMind DB file"; }
+  return "geoip error " + str(code);
+}
+
+pub fn geoip_available(ref db: GeoIp) -> bool {
+  return db.ok;
+}
+
+fn geoip_empty_location() -> GeoLocation {
+  return GeoLocation {
+    found: false, country: "", region: "", city: "", postal: "",
+    has_coords: false, lat_tenths: 0, lon_tenths: 0
+  };
+}
+
+// A checked byte read: -1 past the end instead of the runtime's fatal error.
+fn geoip_byte(data: string, pos: int) -> int {
+  if pos < 0 || pos >= len(data) { return -1; }
+  return byte_at(data, pos);
+}
+
+fn geoip_u16(data: string, pos: int) -> int {
+  let a = geoip_byte(data, pos);
+  let b = geoip_byte(data, pos + 1);
+  if a < 0 || b < 0 { return -1; }
+  return a * 256 + b;
+}
+
+fn geoip_u24(data: string, pos: int) -> int {
+  let a = geoip_byte(data, pos);
+  let b = geoip_byte(data, pos + 1);
+  let c = geoip_byte(data, pos + 2);
+  if a < 0 || b < 0 || c < 0 { return -1; }
+  return a * 65536 + b * 256 + c;
+}
+
+fn geoip_u32(data: string, pos: int) -> int {
+  let hi = geoip_u16(data, pos);
+  let lo = geoip_u16(data, pos + 2);
+  if hi < 0 || lo < 0 { return -1; }
+  return hi * 65536 + lo;
+}
+
+// The metadata marker is the last "\xab\xcd\xefMaxMind.com" in the file.
+fn geoip_metadata_marker(data: string) -> int {
+  let marker = "MaxMind.com";
+  let mlen = len(marker);
+  let i = len(data) - mlen - 3;
+  while i >= 0 {
+    if byte_at(data, i) == 0xAB && byte_at(data, i + 1) == 0xCD &&
+       byte_at(data, i + 2) == 0xEF {
+      let j = 0;
+      let ok = true;
+      while j < mlen {
+        if byte_at(data, i + 3 + j) != byte_at(marker, j) { ok = false; }
+        j = j + 1;
+      }
+      if ok { return i; }
+    }
+    i = i - 1;
+  }
+  return -1;
+}
+
+// Reads a control byte: resolves the extended type and the extended size.
+// Returns the offset of the value body, or -1. Pointers are not handled here.
+fn geoip_type_size(data: string, pos: int, ref kind: int, ref size: int) -> int {
+  let c = geoip_byte(data, pos);
+  if c < 0 { return -1; }
+  let t = c >> 5;
+  let s = c & 31;
+  let p = pos + 1;
+  if t == 0 {
+    let ext = geoip_byte(data, p);
+    if ext < 0 { return -1; }
+    t = ext + 7;
+    p = p + 1;
+  }
+  if s >= 29 {
+    if s == 29 {
+      let v = geoip_byte(data, p);
+      if v < 0 { return -1; }
+      s = 29 + v;
+      p = p + 1;
+    } else if s == 30 {
+      let v = geoip_u16(data, p);
+      if v < 0 { return -1; }
+      s = 285 + v;
+      p = p + 2;
+    } else {
+      let v = geoip_u24(data, p);
+      if v < 0 { return -1; }
+      s = 65821 + v;
+      p = p + 3;
+    }
+  }
+  kind = t;
+  size = s;
+  return p;
+}
+
+// Skips one encoded value (including nested maps and arrays) and returns the
+// offset just past it, or -1 on a truncated/unsupported encoding. Pointers are
+// skipped, not followed, so their targets cannot amplify the work.
+fn geoip_skip_depth(data: string, pos: int, depth: int) -> int {
+  if depth > 512 { return -1; }  // the spec's nesting limit
+  let c = geoip_byte(data, pos);
+  if c < 0 { return -1; }
+  if (c >> 5) == 1 {  // pointer: 2 bits of size, 3 high bits of the value
+    let ps = (c >> 3) & 3;
+    return pos + 1 + ps + 1;
+  }
+  let kind = 0;
+  let size = 0;
+  let p = geoip_type_size(data, pos, ref kind, ref size);
+  if p < 0 { return -1; }
+  if kind == 2 || kind == 4 || kind == 5 || kind == 6 || kind == 8 ||
+     kind == 9 || kind == 10 {
+    return p + size;
+  }
+  if kind == 3 { return p + 8; }
+  if kind == 15 { return p + 4; }
+  if kind == 14 { return p; }  // boolean: the value is the size
+  if kind == 7 {  // map: size key/value pairs
+    let q = p;
+    let i = 0;
+    while i < size * 2 {
+      q = geoip_skip_depth(data, q, depth + 1);
+      if q < 0 { return -1; }
+      i = i + 1;
+    }
+    return q;
+  }
+  if kind == 11 {  // array
+    let q = p;
+    let i = 0;
+    while i < size {
+      q = geoip_skip_depth(data, q, depth + 1);
+      if q < 0 { return -1; }
+      i = i + 1;
+    }
+    return q;
+  }
+  return -1;
+}
+
+fn geoip_skip(data: string, pos: int) -> int {
+  return geoip_skip_depth(data, pos, 0);
+}
+
+// Follows pointer chains to the actual value. Bounded: a cyclic pointer is
+// rejected after 8 hops. Pointers are offsets from the data section start.
+fn geoip_deref(data: string, data_start: int, pos: int) -> int {
+  let p = pos;
+  let hops = 0;
+  while hops < 8 {
+    let c = geoip_byte(data, p);
+    if c < 0 { return -1; }
+    if (c >> 5) != 1 { return p; }
+    let ps = (c >> 3) & 3;
+    let v = c & 7;
+    if ps == 0 {
+      let b = geoip_byte(data, p + 1);
+      if b < 0 { return -1; }
+      v = (v << 8) + b;
+    } else if ps == 1 {
+      let b = geoip_u16(data, p + 1);
+      if b < 0 { return -1; }
+      v = (v << 16) + b + 2048;
+    } else if ps == 2 {
+      let b = geoip_u24(data, p + 1);
+      if b < 0 { return -1; }
+      v = (v << 24) + b + 526336;
+    } else {
+      let b = geoip_u32(data, p + 1);
+      if b < 0 { return -1; }
+      v = b;
+    }
+    p = data_start + v;
+    hops = hops + 1;
+  }
+  return -1;
+}
+
+fn geoip_read_uint(data: string, data_start: int, pos: int, ref out: int) -> bool {
+  let p = geoip_deref(data, data_start, pos);
+  if p < 0 { return false; }
+  let kind = 0;
+  let size = 0;
+  let q = geoip_type_size(data, p, ref kind, ref size);
+  if q < 0 { return false; }
+  if kind != 5 && kind != 6 && kind != 8 && kind != 9 && kind != 10 {
+    return false;
+  }
+  if q + size > len(data) { return false; }
+  let v = 0;
+  let i = 0;
+  while i < size {
+    v = v * 256 + byte_at(data, q + i);
+    i = i + 1;
+  }
+  out = v;
+  return true;
+}
+
+// Locates a string value without copying it: [start, start+length).
+fn geoip_read_str(data: string, data_start: int, pos: int,
+    ref start: int, ref length: int) -> bool {
+  let p = geoip_deref(data, data_start, pos);
+  if p < 0 { return false; }
+  let kind = 0;
+  let size = 0;
+  let q = geoip_type_size(data, p, ref kind, ref size);
+  if q < 0 || kind != 2 || q + size > len(data) { return false; }
+  start = q;
+  length = size;
+  return true;
+}
+
+fn geoip_bytes_eq(data: string, start: int, length: int, lit: string) -> bool {
+  if length != len(lit) { return false; }
+  let i = 0;
+  while i < length {
+    if byte_at(data, start + i) != byte_at(lit, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+// A localized name from a "names" map: exact locale, then English, then "".
+fn geoip_name(data: string, data_start: int, container: int,
+    locale: string) -> string {
+  let names = geoip_map_find(data, data_start, container, "names");
+  if names < 0 { return ""; }
+  let out = "";
+  let at = geoip_map_find(data, data_start, names, locale);
+  let start = 0;
+  let length = 0;
+  if at >= 0 && geoip_read_str(data, data_start, at, ref start, ref length) {
+    out = geoip_text(data, start, length);
+  }
+  if len(out) == 0 && locale != "en" {
+    at = geoip_map_find(data, data_start, names, "en");
+    if at >= 0 && geoip_read_str(data, data_start, at, ref start, ref length) {
+      out = geoip_text(data, start, length);
+    }
+  }
+  return out;
+}
+
+// Finds a key in the map at pos and returns the position of its value, or -1.
+fn geoip_map_find(data: string, data_start: int, pos: int, key: string) -> int {
+  let p = geoip_deref(data, data_start, pos);
+  if p < 0 { return -1; }
+  let kind = 0;
+  let size = 0;
+  let q = geoip_type_size(data, p, ref kind, ref size);
+  if q < 0 || kind != 7 { return -1; }
+  let i = 0;
+  while i < size {
+    let ks = 0;
+    let kl = 0;
+    if !geoip_read_str(data, data_start, q, ref ks, ref kl) { return -1; }
+    q = geoip_skip(data, q);  // the key
+    if q < 0 { return -1; }
+    if geoip_bytes_eq(data, ks, kl, key) { return q; }
+    q = geoip_skip(data, q);  // the value
+    if q < 0 { return -1; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn geoip_array_first(data: string, data_start: int, pos: int) -> int {
+  let p = geoip_deref(data, data_start, pos);
+  if p < 0 { return -1; }
+  let kind = 0;
+  let size = 0;
+  let q = geoip_type_size(data, p, ref kind, ref size);
+  if q < 0 || kind != 11 || size == 0 { return -1; }
+  return q;
+}
+
+// A binary64 coordinate to tenths of a degree, in integer arithmetic. The
+// mantissa (53 bits) times 10 still fits in an int; rounding keeps 0.1 degree.
+fn geoip_double_tenths(data: string, data_start: int, pos: int) -> int {
+  let p = geoip_deref(data, data_start, pos);
+  if p < 0 { return 0; }
+  let kind = 0;
+  let size = 0;
+  let q = geoip_type_size(data, p, ref kind, ref size);
+  if q < 0 || kind != 3 { return 0; }
+  let hi = geoip_u32(data, q);
+  let lo = geoip_u32(data, q + 4);
+  if hi < 0 || lo < 0 { return 0; }
+  let sign = (hi >> 31) & 1;
+  let exp = (hi >> 20) & 2047;
+  if exp == 0 || exp == 2047 { return 0; }  // zero/subnormal/inf/nan
+  let frac_hi = hi & 1048575;
+  let mantissa = (1 << 52) | (frac_hi << 32) | lo;
+  let shift = exp - 1023 - 52;
+  let v = 0;
+  if shift >= 0 {
+    if shift > 3 { return 0; }  // far beyond any coordinate
+    v = (mantissa * 10) << shift;
+  } else {
+    let right = 0 - shift;
+    if right > 62 { return 0; }
+    v = (mantissa * 10 + (1 << (right - 1))) >> right;
+  }
+  if sign == 1 { v = 0 - v; }
+  return v;
+}
+
+fn geoip_clamp(value: int, low: int, high: int) -> int {
+  if value < low { return low; }
+  if value > high { return high; }
+  return value;
+}
+
+// Copies [start, start+length) out as a valid UTF-8 string. Invalid bytes
+// become '?', so a corrupt database can never trigger the runtime's fatal
+// invalid-UTF-8 panic.
+fn geoip_text(data: string, start: int, length: int) -> string {
+  let out = Buf();
+  let i = start;
+  let end = start + length;
+  while i < end {
+    let c = byte_at(data, i);
+    let n = 0;
+    if c < 128 { n = 1; }
+    else if c >= 194 && c <= 223 { n = 2; }
+    else if c >= 224 && c <= 239 { n = 3; }
+    else if c >= 240 && c <= 244 { n = 4; }
+    if n == 0 || i + n > end {
+      append_u8(ref out, 63);  // '?'
+      i = i + 1;
+    } else {
+      let ok = true;
+      let k = 1;
+      while k < n {
+        let cc = byte_at(data, i + k);
+        if cc < 128 || cc > 191 { ok = false; }
+        k = k + 1;
+      }
+      // Reject overlong forms, surrogates and values past U+10FFFF.
+      if ok && n == 3 {
+        let c1 = byte_at(data, i + 1);
+        if c == 224 && c1 < 160 { ok = false; }
+        if c == 237 && c1 > 159 { ok = false; }
+      }
+      if ok && n == 4 {
+        let c1 = byte_at(data, i + 1);
+        if c == 240 && c1 < 144 { ok = false; }
+        if c == 244 && c1 > 143 { ok = false; }
+      }
+      if ok {
+        let k2 = 0;
+        while k2 < n {
+          append_u8(ref out, u8(byte_at(data, i + k2)));
+          k2 = k2 + 1;
+        }
+        i = i + n;
+      } else {
+        append_u8(ref out, 63);
+        i = i + 1;
+      }
+    }
+  }
+  return str(bytes(out));
+}
+
+fn geoip_field(data: string, data_start: int, container: int,
+    path: List[string]) -> string {
+  let at = container;
+  let i = 0;
+  while i < len(path) && at >= 0 {
+    at = geoip_map_find(data, data_start, at, get(ref path, i));
+    i = i + 1;
+  }
+  if at < 0 { return ""; }
+  let start = 0;
+  let length = 0;
+  if geoip_read_str(data, data_start, at, ref start, ref length) {
+    return geoip_text(data, start, length);
+  }
+  return "";
+}
+
+fn geoip_fill_location(ref db: GeoIp, at: int, locale: string,
+    ref loc: GeoLocation) {
+  let p = List[string]();
+  push(ref p, "country");
+  push(ref p, "iso_code");
+  loc.country = geoip_field(db.data, db.data_start, at, p);
+
+  // subdivisions is an array; the first entry is the state/province.
+  let subs = geoip_map_find(db.data, db.data_start, at, "subdivisions");
+  if subs >= 0 {
+    let first = geoip_array_first(db.data, db.data_start, subs);
+    if first >= 0 {
+      let rp = List[string]();
+      push(ref rp, "iso_code");
+      loc.region = geoip_field(db.data, db.data_start, first, rp);
+      if len(loc.region) == 0 {
+        loc.region = geoip_name(db.data, db.data_start, first, locale);
+      }
+    }
+  }
+
+  let city = geoip_map_find(db.data, db.data_start, at, "city");
+  if city >= 0 {
+    loc.city = geoip_name(db.data, db.data_start, city, locale);
+  }
+
+  let pp = List[string]();
+  push(ref pp, "postal");
+  push(ref pp, "code");
+  loc.postal = geoip_field(db.data, db.data_start, at, pp);
+
+  let loc_map = geoip_map_find(db.data, db.data_start, at, "location");
+  if loc_map >= 0 {
+    let lat = geoip_map_find(db.data, db.data_start, loc_map, "latitude");
+    let lon = geoip_map_find(db.data, db.data_start, loc_map, "longitude");
+    if lat >= 0 && lon >= 0 {
+      loc.lat_tenths = geoip_clamp(
+          geoip_double_tenths(db.data, db.data_start, lat), 0 - 900, 900);
+      loc.lon_tenths = geoip_clamp(
+          geoip_double_tenths(db.data, db.data_start, lon), 0 - 1800, 1800);
+      loc.has_coords = true;
+    }
+  }
+}
+
+// One search-tree record: 0 = left, 1 = right. A value below node_count is
+// the next node; equal is "no data"; above is an offset in the data section.
+fn geoip_record(ref db: GeoIp, node: int, bit: int) -> int {
+  let stride = db.record_size * 2 / 8;
+  let base = node * stride;
+  if base < 0 || base + stride > db.tree_size { return db.node_count; }
+  if db.record_size == 24 {
+    if bit == 0 { return geoip_u24(db.data, base); }
+    return geoip_u24(db.data, base + 3);
+  }
+  if db.record_size == 32 {
+    if bit == 0 { return geoip_u32(db.data, base); }
+    return geoip_u32(db.data, base + 4);
+  }
+  let middle = geoip_byte(db.data, base + 3);
+  if middle < 0 { return db.node_count; }
+  if bit == 0 {
+    return geoip_u24(db.data, base) + ((middle >> 4) << 24);
+  }
+  return geoip_u24(db.data, base + 4) + ((middle & 15) << 24);
+}
+
+fn geoip_hex_value(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 65 && c <= 70 { return c - 55; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  return -1;
+}
+
+fn geoip_parse_v4(s: string, ref out: List[int]) -> bool {
+  let part = 0;
+  let value = 0;
+  let digits = 0;
+  let i = 0;
+  while i <= len(s) {
+    if i == len(s) || byte_at(s, i) == 46 {
+      if digits == 0 || digits > 3 || value > 255 || part >= 4 { return false; }
+      push(ref out, value);
+      part = part + 1;
+      value = 0;
+      digits = 0;
+    } else {
+      let c = byte_at(s, i);
+      if c < 48 || c > 57 { return false; }
+      value = value * 10 + (c - 48);
+      digits = digits + 1;
+    }
+    i = i + 1;
+  }
+  return part == 4;
+}
+
+fn geoip_parse_v6_part(part: string, ref out: List[int]) -> bool {
+  if len(part) == 0 { return true; }
+  let start = 0;
+  let i = 0;
+  while i <= len(part) {
+    if i == len(part) || byte_at(part, i) == 58 {
+      let tok = part[start..i];
+      if len(tok) == 0 { return false; }
+      let dotted = 0;
+      let k = 0;
+      while k < len(tok) {
+        if byte_at(tok, k) == 46 { dotted = dotted + 1; }
+        k = k + 1;
+      }
+      if dotted > 0 {
+        if i != len(part) { return false; }  // the v4 tail must be last
+        let v4 = List[int]();
+        if !geoip_parse_v4(tok, ref v4) { return false; }
+        let j = 0;
+        while j < 4 {
+          push(ref out, get(ref v4, j));
+          j = j + 1;
+        }
+      } else {
+        if len(tok) > 4 { return false; }
+        let v = 0;
+        let k2 = 0;
+        while k2 < len(tok) {
+          let h = geoip_hex_value(byte_at(tok, k2));
+          if h < 0 { return false; }
+          v = v * 16 + h;
+          k2 = k2 + 1;
+        }
+        push(ref out, (v >> 8) & 255);
+        push(ref out, v & 255);
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn geoip_parse_v6(s: string, ref out: List[int]) -> bool {
+  let dbl = -1;
+  let i = 0;
+  while i + 1 < len(s) {
+    if byte_at(s, i) == 58 && byte_at(s, i + 1) == 58 {
+      dbl = i;
+      i = len(s);
+    } else {
+      i = i + 1;
+    }
+  }
+  let left = List[int]();
+  let right = List[int]();
+  if dbl < 0 {
+    if !geoip_parse_v6_part(s, ref left) { return false; }
+  } else {
+    if !geoip_parse_v6_part(s[0..dbl], ref left) { return false; }
+    if !geoip_parse_v6_part(s[dbl + 2..len(s)], ref right) { return false; }
+  }
+  let have = len(left) / 2 + len(right) / 2;
+  let zeros = 8 - have;
+  if dbl < 0 {
+    if zeros != 0 { return false; }
+  } else if zeros < 1 {
+    return false;
+  }
+  let j = 0;
+  while j < len(left) {
+    push(ref out, get(ref left, j));
+    j = j + 1;
+  }
+  j = 0;
+  while j < zeros * 2 {
+    push(ref out, 0);
+    j = j + 1;
+  }
+  j = 0;
+  while j < len(right) {
+    push(ref out, get(ref right, j));
+    j = j + 1;
+  }
+  return len(out) == 16;
+}
+
+fn geoip_parse_ip(s: string, ref out: List[int], ref bits: int) -> bool {
+  let colon = false;
+  let i = 0;
+  while i < len(s) {
+    if byte_at(s, i) == 58 { colon = true; }
+    i = i + 1;
+  }
+  if colon {
+    if !geoip_parse_v6(s, ref out) { return false; }
+    bits = 128;
+    return true;
+  }
+  if !geoip_parse_v4(s, ref out) { return false; }
+  bits = 32;
+  return true;
+}
+
+// IPv4-mapped IPv6 (::ffff:a.b.c.d) is the one v6 form a v4 database can serve.
+fn geoip_v4_mapped(addr: List[int], ref out: List[int]) -> bool {
+  if len(addr) != 16 { return false; }
+  let i = 0;
+  while i < 10 {
+    if get(ref addr, i) != 0 { return false; }
+    i = i + 1;
+  }
+  if get(ref addr, 10) != 255 || get(ref addr, 11) != 255 { return false; }
+  i = 12;
+  while i < 16 {
+    push(ref out, get(ref addr, i));
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Resolves `ip_text` with city/region names in `locale` (English fallback).
+pub fn geoip_lookup_locale(ref db: GeoIp, ip_text: string,
+    locale: string) -> GeoLocation {
+  let loc = geoip_empty_location();
+  if !db.ok { return loc; }
+  let parsed = List[int]();
+  let bits = 0;
+  if !geoip_parse_ip(ip_text, ref parsed, ref bits) { return loc; }
+
+  // Normalize to the database's address family: a v6 database gets v4
+  // addresses under ::/96, a v4 database accepts only v4 (or v4-mapped).
+  let addr = List[int]();
+  let total = 0;
+  if db.ip_version == 6 {
+    if bits == 32 {
+      let z = 0;
+      while z < 12 { push(ref addr, 0); z = z + 1; }
+      let i = 0;
+      while i < 4 { push(ref addr, get(ref parsed, i)); i = i + 1; }
+    } else {
+      let i = 0;
+      while i < 16 { push(ref addr, get(ref parsed, i)); i = i + 1; }
+    }
+    total = 128;
+  } else {
+    if bits == 32 {
+      let i = 0;
+      while i < 4 { push(ref addr, get(ref parsed, i)); i = i + 1; }
+    } else if !geoip_v4_mapped(parsed, ref addr) {
+      return loc;
+    }
+    total = 32;
+  }
+
+  let node = 0;
+  let i = 0;
+  while i < total {
+    let byte = get(ref addr, i / 8);
+    let bit = (byte >> (7 - (i % 8))) & 1;
+    let record = geoip_record(ref db, node, bit);
+    if record == db.node_count { return loc; }
+    if record > db.node_count {
+      let at = db.data_start + (record - db.node_count - 16);
+      if at >= db.data_start && at < len(db.data) {
+        geoip_fill_location(ref db, at, locale, ref loc);
+        loc.found = true;
+      }
+      return loc;
+    }
+    node = record;
+    i = i + 1;
+  }
+  return loc;
+}
+
+pub fn geoip_lookup(ref db: GeoIp, ip_text: string) -> GeoLocation {
+  return geoip_lookup_locale(ref db, ip_text, "en");
+}
+
+fn geoip_metadata_parse(ref db: GeoIp, base: int, pos: int) -> bool {
+  let kind = 0;
+  let size = 0;
+  let p = geoip_type_size(db.data, pos, ref kind, ref size);
+  if p < 0 || kind != 7 { return false; }
+  let i = 0;
+  while i < size {
+    let ks = 0;
+    let kl = 0;
+    if !geoip_read_str(db.data, base, p, ref ks, ref kl) { return false; }
+    p = geoip_skip(db.data, p);  // the key
+    if p < 0 { return false; }
+    let value = 0;
+    if geoip_read_uint(db.data, base, p, ref value) {
+      if geoip_bytes_eq(db.data, ks, kl, "node_count") { db.node_count = value; }
+      else if geoip_bytes_eq(db.data, ks, kl, "record_size") { db.record_size = value; }
+      else if geoip_bytes_eq(db.data, ks, kl, "ip_version") { db.ip_version = value; }
+    }
+    p = geoip_skip(db.data, p);  // the value
+    if p < 0 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Parses an already-read database image. This is the entry for a server that
+/// loads the file once and shares it with tasks: spawn copies values but the
+/// string payload is shared, so every worker sees one copy of the database.
+pub fn geoip_from_data(data: string) -> GeoIp {
+  let db = geoip_new();
+  if len(data) == 0 { return db; }
+  db.data = data;
+  let marker = geoip_metadata_marker(db.data);
+  if marker < 0 { return geoip_new(); }
+  if !geoip_metadata_parse(ref db, marker, marker + 14) { return geoip_new(); }
+  if db.node_count <= 0 ||
+     (db.record_size != 24 && db.record_size != 28 && db.record_size != 32) ||
+     (db.ip_version != 4 && db.ip_version != 6) {
+    return geoip_new();
+  }
+  db.tree_size = db.node_count * db.record_size * 2 / 8;
+  if db.tree_size + 16 > len(db.data) { return geoip_new(); }
+  db.data_start = db.tree_size + 16;
+  db.ok = true;
+  return db;
+}
+
+pub fn geoip_data(ref db: GeoIp) -> string {
+  return db.data;
+}
+
+/// Binds `db` to the MaxMind DB file at `path`. A missing file and a file
+/// that is not a MaxMind DB are distinguished; both leave the handle empty.
+pub fn geoip_open(ref db: GeoIp, path: string) -> int {
+  db = geoip_new();
+  let raw = "";
+  match try_read_file(path) {
+    Result.Ok(body) => { raw = body; }
+    Result.Err(reason) => { return GEOIP_ERR_OPEN; }
+  }
+  let parsed = geoip_from_data(raw);
+  if !parsed.ok { return GEOIP_ERR_FORMAT; }
+  parsed.path = path;
+  db = parsed;
+  return GEOIP_OK;
+}

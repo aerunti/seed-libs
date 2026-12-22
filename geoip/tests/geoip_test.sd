@@ -1,0 +1,368 @@
+import "../src/geoip.sd";
+
+// The fixture is a real MaxMind DB built by this test: search tree, 16-byte
+// separator, data section, metadata marker + map. No external database or
+// license is needed, and every decoder branch (24/28/32-bit records, IPv4,
+// IPv6, IPv4-mapped, pointers, malformed input) gets a case.
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("geoip test failed: " + msg); }
+}
+
+fn append_buf(ref out: Buf, src: Buf) {
+  let s = bytes(src);
+  let i = 0;
+  while i < len(s) {
+    append_u8(ref out, s[i]);
+    i = i + 1;
+  }
+}
+
+fn put_u16(ref b: Buf, v: int) {
+  append_u8(ref b, u8((v >> 8) & 255));
+  append_u8(ref b, u8(v & 255));
+}
+
+fn put_u24(ref b: Buf, v: int) {
+  append_u8(ref b, u8((v >> 16) & 255));
+  append_u8(ref b, u8((v >> 8) & 255));
+  append_u8(ref b, u8(v & 255));
+}
+
+fn put_u32(ref b: Buf, v: int) {
+  append_u8(ref b, u8((v >> 24) & 255));
+  append_u8(ref b, u8((v >> 16) & 255));
+  append_u8(ref b, u8((v >> 8) & 255));
+  append_u8(ref b, u8(v & 255));
+}
+
+// One node: two records of record_size bits each.
+fn put_node(ref b: Buf, left: int, right: int, record_size: int) {
+  if record_size == 24 {
+    put_u24(ref b, left);
+    put_u24(ref b, right);
+  } else if record_size == 28 {
+    put_u24(ref b, left & 0xFFFFFF);
+    append_u8(ref b, u8(((left >> 24) << 4) | ((right >> 24) & 15)));
+    put_u24(ref b, right & 0xFFFFFF);
+  } else {
+    put_u32(ref b, left);
+    put_u32(ref b, right);
+  }
+}
+
+// Data-section encoders, enough of the MMDB type system for a City record.
+fn d_map(ref b: Buf, n: int) {
+  append_u8(ref b, u8(0xE0 | n));
+}
+
+fn d_arr(ref b: Buf, n: int) {
+  append_u8(ref b, u8(n));  // type 0 = extended, size n
+  append_u8(ref b, u8(4));  // extended type 11 = array
+}
+
+fn d_str(ref b: Buf, s: string) {
+  check(len(s) < 29, "fixture string fits the short size");
+  append_u8(ref b, u8(0x40 | len(s)));
+  append_bytes(ref b, s);
+}
+
+fn d_u16(ref b: Buf, v: int) {
+  append_u8(ref b, u8(0xA0 | 2));
+  put_u16(ref b, v);
+}
+
+fn d_u32(ref b: Buf, v: int) {
+  append_u8(ref b, u8(0xC0 | 4));
+  put_u32(ref b, v);
+}
+
+// An IEEE-754 binary64 from its two 32-bit halves (e.g. 10.0 = 0x40240000:0).
+fn d_double(ref b: Buf, hi: int, lo: int) {
+  append_u8(ref b, u8(0x60 | 8));
+  put_u32(ref b, hi);
+  put_u32(ref b, lo);
+}
+
+fn d_ptr(ref b: Buf, off: int) {
+  check(off < 2048, "fixture pointer is one byte");
+  append_u8(ref b, u8(0x20 | ((off >> 8) & 7)));
+  append_u8(ref b, u8(off & 255));
+}
+
+fn fixture_write(name: string, ref tree: Buf, ref data: Buf, node_count: int,
+    record_size: int, ip_version: int) -> string {
+  let out = Buf();
+  append_buf(ref out, tree);
+  let z = 0;
+  while z < 16 {
+    append_u8(ref out, 0);
+    z = z + 1;
+  }
+  append_buf(ref out, data);
+
+  let meta = Buf();
+  d_map(ref meta, 4);
+  d_str(ref meta, "record_size");
+  d_u16(ref meta, record_size);
+  d_str(ref meta, "ip_version");
+  d_u16(ref meta, ip_version);
+  d_str(ref meta, "database_type");
+  d_str(ref meta, "Test-City");
+  // node_count is a pointer, as real MaxMind metadata may do: metadata
+  // pointers are relative to the metadata section start (the marker).
+  d_str(ref meta, "node_count");
+  let ptr_at = len(meta);
+  d_ptr(ref meta, 0);
+  let target = 14 + len(meta);  // marker (14 bytes) then the map
+  check(target < 2048, "metadata pointer fits one byte");
+  let meta_bytes = bytes(meta);
+  meta_bytes[ptr_at] = u8(0x20 | ((target >> 8) & 7));
+  meta_bytes[ptr_at + 1] = u8(target & 255);
+
+  append_u8(ref out, 0xAB);
+  append_u8(ref out, 0xCD);
+  append_u8(ref out, 0xEF);
+  append_bytes(ref out, "MaxMind.com");
+  let mi = 0;
+  while mi < len(meta_bytes) {
+    append_u8(ref out, meta_bytes[mi]);
+    mi = mi + 1;
+  }
+  d_u32(ref out, node_count);  // the pointer target
+
+  let path = "seed_geoip_test_" + name + ".mmdb";
+  write_file(path, bytes(out));
+  return path;
+}
+
+// A rich IPv4 database: 0.0.0.0/3 and 10.0.0.0/8 style matches share one city
+// map through pointers, while 64.0.0.0/2 has its own record.
+fn fixture_v4() -> string {
+  let data = Buf();
+  let city_en = len(data);
+  d_str(ref data, "Munich");
+  let city_pt = len(data);
+  d_str(ref data, "Munique");
+  let city_map = len(data);
+  d_map(ref data, 1);
+  d_str(ref data, "names");
+  d_map(ref data, 2);
+  d_str(ref data, "en");
+  d_ptr(ref data, city_en);
+  d_str(ref data, "pt-BR");
+  d_ptr(ref data, city_pt);
+  let rec_a = len(data);
+  d_map(ref data, 5);
+  d_str(ref data, "country");
+  d_map(ref data, 1);
+  d_str(ref data, "iso_code");
+  d_str(ref data, "BR");
+  d_str(ref data, "subdivisions");
+  d_arr(ref data, 1);
+  d_map(ref data, 1);
+  d_str(ref data, "iso_code");
+  d_str(ref data, "SP");
+  d_str(ref data, "city");
+  d_ptr(ref data, city_map);
+  d_str(ref data, "postal");
+  d_map(ref data, 1);
+  d_str(ref data, "code");
+  d_str(ref data, "01000-000");
+  d_str(ref data, "location");
+  d_map(ref data, 2);
+  d_str(ref data, "latitude");
+  d_double(ref data, 0x40240000, 0);   // 10.0
+  d_str(ref data, "longitude");
+  d_double(ref data, 0xC0348000, 0);   // -20.5
+  let rec_b = len(data);
+  d_map(ref data, 2);
+  d_str(ref data, "country");
+  d_map(ref data, 1);
+  d_str(ref data, "iso_code");
+  d_str(ref data, "US");
+  d_str(ref data, "city");
+  d_map(ref data, 1);
+  d_str(ref data, "names");
+  d_map(ref data, 1);
+  d_str(ref data, "en");
+  d_str(ref data, "Testville");
+
+  let node_count = 3;
+  let tree = Buf();
+  put_node(ref tree, 1, node_count, 24);
+  put_node(ref tree, 2, node_count + 16 + rec_b, 24);
+  put_node(ref tree, node_count + 16 + rec_a, node_count, 24);
+  return fixture_write("v4", ref tree, ref data, node_count, 24, 4);
+}
+
+// IPv6 database: a 96-node chain of zero bits, so IPv4 clients land on the
+// ::/96 subtree exactly as they do in a real v6 database.
+fn fixture_v6() -> string {
+  let data = Buf();
+  let rec = len(data);
+  d_map(ref data, 2);
+  d_str(ref data, "country");
+  d_map(ref data, 1);
+  d_str(ref data, "iso_code");
+  d_str(ref data, "DE");
+  d_str(ref data, "city");
+  d_map(ref data, 1);
+  d_str(ref data, "names");
+  d_map(ref data, 1);
+  d_str(ref data, "en");
+  d_str(ref data, "Teststadt");
+
+  let node_count = 97;
+  let tree = Buf();
+  let i = 0;
+  while i < 96 {
+    put_node(ref tree, i + 1, node_count, 24);
+    i = i + 1;
+  }
+  put_node(ref tree, node_count + 16 + rec, node_count, 24);
+  return fixture_write("v6", ref tree, ref data, node_count, 24, 6);
+}
+
+// One-node databases for the 28- and 32-bit record layouts.
+fn fixture_one_node(name: string, record_size: int) -> string {
+  let data = Buf();
+  let rec = len(data);
+  d_map(ref data, 1);
+  d_str(ref data, "country");
+  d_map(ref data, 1);
+  d_str(ref data, "iso_code");
+  d_str(ref data, "FR");
+  let node_count = 1;
+  let tree = Buf();
+  put_node(ref tree, node_count + 16 + rec, node_count, record_size);
+  return fixture_write(name, ref tree, ref data, node_count, record_size, 4);
+}
+
+// A record pointing past the data section must read as "not found", not crash.
+fn fixture_bad_record() -> string {
+  let data = Buf();
+  d_map(ref data, 1);
+  d_str(ref data, "country");
+  d_map(ref data, 1);
+  d_str(ref data, "iso_code");
+  d_str(ref data, "XX");
+  let node_count = 1;
+  let tree = Buf();
+  put_node(ref tree, node_count + 16 + 999999, node_count, 24);
+  return fixture_write("bad", ref tree, ref data, node_count, 24, 4);
+}
+
+fn expect_location(ref db: GeoIp, ip: string, country: string, region: string,
+    city: string, postal: string) {
+  let loc = geoip_lookup(ref db, ip);
+  check(loc.found, ip + " found");
+  check(loc.country == country, ip + " country [" + loc.country + "]");
+  check(loc.region == region, ip + " region [" + loc.region + "]");
+  check(loc.city == city, ip + " city [" + loc.city + "]");
+  check(loc.postal == postal, ip + " postal [" + loc.postal + "]");
+}
+
+fn expect_missing(ref db: GeoIp, ip: string) {
+  let loc = geoip_lookup(ref db, ip);
+  check(!loc.found, ip + " is not in the database");
+}
+
+fn expect_city(ref db: GeoIp, ip: string, locale: string, city: string) {
+  let loc = geoip_lookup_locale(ref db, ip, locale);
+  check(loc.found, ip + " found for " + locale);
+  check(loc.city == city, ip + " " + locale + " city [" + loc.city + "]");
+}
+
+fn main() {
+  // An unopened handle answers safely.
+  let empty = geoip_new();
+  expect_missing(ref empty, "1.2.3.4");
+
+  let missing = geoip_new();
+  check(geoip_open(ref missing, "seed_geoip_test_nope.mmdb") == GEOIP_ERR_OPEN,
+        "a missing file is an open error");
+
+  write_file("seed_geoip_test_text.txt", "hello, not a database");
+  let bogus = geoip_new();
+  check(geoip_open(ref bogus, "seed_geoip_test_text.txt") == GEOIP_ERR_FORMAT,
+        "a text file is a format error");
+  check(!geoip_available(ref bogus), "a failed open leaves no handle");
+
+  let v4_path = fixture_v4();
+  let v4 = geoip_new();
+  check(geoip_open(ref v4, v4_path) == GEOIP_OK, "v4 opens");
+  check(geoip_available(ref v4), "v4 is available");
+  check(v4.node_count == 3, "v4 node count");
+  check(v4.record_size == 24, "v4 record size");
+  check(v4.ip_version == 4, "v4 ip version");
+  expect_location(ref v4, "10.1.2.3", "BR", "SP", "Munich", "01000-000");
+  expect_location(ref v4, "0.0.0.0", "BR", "SP", "Munich", "01000-000");
+  expect_city(ref v4, "10.1.2.3", "en", "Munich");
+  expect_city(ref v4, "10.1.2.3", "pt-BR", "Munique");
+  expect_city(ref v4, "10.1.2.3", "fr", "Munich");  // falls back to English
+  let with_coords = geoip_lookup(ref v4, "10.1.2.3");
+  check(with_coords.has_coords, "coordinates present");
+  check(with_coords.lat_tenths == 100, "latitude is 10.0 in tenths");
+  check(with_coords.lon_tenths == -205, "longitude is -20.5 in tenths");
+  let no_coords = geoip_lookup(ref v4, "64.0.0.0");
+  check(!no_coords.has_coords, "a record without location has no coordinates");
+  expect_location(ref v4, "64.0.0.0", "US", "", "Testville", "");
+  expect_location(ref v4, "::ffff:10.1.2.3", "BR", "SP", "Munich", "01000-000");
+  expect_missing(ref v4, "128.0.0.1");
+  expect_missing(ref v4, "255.255.255.255");
+  expect_missing(ref v4, "2001:db8::1");
+  expect_missing(ref v4, "not-an-ip");
+  expect_missing(ref v4, "10.1.2");
+  expect_missing(ref v4, "999.1.1.1");
+
+  // The server path: the file is read once and the image is shared with tasks
+  // as a string (spawn shares the payload instead of copying it).
+  let shared_raw = "";
+  match try_read_file(v4_path) {
+    Result.Ok(body) => { shared_raw = body; }
+    Result.Err(error) => { check(false, "re-read the v4 fixture"); }
+  }
+  let shared = geoip_from_data(shared_raw);
+  check(geoip_available(ref shared), "a shared image is available");
+  check(geoip_data(ref shared) == shared_raw, "the shared image keeps its bytes");
+  expect_location(ref shared, "10.1.2.3", "BR", "SP", "Munich", "01000-000");
+  let empty_shared = geoip_from_data("");
+  expect_missing(ref empty_shared, "1.2.3.4");
+
+  let v6_path = fixture_v6();
+  let v6 = geoip_new();
+  check(geoip_open(ref v6, v6_path) == GEOIP_OK, "v6 opens");
+  check(v6.ip_version == 6, "v6 ip version");
+  expect_location(ref v6, "1.2.3.4", "DE", "", "Teststadt", "");
+  expect_location(ref v6, "0.0.0.0", "DE", "", "Teststadt", "");
+  expect_location(ref v6, "::1", "DE", "", "Teststadt", "");
+  expect_missing(ref v6, "2001:db8::1");
+  expect_missing(ref v6, "8000::");
+
+  let v28_path = fixture_one_node("r28", 28);
+  let v28 = geoip_new();
+  check(geoip_open(ref v28, v28_path) == GEOIP_OK, "28-bit opens");
+  check(v28.record_size == 28, "28-bit record size");
+  expect_location(ref v28, "0.0.0.0", "FR", "", "", "");
+  expect_missing(ref v28, "128.0.0.0");
+
+  let v32_path = fixture_one_node("r32", 32);
+  let v32 = geoip_new();
+  check(geoip_open(ref v32, v32_path) == GEOIP_OK, "32-bit opens");
+  check(v32.record_size == 32, "32-bit record size");
+  expect_location(ref v32, "0.0.0.0", "FR", "", "", "");
+  expect_missing(ref v32, "128.0.0.0");
+
+  let bad_path = fixture_bad_record();
+  let bad = geoip_new();
+  check(geoip_open(ref bad, bad_path) == GEOIP_OK, "bad-record fixture opens");
+  expect_missing(ref bad, "0.0.0.0");
+  expect_missing(ref bad, "127.0.0.1");
+
+  check(geoip_error_text(GEOIP_OK) == "ok", "error text ok");
+  check(geoip_error_text(GEOIP_ERR_OPEN) != "", "error text open");
+  check(geoip_error_text(GEOIP_ERR_FORMAT) != "", "error text format");
+
+  print("ok");
+}
