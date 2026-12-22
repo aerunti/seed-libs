@@ -199,6 +199,11 @@ fn analytics_apply(ref a: Analytics, day: int, status: int,
   }
 
   if a.seen_day != day {
+    // The previous day's unique set ends here: persist its size into that
+    // day's bucket before the set is reused, or a multi-day raw replay
+    // reports zero visitors for every day but the last.
+    let prev = analytics_day_index(ref a, a.seen_day);
+    if prev >= 0 { a.day_visitors[prev] = len(a.seen); }
     a.seen_day = day;
     a.seen = List[string]();
   }
@@ -211,6 +216,10 @@ fn analytics_apply(ref a: Analytics, day: int, status: int,
   if found < 0 && len(a.seen) < ANALYTICS_MAX_VISITORS {
     push(ref a.seen, visitor);
   }
+  // Keep the live day's bucket equal to the deduplicated set: the accessors
+  // read the bucket, and only this function sees the set grow.
+  let cur = analytics_day_index(ref a, day);
+  if cur >= 0 { a.day_visitors[cur] = len(a.seen); }
 }
 
 fn analytics_parse_int(s: string, ref out: int) -> bool {

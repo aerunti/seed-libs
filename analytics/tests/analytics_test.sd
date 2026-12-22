@@ -38,6 +38,8 @@ fn main() {
   check(analytics_record(ref a, 20400, 200, "v1", "/"), "record 3");
   check(analytics_record(ref a, 20400, 404, "v3", "/missing"), "record 4");
   check(analytics_visitors(ref a, 20400) == 3, "three visitors on the live day");
+  // The per-day bucket (what the dashboard lists) must agree with the live set.
+  check(analytics_day_visitors_at(ref a, 0) == 3, "live day bucket has three visitors");
 
   // The first record of a new day closes the previous one.
   check(analytics_record(ref a, 20401, 200, "v2", "/"), "record next day");
@@ -47,6 +49,9 @@ fn main() {
   check(analytics_day_views(ref a, 20401) == 1, "one view on day two");
   check(analytics_visitors(ref a, 20400) == 3, "day one kept its visitor count");
   check(analytics_visitors(ref a, 20401) == 1, "one visitor on the live day");
+  // The closed day's set was persisted before the live set was reused.
+  check(analytics_day_visitors_at(ref a, 0) == 3, "closed day bucket kept three visitors");
+  check(analytics_day_visitors_at(ref a, 1) == 1, "live day bucket has one visitor");
 
   check(analytics_path_count(ref a) == 3, "three paths");
   analytics_paths_sort(ref a);
@@ -104,6 +109,10 @@ fn main() {
   check(analytics_visitors(ref c, 20402) == 1, "direct append visitor counted");
   check(analytics_day_errors(ref c, 20400) == 1, "day errors readable");
   check(analytics_day_errors_at(ref c, 0) == 1, "day errors by index");
+  // A raw multi-day replay (no summaries yet) must keep every day's visitors.
+  check(analytics_day_visitors_at(ref c, 0) == 3, "replayed day one visitors");
+  check(analytics_day_visitors_at(ref c, 1) == 2, "replayed day two visitors");
+  check(analytics_day_visitors_at(ref c, 2) == 1, "replayed live day visitors");
 
   // Rollup writes deduplicated summaries for closed days and compacts raw.
   check(analytics_rollup(ref c, 20402) == ANALYTICS_OK, "rollup");
@@ -117,6 +126,8 @@ fn main() {
   check(analytics_day_views(ref d, 20401) == 2, "summarized day kept");
   check(analytics_day_errors(ref d, 20400) == 1, "summarized errors kept");
   check(analytics_day_views(ref d, 20402) == 1, "live raw day counted once");
+  check(analytics_day_visitors_at(ref d, 0) == 3, "summarized visitors kept");
+  check(analytics_day_visitors_at(ref d, 1) == 2, "second summarized day kept");
   check(analytics_rollup(ref d, 20402) == ANALYTICS_OK, "second rollup idempotent");
   let e = analytics_new();
   check(analytics_open(ref e, LOG_PATH) == ANALYTICS_OK, "reopen idempotent");
