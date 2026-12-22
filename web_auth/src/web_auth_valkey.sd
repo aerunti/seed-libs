@@ -1,0 +1,211 @@
+// web_auth_valkey.sd - opaque session storage in Valkey/Redis.
+//
+// Same contract as the PostgreSQL adapter: only token digests are stored, a
+// session is valid only before its expiry, and revocation is per session or
+// per user. Each session is one key with a TTL, so expiry needs no cleanup
+// job; a per-user set indexes a user's sessions so "revoke all" stays O(n)
+// over that user's live sessions.
+//
+// Value layout: "<user_id>\t<csrf_hash>\t<expires_at>".
+import "../../valkey/src/valkey.sd";
+import "web_auth.sd";
+
+fn valkey_session_prefix() -> string {
+  return "seedpress:session:";
+}
+
+fn valkey_user_prefix() -> string {
+  return "seedpress:user_sessions:";
+}
+
+fn valkey_user_key(user_id: int) -> string {
+  return valkey_user_prefix() + str(user_id);
+}
+
+fn valkey_token_key(token_hash: string) -> string {
+  return valkey_session_prefix() + token_hash;
+}
+
+fn valkey_hash_token(token: string, ref token_hash: string) -> Result[bool, string] {
+  match web_auth_token_hash(token) {
+    Result.Ok(value) => {
+      token_hash = value;
+      return Result.Ok(true);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}
+
+fn valkey_split3(text: string, ref a: string, ref b: string, ref c: string) -> bool {
+  let first = 0 - 1;
+  let second = 0 - 1;
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 9 {
+      if first < 0 { first = i; }
+      else if second < 0 { second = i; }
+    }
+    i = i + 1;
+  }
+  if first < 0 || second < 0 { return false; }
+  a = text[0..first];
+  b = text[first + 1..second];
+  c = text[second + 1..len(text)];
+  return true;
+}
+
+/// Persists a session with TTL and returns its expiry time.
+pub fn web_auth_valkey_session_create(ref sock: file, user_id: int,
+    session_token: string, csrf_token: string, now: int, ttl_seconds: int)
+    -> Result[int, string] {
+  if user_id <= 0 || now < 0 || ttl_seconds < 1 ||
+     ttl_seconds > 2592000 || session_token == csrf_token {
+    return Result.Err("invalid session fields");
+  }
+  let token_hash = "";
+  match valkey_hash_token(session_token, ref token_hash) {
+    Result.Ok(ok) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let csrf_hash = "";
+  match valkey_hash_token(csrf_token, ref csrf_hash) {
+    Result.Ok(ok) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let expires_at = now + ttl_seconds;
+  let value = str(user_id) + "\t" + csrf_hash + "\t" + str(expires_at);
+  match valkey_set_ex(ref sock, valkey_token_key(token_hash), value, ttl_seconds) {
+    Result.Ok(ok) => {
+      if !ok { return Result.Err("session store refused the write"); }
+    }
+    Result.Err(error) => { return Result.Err("session creation failed: " + error); }
+  }
+  match valkey_sadd(ref sock, valkey_user_key(user_id), token_hash) {
+    Result.Ok(n) => { }
+    Result.Err(error) => { return Result.Err("session index failed: " + error); }
+  }
+  match valkey_expire(ref sock, valkey_user_key(user_id), ttl_seconds) {
+    Result.Ok(ok) => { }
+    Result.Err(error) => { return Result.Err("session index ttl failed: " + error); }
+  }
+  return Result.Ok(expires_at);
+}
+
+/// Looks up an unrevoked, unexpired session by its raw browser token. The
+/// caller is responsible for user status: deactivation revokes the user's
+/// sessions through web_auth_valkey_sessions_revoke_user.
+pub fn web_auth_valkey_session_lookup(ref sock: file, session_token: string,
+    now: int, ref user_id: int, ref csrf_hash: string, ref expires_at: int)
+    -> Result[bool, string] {
+  if now < 0 { return Result.Err("invalid session lookup time"); }
+  let token_hash = "";
+  match valkey_hash_token(session_token, ref token_hash) {
+    Result.Ok(ok) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let value = "";
+  match valkey_get(ref sock, valkey_token_key(token_hash), ref value) {
+    Result.Ok(found) => {
+      if !found { return Result.Ok(false); }
+    }
+    Result.Err(error) => { return Result.Err("session store unavailable: " + error); }
+  }
+  let uid = "";
+  let csrf = "";
+  let exp = "";
+  if !valkey_split3(value, ref uid, ref csrf, ref exp) {
+    let _del = valkey_del(ref sock, valkey_token_key(token_hash));
+    return Result.Ok(false);
+  }
+  let exp_at = 0;
+  match text_to_int(exp) {
+    Option.Some(v) => { exp_at = v; }
+    Option.None => {
+      let _del = valkey_del(ref sock, valkey_token_key(token_hash));
+      return Result.Ok(false);
+    }
+  }
+  if exp_at <= now {
+    let _del = valkey_del(ref sock, valkey_token_key(token_hash));
+    return Result.Ok(false);
+  }
+  let uid_n = 0;
+  match text_to_int(uid) {
+    Option.Some(v) => { uid_n = v; }
+    Option.None => {
+      let _del = valkey_del(ref sock, valkey_token_key(token_hash));
+      return Result.Ok(false);
+    }
+  }
+  user_id = uid_n;
+  csrf_hash = csrf;
+  expires_at = exp_at;
+  return Result.Ok(true);
+}
+
+/// Revokes one session; true when it was live.
+pub fn web_auth_valkey_session_revoke(ref sock: file, session_token: string,
+    now: int) -> Result[bool, string] {
+  if now < 0 { return Result.Err("invalid session revocation time"); }
+  let token_hash = "";
+  match valkey_hash_token(session_token, ref token_hash) {
+    Result.Ok(ok) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let key = valkey_token_key(token_hash);
+  let value = "";
+  let user_id = 0;
+  match valkey_get(ref sock, key, ref value) {
+    Result.Ok(found) => {
+      if found {
+        let uid = "";
+        let csrf = "";
+        let exp = "";
+        if valkey_split3(value, ref uid, ref csrf, ref exp) {
+          match text_to_int(uid) {
+            Option.Some(v) => { user_id = v; }
+            Option.None => { }
+          }
+        }
+      }
+    }
+    Result.Err(error) => { return Result.Err("session revocation failed: " + error); }
+  }
+  let removed = 0;
+  match valkey_del(ref sock, key) {
+    Result.Ok(n) => { removed = n; }
+    Result.Err(error) => { return Result.Err("session revocation failed: " + error); }
+  }
+  if user_id > 0 {
+    match valkey_srem(ref sock, valkey_user_key(user_id), token_hash) {
+      Result.Ok(n) => { }
+      Result.Err(error) => { return Result.Err("session index failed: " + error); }
+    }
+  }
+  return Result.Ok(removed > 0);
+}
+
+/// Revokes every session of a user; returns how many keys were live.
+pub fn web_auth_valkey_sessions_revoke_user(ref sock: file, user_id: int)
+    -> Result[int, string] {
+  if user_id <= 0 { return Result.Err("invalid user id"); }
+  let members = "";
+  match valkey_smembers(ref sock, valkey_user_key(user_id)) {
+    Result.Ok(text) => { members = text; }
+    Result.Err(error) => { return Result.Err("session index failed: " + error); }
+  }
+  let lines = text_lines(members);
+  let removed = 0;
+  let i = 0;
+  while i < len(lines) {
+    let hash = get(ref lines, i);
+    i = i + 1;
+    if len(hash) == 0 { continue; }
+    match valkey_del(ref sock, valkey_token_key(hash)) {
+      Result.Ok(n) => { removed = removed + n; }
+      Result.Err(error) => { return Result.Err("session revocation failed: " + error); }
+    }
+  }
+  let _index = valkey_del(ref sock, valkey_user_key(user_id));
+  return Result.Ok(removed);
+}

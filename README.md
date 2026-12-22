@@ -115,6 +115,7 @@ seed-libs/
   postgres/src/postgres_ffi.sd optional libpq wrapper
   mysql/src/mysql.sd   pure Seed MySQL/MariaDB text-protocol client
   varint/src/varint.sd LEB128 unsigned and zigzag integers over bytes/Buf
+  valkey/src/valkey.sd RESP2 client for Valkey/Redis over a kernel TCP socket
   checksum/src/checksum.sd CRC-32 (IEEE) and Adler-32, incremental
   random/src/random.sd xoshiro256** PRNG, ranges, bytes and shuffle
   format/src/format.sd decimal/hex/bin/oct, padding, join and f64 display
@@ -360,6 +361,7 @@ automation are not implemented yet.
 | `postgres` | native PostgreSQL v3 protocol (cleartext/SCRAM-SHA-256 auth, simple and extended queries, typed text results) plus the `postgres_ffi` libpq module and `pg_migrations`/`pg_migrations_libpq` migration ledgers in the same package | experimental; native has no TLS or MD5 yet, IPv4/IPv6 literals, one result set per query; the libpq module needs `libpq.so.5`/`libpq.dll`/Homebrew `libpq` |
 | `mysql` | pure Seed MySQL/MariaDB text protocol: native and caching_sha2 fast auth, typed rows and `?` parameters | experimental; IPv4 literals only, no TLS, DNS, `LOCAL INFILE` or binary prepared statements |
 | `varint` | LEB128 unsigned 64-bit and zigzag i64, streaming append and exact-size encoders | starter; malformed input is `Result.Err`; `varint_next_*` avoids passing one variable as both value and `ref` |
+| `valkey` | RESP2 client for Valkey/Redis: connect, AUTH, PING/GET/SET EX/DEL/EXPIRE/INCR/SADD/SMEMBERS/SREM over a plain socket | experimental; no TLS, pool or cluster yet, IPv4 literals only; a test uses a scripted loopback server |
 | `checksum` | CRC-32 (IEEE) and Adler-32 with incremental init/update/final | starter; the CRC is bitwise on purpose — a lookup table would be a mutable global tasks cannot read |
 | `random` | xoshiro256** with ranges, bytes, fill and Fisher-Yates shuffle | starter; deterministic per seed, not cryptographic |
 | `format` | explicit decimal/hex/binary/octal, padding, join, bool and f64 display | starter; finite f64 only, gated by `format_f64_finite_ok()` (true on Linux x86-64, Windows x86-64 and macOS arm64) |

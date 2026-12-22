@@ -1,0 +1,382 @@
+// valkey.sd - a small RESP2 client for Valkey (and Redis, same protocol).
+//
+// The boundary is a TCP socket from the kernel (net_connect / net_read /
+// net_try_write); no external client library is linked. Replies are parsed
+// one command at a time: simple strings, errors, integers, bulk strings
+// (including the nil bulk) and arrays. Anything larger than VALKEY_MAX_REPLY
+// bytes, or a reply shape the command does not expect, is an error, never a
+// truncated value.
+//
+// The client never reads past the end of a reply (lines byte by byte, bulk
+// payloads by exact length), so the socket is at rest between commands: it can
+// be handed to a spawned task as an ordinary `file` argument and the next
+// command starts clean.
+import "std.os";
+
+const VALKEY_MAX_REPLY = 1048576;
+const VALKEY_MAX_LINE = 65536;
+
+fn valkey_write_all(ref sock: file, data: string) -> Result[int, string] {
+  let sent = 0;
+  let guard = 0;
+  while sent < len(data) && guard < 65536 {
+    match net_try_write(sock, data[sent..len(data)]) {
+      Result.Ok(n) => {
+        if n <= 0 { return Result.Err("valkey: write made no progress"); }
+        sent = sent + n;
+      }
+      Result.Err(error) => { return Result.Err("valkey: write failed: " + error); }
+    }
+    guard = guard + 1;
+  }
+  if sent != len(data) { return Result.Err("valkey: short write"); }
+  return Result.Ok(sent);
+}
+
+fn valkey_read_byte(ref sock: file, ref b: int) -> Result[bool, string] {
+  let chunk = net_read(sock, 1);
+  if len(chunk) == 0 { return Result.Err("valkey: connection closed"); }
+  b = byte_at(chunk, 0);
+  return Result.Ok(true);
+}
+
+// Reads one CRLF-terminated line (without the CRLF). Byte by byte: reading
+// ahead would need a buffer the resource cannot carry.
+fn valkey_line(ref sock: file, ref line: string) -> Result[bool, string] {
+  let out = Buf();
+  let b = 0;
+  let prev = -1;
+  while len(out) <= VALKEY_MAX_LINE {
+    match valkey_read_byte(ref sock, ref b) {
+      Result.Ok(ok) => { }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+    if prev == 13 && b == 10 {
+      line = str(bytes(out));
+      // drop the CR already appended
+      line = line[0..len(line) - 1];
+      return Result.Ok(true);
+    }
+    append_u8(ref out, b);
+    prev = b;
+  }
+  return Result.Err("valkey: line too long");
+}
+
+fn valkey_exact(ref sock: file, n: int, ref out: string) -> Result[bool, string] {
+  if n < 0 || n > VALKEY_MAX_REPLY { return Result.Err("valkey: bad length"); }
+  let got = "";
+  while len(got) < n {
+    let chunk = net_read(sock, n - len(got));
+    if len(chunk) == 0 { return Result.Err("valkey: truncated reply"); }
+    got = got + chunk;
+  }
+  out = got;
+  return Result.Ok(true);
+}
+
+fn valkey_parse_int(line: string, ref out: int) -> bool {
+  let neg = false;
+  let i = 0;
+  if i < len(line) && byte_at(line, i) == 45 { neg = true; i = i + 1; }
+  if i >= len(line) { return false; }
+  let v = 0;
+  while i < len(line) {
+    let c = byte_at(line, i);
+    if c < 48 || c > 57 { return false; }
+    v = v * 10 + (c - 48);
+    i = i + 1;
+  }
+  if neg { v = 0 - v; }
+  out = v;
+  return true;
+}
+
+// Reads one reply. rtype is the RESP type byte (43 '+', 58 ':', 36 '$',
+// 42 '*'); a nil bulk string comes back as rtype 0. An error reply is
+// returned as Err with the server's message.
+fn valkey_reply(ref sock: file, ref rtype: int, ref rtext: string)
+    -> Result[bool, string] {
+  let line = "";
+  match valkey_line(ref sock, ref line) {
+    Result.Ok(got) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  if len(line) == 0 { return Result.Err("valkey: empty reply line"); }
+  let kind = byte_at(line, 0);
+  let body = line[1..len(line)];
+  if kind == 45 { return Result.Err("valkey: " + body); }
+  if kind == 43 || kind == 58 {
+    rtype = kind;
+    rtext = body;
+    return Result.Ok(true);
+  }
+  if kind == 36 {
+    let n = 0;
+    if !valkey_parse_int(body, ref n) {
+      return Result.Err("valkey: bad bulk length");
+    }
+    if n < 0 {
+      rtype = 0;
+      rtext = "";
+      return Result.Ok(true);
+    }
+    let payload = "";
+    match valkey_exact(ref sock, n + 2, ref payload) {
+      Result.Ok(ok) => { }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+    rtype = kind;
+    rtext = payload[0..n];
+    return Result.Ok(true);
+  }
+  if kind == 42 {
+    let count = 0;
+    if !valkey_parse_int(body, ref count) {
+      return Result.Err("valkey: bad array length");
+    }
+    if count < 0 {
+      rtype = 0;
+      rtext = "";
+      return Result.Ok(true);
+    }
+    // Arrays are decoded for diagnostics only: elements joined by newline.
+    let joined = "";
+    let i = 0;
+    while i < count {
+      let et = 0;
+      let etxt = "";
+      match valkey_reply(ref sock, ref et, ref etxt) {
+        Result.Ok(ok) => { }
+        Result.Err(error) => { return Result.Err(error); }
+      }
+      if i > 0 { joined = joined + "\n"; }
+      joined = joined + etxt;
+      i = i + 1;
+    }
+    rtype = kind;
+    rtext = joined;
+    return Result.Ok(true);
+  }
+  return Result.Err("valkey: unknown reply type");
+}
+
+// Sends one command (argv) and reads its reply.
+fn valkey_exchange(ref sock: file, args: List[string], ref rtype: int,
+                   ref rtext: string) -> Result[bool, string] {
+  let out = Buf();
+  append_u8(ref out, 42);                       // '*'
+  let n = str(len(args));
+  let i = 0;
+  while i < len(n) { append_u8(ref out, byte_at(n, i)); i = i + 1; }
+  append_u8(ref out, 13); append_u8(ref out, 10);
+  i = 0;
+  while i < len(args) {
+    let arg = get(ref args, i);
+    append_u8(ref out, 36);                     // '$'
+    let ln = str(len(arg));
+    let k = 0;
+    while k < len(ln) { append_u8(ref out, byte_at(ln, k)); k = k + 1; }
+    append_u8(ref out, 13); append_u8(ref out, 10);
+    append_bytes(ref out, arg);
+    append_u8(ref out, 13); append_u8(ref out, 10);
+    i = i + 1;
+  }
+  match valkey_write_all(ref sock, str(bytes(out))) {
+    Result.Ok(sent) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return valkey_reply(ref sock, ref rtype, ref rtext);
+}
+
+fn valkey_cmd1(ref sock: file, a: string) -> Result[string, string] {
+  let args = List[string]();
+  push(ref args, a);
+  let rtype = 0;
+  let rtext = "";
+  match valkey_exchange(ref sock, args, ref rtype, ref rtext) {
+    Result.Ok(ok) => { return Result.Ok(rtext); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}
+
+/// Connects over IPv4, applies the socket timeout and authenticates when a
+/// password is given.
+pub fn valkey_open(address: bytes, port: int, password: string, timeout_ms: int)
+    -> Result[file, string] {
+  let sock = net_connect(address, port)?;
+  match net_set_timeout(sock, timeout_ms) {
+    Result.Ok(set) => { }
+    Result.Err(error) => {
+      close(sock);
+      return Result.Err("valkey: socket timeout failed: " + error);
+    }
+  }
+  if len(password) > 0 {
+    let auth = List[string]();
+    push(ref auth, "AUTH");
+    push(ref auth, password);
+    let rtype = 0;
+    let rtext = "";
+    match valkey_exchange(ref sock, auth, ref rtype, ref rtext) {
+      Result.Ok(ok) => { }
+      Result.Err(error) => {
+        close(sock);
+        return Result.Err(error);
+      }
+    }
+  }
+  return Result.Ok(sock);
+}
+
+pub fn valkey_ping(ref sock: file) -> Result[string, string] {
+  return valkey_cmd1(ref sock, "PING");
+}
+
+/// GET: Ok(true) with the value in `value`, Ok(false) when the key is absent.
+pub fn valkey_get(ref sock: file, key: string, ref value: string)
+    -> Result[bool, string] {
+  let args = List[string]();
+  push(ref args, "GET");
+  push(ref args, key);
+  let rtype = 0;
+  let rtext = "";
+  match valkey_exchange(ref sock, args, ref rtype, ref rtext) {
+    Result.Ok(ok) => {
+      if rtype == 0 {
+        value = "";
+        return Result.Ok(false);
+      }
+      value = rtext;
+      return Result.Ok(true);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}
+
+/// SET key value EX ttl (seconds).
+pub fn valkey_set_ex(ref sock: file, key: string, value: string, ttl_seconds: int)
+    -> Result[bool, string] {
+  if ttl_seconds < 1 { return Result.Err("valkey: ttl must be positive"); }
+  let args = List[string]();
+  push(ref args, "SET");
+  push(ref args, key);
+  push(ref args, value);
+  push(ref args, "EX");
+  push(ref args, str(ttl_seconds));
+  let rtype = 0;
+  let rtext = "";
+  match valkey_exchange(ref sock, args, ref rtype, ref rtext) {
+    Result.Ok(ok) => { return Result.Ok(rtext == "OK"); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}
+
+/// DEL: the number of keys removed.
+pub fn valkey_del(ref sock: file, key: string) -> Result[int, string] {
+  let args = List[string]();
+  push(ref args, "DEL");
+  push(ref args, key);
+  let rtype = 0;
+  let rtext = "";
+  match valkey_exchange(ref sock, args, ref rtype, ref rtext) {
+    Result.Ok(ok) => {
+      let n = 0;
+      if !valkey_parse_int(rtext, ref n) {
+        return Result.Err("valkey: DEL returned a non-integer");
+      }
+      return Result.Ok(n);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}
+
+/// EXPIRE: true when the key existed and the ttl was applied.
+pub fn valkey_expire(ref sock: file, key: string, ttl_seconds: int)
+    -> Result[bool, string] {
+  if ttl_seconds < 1 { return Result.Err("valkey: ttl must be positive"); }
+  let args = List[string]();
+  push(ref args, "EXPIRE");
+  push(ref args, key);
+  push(ref args, str(ttl_seconds));
+  let rtype = 0;
+  let rtext = "";
+  match valkey_exchange(ref sock, args, ref rtype, ref rtext) {
+    Result.Ok(ok) => { return Result.Ok(rtext == "1"); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}
+
+/// INCR: the new value.
+pub fn valkey_incr(ref sock: file, key: string) -> Result[int, string] {
+  let args = List[string]();
+  push(ref args, "INCR");
+  push(ref args, key);
+  let rtype = 0;
+  let rtext = "";
+  match valkey_exchange(ref sock, args, ref rtype, ref rtext) {
+    Result.Ok(ok) => {
+      let n = 0;
+      if !valkey_parse_int(rtext, ref n) {
+        return Result.Err("valkey: INCR returned a non-integer");
+      }
+      return Result.Ok(n);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}
+
+/// SADD: the number of members actually added.
+pub fn valkey_sadd(ref sock: file, key: string, member: string)
+    -> Result[int, string] {
+  let args = List[string]();
+  push(ref args, "SADD");
+  push(ref args, key);
+  push(ref args, member);
+  let rtype = 0;
+  let rtext = "";
+  match valkey_exchange(ref sock, args, ref rtype, ref rtext) {
+    Result.Ok(ok) => {
+      let n = 0;
+      if !valkey_parse_int(rtext, ref n) {
+        return Result.Err("valkey: SADD returned a non-integer");
+      }
+      return Result.Ok(n);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}
+
+/// SMEMBERS: one element per line (empty when the key is absent).
+pub fn valkey_smembers(ref sock: file, key: string) -> Result[string, string] {
+  let args = List[string]();
+  push(ref args, "SMEMBERS");
+  push(ref args, key);
+  let rtype = 0;
+  let rtext = "";
+  match valkey_exchange(ref sock, args, ref rtype, ref rtext) {
+    Result.Ok(ok) => { return Result.Ok(rtext); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}
+
+/// SREM: the number of members actually removed.
+pub fn valkey_srem(ref sock: file, key: string, member: string)
+    -> Result[int, string] {
+  let args = List[string]();
+  push(ref args, "SREM");
+  push(ref args, key);
+  push(ref args, member);
+  let rtype = 0;
+  let rtext = "";
+  match valkey_exchange(ref sock, args, ref rtype, ref rtext) {
+    Result.Ok(ok) => {
+      let n = 0;
+      if !valkey_parse_int(rtext, ref n) {
+        return Result.Err("valkey: SREM returned a non-integer");
+      }
+      return Result.Ok(n);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+}

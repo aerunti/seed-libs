@@ -1,0 +1,285 @@
+import "std.os";
+import "../src/valkey.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg + "\n");
+    die("valkey test failed");
+  }
+}
+
+fn loopback() -> bytes {
+  let address = buffer(4);
+  address[0] = 127;
+  address[3] = 1;
+  return address;
+}
+
+fn listen_on(port: int) -> file {
+  // Bind the address first: net_listen(loopback(), port) in a resource-returning
+  // function crashes the current codegen (recorded compiler bug).
+  let address = loopback();
+  match net_listen(address, port) {
+    Result.Ok(listener) => { return listener; }
+    Result.Err(e) => { die("listen: " + e); }
+  }
+  return open("/dev/null", "r");
+}
+
+fn connect_to(port: int) -> file {
+  let address = loopback();
+  match net_connect(address, port) {
+    Result.Ok(client) => { return client; }
+    Result.Err(e) => { die("connect: " + e); }
+  }
+  return open("/dev/null", "r");
+}
+
+// Takes the listener by value, closes it and returns the accepted socket.
+fn accept_on(listener: file) -> file {
+  match net_accept(listener) {
+    Result.Ok(server) => { close(listener); return server; }
+    Result.Err(e) => { close(listener); die("accept: " + e); }
+  }
+  return open("/dev/null", "r");
+}
+
+fn write_all(ref f: file, text: string) -> bool {
+  let sent = 0;
+  while sent < len(text) {
+    match net_try_write(f, text[sent..len(text)]) {
+      Result.Ok(n) => { sent = sent + n; }
+      Result.Err(e) => { return false; }
+    }
+  }
+  return true;
+}
+
+// Reads exactly n bytes of the command the client sent.
+fn read_n(ref f: file, n: int) -> string {
+  let got = "";
+  while len(got) < n {
+    let chunk = net_read(f, n - len(got));
+    if len(chunk) == 0 { return got; }
+    got = got + chunk;
+  }
+  return got;
+}
+
+fn resp(args: List[string]) -> string {
+  let out = "*" + str(len(args)) + "\r\n";
+  let i = 0;
+  while i < len(args) {
+    let a = get(ref args, i);
+    out = out + "$" + str(len(a)) + "\r\n" + a + "\r\n";
+    i = i + 1;
+  }
+  return out;
+}
+
+fn cmd1(a: string) -> List[string] {
+  let l = List[string]();
+  push(ref l, a);
+  return l;
+}
+
+fn cmd2(a: string, b: string) -> List[string] {
+  let l = cmd1(a);
+  push(ref l, b);
+  return l;
+}
+
+fn cmd3(a: string, b: string, c: string) -> List[string] {
+  let l = cmd2(a, b);
+  push(ref l, c);
+  return l;
+}
+
+fn text_has(hay: string, needle: string) -> bool {
+  if len(needle) > len(hay) { return false; }
+  let i = 0;
+  while i + len(needle) <= len(hay) {
+    let j = 0;
+    while j < len(needle) && byte_at(hay, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == len(needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+// Each case: listen, connect the client end, accept the server end, script
+// the reply on `server`, run one client command on `client`, then check the
+// command bytes the client sent.
+
+fn case_ping(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, "+PONG\r\n"), "write pong");
+  match valkey_ping(ref client) {
+    Result.Ok(v) => { check(v == "PONG", "ping value: " + v); }
+    Result.Err(e) => { check(false, "ping error: " + e); }
+  }
+  let want = resp(cmd1("PING"));
+  check(read_n(ref server, len(want)) == want, "ping wire");
+}
+
+fn case_get_hit(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, "$5\r\nhello\r\n"), "write bulk");
+  let value = "";
+  match valkey_get(ref client, "k", ref value) {
+    Result.Ok(found) => { check(found && value == "hello", "get hit: " + value); }
+    Result.Err(e) => { check(false, "get error: " + e); }
+  }
+  let want = resp(cmd2("GET", "k"));
+  check(read_n(ref server, len(want)) == want, "get wire");
+}
+
+fn case_get_miss(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, "$-1\r\n"), "write nil");
+  let value = "stale";
+  match valkey_get(ref client, "missing", ref value) {
+    Result.Ok(found) => { check(!found && value == "", "get miss"); }
+    Result.Err(e) => { check(false, "get miss error: " + e); }
+  }
+  let want = resp(cmd2("GET", "missing"));
+  check(read_n(ref server, len(want)) == want, "get miss wire");
+}
+
+fn case_set_ex(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, "+OK\r\n"), "write ok");
+  match valkey_set_ex(ref client, "sess", "abc", 60) {
+    Result.Ok(ok) => { check(ok, "set returned false"); }
+    Result.Err(e) => { check(false, "set error: " + e); }
+  }
+  let args = List[string]();
+  push(ref args, "SET"); push(ref args, "sess"); push(ref args, "abc");
+  push(ref args, "EX"); push(ref args, "60");
+  let want = resp(args);
+  check(read_n(ref server, len(want)) == want, "set wire");
+}
+
+fn case_error(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, "-ERR unknown command\r\n"), "write error");
+  let failed = false;
+  let value = "";
+  match valkey_get(ref client, "k", ref value) {
+    Result.Ok(found) => { }
+    Result.Err(e) => { failed = text_has(e, "ERR unknown command"); }
+  }
+  check(failed, "error reply is an Err with the message");
+  let want = resp(cmd2("GET", "k"));
+  check(read_n(ref server, len(want)) == want, "error wire");
+}
+
+fn case_del(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, ":3\r\n"), "write int");
+  match valkey_del(ref client, "k") {
+    Result.Ok(n) => { check(n == 3, "del count"); }
+    Result.Err(e) => { check(false, "del error: " + e); }
+  }
+  let want = resp(cmd2("DEL", "k"));
+  check(read_n(ref server, len(want)) == want, "del wire");
+}
+
+fn case_expire(port: int, exists: bool) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  if exists {
+    check(write_all(ref server, ":1\r\n"), "write expire 1");
+  } else {
+    check(write_all(ref server, ":0\r\n"), "write expire 0");
+  }
+  let key = "k";
+  if !exists { key = "gone"; }
+  match valkey_expire(ref client, key, 30) {
+    Result.Ok(ok) => { check(ok == exists, "expire result"); }
+    Result.Err(e) => { check(false, "expire error: " + e); }
+  }
+  let want = resp(cmd3("EXPIRE", key, "30"));
+  check(read_n(ref server, len(want)) == want, "expire wire");
+}
+
+fn case_incr(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, ":42\r\n"), "write incr");
+  match valkey_incr(ref client, "counter") {
+    Result.Ok(n) => { check(n == 42, "incr value"); }
+    Result.Err(e) => { check(false, "incr error: " + e); }
+  }
+  let want = resp(cmd2("INCR", "counter"));
+  check(read_n(ref server, len(want)) == want, "incr wire");
+}
+
+fn case_smembers(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, "*2\r\n$1\r\na\r\n$1\r\nb\r\n"), "write array");
+  match valkey_smembers(ref client, "set") {
+    Result.Ok(v) => { check(v == "a\nb", "smembers value: " + v); }
+    Result.Err(e) => { check(false, "smembers error: " + e); }
+  }
+  let want = resp(cmd2("SMEMBERS", "set"));
+  check(read_n(ref server, len(want)) == want, "smembers wire");
+}
+
+fn case_sadd_srem(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, ":1\r\n"), "write sadd");
+  match valkey_sadd(ref client, "set", "a") {
+    Result.Ok(n) => { check(n == 1, "sadd added"); }
+    Result.Err(e) => { check(false, "sadd error: " + e); }
+  }
+  let want = resp(cmd3("SADD", "set", "a"));
+  check(read_n(ref server, len(want)) == want, "sadd wire");
+}
+
+fn case_srem(port: int) {
+  let listener = listen_on(port);
+  let client = connect_to(port);
+  let server = accept_on(listener);
+  check(write_all(ref server, ":0\r\n"), "write srem");
+  match valkey_srem(ref client, "set", "a") {
+    Result.Ok(n) => { check(n == 0, "srem removed nothing"); }
+    Result.Err(e) => { check(false, "srem error: " + e); }
+  }
+  let want = resp(cmd3("SREM", "set", "a"));
+  check(read_n(ref server, len(want)) == want, "srem wire");
+}
+
+fn main() {
+  case_ping(41000);
+  case_get_hit(41001);
+  case_get_miss(41002);
+  case_set_ex(41003);
+  case_error(41004);
+  case_del(41005);
+  case_expire(41006, true);
+  case_expire(41007, false);
+  case_incr(41008);
+  case_smembers(41009);
+  case_sadd_srem(41010);
+  case_srem(41011);
+  print("ok");
+}

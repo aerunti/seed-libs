@@ -457,6 +457,20 @@ pub fn web_auth_postgres_libpq_sessions_cleanup(conn: int,
   return Result.Ok(db_result_row_count(ref result));
 }
 
+/// Revokes every live session of a user and reports how many were revoked.
+pub fn web_auth_postgres_libpq_sessions_revoke_user(conn: int, user_id: int,
+    now: int) -> Result[int, string] {
+  if user_id <= 0 || now < 0 { return Result.Err("invalid session revoke fields"); }
+  let params = web_auth_pgcore_params2(db_int(user_id), db_int(now));
+  let result = pgf_run(conn,
+      "UPDATE seedweb_sessions SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2 RETURNING token_hash",
+      params);
+  if !db_result_ok(ref result) {
+    return Result.Err("session revoke failed: " + db_result_error(ref result));
+  }
+  return Result.Ok(db_result_row_count(ref result));
+}
+
 /// Checks whether a source address can attempt another login in the current window.
 pub fn web_auth_postgres_libpq_login_allowed(conn: int, client_key: string,
     now: int, max_attempts: int, ref retry_after: int)
