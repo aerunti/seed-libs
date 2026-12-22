@@ -279,6 +279,20 @@ int64_t sgp_window_show(int64_t platform, int64_t window, int64_t visible) {
   return 0;
 }
 
+// Client extent of a raw Win32 window handle, packed as width | height << 16.
+// The legacy shim owns the main window during the layout migration, so its
+// HWND is measured here without adding anything to the frozen shim.
+int64_t sgp_window_client_extent(int64_t window_handle) {
+  HWND handle = (HWND)(intptr_t)window_handle;
+  RECT client;
+  if (!handle || !IsWindow(handle) || !GetClientRect(handle, &client)) return -1;
+  int64_t width = client.right - client.left;
+  int64_t height = client.bottom - client.top;
+  if (width < 0) width = 0;
+  if (height < 0) height = 0;
+  return width | (height << 16);
+}
+
 int64_t sgp_window_move(int64_t platform, int64_t window, int64_t x, int64_t y,
                         int64_t width, int64_t height) {
   (void)platform;

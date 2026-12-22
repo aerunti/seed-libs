@@ -1,0 +1,4505 @@
+// seed_gui_backend/portable.sd — target-neutral gui_* backend logic.
+//
+// Imported by seed_gui_backend/linux.sd (X11 target override) and
+// seed_gui_backend/macos.sd (AppKit target override). The portable model lives
+// in seed-libs/gui_core; native window, text, focus, DPI and pixel readback
+// live in seed-libs/gui_platform. This file only maps handles, keys and events
+// between the two. Backends may add target test hooks in their own file.
+
+import "../../../gui_core/src/gui_core.sd";
+import "../../../gui_platform/src/gui_platform.sd";
+import "../../../gui_native_bridge/src/gui_native_bridge.sd";
+import "../../../text/src/text.sd";
+import "terminal_emulator.sd";
+
+// The Seed subset allows globals only from int/string literals or Lists, so
+// the persistent state is kept in List slots (one element for GuiState and
+// growth-by-index tables for native window handles).
+let G_PLATFORM = -1;
+let G_STATE = List[GuiState]();
+let G_WIN_NATIVE = List[int]();
+let G_WIDGET_NATIVE = List[int]();
+let G_TEXT_SCROLL = List[int]();
+let G_TEXT_SCROLL_X = List[int]();
+let G_DOC_KEY = List[string]();
+let G_DOC_DIRTY = List[int]();
+let G_DOC_PENDING = List[int]();
+let G_REC_LOADED = 0;
+let G_REC_LOAD_COUNT = 0;
+let G_REC_WRITE_ERROR = 0;
+let G_REC_TRUNCATED = 0;
+let G_REC_KEYS = List[string]();
+let G_REC_TEXTS = List[string]();
+let G_REC_DIRTY = List[int]();
+let G_REC_RECOVERED = List[int]();
+
+// Portable terminal surface state (shared by the Linux/macOS backend). The
+// scalar metadata lives in PortableTerminal; cell grids/history use flat
+// per-slot lists so the Seed aggregate copy path stays trivial.
+
+let TERMINAL_TOTAL_ROWS = 450;
+let TERMINAL_COPY_CHAR = 0x110001;
+let TERMINAL_PASTE_CHAR = 0x110002;
+
+// Shared editor surface state (undo/redo snapshots, diagnostics, hover and
+// completion popups, settings and split-view link).
+let ED_HISTORY_DEPTH = 64;
+let ED_TEXT_LIMIT = 4194304;
+let G_ED_UNDO = List[string]();
+let G_ED_REDO = List[string]();
+let G_ED_UNDO_COUNT = List[int]();
+let G_ED_REDO_COUNT = List[int]();
+let G_ED_DIAG = List[string]();
+let G_ED_ZOOM = 100;
+let G_ED_WORD_WRAP = 1;
+let G_ED_TAB_SIZE = 4;
+let G_ED_INSERT_SPACES = 1;
+let G_ED_HOVER_WIDGET = 0;
+let G_ED_HOVER_LINE = 0;
+let G_ED_HOVER_COLUMN = 0;
+let G_ED_HOVER_TEXT = "";
+let G_ED_COMPLETION_WIDGET = 0;
+let G_ED_COMPLETION_COUNT = 0;
+let G_ED_COMPLETION_SELECTED = -1;
+let G_ED_FIND_QUERY = "";
+let G_ED_FIND_CASE = 0;
+let G_ED_FIND_WORD = 0;
+let G_ED_LAST_MATCH_START = -1;
+let G_ED_LAST_MATCH_END = -1;
+let G_ED_LINK_PRIMARY = 0;
+let G_ED_LINK_SECONDARY = 0;
+
+// Platform accessibility state flags (shared with native shims).
+let A11Y_STATE_FOCUSABLE = 1;
+let A11Y_STATE_FOCUSED = 2;
+let A11Y_STATE_VISIBLE = 4;
+let A11Y_STATE_EDITABLE = 8;
+let A11Y_STATE_READONLY = 16;
+let A11Y_STATE_SELECTABLE = 32;
+let A11Y_STATE_DISABLED = 64;
+let A11Y_STATE_CHECKED = 256;
+let A11Y_STATE_CHECKABLE = 512;
+
+// Last pointer position reported by the platform, in the coordinate space of
+// the widget under the pointer.
+let G_POINTER = List[int]();
+
+fn linux_pointer_set(x: int, y: int) {
+  while len(G_POINTER) < 2 { push(ref G_POINTER, 0); }
+  set(ref G_POINTER, 0, x);
+  set(ref G_POINTER, 1, y);
+}
+
+pub fn backend_pointer_position(axis: int) -> int {
+  if axis != 0 && axis != 1 { return -1; }
+  if len(G_POINTER) < 2 { return 0; }
+  return get(ref G_POINTER, axis);
+}
+
+fn linux_state() -> GuiState {
+  if len(G_STATE) == 0 { push(ref G_STATE, gui_core_new()); }
+  return get(ref G_STATE, 0);
+}
+
+fn linux_store(s: GuiState) {
+  if len(G_STATE) == 0 {
+    push(ref G_STATE, s);
+    return;
+  }
+  set(ref G_STATE, 0, s);
+}
+
+pub fn backend_test_platform() -> int {
+  return linux_platform();
+}
+
+fn linux_platform() -> int {
+  if G_PLATFORM >= 0 { return G_PLATFORM; }
+  match gui_platform_open() {
+    Result.Ok(value) => { G_PLATFORM = value; }
+    Result.Err(_) => { G_PLATFORM = -1; }
+  }
+  return G_PLATFORM;
+}
+
+fn linux_ignore(result: Result[int, string]) {
+  match result {
+    Result.Ok(_) => { }
+    Result.Err(_) => { }
+  }
+}
+
+fn linux_native_at(ref list: List[int], index: int) -> int {
+  if index >= 0 && index < len(list) { return get(ref list, index); }
+  return 0;
+}
+
+fn linux_native_set(ref list: List[int], index: int, value: int) {
+  while len(list) <= index { push(ref list, 0); }
+  set(ref list, index, value);
+}
+
+fn linux_region_name(region: int) -> string {
+  if region == 0 { return "explorer"; }
+  if region == 1 { return "editor"; }
+  if region == 2 { return "agent"; }
+  if region == 3 { return "terminal"; }
+  if region == 4 { return "preview"; }
+  return "";
+}
+
+fn linux_kind_color(kind: int) -> int {
+  if kind == GUI_PANEL { return 0xE8E8E8; }
+  if kind == GUI_BUTTON { return 0xD0D0D0; }
+  if kind == GUI_LIST { return 0xFFFFFF; }
+  if kind == GUI_TABS { return 0xE0E0E0; }
+  if kind == GUI_STATUS { return 0xF0F0F0; }
+  if kind == GUI_IMAGE { return 0x3366CC; }
+  return 0xFFFFFF;
+}
+
+fn linux_disabled_color(color: int) -> int {
+  let r = (color >> 16) & 255;
+  let g = (color >> 8) & 255;
+  let b = color & 255;
+  let lum = (r * 77 + g * 150 + b * 29) / 256;
+  let c = lum * 3 / 4;
+  return (c << 16) | (c << 8) | c;
+}
+
+fn linux_draw_text(platform: int, xid: int, x: int, y: int, text: string,
+    disabled: bool) {
+  if disabled {
+    linux_ignore(gui_platform_window_text_rgb(platform, xid, x, y, 0x808080,
+      text));
+  } else {
+    linux_ignore(gui_platform_window_text(platform, xid, x, y, text));
+  }
+}
+
+fn linux_mask_text(text: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if (b & 0xC0) != 0x80 { out = out + "*"; }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn linux_drop_last_char(text: string) -> string {
+  if len(text) == 0 { return text; }
+  let end = len(text) - 1;
+  while end > 0 && (byte_at(text, end) & 0xC0) == 0x80 { end = end - 1; }
+  return text[0 .. end];
+}
+
+fn portable_text_lines(text: string) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b == 13 {
+      push(ref out, text[start .. i]);
+      if i + 1 < len(text) && byte_at(text, i + 1) == 10 {
+        i = i + 2;
+      } else {
+        i = i + 1;
+      }
+      start = i;
+      continue;
+    }
+    if b == 10 {
+      push(ref out, text[start .. i]);
+      i = i + 1;
+      start = i;
+      continue;
+    }
+    i = i + 1;
+  }
+  push(ref out, text[start .. len(text)]);
+  return out;
+}
+
+fn portable_text_rows(height: int) -> int {
+  if height <= 18 { return 1; }
+  let rows = (height - 18 + 15) / 16;
+  if rows < 1 { rows = 1; }
+  return rows;
+}
+
+fn portable_text_scroll_get(index: int) -> int {
+  if index >= 0 && index < len(G_TEXT_SCROLL) {
+    return get(ref G_TEXT_SCROLL, index);
+  }
+  return 0;
+}
+
+fn portable_text_scroll_set(index: int, value: int) {
+  while len(G_TEXT_SCROLL) <= index { push(ref G_TEXT_SCROLL, 0); }
+  set(ref G_TEXT_SCROLL, index, value);
+}
+
+fn portable_text_scroll_x_get(index: int) -> int {
+  if index >= 0 && index < len(G_TEXT_SCROLL_X) {
+    return get(ref G_TEXT_SCROLL_X, index);
+  }
+  return 0;
+}
+
+fn portable_text_scroll_x_set(index: int, value: int) {
+  while len(G_TEXT_SCROLL_X) <= index { push(ref G_TEXT_SCROLL_X, 0); }
+  set(ref G_TEXT_SCROLL_X, index, value);
+}
+
+fn portable_text_visible_cols(width: int) -> int {
+  let cols = (width - 8) / 8;
+  if cols < 1 { cols = 1; }
+  return cols;
+}
+
+fn portable_text_max_line_cols(lines: List[string]) -> int {
+  let max_len = 0;
+  let i = 0;
+  while i < len(lines) {
+    let line_len = portable_cp_count(get(ref lines, i));
+    if line_len > max_len { max_len = line_len; }
+    i = i + 1;
+  }
+  return max_len;
+}
+
+fn portable_text_scroll_x_to_col(widget: int, col: int) {
+  let s = linux_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return; }
+  let w = get(ref s.widgets, index);
+  if w.kind != GUI_TEXT { return; }
+  let lines = portable_text_lines(w.text);
+  let max_len = portable_text_max_line_cols(lines);
+  let visible = portable_text_visible_cols(w.width);
+  let max_left = max_len - visible;
+  if max_left < 0 { max_left = 0; }
+  let left = portable_text_scroll_x_get(index);
+  if left < 0 { left = 0; }
+  if left > max_left { left = max_left; }
+  if col < 0 { col = 0; }
+  if col > max_len { col = max_len; }
+  if col < left {
+    left = col;
+  } else if col >= left + visible {
+    left = col - visible + 1;
+  }
+  if left < 0 { left = 0; }
+  if left > max_left { left = max_left; }
+  portable_text_scroll_x_set(index, left);
+}
+
+fn portable_text_scroll_to_position(widget: int, line: int, col: int) {
+  if line >= 0 { portable_text_scroll_to_line(widget, line); }
+  if col >= 0 { portable_text_scroll_x_to_col(widget, col); }
+}
+
+fn portable_style_render_size(style: GuiTextStyle) -> int {
+  let size = style.size;
+  if text_contains(style.style, "superscript") ||
+     text_contains(style.style, "subscript") {
+    size = size * 2 / 3;
+    if size < 8 { size = 8; }
+  }
+  return size;
+}
+
+fn portable_line_heights(text: string,
+    styles: List[GuiTextStyle]) -> List[int] {
+  let lines = portable_text_lines(text);
+  let offsets = portable_line_offsets(text);
+  let heights = List[int]();
+  let li = 0;
+  while li < len(lines) {
+    let h = 16;
+    if len(styles) > 0 {
+      let start = 0;
+      if li < len(offsets) { start = get(ref offsets, li); }
+      let end = start + portable_cp_count(get(ref lines, li));
+      let si = 0;
+      while si < len(styles) {
+        let st = get(ref styles, si);
+        if st.end > start && st.start < end {
+          let effective = portable_style_render_size(st);
+          if effective > h { h = effective; }
+        }
+        si = si + 1;
+      }
+    }
+    push(ref heights, h);
+    li = li + 1;
+  }
+  return heights;
+}
+
+fn portable_fit_lines(heights: List[int], top: int, height: int) -> int {
+  let available = height - 4;
+  if available < 1 { available = 1; }
+  let used = 0;
+  let count = 0;
+  let i = top;
+  while i < len(heights) {
+    let h = get(ref heights, i);
+    if count > 0 && used + h > available { break; }
+    used = used + h;
+    count = count + 1;
+    i = i + 1;
+    if used > available && count == 1 { break; }
+  }
+  if count == 0 { count = 1; }
+  return count;
+}
+
+fn portable_text_scroll_to_line(widget: int, line_index: int) {
+  let s = linux_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return; }
+  let w = get(ref s.widgets, index);
+  if w.kind != GUI_TEXT { return; }
+  let lines = portable_text_lines(w.text);
+  let heights = portable_line_heights(w.text, w.text_styles);
+  let fit = portable_fit_lines(heights, 0, w.height);
+  let max_top = len(lines) - fit;
+  if max_top < 0 { max_top = 0; }
+  let top = portable_text_scroll_get(index);
+  if top < 0 { top = 0; }
+  if top > max_top { top = max_top; }
+  if line_index < 0 { line_index = 0; }
+  if line_index >= len(lines) { line_index = len(lines) - 1; }
+  if line_index < top {
+    top = line_index;
+  } else {
+    while top < line_index {
+      let visible = portable_fit_lines(heights, top, w.height);
+      if line_index < top + visible { break; }
+      top = top + 1;
+    }
+  }
+  if top < 0 { top = 0; }
+  if top > max_top { top = max_top; }
+  portable_text_scroll_set(index, top);
+}
+
+fn portable_cp_count(text: string) -> int {
+  let count = 0;
+  let i = 0;
+  while i < len(text) {
+    if (byte_at(text, i) & 0xC0) != 0x80 { count = count + 1; }
+    i = i + 1;
+  }
+  return count;
+}
+
+fn portable_line_offsets(text: string) -> List[int] {
+  let out = List[int]();
+  push(ref out, 0);
+  let i = 0;
+  let cp = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b == 13 {
+      cp = cp + 1;
+      i = i + 1;
+      if i < len(text) && byte_at(text, i) == 10 {
+        cp = cp + 1;
+        i = i + 1;
+      }
+      push(ref out, cp);
+    } else if b == 10 {
+      cp = cp + 1;
+      i = i + 1;
+      push(ref out, cp);
+    } else {
+      if (b & 0xC0) != 0x80 { cp = cp + 1; }
+      i = i + 1;
+    }
+  }
+  return out;
+}
+
+fn portable_utf8_slice(text: string, start_cp: int, end_cp: int) -> string {
+  if end_cp <= start_cp { return ""; }
+  let cp = 0;
+  let i = 0;
+  while i < len(text) && cp < start_cp {
+    i = i + 1;
+    while i < len(text) && (byte_at(text, i) & 0xC0) == 0x80 { i = i + 1; }
+    cp = cp + 1;
+  }
+  let start_byte = i;
+  while i < len(text) && cp < end_cp {
+    i = i + 1;
+    while i < len(text) && (byte_at(text, i) & 0xC0) == 0x80 { i = i + 1; }
+    cp = cp + 1;
+  }
+  return text[start_byte .. i];
+}
+
+fn portable_measure_text(platform: int, text: string) -> int {
+  if len(text) == 0 { return 0; }
+  match gui_platform_text_width(platform, text) {
+    Result.Ok(value) => { if value > 0 { return value; } }
+    Result.Err(_) => { }
+  }
+  return portable_cp_count(text) * 8;
+}
+
+fn portable_measure_styled_text(platform: int, text: string, family: string,
+    size: int, weight: int, italic: bool, underline: bool,
+    strike: bool) -> int {
+  if len(text) == 0 { return 0; }
+  match gui_platform_text_run_width(platform, text, family, size, weight,
+      italic, underline, strike) {
+    Result.Ok(value) => { if value > 0 { return value; } }
+    Result.Err(_) => { }
+  }
+  return portable_measure_text(platform, text);
+}
+
+fn portable_draw_styled_line(platform: int, xid: int, x: int, y: int,
+    line: string, line_start: int, styles: List[GuiTextStyle],
+    disabled: bool, line_height: int) {
+  let total = portable_cp_count(line);
+  let pos = 0;
+  let cursor_x = x;
+  while pos < total {
+    let active = -1;
+    let boundary = total;
+    let j = 0;
+    while j < len(styles) {
+      let st = get(ref styles, j);
+      let rel_start = st.start - line_start;
+      let rel_end = st.end - line_start;
+      if rel_end <= pos { j = j + 1; continue; }
+      if rel_start > pos {
+        if rel_start < boundary { boundary = rel_start; }
+        break;
+      }
+      active = j;
+      if rel_end < boundary { boundary = rel_end; }
+      break;
+    }
+    if boundary <= pos { boundary = pos + 1; }
+    if boundary > total { boundary = total; }
+    let segment = portable_utf8_slice(line, pos, boundary);
+    let fg = 0;
+    let bg = -1;
+    let vertical = 0;
+    let styled = active >= 0;
+    let family = "";
+    let size = 12;
+    let layout_size = 12;
+    let weight = 400;
+    let italic = false;
+    let underline = false;
+    let strike = false;
+    if styled {
+      let st = get(ref styles, active);
+      if st.color >= 0 { fg = st.color; }
+      if st.background >= 0 { bg = st.background; }
+      family = st.family;
+      size = st.size;
+      layout_size = st.size;
+      weight = st.weight;
+      italic = text_contains(st.style, "italic") ||
+        text_contains(st.style, "oblique");
+      underline = text_contains(st.style, "underline");
+      strike = text_contains(st.style, "strikethrough");
+      if text_contains(st.style, "superscript") ||
+         text_contains(st.style, "subscript") {
+        size = layout_size * 2 / 3;
+        if size < 8 { size = 8; }
+        if text_contains(st.style, "superscript") {
+          vertical = 0 - (layout_size / 2);
+        } else {
+          vertical = layout_size / 2;
+        }
+      }
+    }
+    if disabled { fg = 0x808080; }
+    let width = 0;
+    if styled {
+      width = portable_measure_styled_text(platform, segment, family, size,
+        weight, italic, underline, strike);
+    } else {
+      width = portable_measure_text(platform, segment);
+    }
+    if bg >= 0 {
+      let bg_height = line_height;
+      let min_height = layout_size + 2;
+      if bg_height < min_height { bg_height = min_height; }
+      linux_ignore(gui_platform_window_fill_rect(platform, xid, cursor_x,
+        y - bg_height + 2, width, bg_height, bg));
+    }
+    if styled {
+      match gui_platform_window_text_run(platform, xid, cursor_x,
+          y + vertical, fg, segment, family, size, weight, italic, underline,
+          strike) {
+        Result.Ok(_) => { }
+        Result.Err(_) => {
+          linux_ignore(gui_platform_window_text_rgb(platform, xid, cursor_x,
+            y + vertical, fg, segment));
+        }
+      }
+    } else {
+      linux_ignore(gui_platform_window_text_rgb(platform, xid, cursor_x,
+        y + vertical, fg, segment));
+    }
+    cursor_x = cursor_x + width;
+    pos = boundary;
+  }
+}
+
+fn linux_draw_widget(platform: int, widget: int) {
+  let s = linux_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return; }
+  let w = get(ref s.widgets, index);
+  let xid = linux_native_at(ref G_WIDGET_NATIVE, index);
+  if xid == 0 { return; }
+  let disabled = !w.enabled;
+  let color = w.background;
+  if color == 0 { color = linux_kind_color(w.kind); }
+  if disabled { color = linux_disabled_color(color); }
+  linux_ignore(gui_platform_window_fill(platform, xid, color));
+  if w.kind == GUI_LIST || w.kind == GUI_TABS {
+    if len(w.items) > 0 {
+      let j = 0;
+      while j < len(w.items) {
+        let line = get(ref w.items, j);
+        let chosen = w.selected == j;
+        let sj = 0;
+        while sj < len(w.selected_items) {
+          if get(ref w.selected_items, sj) == j { chosen = true; }
+          sj = sj + 1;
+        }
+        if chosen { line = "* " + line; }
+        linux_draw_text(platform, xid, 4, 18 + j * 18, line, disabled);
+        j = j + 1;
+      }
+      return;
+    }
+  }
+  if w.kind == GUI_TEXT && index < len(G_TERM_SURFACE) &&
+     get(ref G_TERM_SURFACE, index) != 0 {
+    let screen = "";
+    match backend_widget_terminal_readback(widget) {
+      Result.Ok(value) => { screen = value; }
+      Result.Err(_) => { screen = ""; }
+    }
+    let lines = text_lines(screen);
+    let row = 0;
+    while row < len(lines) && row * 16 + 16 <= w.height {
+      linux_draw_text(platform, xid, 4, 16 + row * 16,
+        get(ref lines, row), disabled);
+      row = row + 1;
+    }
+    return;
+  }
+  if w.masked || w.kind == GUI_PASSWORD {
+    linux_draw_text(platform, xid, 4, 18, linux_mask_text(w.text), disabled);
+    return;
+  }
+  if w.kind == GUI_PANEL { return; }
+  if w.kind == GUI_TEXT {
+    if len(w.text) > 0 {
+      let lines = portable_text_lines(w.text);
+      let heights = portable_line_heights(w.text, w.text_styles);
+      let fit_top = portable_fit_lines(heights, 0, w.height);
+      let max_top = len(lines) - fit_top;
+      if max_top < 0 { max_top = 0; }
+      let top = portable_text_scroll_get(index);
+      if top < 0 { top = 0; }
+      if top > max_top { top = max_top; }
+      portable_text_scroll_set(index, top);
+      let visible_cols = portable_text_visible_cols(w.width);
+      let max_cols = portable_text_max_line_cols(lines);
+      let max_left = max_cols - visible_cols;
+      if max_left < 0 { max_left = 0; }
+      let left = portable_text_scroll_x_get(index);
+      if left < 0 { left = 0; }
+      if left > max_left { left = max_left; }
+      portable_text_scroll_x_set(index, left);
+      let draw_x = 4 - left * 8;
+      let fit = portable_fit_lines(heights, top, w.height);
+      let offsets = portable_line_offsets(w.text);
+      let running_y = 2;
+      let li = 0;
+      while li < len(lines) {
+        let y = -20000;
+        if li >= top {
+          if li < top + fit {
+            running_y = running_y + get(ref heights, li);
+            y = running_y;
+          } else {
+            y = 20000;
+          }
+        }
+        let line_text = get(ref lines, li);
+        if len(w.text_styles) > 0 {
+          let line_start = 0;
+          if li < len(offsets) { line_start = get(ref offsets, li); }
+          portable_draw_styled_line(platform, xid, draw_x, y, line_text,
+            line_start, w.text_styles, disabled, get(ref heights, li));
+        } else {
+          linux_draw_text(platform, xid, draw_x, y, line_text, disabled);
+        }
+        li = li + 1;
+      }
+    }
+    return;
+  }
+  if len(w.text) > 0 {
+    linux_draw_text(platform, xid, 4, 18, w.text, disabled);
+  }
+}
+
+fn portable_accessible_caret(text: string, cursor_line: int,
+    cursor_column: int) -> int {
+  let i = 0;
+  let offset = 0;
+  let line = 1;
+  let column = 1;
+  while i < len(text) {
+    if line == cursor_line && column == cursor_column { return offset; }
+    let b = byte_at(text, i);
+    if b == 10 {
+      line = line + 1;
+      column = 1;
+    } else if (b & 0xC0) != 0x80 {
+      column = column + 1;
+    }
+    if (b & 0xC0) != 0x80 { offset = offset + 1; }
+    i = i + 1;
+  }
+  return offset;
+}
+
+fn portable_sync_accessible(widget: int) {
+  let platform = linux_platform();
+  if platform < 0 { return; }
+  let s = linux_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return; }
+  let w = get(ref s.widgets, index);
+  let xid = linux_native_at(ref G_WIDGET_NATIVE, index);
+  if xid == 0 { return; }
+  let role = "";
+  match gui_core_widget_semantic_role(ref s, widget) {
+    Result.Ok(v) => { role = v; }
+    Result.Err(_) => { return; }
+  }
+  let label = "";
+  match gui_core_widget_semantic_label(ref s, widget) {
+    Result.Ok(v) => { label = v; }
+    Result.Err(_) => { return; }
+  }
+  let actions = 0;
+  match gui_core_widget_semantic_actions(ref s, widget) {
+    Result.Ok(v) => { actions = v; }
+    Result.Err(_) => { actions = 0; }
+  }
+  let flags = 0;
+  if (actions & GUI_SEMANTIC_ACTION_FOCUS) != 0 {
+    flags = flags | A11Y_STATE_FOCUSABLE;
+  }
+  if w.window >= 1 && w.window <= len(s.windows) {
+    let win = get(ref s.windows, w.window - 1);
+    if win.focused == widget { flags = flags | A11Y_STATE_FOCUSED; }
+  }
+  if w.visible { flags = flags | A11Y_STATE_VISIBLE; }
+  if !w.enabled { flags = flags | A11Y_STATE_DISABLED; }
+  if w.kind == GUI_TEXT || w.kind == GUI_PASSWORD {
+    if w.readonly { flags = flags | A11Y_STATE_READONLY; }
+    else { flags = flags | A11Y_STATE_EDITABLE; }
+  }
+  if w.kind == GUI_LIST || w.kind == GUI_TABS {
+    flags = flags | A11Y_STATE_SELECTABLE;
+  }
+  if w.kind == GUI_BUTTON && w.checkable {
+    flags = flags | A11Y_STATE_CHECKABLE;
+    if w.checked { flags = flags | A11Y_STATE_CHECKED; }
+  }
+  linux_ignore(gui_platform_window_accessible(platform, xid, role, label,
+    w.tooltip, w.language));
+  linux_ignore(gui_platform_window_accessible_state(platform, xid, flags,
+    actions));
+  if w.kind == GUI_TEXT || w.kind == GUI_PASSWORD {
+    let exposed = w.text;
+    if w.masked || w.kind == GUI_PASSWORD {
+      exposed = linux_mask_text(w.text);
+    }
+    let caret = portable_accessible_caret(w.text, w.cursor_line,
+      w.cursor_column);
+    linux_ignore(gui_platform_window_accessible_text(platform, xid, exposed,
+      caret));
+    let styles = "";
+    let si = 0;
+    while si < len(w.text_styles) {
+      let st = get(ref w.text_styles, si);
+      if si > 0 { styles = styles + "\n"; }
+      styles = styles + str(st.start) + "\t" + str(st.end) + "\t" +
+        st.family + "\t" + str(st.size) + "\t" + str(st.weight) + "\t" +
+        st.style + "\t" + str(st.color) + "\t" + str(st.background);
+      si = si + 1;
+    }
+    linux_ignore(gui_platform_window_accessible_styles(platform, xid, styles));
+    if w.kind == GUI_TEXT {
+      linux_ignore(gui_platform_window_accessible_scroll(platform, xid,
+        portable_text_scroll_get(index), portable_text_scroll_x_get(index)));
+    }
+  }
+  if w.kind == GUI_LIST || w.kind == GUI_TABS {
+    let selected = "";
+    let si = 0;
+    while si < len(w.selected_items) {
+      if si > 0 { selected = selected + ","; }
+      selected = selected + str(get(ref w.selected_items, si));
+      si = si + 1;
+    }
+    if len(selected) == 0 { selected = str(w.selected); }
+    let items = selected + str(rune(0));
+    let li = 0;
+    while li < len(w.items) {
+      items = items + get(ref w.items, li) + str(rune(0));
+      li = li + 1;
+    }
+    linux_ignore(gui_platform_window_accessible_items(platform, xid, items));
+  }
+  let relations = "";
+  if w.labeled_by > 0 {
+    let target_index = w.labeled_by - GUI_WIDGET_BASE;
+    if target_index >= 0 && target_index < len(s.widgets) {
+      let target_xid = linux_native_at(ref G_WIDGET_NATIVE, target_index);
+      if target_xid != 0 {
+        relations = relations + "2\t" + str(target_xid) + "\n";
+      }
+    }
+  }
+  if w.described_by > 0 {
+    let target_index = w.described_by - GUI_WIDGET_BASE;
+    if target_index >= 0 && target_index < len(s.widgets) {
+      let target_xid = linux_native_at(ref G_WIDGET_NATIVE, target_index);
+      if target_xid != 0 {
+        relations = relations + "18\t" + str(target_xid) + "\n";
+      }
+    }
+  }
+  if w.flows_to > 0 {
+    let target_index = w.flows_to - GUI_WIDGET_BASE;
+    if target_index >= 0 && target_index < len(s.widgets) {
+      let target_xid = linux_native_at(ref G_WIDGET_NATIVE, target_index);
+      if target_xid != 0 {
+        relations = relations + "10\t" + str(target_xid) + "\n";
+      }
+    }
+  }
+  if w.controller_for > 0 {
+    let target_index = w.controller_for - GUI_WIDGET_BASE;
+    if target_index >= 0 && target_index < len(s.widgets) {
+      let target_xid = linux_native_at(ref G_WIDGET_NATIVE, target_index);
+      if target_xid != 0 {
+        relations = relations + "3\t" + str(target_xid) + "\n";
+      }
+    }
+  }
+  let relation_index = 0;
+  while relation_index < len(s.widgets) {
+    let other = get(ref s.widgets, relation_index);
+    let other_xid = linux_native_at(ref G_WIDGET_NATIVE, relation_index);
+    if other_xid != 0 {
+      if other.labeled_by == widget {
+        relations = relations + "1\t" + str(other_xid) + "\n";
+      }
+      if other.described_by == widget {
+        relations = relations + "17\t" + str(other_xid) + "\n";
+      }
+      if other.flows_to == widget {
+        relations = relations + "11\t" + str(other_xid) + "\n";
+      }
+      if other.controller_for == widget {
+        relations = relations + "4\t" + str(other_xid) + "\n";
+      }
+    }
+    relation_index = relation_index + 1;
+  }
+  linux_ignore(gui_platform_window_accessible_relations(platform, xid,
+    relations));
+}
+
+fn portable_sync_accessibility_window(window: int) {
+  let s = linux_state();
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.window == window { portable_sync_accessible(GUI_WIDGET_BASE + i); }
+    i = i + 1;
+  }
+}
+
+fn portable_widget_window(widget: int) -> int {
+  let s = linux_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return 0; }
+  let w = get(ref s.widgets, index);
+  return w.window;
+}
+
+fn linux_sync_widget(widget: int) {
+  linux_sync_widget_offset(widget, 0, 0);
+}
+
+// Native children are positioned relative to their parent, while model bounds
+// are window-absolute; the offset is the parent origin.
+fn linux_sync_widget_offset(widget: int, dx: int, dy: int) {
+  let platform = linux_platform();
+  if platform < 0 { return; }
+  let s = linux_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return; }
+  let w = get(ref s.widgets, index);
+  let xid = linux_native_at(ref G_WIDGET_NATIVE, index);
+  if xid == 0 { return; }
+  linux_ignore(gui_platform_window_move(platform, xid, w.x - dx, w.y - dy,
+    w.width, w.height));
+  linux_ignore(gui_platform_window_show(platform, xid, w.visible));
+  linux_draw_widget(platform, widget);
+  portable_sync_accessible(widget);
+  linux_ignore(gui_platform_flush(platform));
+}
+
+fn linux_sync_stack_children(s: GuiState, panel: int) {
+  let panel_rect = get(ref s.widgets, panel - GUI_WIDGET_BASE);
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.parent == panel && !w.layout_only {
+      linux_sync_widget_offset(GUI_WIDGET_BASE + i, panel_rect.x, panel_rect.y);
+    }
+    i = i + 1;
+  }
+}
+
+fn linux_sync_layout(window: int) {
+  let platform = linux_platform();
+  if platform < 0 { return; }
+  let s = linux_state();
+  match gui_core_layout_apply(ref s, window) {
+    Result.Ok(_) => { linux_store(s); }
+    Result.Err(_) => { }
+  }
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.window == window { linux_sync_widget(GUI_WIDGET_BASE + i); }
+    i = i + 1;
+  }
+  linux_ignore(gui_platform_flush(platform));
+}
+
+fn linux_widget_for_native(xid: int) -> int {
+  let i = 0;
+  while i < len(G_WIDGET_NATIVE) {
+    if get(ref G_WIDGET_NATIVE, i) == xid { return GUI_WIDGET_BASE + i; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn linux_widget_window(ref s: GuiState, widget: int) -> int {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return 0; }
+  let w = get(ref s.widgets, index);
+  return w.window;
+}
+
+pub fn backend_test_native_window(window: int) -> int {
+  return linux_native_at(ref G_WIN_NATIVE, window - 1);
+}
+
+fn linux_window_for_native(xid: int) -> int {
+  let i = 0;
+  while i < len(G_WIN_NATIVE) {
+    if get(ref G_WIN_NATIVE, i) == xid { return i + 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn linux_create_window(title: string, width: int, height: int,
+                       visible: bool) -> Result[int, string] {
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no X11 display available"); }
+  let s = linux_state();
+  let window = 0;
+  match gui_core_window_create(ref s, title, width, height) {
+    Result.Ok(value) => { window = value; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  linux_store(s);
+  let xid = 0;
+  match gui_platform_window_create(platform, 0, 0, 0, width, height) {
+    Result.Ok(value) => { xid = value; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  linux_native_set(ref G_WIN_NATIVE, window - 1, xid);
+  linux_ignore(gui_platform_window_title(platform, xid, title));
+  linux_ignore(gui_platform_window_close_protocol(platform, xid));
+  if visible { linux_ignore(gui_platform_window_show(platform, xid, true)); }
+  linux_ignore(gui_platform_flush(platform));
+  return Result.Ok(window);
+}
+
+pub fn backend_window_create(title: string, width: int,
+                             height: int) -> Result[int, string] {
+  return linux_create_window(title, width, height, true);
+}
+
+pub fn backend_window_create_hidden(title: string, width: int,
+                                    height: int) -> Result[int, string] {
+  return linux_create_window(title, width, height, false);
+}
+
+pub fn backend_window_show(window: int) -> Result[int, string] {
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no X11 display available"); }
+  let xid = linux_native_at(ref G_WIN_NATIVE, window - 1);
+  if xid == 0 { return Result.Err("invalid window"); }
+  linux_ignore(gui_platform_window_show(platform, xid, true));
+  linux_ignore(gui_platform_flush(platform));
+  return Result.Ok(0);
+}
+
+pub fn backend_window_run(window: int) -> Result[int, string] {
+  while true {
+    match backend_window_next_event(window) {
+      Result.Ok(kind) => {
+        if kind == GUI_EVENT_CLOSED { return Result.Ok(0); }
+      }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  return Result.Ok(0);
+}
+
+fn portable_apply_focus_target(platform: int, event_xid: int) -> bool {
+  let target = linux_widget_for_native(event_xid);
+  if target == 0 { return false; }
+  let index = target - GUI_WIDGET_BASE;
+  let s = linux_state();
+  if index < 0 || index >= len(s.widgets) { return false; }
+  let w = get(ref s.widgets, index);
+  if !w.enabled || !w.visible { return false; }
+  let actions = 0;
+  match gui_core_widget_semantic_actions(ref s, target) {
+    Result.Ok(value) => { actions = value; }
+    Result.Err(_) => { return false; }
+  }
+  if (actions & GUI_SEMANTIC_ACTION_FOCUS) == 0 { return false; }
+  match gui_core_widget_focus(ref s, target) {
+    Result.Ok(_) => {
+      linux_store(s);
+      linux_ignore(gui_platform_window_focus(platform, event_xid));
+      portable_sync_accessibility_window(w.window);
+      return true;
+    }
+    Result.Err(_) => { return false; }
+  }
+  return false;
+}
+
+pub fn backend_window_next_event(window: int) -> Result[int, string] {
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no display available"); }
+  let s = linux_state();
+  let queued = 0;
+  match gui_core_next_event(ref s, window) {
+    Result.Ok(value) => { queued = value; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  if queued != 0 {
+    linux_store(s);
+    return Result.Ok(queued);
+  }
+  while true {
+    let kind = 0;
+    match gui_platform_next_event(platform) {
+      Result.Ok(value) => { kind = value; }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+    let event_xid = 0;
+    match gui_platform_event_window(platform) {
+      Result.Ok(value) => { event_xid = value; }
+      Result.Err(_) => { event_xid = 0; }
+    }
+    if kind == 2 {
+      let changed = linux_window_for_native(event_xid);
+      if changed > 0 {
+        let new_width = 0;
+        let new_height = 0;
+        match gui_platform_event_x(platform) {
+          Result.Ok(value) => { new_width = value; }
+          Result.Err(_) => { new_width = 0; }
+        }
+        match gui_platform_event_y(platform) {
+          Result.Ok(value) => { new_height = value; }
+          Result.Err(_) => { new_height = 0; }
+        }
+        match gui_core_window_resize(ref s, changed, new_width, new_height) {
+          Result.Ok(_) => { linux_store(s); linux_sync_layout(changed); }
+          Result.Err(_) => { }
+        }
+      }
+      continue;
+    }
+    if kind == 3 {
+      let closed_window = 0;
+      if event_xid == 0 {
+        closed_window = window;
+      } else {
+        let found = linux_window_for_native(event_xid);
+        if found > 0 {
+          closed_window = found;
+        } else {
+          let own_root = linux_native_at(ref G_WIN_NATIVE, window - 1);
+          if event_xid == own_root { closed_window = window; }
+        }
+      }
+      if closed_window >= 1 && closed_window <= len(s.windows) {
+        linux_ignore(gui_core_post_event(ref s, closed_window, GUI_EVENT_CLOSED, 0));
+        linux_store(s);
+        if closed_window == window {
+          match gui_core_next_event(ref s, window) {
+            Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+            Result.Err(e) => { return Result.Err(e); }
+          }
+        }
+      }
+      continue;
+    }
+    if kind == 12 {
+      let ignored = portable_apply_focus_target(platform, event_xid);
+      continue;
+    }
+    if kind == 15 {
+      let target = linux_widget_for_native(event_xid);
+      if target != 0 {
+        let index = target - GUI_WIDGET_BASE;
+        if index >= 0 && index < len(s.widgets) &&
+           get(ref s.widgets, index).kind == GUI_TEXT {
+          let line = 0;
+          let col = 0;
+          match gui_platform_event_x(platform) {
+            Result.Ok(value) => { line = value; }
+            Result.Err(_) => { line = 0; }
+          }
+          match gui_platform_event_y(platform) {
+            Result.Ok(value) => { col = value; }
+            Result.Err(_) => { col = 0; }
+          }
+          portable_text_scroll_to_position(target, line, col);
+          linux_sync_widget(target);
+        }
+      }
+      continue;
+    }
+    if kind == 18 {
+      let target = linux_widget_for_native(event_xid);
+      if target != 0 {
+        let index = target - GUI_WIDGET_BASE;
+        if index >= 0 && index < len(s.widgets) &&
+           get(ref s.widgets, index).kind == GUI_TEXT {
+          let top = 0;
+          let left = 0;
+          match gui_platform_event_x(platform) {
+            Result.Ok(value) => { top = value; }
+            Result.Err(_) => { top = 0; }
+          }
+          match gui_platform_event_y(platform) {
+            Result.Ok(value) => { left = value; }
+            Result.Err(_) => { left = 0; }
+          }
+          let w = get(ref s.widgets, index);
+          let lines = portable_text_lines(w.text);
+          let heights = portable_line_heights(w.text, w.text_styles);
+          let fit = portable_fit_lines(heights, 0, w.height);
+          let max_top = len(lines) - fit;
+          if max_top < 0 { max_top = 0; }
+          let max_len = portable_text_max_line_cols(lines);
+          let visible = portable_text_visible_cols(w.width);
+          let max_left = max_len - visible;
+          if max_left < 0 { max_left = 0; }
+          if top < 0 { top = 0; }
+          if top > max_top { top = max_top; }
+          if left < 0 { left = 0; }
+          if left > max_left { left = max_left; }
+          portable_text_scroll_set(index, top);
+          portable_text_scroll_x_set(index, left);
+          linux_sync_widget(target);
+        }
+      }
+      continue;
+    }
+    if kind == 16 || kind == 17 {
+      let target = linux_widget_for_native(event_xid);
+      if target != 0 {
+        let index = target - GUI_WIDGET_BASE;
+        if index >= 0 && index < len(s.widgets) {
+          let w = get(ref s.widgets, index);
+          let evx = 0;
+          let evy = 0;
+          match gui_platform_event_x(platform) {
+            Result.Ok(value) => { evx = value; }
+            Result.Err(_) => { evx = 0; }
+          }
+          match gui_platform_event_y(platform) {
+            Result.Ok(value) => { evy = value; }
+            Result.Err(_) => { evy = 0; }
+          }
+          let nx = w.x;
+          let ny = w.y;
+          let nw = w.width;
+          let nh = w.height;
+          if kind == 16 {
+            nx = evx;
+            ny = evy;
+          } else {
+            nw = evx;
+            nh = evy;
+          }
+          match gui_core_widget_set_bounds(ref s, target, nx, ny, nw, nh) {
+            Result.Ok(_) => {
+              linux_store(s);
+              linux_sync_widget(target);
+            }
+            Result.Err(_) => { }
+          }
+        }
+      }
+      continue;
+    }
+    if kind == 14 {
+      let target = linux_widget_for_native(event_xid);
+      if target != 0 {
+        let index = target - GUI_WIDGET_BASE;
+        if index >= 0 && index < len(s.widgets) {
+          let w = get(ref s.widgets, index);
+          if w.enabled && w.visible &&
+             (w.kind == GUI_LIST || w.kind == GUI_TABS) {
+            let item_index = 0;
+            match gui_platform_event_x(platform) {
+              Result.Ok(value) => { item_index = value; }
+              Result.Err(_) => { item_index = 0; }
+            }
+            let old = w.selected;
+            match gui_core_list_set_selected(ref s, target, item_index) {
+              Result.Ok(_) => {
+                let changed_w = get(ref s.widgets, index);
+                if changed_w.selected != old {
+                  linux_ignore(gui_core_post_event(ref s, w.window,
+                    GUI_EVENT_LIST_SELECTION, target));
+                }
+                linux_ignore(gui_core_post_event(ref s, w.window,
+                  GUI_EVENT_LIST_ACTIVATE, target));
+                linux_store(s);
+                linux_sync_widget(target);
+                if w.window == window {
+                  match gui_core_next_event(ref s, window) {
+                    Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                    Result.Err(e) => { return Result.Err(e); }
+                  }
+                }
+              }
+              Result.Err(_) => { }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if kind == 13 {
+      let target = linux_widget_for_native(event_xid);
+      if target != 0 {
+        let index = target - GUI_WIDGET_BASE;
+        if index >= 0 && index < len(s.widgets) {
+          let w = get(ref s.widgets, index);
+          if w.enabled && (w.kind == GUI_LIST || w.kind == GUI_TABS) {
+            let op = 0;
+            let item_index = 0;
+            match gui_platform_event_x(platform) {
+              Result.Ok(value) => { op = value; }
+              Result.Err(_) => { op = 0; }
+            }
+            match gui_platform_event_y(platform) {
+              Result.Ok(value) => { item_index = value; }
+              Result.Err(_) => { item_index = 0; }
+            }
+            let old = w.selected;
+            let updated = 0;
+            if op == 1 {
+              match gui_core_list_set_selected(ref s, target, item_index) {
+                Result.Ok(_) => { updated = 1; }
+                Result.Err(_) => { }
+              }
+            } else if op == 2 {
+              match gui_core_list_clear_selection(ref s, target) {
+                Result.Ok(_) => { updated = 1; }
+                Result.Err(_) => { }
+              }
+            } else if op == 3 {
+              match gui_core_list_select_all(ref s, target) {
+                Result.Ok(_) => { updated = 1; }
+                Result.Err(_) => { }
+              }
+            }
+            if updated != 0 {
+              let changed_w = get(ref s.widgets, index);
+              let changed = changed_w.selected != old ||
+                len(changed_w.selected_items) != len(w.selected_items);
+              if changed {
+                linux_ignore(gui_core_post_event(ref s, w.window,
+                  GUI_EVENT_LIST_SELECTION, target));
+              }
+              linux_store(s);
+              linux_sync_widget(target);
+              if changed && w.window == window {
+                match gui_core_next_event(ref s, window) {
+                  Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                  Result.Err(e) => { return Result.Err(e); }
+                }
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if kind == 7 || kind == 8 {
+      let target = linux_widget_for_native(event_xid);
+      let ex = 0;
+      let ey = 0;
+      match gui_platform_event_x(platform) {
+        Result.Ok(value) => { ex = value; }
+        Result.Err(_) => { ex = 0; }
+      }
+      match gui_platform_event_y(platform) {
+        Result.Ok(value) => { ey = value; }
+        Result.Err(_) => { ey = 0; }
+      }
+      linux_pointer_set(ex, ey);
+      let term_index = portable_term_surface_index(target);
+      if term_index >= 0 && get(ref G_TERM_SEL_ACTIVE, term_index) != 0 {
+        let row = 0;
+        let col = 0;
+        portable_term_mouse_cell(term_index, ex, ey, ref row, ref col);
+        set(ref G_TERM_SEL_END_ROW, term_index, row);
+        set(ref G_TERM_SEL_END_COL, term_index, col);
+        linux_sync_widget(target);
+      } else if target != 0 {
+        let event_kind = GUI_EVENT_POINTER_DRAG;
+        if kind == 8 { event_kind = GUI_EVENT_POINTER_RELEASE; }
+        linux_ignore(gui_core_post_event(ref s, window, event_kind, target));
+      }
+      continue;
+    }
+    if kind == 1 {
+      let target = linux_widget_for_native(event_xid);
+      let px = 0;
+      let py = 0;
+      match gui_platform_event_x(platform) {
+        Result.Ok(value) => { px = value; }
+        Result.Err(_) => { }
+      }
+      match gui_platform_event_y(platform) {
+        Result.Ok(value) => { py = value; }
+        Result.Err(_) => { }
+      }
+      linux_pointer_set(px, py);
+      if target != 0 {
+        let target_index = target - GUI_WIDGET_BASE;
+        if target_index >= 0 && target_index < len(s.widgets) &&
+           !get(ref s.widgets, target_index).enabled {
+          continue;
+        }
+        let term_index = portable_term_surface_index(target);
+        if term_index >= 0 {
+          let ex = 0;
+          let ey = 0;
+          match gui_platform_event_x(platform) {
+            Result.Ok(value) => { ex = value; }
+            Result.Err(_) => { ex = 0; }
+          }
+          match gui_platform_event_y(platform) {
+            Result.Ok(value) => { ey = value; }
+            Result.Err(_) => { ey = 0; }
+          }
+          let row = 0;
+          let col = 0;
+          portable_term_mouse_cell(term_index, ex, ey, ref row, ref col);
+          portable_term_grow(term_index);
+          set(ref G_TERM_SEL_ACTIVE, term_index, 1);
+          set(ref G_TERM_SEL_START_ROW, term_index, row);
+          set(ref G_TERM_SEL_START_COL, term_index, col);
+          set(ref G_TERM_SEL_END_ROW, term_index, row);
+          set(ref G_TERM_SEL_END_COL, term_index, col);
+          linux_ignore(gui_core_widget_focus(ref s, target));
+          linux_store(s);
+          linux_sync_widget(target);
+          continue;
+        }
+        let target_window = linux_widget_window(ref s, target);
+        if target_window > 0 {
+          let target_widget = get(ref s.widgets, target_index);
+          if target_widget.kind == GUI_BUTTON {
+            match gui_core_widget_activate(ref s, target) {
+              Result.Ok(_) => { }
+              Result.Err(_) => { }
+            }
+            linux_store(s);
+            linux_sync_widget(target);
+            portable_sync_accessible(target);
+          } else {
+            linux_ignore(gui_core_post_event(ref s, target_window,
+              GUI_EVENT_BUTTON_CLICK, target));
+            linux_store(s);
+          }
+          if target_window == window {
+            match gui_core_next_event(ref s, window) {
+              Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+              Result.Err(e) => { return Result.Err(e); }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if kind == 4 {
+      let target = linux_widget_for_native(event_xid);
+      if target == 0 {
+        let owner = get(ref s.windows, window - 1);
+        target = owner.focused;
+      }
+      if target != 0 {
+        let index = target - GUI_WIDGET_BASE;
+        if index >= 0 && index < len(s.widgets) {
+          let w = get(ref s.widgets, index);
+          if !w.enabled { continue; }
+          let target_window = w.window;
+          if w.kind == GUI_LIST || w.kind == GUI_TABS {
+            let character = 0;
+            match gui_platform_event_char(platform) {
+              Result.Ok(value) => { character = value; }
+              Result.Err(_) => { character = 0; }
+            }
+            let old = w.selected;
+            let moved = 0;
+            if character == 13 {
+              if old >= 0 && old < len(w.items) {
+                linux_ignore(gui_core_post_event(ref s, target_window,
+                  GUI_EVENT_LIST_ACTIVATE, target));
+                linux_store(s);
+                if target_window == window {
+                  match gui_core_next_event(ref s, window) {
+                    Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                    Result.Err(e) => { return Result.Err(e); }
+                  }
+                }
+              }
+              continue;
+            }
+            if character == 0xFF54 {
+              match gui_core_list_select_next(ref s, target, false) {
+                Result.Ok(next) => { if next != old { moved = 1; } }
+                Result.Err(_) => { }
+              }
+            } else if character == 0xFF52 {
+              match gui_core_list_select_prev(ref s, target, false) {
+                Result.Ok(next) => { if next != old { moved = 1; } }
+                Result.Err(_) => { }
+              }
+            }
+            if moved != 0 {
+              linux_store(s);
+              linux_sync_widget(target);
+              if target_window == window {
+                match gui_core_next_event(ref s, window) {
+                  Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                  Result.Err(e) => { return Result.Err(e); }
+                }
+              }
+            }
+            continue;
+          }
+          if w.kind == GUI_TEXT || w.kind == GUI_PASSWORD {
+            let character = 0;
+            match gui_platform_event_char(platform) {
+              Result.Ok(value) => { character = value; }
+              Result.Err(_) => { character = 0; }
+            }
+            let term_index = portable_term_surface_index(target);
+            if term_index >= 0 &&
+               (character == TERMINAL_COPY_CHAR ||
+                character == TERMINAL_PASTE_CHAR) {
+              if character == TERMINAL_COPY_CHAR {
+                let selected = portable_term_selection_text(term_index);
+                if len(selected) > 0 {
+                  linux_ignore(gui_platform_clipboard_set(platform, selected));
+                }
+              } else {
+                match gui_platform_clipboard_get(platform) {
+                  Result.Ok(clip) => {
+                    if len(clip) > 0 && len(clip) <= 1048576 {
+                      portable_term_grow(index);
+                      set(ref G_TERM_KEY, index, clip);
+                      linux_ignore(gui_core_post_event(ref s, target_window,
+                        GUI_EVENT_TERMINAL_INPUT, target));
+                      linux_store(s);
+                      if target_window == window {
+                        match gui_core_next_event(ref s, window) {
+                          Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                          Result.Err(e) => { return Result.Err(e); }
+                        }
+                      }
+                    }
+                  }
+                  Result.Err(_) => { }
+                }
+              }
+              continue;
+            }
+            if w.kind == GUI_TEXT && G_ED_COMPLETION_WIDGET != 0 &&
+               target == G_ED_COMPLETION_WIDGET {
+              if character == 0xFF54 {
+                if G_ED_COMPLETION_COUNT > 0 {
+                  if G_ED_COMPLETION_SELECTED < 0 {
+                    G_ED_COMPLETION_SELECTED = 0;
+                  } else if G_ED_COMPLETION_SELECTED + 1 < G_ED_COMPLETION_COUNT {
+                    G_ED_COMPLETION_SELECTED = G_ED_COMPLETION_SELECTED + 1;
+                  }
+                }
+                continue;
+              }
+              if character == 0xFF52 {
+                if G_ED_COMPLETION_SELECTED > 0 {
+                  G_ED_COMPLETION_SELECTED = G_ED_COMPLETION_SELECTED - 1;
+                }
+                continue;
+              }
+              if character == 13 || character == 9 {
+                if G_ED_COMPLETION_SELECTED < 0 &&
+                   G_ED_COMPLETION_COUNT > 0 {
+                  G_ED_COMPLETION_SELECTED = 0;
+                }
+                G_ED_COMPLETION_WIDGET = 0;
+                G_ED_COMPLETION_COUNT = 0;
+                linux_ignore(gui_core_post_event(ref s, target_window, 36,
+                  target));
+                linux_store(s);
+                if target_window == window {
+                  match gui_core_next_event(ref s, window) {
+                    Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                    Result.Err(e) => { return Result.Err(e); }
+                  }
+                }
+                continue;
+              }
+              if character == 27 {
+                G_ED_COMPLETION_SELECTED = -1;
+                G_ED_COMPLETION_WIDGET = 0;
+                G_ED_COMPLETION_COUNT = 0;
+                linux_ignore(gui_core_post_event(ref s, target_window, 37,
+                  target));
+                linux_store(s);
+                if target_window == window {
+                  match gui_core_next_event(ref s, window) {
+                    Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                    Result.Err(e) => { return Result.Err(e); }
+                  }
+                }
+                continue;
+              }
+            }
+            if w.kind == GUI_TEXT && index < len(G_TERM_INPUT) &&
+               get(ref G_TERM_INPUT, index) != 0 {
+              let sequence = portable_terminal_key_sequence(character);
+              if len(sequence) > 0 {
+                set(ref G_TERM_KEY, index, sequence);
+                linux_ignore(gui_core_post_event(ref s, target_window,
+                  GUI_EVENT_TERMINAL_INPUT, target));
+                linux_store(s);
+                if target_window == window {
+                  match gui_core_next_event(ref s, window) {
+                    Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                    Result.Err(e) => { return Result.Err(e); }
+                  }
+                }
+              }
+              continue;
+            }
+            let next_text = w.text;
+            let changed = 0;
+            if character == 3 || character == 24 {
+              // Ctrl+C / Ctrl+X. Masked fields never copy their plain text.
+              if !w.masked && w.kind != GUI_PASSWORD {
+                match gui_platform_clipboard_set(platform, w.text) {
+                  Result.Ok(_) => {
+                    if character == 24 && !w.readonly {
+                      next_text = "";
+                      changed = 1;
+                    }
+                  }
+                  Result.Err(_) => { }
+                }
+              }
+            } else if character == 22 {
+              // Ctrl+V inserts the plain-text clipboard at the caret (end of
+              // the portable model text) and never appends a control byte.
+              if !w.readonly {
+                match gui_platform_clipboard_get(platform) {
+                  Result.Ok(clip) => {
+                    if len(clip) > 0 {
+                      next_text = w.text + clip;
+                      changed = 1;
+                    }
+                  }
+                  Result.Err(_) => { }
+                }
+              }
+            } else if !w.readonly {
+              if character == 8 {
+                next_text = linux_drop_last_char(w.text);
+                changed = 1;
+              } else if character > 0 {
+                next_text = w.text + str(rune(character));
+                changed = 1;
+              }
+            }
+            if changed != 0 {
+              portable_ed_record_text(target, w.text);
+              linux_ignore(gui_core_widget_set_text(ref s, target, next_text));
+              linux_store(s);
+              linux_sync_widget(target);
+              portable_doc_user_changed(target);
+              linux_ignore(gui_core_post_event(ref s, target_window,
+                GUI_EVENT_TEXT_CHANGED, target));
+              linux_store(s);
+              if target_window == window {
+                match gui_core_next_event(ref s, window) {
+                  Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                  Result.Err(e) => { return Result.Err(e); }
+                }
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if kind == 9 {
+      let target = linux_widget_for_native(event_xid);
+      if target == 0 {
+        let owner = get(ref s.windows, window - 1);
+        target = owner.focused;
+      }
+      if target != 0 {
+        let index = target - GUI_WIDGET_BASE;
+        if index >= 0 && index < len(s.widgets) {
+          let w = get(ref s.widgets, index);
+          let target_window = w.window;
+          if !w.readonly && (w.kind == GUI_TEXT || w.kind == GUI_PASSWORD) {
+            let new_text = "";
+            match gui_platform_event_ime_text(platform) {
+              Result.Ok(value) => { new_text = value; }
+              Result.Err(_) => { new_text = ""; }
+            }
+            portable_ed_record_text(target, w.text);
+            linux_ignore(gui_core_widget_set_text(ref s, target, new_text));
+            linux_store(s);
+            linux_sync_widget(target);
+            portable_doc_user_changed(target);
+            linux_ignore(gui_core_post_event(ref s, target_window,
+              GUI_EVENT_TEXT_CHANGED, target));
+            linux_store(s);
+            if target_window == window {
+              match gui_core_next_event(ref s, window) {
+                Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                Result.Err(e) => { return Result.Err(e); }
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if kind == 5 {
+      let target = linux_widget_for_native(event_xid);
+      if target == 0 {
+        let owner = get(ref s.windows, window - 1);
+        target = owner.focused;
+      }
+      if target != 0 {
+        let index = target - GUI_WIDGET_BASE;
+        if index >= 0 && index < len(s.widgets) {
+          let w = get(ref s.widgets, index);
+          let target_window = w.window;
+          let ime_text = "";
+          match gui_platform_event_ime_text(platform) {
+            Result.Ok(value) => { ime_text = value; }
+            Result.Err(_) => { ime_text = ""; }
+          }
+          let ime_cursor = 0;
+          match gui_platform_event_ime_cursor(platform) {
+            Result.Ok(value) => { ime_cursor = value; }
+            Result.Err(_) => { ime_cursor = 0; }
+          }
+          let old_preedit = "";
+          match gui_core_widget_ime_preedit(ref s, target) {
+            Result.Ok(value) => { old_preedit = value; }
+            Result.Err(_) => { old_preedit = ""; }
+          }
+          let old_cursor = 0;
+          match gui_core_widget_ime_cursor(ref s, target) {
+            Result.Ok(value) => { old_cursor = value; }
+            Result.Err(_) => { old_cursor = 0; }
+          }
+          let changed = 0;
+          match gui_core_widget_ime_set_preedit(ref s, target, ime_text,
+              ime_cursor) {
+            Result.Ok(_) => {
+              if old_preedit != ime_text || old_cursor != ime_cursor {
+                changed = 1;
+              }
+            }
+            Result.Err(_) => {
+              if len(ime_text) == 0 {
+                match gui_core_widget_ime_cancel(ref s, target) {
+                  Result.Ok(_) => {
+                    if len(old_preedit) > 0 { changed = 1; }
+                  }
+                  Result.Err(_) => { }
+                }
+              }
+            }
+          }
+          linux_store(s);
+          if changed != 0 {
+            linux_ignore(gui_core_post_event(ref s, target_window,
+              GUI_EVENT_TEXT_CHANGED, target));
+            linux_store(s);
+            if target_window == window {
+              match gui_core_next_event(ref s, window) {
+                Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                Result.Err(e) => { return Result.Err(e); }
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if kind == 6 {
+      let target = linux_widget_for_native(event_xid);
+      if target == 0 {
+        let owner = get(ref s.windows, window - 1);
+        target = owner.focused;
+      }
+      if target != 0 {
+        let index = target - GUI_WIDGET_BASE;
+        if index >= 0 && index < len(s.widgets) {
+          let w = get(ref s.widgets, index);
+          let target_window = w.window;
+          if !w.readonly && (w.kind == GUI_TEXT || w.kind == GUI_PASSWORD) {
+            let commit_text = "";
+            match gui_platform_event_ime_text(platform) {
+              Result.Ok(value) => { commit_text = value; }
+              Result.Err(_) => { commit_text = ""; }
+            }
+            if len(commit_text) > 0 {
+              let new_text = w.text + commit_text;
+              linux_ignore(gui_core_widget_ime_cancel(ref s, target));
+              linux_ignore(gui_core_widget_set_text(ref s, target, new_text));
+              linux_store(s);
+              linux_sync_widget(target);
+              portable_doc_user_changed(target);
+              linux_ignore(gui_core_post_event(ref s, target_window,
+                GUI_EVENT_TEXT_CHANGED, target));
+              linux_store(s);
+              if target_window == window {
+                match gui_core_next_event(ref s, window) {
+                  Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                  Result.Err(e) => { return Result.Err(e); }
+                }
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+  }
+  return Result.Err("GUI event loop ended");
+}
+
+pub fn backend_window_event_target(window: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_event_target(ref s, window);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_menu_set_enabled(command: int, enabled: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_menu_set_enabled(ref s, command, enabled);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_window_size(window: int, axis: int) -> Result[int, string] {
+  if window <= 0 { return Result.Err("invalid window"); }
+  let s = linux_state();
+  if window > len(s.windows) { return Result.Err("invalid window"); }
+  let w = get(ref s.windows, window - 1);
+  if axis == 1 { return Result.Ok(w.height); }
+  return Result.Ok(w.width);
+}
+
+pub fn backend_window_region_size(window: int, region: int,
+                                  axis: int) -> Result[int, string] {
+  let s = linux_state();
+  let name = linux_region_name(region);
+  if len(name) == 0 { return Result.Err("unknown region"); }
+  let result = gui_core_window_region_size(ref s, window, name, axis);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_window_panel_visible(panel: int,
+                                    fallback: bool) -> Result[bool, string] {
+  let s = linux_state();
+  let result = gui_core_panel_visible(ref s, panel, fallback);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_window_set_panel_visible(panel: int,
+                                        visible: bool) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_set_panel_visible(ref s, panel, visible);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_window_close(window: int) -> Result[int, string] {
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no X11 display available"); }
+  let s = linux_state();
+  match gui_core_post_event(ref s, window, GUI_EVENT_CLOSED, 0) {
+    Result.Ok(_) => { }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  linux_store(s);
+  linux_ignore(gui_platform_flush(platform));
+  return Result.Ok(0);
+}
+
+pub fn backend_window_confirm_close(window: int) -> Result[int, string] {
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no X11 display available"); }
+  let xid = linux_native_at(ref G_WIN_NATIVE, window - 1);
+  let s = linux_state();
+  match gui_core_window_close(ref s, window) {
+    Result.Ok(_) => { }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  linux_store(s);
+  if xid != 0 { linux_ignore(gui_platform_window_destroy(platform, xid)); }
+  linux_ignore(gui_platform_flush(platform));
+  return Result.Ok(0);
+}
+
+pub fn backend_window_set_region(window: int, region: int,
+                                 widget: int) -> Result[int, string] {
+  let s = linux_state();
+  let name = linux_region_name(region);
+  if len(name) == 0 { return Result.Err("unknown region"); }
+  let result = gui_core_window_set_region(ref s, window, name, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_create(parent: int, kind: int,
+                             text: string) -> Result[int, string] {
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no X11 display available"); }
+  let s = linux_state();
+  let parent_xid = 0;
+  if parent >= 1 && parent <= len(s.windows) {
+    parent_xid = linux_native_at(ref G_WIN_NATIVE, parent - 1);
+  } else if parent >= GUI_WIDGET_BASE &&
+            parent < GUI_WIDGET_BASE + len(s.widgets) {
+    parent_xid = linux_native_at(ref G_WIDGET_NATIVE, parent - GUI_WIDGET_BASE);
+  } else {
+    return Result.Err("invalid widget parent");
+  }
+  if parent_xid == 0 { return Result.Err("parent has no native window"); }
+  let widget = 0;
+  match gui_core_widget_create_kind(ref s, parent, kind, text) {
+    Result.Ok(value) => { widget = value; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  linux_store(s);
+  let xid = 0;
+  match gui_platform_window_create(platform, parent_xid, 0, 0, 1, 1) {
+    Result.Ok(value) => { xid = value; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  linux_native_set(ref G_WIDGET_NATIVE, widget - GUI_WIDGET_BASE, xid);
+  linux_sync_widget(widget);
+  return Result.Ok(widget);
+}
+
+pub fn backend_widget_set_bounds(widget: int, x: int, y: int,
+                                 width: int, height: int) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_set_bounds(ref s, widget, x, y, width, height) {
+    Result.Ok(_) => { linux_store(s); linux_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget bounds failed");
+}
+
+pub fn backend_widget_set_layout(widget: int, anchor: int, x: int, y: int,
+                                 width: int, height: int) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_set_layout_code(ref s, widget, anchor, x, y,
+    width, height) {
+    Result.Ok(_) => { linux_store(s); linux_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget layout failed");
+}
+
+pub fn backend_widget_set_layout_only(widget: int, layout_only: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_set_layout_only(ref s, widget, layout_only) {
+    Result.Ok(_) => {
+      linux_store(s);
+      let platform = linux_platform();
+      let index = widget - GUI_WIDGET_BASE;
+      if platform >= 0 && index >= 0 && index < len(G_WIDGET_NATIVE) {
+        let xid = linux_native_at(ref G_WIDGET_NATIVE, index);
+        if xid != 0 {
+          linux_ignore(gui_platform_window_show(platform, xid, !layout_only));
+        }
+      }
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+}
+
+pub fn backend_widget_set_constraints(widget: int, min_w: int, min_h: int,
+    pref_w: int, pref_h: int, grow_w: int, grow_h: int, shrink: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_set_constraints(ref s, widget, min_w, min_h, pref_w,
+    pref_h, grow_w, grow_h, shrink) {
+    Result.Ok(_) => { linux_store(s); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget constraints failed");
+}
+
+fn portable_doc_index(widget: int) -> int {
+  return widget - GUI_WIDGET_BASE;
+}
+
+fn portable_doc_ensure(index: int) {
+  while len(G_DOC_KEY) <= index {
+    push(ref G_DOC_KEY, "");
+    push(ref G_DOC_DIRTY, 0);
+    push(ref G_DOC_PENDING, 0);
+  }
+}
+
+fn portable_rec_clear() {
+  while len(G_REC_KEYS) > 0 { pop(ref G_REC_KEYS); }
+  while len(G_REC_TEXTS) > 0 { pop(ref G_REC_TEXTS); }
+  while len(G_REC_DIRTY) > 0 { pop(ref G_REC_DIRTY); }
+  while len(G_REC_RECOVERED) > 0 { pop(ref G_REC_RECOVERED); }
+}
+
+fn portable_rec_find(key: string) -> int {
+  let i = 0;
+  while i < len(G_REC_KEYS) {
+    if len(get(ref G_REC_KEYS, i)) > 0 && get(ref G_REC_KEYS, i) == key {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn portable_rec_slot(key: string) -> int {
+  let found = portable_rec_find(key);
+  if found >= 0 { return found; }
+  let empty = 0;
+  while empty < len(G_REC_KEYS) {
+    if len(get(ref G_REC_KEYS, empty)) == 0 { return empty; }
+    empty = empty + 1;
+  }
+  push(ref G_REC_KEYS, key);
+  push(ref G_REC_TEXTS, "");
+  push(ref G_REC_DIRTY, 0);
+  push(ref G_REC_RECOVERED, 0);
+  return len(G_REC_KEYS) - 1;
+}
+
+fn portable_doc_capture(widget: int) {
+  let index = portable_doc_index(widget);
+  if index < 0 || index >= len(G_DOC_KEY) { return; }
+  let key = get(ref G_DOC_KEY, index);
+  if len(key) == 0 { return; }
+  let s = linux_state();
+  if index >= len(s.widgets) { return; }
+  let w = get(ref s.widgets, index);
+  let slot = portable_rec_slot(key);
+  set(ref G_REC_KEYS, slot, key);
+  set(ref G_REC_TEXTS, slot, w.text);
+  set(ref G_REC_DIRTY, slot, get(ref G_DOC_DIRTY, index));
+}
+
+// Marks a document buffer dirty after a user edit and refreshes the journal so
+// a crash preserves the latest typed/cut/pasted text.
+fn portable_doc_user_changed(widget: int) {
+  let index = portable_doc_index(widget);
+  let wrote_journal = 0;
+  if index >= 0 && index < len(G_DOC_KEY) {
+    let key = get(ref G_DOC_KEY, index);
+    if len(key) > 0 {
+      set(ref G_DOC_DIRTY, index, 1);
+      portable_doc_capture(widget);
+      let slot = portable_rec_find(key);
+      if slot >= 0 {
+        set(ref G_REC_DIRTY, slot, 1);
+        wrote_journal = 1;
+      }
+    }
+  }
+  portable_ed_sync_linked_after_change(widget);
+  if wrote_journal != 0 { portable_recovery_write(); }
+}
+
+pub fn backend_widget_set_text(widget: int, text: string) -> Result[int, string] {
+  let index = portable_doc_index(widget);
+  portable_doc_ensure(index);
+  if index >= 0 {
+    if get(ref G_DOC_PENDING, index) != 0 {
+      set(ref G_DOC_PENDING, index, 0);
+      let key = get(ref G_DOC_KEY, index);
+      let slot = portable_rec_find(key);
+      if slot >= 0 {
+        text = get(ref G_REC_TEXTS, slot);
+        set(ref G_DOC_DIRTY, index, get(ref G_REC_DIRTY, slot));
+      }
+    }
+  }
+  let s = linux_state();
+  match gui_core_widget_set_text(ref s, widget, text) {
+    Result.Ok(_) => {
+      linux_store(s);
+      portable_ed_clear_history(index);
+      portable_text_scroll_set(widget - GUI_WIDGET_BASE, 0);
+      portable_text_scroll_x_set(widget - GUI_WIDGET_BASE, 0);
+      linux_sync_widget(widget);
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget text failed");
+}
+
+pub fn backend_widget_set_tooltip(widget: int, text: string)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_tooltip(ref s, widget, text);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_glyph(widget: int, text: string)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_glyph(ref s, widget, text);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_symbol_font(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_symbol_font(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_background(widget: int, color: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_set_background(ref s, widget, color) {
+    Result.Ok(_) => { linux_store(s); linux_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget background failed");
+}
+
+pub fn backend_widget_set_image(widget: int, path: string)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_image(ref s, widget, path);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_readonly(widget: int, readonly: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_readonly(ref s, widget, readonly);
+  linux_store(s);
+  match result {
+    Result.Ok(_) => { portable_sync_accessible(widget); }
+    Result.Err(_) => { }
+  }
+  return result;
+}
+
+pub fn backend_widget_set_enabled(widget: int, enabled: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_enabled(ref s, widget, enabled);
+  linux_store(s);
+  match result {
+    Result.Ok(_) => { linux_sync_widget(widget); }
+    Result.Err(_) => { }
+  }
+  return result;
+}
+
+pub fn backend_widget_is_enabled(widget: int) -> Result[bool, string] {
+  let s = linux_state();
+  let result = gui_core_widget_is_enabled(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_checkable(widget: int, checkable: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_checkable(ref s, widget, checkable);
+  linux_store(s);
+  match result {
+    Result.Ok(_) => { portable_sync_accessible(widget); }
+    Result.Err(_) => { }
+  }
+  return result;
+}
+
+pub fn backend_widget_is_checkable(widget: int) -> Result[bool, string] {
+  let s = linux_state();
+  let result = gui_core_widget_is_checkable(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_checked(widget: int, checked: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_checked(ref s, widget, checked);
+  linux_store(s);
+  match result {
+    Result.Ok(_) => { portable_sync_accessible(widget); }
+    Result.Err(_) => { }
+  }
+  return result;
+}
+
+pub fn backend_widget_is_checked(widget: int) -> Result[bool, string] {
+  let s = linux_state();
+  let result = gui_core_widget_is_checked(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_code_surface(widget: int, enabled: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_code_surface(ref s, widget, enabled);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_language(widget: int, language: string)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_language(ref s, widget, language);
+  linux_store(s);
+  match result {
+    Result.Ok(_) => { portable_sync_accessible(widget); }
+    Result.Err(_) => { }
+  }
+  return result;
+}
+
+pub fn backend_widget_add_text_style(widget: int, start: int, end: int,
+    family: string, size: int, weight: int, style: string)
+  -> Result[int, string] {
+  return backend_widget_add_text_style_color(widget, start, end, family,
+    size, weight, style, -1);
+}
+
+pub fn backend_widget_add_text_style_color(widget: int, start: int, end: int,
+    family: string, size: int, weight: int, style: string, color: int)
+  -> Result[int, string] {
+  return backend_widget_add_text_style_colors(widget, start, end, family,
+    size, weight, style, color, -1);
+}
+
+pub fn backend_widget_add_text_style_colors(widget: int, start: int,
+    end: int, family: string, size: int, weight: int, style: string,
+    color: int, background: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_add_text_style_colors(ref s, widget, start,
+    end, family, size, weight, style, color, background);
+  linux_store(s);
+  match result {
+    Result.Ok(_) => { linux_sync_widget(widget); }
+    Result.Err(_) => { }
+  }
+  return result;
+}
+
+pub fn backend_widget_clear_text_styles(widget: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_clear_text_styles(ref s, widget);
+  linux_store(s);
+  match result {
+    Result.Ok(_) => { linux_sync_widget(widget); }
+    Result.Err(_) => { }
+  }
+  return result;
+}
+
+pub fn backend_widget_text_style_count(widget: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_text_style_count(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_cursor_position(widget: int, part: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_cursor_position(ref s, widget, part);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_password(widget: int, enabled: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_set_password(ref s, widget, enabled) {
+    Result.Ok(_) => { linux_store(s); linux_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget password state failed");
+}
+
+pub fn backend_widget_get_text(widget: int) -> Result[string, string] {
+  let s = linux_state();
+  let result = gui_core_widget_get_text(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_size(widget: int, axis: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_size(ref s, widget, axis);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_list_clear(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_list_clear(ref s, widget) {
+    Result.Ok(_) => { linux_store(s); linux_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("list clear failed");
+}
+
+pub fn backend_list_count(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_list_count(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_list_add(widget: int, text: string) -> Result[int, string] {
+  let s = linux_state();
+  let index = 0;
+  match gui_core_list_add(ref s, widget, text) {
+    Result.Ok(value) => { index = value; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  linux_store(s);
+  linux_sync_widget(widget);
+  return Result.Ok(index);
+}
+
+pub fn backend_list_set_item_text(widget: int, item_index: int, text: string)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_list_set_item_text(ref s, widget, item_index, text) {
+    Result.Ok(_) => { linux_store(s); linux_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("list item update failed");
+}
+
+pub fn backend_list_get_selected(widget: int) -> Result[string, string] {
+  let s = linux_state();
+  let result = gui_core_list_get_selected(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_list_set_selected(widget: int, item_index: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_list_set_selected(ref s, widget, item_index) {
+    Result.Ok(_) => { linux_store(s); linux_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("list selection failed");
+}
+
+pub fn backend_list_get_selected_index(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_list_get_selected_index(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_list_select_all(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_list_select_all(ref s, widget) {
+    Result.Ok(_) => {
+      linux_store(s);
+      linux_sync_widget(widget);
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("list select all failed");
+}
+
+pub fn backend_list_remove(widget: int, item_index: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_list_remove(ref s, widget, item_index) {
+    Result.Ok(_) => { linux_store(s); linux_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("list remove failed");
+}
+
+pub fn backend_widget_focus(widget: int) -> Result[int, string] {
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no X11 display available"); }
+  let s = linux_state();
+  match gui_core_widget_focus(ref s, widget) {
+    Result.Ok(_) => { linux_store(s); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  let xid = linux_native_at(ref G_WIDGET_NATIVE, widget - GUI_WIDGET_BASE);
+  if xid != 0 {
+    linux_ignore(gui_platform_window_focus(platform, xid));
+    linux_ignore(gui_platform_flush(platform));
+  }
+  portable_sync_accessibility_window(portable_widget_window(widget));
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_set_visible(widget: int, visible: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_set_visible(ref s, widget, visible) {
+    Result.Ok(_) => {
+      let panel = gui_core_stack_parent(ref s, widget);
+      if panel > 0 {
+        let ignored = gui_core_stack_reapply(ref s, widget);
+      }
+      linux_store(s);
+      linux_sync_widget(widget);
+      if panel > 0 { linux_sync_stack_children(s, panel); }
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget visibility failed");
+}
+
+pub fn backend_splitter_create(window: int, orientation: int, edge: int,
+    position: int, minimum: int, maximum: int) -> Result[int, string] {
+  let s = linux_state();
+  let orientation_name = "columns";
+  if orientation == 1 { orientation_name = "rows"; }
+  let edge_name = "leading";
+  if edge == 1 { edge_name = "trailing"; }
+  let result = gui_core_splitter_create(ref s, window, orientation_name, edge_name,
+    position, minimum, maximum);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_splitter_set_collapsed(window: int, splitter: int,
+    collapsed: bool) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_splitter_set_collapsed(ref s, window, splitter, collapsed) {
+    Result.Ok(_) => { linux_store(s); linux_sync_layout(window); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("splitter collapse failed");
+}
+
+pub fn backend_splitter_set_auto_collapse(window: int, splitter: int,
+    threshold: int) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_splitter_set_auto_collapse(ref s, window, splitter, threshold) {
+    Result.Ok(_) => { linux_store(s); linux_sync_layout(window); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("splitter auto-collapse failed");
+}
+
+pub fn backend_splitter_toggle(window: int, splitter: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_splitter_toggle(ref s, window, splitter) {
+    Result.Ok(_) => { linux_store(s); linux_sync_layout(window); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("splitter toggle failed");
+}
+
+pub fn backend_splitter_resize(window: int, splitter: int, delta: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_splitter_resize(ref s, window, splitter, delta) {
+    Result.Ok(_) => { linux_store(s); linux_sync_layout(window); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("splitter resize failed");
+}
+
+pub fn backend_splitter_is_collapsed(window: int, splitter: int)
+  -> Result[bool, string] {
+  if window <= 0 { return Result.Err("invalid window"); }
+  let s = linux_state();
+  let result = gui_core_splitter_collapsed(ref s, splitter);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_layout_leaf(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_layout_leaf(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_layout_split(window: int, orientation: int, splitter: int,
+    first: int, second: int) -> Result[int, string] {
+  let s = linux_state();
+  let orientation_name = "columns";
+  if orientation == 1 { orientation_name = "rows"; }
+  let result = gui_core_layout_split(ref s, window, orientation_name, splitter,
+    first, second);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_layout_set_root(window: int, node: int) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_layout_set_root(ref s, window, node) {
+    Result.Ok(_) => { linux_store(s); linux_sync_layout(window); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("layout root failed");
+}
+
+// Stacks are persisted in the model; syncing every child after the call keeps
+// native windows consistent with the computed rects.
+pub fn backend_layout_stack(panel: int, orientation: int, gap: int,
+    padding: int) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_layout_stack(ref s, panel, orientation, gap, padding) {
+    Result.Ok(placed) => {
+      linux_store(s);
+      linux_sync_stack_children(s, panel);
+      return Result.Ok(placed);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("stack layout failed");
+}
+
+pub fn backend_layout_refresh(window: int) -> int {
+  let s = linux_state();
+  let refreshed = 0;
+  let i = 0;
+  while i < len(s.stacks) {
+    let st = get(ref s.stacks, i);
+    let index = st.panel - GUI_WIDGET_BASE;
+    if index >= 0 && index < len(s.widgets) {
+      let owner = get(ref s.widgets, index);
+      if owner.window == window {
+        match gui_core_layout_stack(ref s, st.panel, st.orientation, st.gap,
+          st.padding) {
+          Result.Ok(_) => { refreshed = refreshed + 1; }
+          Result.Err(_) => { }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  linux_store(s);
+  let j = 0;
+  while j < len(s.stacks) {
+    let st = get(ref s.stacks, j);
+    let index = st.panel - GUI_WIDGET_BASE;
+    if index >= 0 && index < len(s.widgets) {
+      let owner = get(ref s.widgets, index);
+      if owner.window == window { linux_sync_stack_children(s, st.panel); }
+    }
+    j = j + 1;
+  }
+  return refreshed;
+}
+
+pub fn backend_layout_stack_resize(panel: int, boundary: int, delta: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_stack_resize(ref s, panel, boundary, delta) {
+    Result.Ok(size) => {
+      linux_store(s);
+      linux_sync_stack_children(s, panel);
+      return Result.Ok(size);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("stack resize failed");
+}
+
+
+pub fn backend_widget_semantic_role(widget: int) -> Result[string, string] {
+  let s = linux_state();
+  let result = gui_core_widget_semantic_role(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_set_labeled_by(widget: int, label_widget: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_labeled_by(ref s, widget, label_widget);
+  match result {
+    Result.Ok(_) => {
+      linux_store(s);
+      portable_sync_accessible(widget);
+      portable_sync_accessible(label_widget);
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget labeled-by relation failed");
+}
+
+pub fn backend_widget_set_controller_for(widget: int, target_widget: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_controller_for(ref s, widget, target_widget);
+  match result {
+    Result.Ok(_) => {
+      linux_store(s);
+      portable_sync_accessible(widget);
+      portable_sync_accessible(target_widget);
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget controller-for relation failed");
+}
+
+pub fn backend_widget_set_flows_to(widget: int, target_widget: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_flows_to(ref s, widget, target_widget);
+  match result {
+    Result.Ok(_) => {
+      linux_store(s);
+      portable_sync_accessible(widget);
+      portable_sync_accessible(target_widget);
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget flows-to relation failed");
+}
+
+pub fn backend_widget_set_described_by(widget: int, description_widget: int)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_set_described_by(ref s, widget,
+    description_widget);
+  match result {
+    Result.Ok(_) => {
+      linux_store(s);
+      portable_sync_accessible(widget);
+      portable_sync_accessible(description_widget);
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget described-by relation failed");
+}
+
+pub fn backend_widget_set_form_state(widget: int, required: bool,
+    data_valid: bool) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_set_form_state(ref s, widget, required, data_valid) {
+    Result.Ok(_) => {
+      linux_store(s);
+      portable_sync_accessible(widget);
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget form state update failed");
+}
+
+pub fn backend_widget_set_semantic_label(widget: int, label: string)
+  -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_set_semantic_label(ref s, widget, label) {
+    Result.Ok(_) => {
+      linux_store(s);
+      portable_sync_accessible(widget);
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget semantic label failed");
+}
+
+pub fn backend_widget_semantic_label(widget: int) -> Result[string, string] {
+  let s = linux_state();
+  let result = gui_core_widget_semantic_label(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_semantic_actions(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_semantic_actions(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_semantic_states(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_semantic_states(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_focusable(widget: int) -> Result[bool, string] {
+  let s = linux_state();
+  let result = gui_core_widget_focusable(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_focus_next(window: int, current: int, reverse: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_focus_next(ref s, window, current, reverse);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_semantic_snapshot(window: int) -> string {
+  let s = linux_state();
+  let result = gui_core_semantic_snapshot(ref s, window);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_ime_set_preedit(widget: int, text: string,
+    cursor: int) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_ime_set_preedit(ref s, widget, text, cursor) {
+    Result.Ok(_) => {
+      linux_store(s);
+      portable_sync_accessible(widget);
+      return Result.Ok(0);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget IME pre-edit failed");
+}
+
+pub fn backend_widget_ime_preedit(widget: int) -> Result[string, string] {
+  let s = linux_state();
+  let result = gui_core_widget_ime_preedit(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_ime_cursor(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  let result = gui_core_widget_ime_cursor(ref s, widget);
+  linux_store(s);
+  return result;
+}
+
+pub fn backend_widget_ime_commit(widget: int) -> Result[string, string] {
+  let s = linux_state();
+  let result = gui_core_widget_ime_commit(ref s, widget);
+  linux_store(s);
+  match result {
+    Result.Ok(value) => {
+      if len(value) > 0 { linux_sync_widget(widget); }
+      return Result.Ok(value);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget IME commit failed");
+}
+
+pub fn backend_widget_ime_cancel(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  match gui_core_widget_ime_cancel(ref s, widget) {
+    Result.Ok(_) => { linux_store(s); return Result.Ok(0); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("widget IME cancel failed");
+}
+
+// Test hooks for the Linux gate, mirroring seed_gui_test.sd on Windows.
+pub fn backend_test_snapshot(window: int) -> string {
+  let s = linux_state();
+  let result = gui_core_snapshot(ref s, window);
+  linux_store(s);
+  let i = 0;
+  while i < len(G_ED_DIAG) {
+    let ranges = get(ref G_ED_DIAG, i);
+    if len(ranges) > 0 {
+      result = result + "editor-diagnostics " + str(GUI_WIDGET_BASE + i) +
+        " " + ranges + str(rune(10));
+    }
+    i = i + 1;
+  }
+  if G_ED_HOVER_WIDGET != 0 {
+    result = result + "editor-hover " + str(G_ED_HOVER_WIDGET) + " " +
+      str(G_ED_HOVER_LINE) + ":" + str(G_ED_HOVER_COLUMN) + " " +
+      G_ED_HOVER_TEXT + str(rune(10));
+  }
+  if G_ED_COMPLETION_WIDGET != 0 {
+    result = result + "editor-completion " + str(G_ED_COMPLETION_WIDGET) +
+      " count=" + str(G_ED_COMPLETION_COUNT) + " selected=" +
+      str(G_ED_COMPLETION_SELECTED) + str(rune(10));
+  }
+  let terminal_index = 0;
+  while terminal_index < len(G_TERM_SEL_ACTIVE) {
+    if get(ref G_TERM_SEL_ACTIVE, terminal_index) != 0 {
+      result = result + "terminal-selection " +
+        str(GUI_WIDGET_BASE + terminal_index) + " " +
+        str(get(ref G_TERM_SEL_START_ROW, terminal_index)) + ":" +
+        str(get(ref G_TERM_SEL_START_COL, terminal_index)) + "-" +
+        str(get(ref G_TERM_SEL_END_ROW, terminal_index)) + ":" +
+        str(get(ref G_TERM_SEL_END_COL, terminal_index)) + str(rune(10));
+    }
+    terminal_index = terminal_index + 1;
+  }
+  return result;
+}
+
+pub fn backend_test_dpi() -> int {
+  let platform = linux_platform();
+  if platform < 0 { return -1; }
+  match gui_platform_dpi(platform) {
+    Result.Ok(value) => { return value; }
+    Result.Err(_) => { return -1; }
+  }
+  return -1;
+}
+
+pub fn backend_test_ime_mark(window: int, text: string, cursor: int)
+  -> Result[int, string] {
+  let native_window = backend_test_native_window(window);
+  if native_window == 0 { return Result.Err("invalid test window"); }
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no display available"); }
+  return gui_platform_test_ime_mark(platform, native_window, text, cursor);
+}
+
+pub fn backend_test_ime_compose(widget: int, text: string, cursor_chars: int)
+  -> Result[int, string] {
+  return Result.Err("native IMM32 IME hooks are Windows-only");
+}
+pub fn backend_test_ime_commit(widget: int, text: string)
+  -> Result[int, string] {
+  return Result.Err("native IMM32 IME hooks are Windows-only");
+}
+pub fn backend_test_ime_cancel(widget: int) -> Result[int, string] {
+  return Result.Err("native IMM32 IME hooks are Windows-only");
+}
+pub fn backend_test_ime_candidate_commit(widget: int, index: int)
+  -> Result[int, string] {
+  return Result.Err("native TSF candidate commit hook is Windows-only");
+}
+
+pub fn backend_test_native_widget(widget: int) -> int {
+  return 0;
+}
+
+pub fn backend_test_run_uia_probe(probe_path: string, widget: int,
+    new_text: string) -> Result[int, string] {
+  return Result.Err("external UIA probe is Windows-only");
+}
+
+pub fn backend_test_accessibility_snapshot(window: int) -> string {
+  let native_window = backend_test_native_window(window);
+  if native_window == 0 { return ""; }
+  let platform = linux_platform();
+  if platform < 0 { return ""; }
+  match gui_platform_test_accessibility_snapshot(platform, native_window) {
+    Result.Ok(value) => { return value; }
+    Result.Err(_) => { return ""; }
+  }
+  return "";
+}
+
+pub fn backend_test_accessibility_press(window: int, label: string)
+  -> Result[int, string] {
+  let native_window = backend_test_native_window(window);
+  if native_window == 0 { return Result.Err("invalid test window"); }
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no display available"); }
+  return gui_platform_test_accessibility_press(platform, native_window, label);
+}
+
+pub fn backend_test_accessibility_focus(window: int, label: string)
+  -> Result[int, string] {
+  let native_window = backend_test_native_window(window);
+  if native_window == 0 { return Result.Err("invalid test window"); }
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no display available"); }
+  let status = 0;
+  match gui_platform_test_accessibility_focus(platform, native_window,
+      label) {
+    Result.Ok(value) => { status = value; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  if status == 2 { return Result.Ok(0); }
+  let kind = 0;
+  match gui_platform_next_event(platform) {
+    Result.Ok(value) => { kind = value; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  if kind != 12 {
+    return Result.Err("accessibility focus did not queue a focus event");
+  }
+  let event_xid = 0;
+  match gui_platform_event_window(platform) {
+    Result.Ok(value) => { event_xid = value; }
+    Result.Err(_) => { event_xid = 0; }
+  }
+  if !portable_apply_focus_target(platform, event_xid) {
+    return Result.Err("accessibility focus target could not be focused");
+  }
+  return Result.Ok(0);
+}
+
+pub fn backend_test_text_width(text: string) -> int {
+  let platform = linux_platform();
+  if platform < 0 { return 0; }
+  return portable_measure_text(platform, text);
+}
+
+pub fn backend_test_text_run_width(text: string, family: string,
+    size: int, weight: int, italic: bool, underline: bool,
+    strike: bool) -> int {
+  let platform = linux_platform();
+  if platform < 0 { return 0; }
+  return portable_measure_styled_text(platform, text, family, size, weight,
+    italic, underline, strike);
+}
+
+pub fn backend_test_widget_pixel(widget: int, x: int, y: int) -> int {
+  let platform = linux_platform();
+  if platform < 0 { return -1; }
+  let xid = linux_native_at(ref G_WIDGET_NATIVE, widget - GUI_WIDGET_BASE);
+  if xid == 0 { return -1; }
+  linux_ignore(gui_platform_flush(platform));
+  match gui_platform_window_pixel(platform, xid, x, y) {
+    Result.Ok(value) => { return value; }
+    Result.Err(_) => { return -1; }
+  }
+  return -1;
+}
+
+
+// --- Session, workspace and bounded native state (UI3/UI4/UI6 slice) ---
+
+fn portable_strip_trailing_slash(path: string) -> string {
+  let end = len(path);
+  while end > 1 && byte_at(path, end - 1) == 47 { end = end - 1; }
+  return path[0 .. end];
+}
+
+fn portable_starts_with(s: string, prefix: string) -> bool {
+  if len(prefix) > len(s) { return false; }
+  let i = 0;
+  while i < len(prefix) {
+    if byte_at(s, i) != byte_at(prefix, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn portable_state_dir() -> string {
+  let override = env("SPROUT_STATE_DIR");
+  if len(override) > 0 { return override; }
+  let home = env("HOME");
+  if len(home) == 0 { return ".sprout"; }
+  let config = home + "/.config";
+  if !file_exists(config) { let ignored = mkdir(config); }
+  let directory = config + "/sprout";
+  if !file_exists(directory) { let ignored = mkdir(directory); }
+  return directory;
+}
+
+fn portable_session_path() -> string {
+  return portable_state_dir() + "/recent-session.txt";
+}
+
+pub fn backend_user_session_read() -> Result[string, string] {
+  let path = portable_session_path();
+  if !file_exists(path) { return Result.Ok(""); }
+  match try_read_file(path) {
+    Result.Ok(contents) => {
+      if len(contents) > 65536 {
+        return Result.Err("Recent-workspace session exceeds the 64 KiB read limit");
+      }
+      return Result.Ok(contents);
+    }
+    Result.Err(error) => {
+      return Result.Err("Could not read Sprout's recent-workspace session: " + error);
+    }
+  }
+  return Result.Err("Could not read Sprout's recent-workspace session");
+}
+
+pub fn backend_user_session_write(contents: string) -> Result[int, string] {
+  if len(contents) > 65536 { return Result.Err("Recent-workspace session exceeds 64 KiB"); }
+  let path = portable_session_path();
+  match try_open(path, "w") {
+    Result.Ok(handle) => {
+      if len(contents) > 0 {
+        let written = write(handle, contents);
+        if written != len(contents) {
+          let closed = try_close(handle);
+          return Result.Err("Could not write the complete recent-workspace session");
+        }
+      }
+      match try_close(handle) {
+        Result.Ok(_) => { return Result.Ok(0); }
+        Result.Err(error) => {
+          return Result.Err("Could not save Sprout's recent-workspace session: " + error);
+        }
+      }
+    }
+    Result.Err(error) => {
+      return Result.Err("Could not save Sprout's recent-workspace session: " + error);
+    }
+  }
+  return Result.Err("Could not save Sprout's recent-workspace session");
+}
+
+pub fn backend_create_workspace_entry(path: string, directory: bool)
+  -> Result[int, string] {
+  if len(path) == 0 { return Result.Err("Workspace path is empty"); }
+  if file_exists(path) { return Result.Err("An item with that name already exists"); }
+  if directory {
+    let status = mkdir(path);
+    if status != 0 || !file_exists(path) {
+      return Result.Err("The platform could not create the folder");
+    }
+    return Result.Ok(0);
+  }
+  match try_open(path, "w") {
+    Result.Ok(handle) => {
+      match try_close(handle) {
+        Result.Ok(_) => { return Result.Ok(0); }
+        Result.Err(error) => { return Result.Err("Could not create the file: " + error); }
+      }
+    }
+    Result.Err(error) => { return Result.Err("Could not create the file: " + error); }
+  }
+  return Result.Err("Could not create the file");
+}
+
+pub fn backend_move_workspace_entry(source: string, target: string)
+  -> Result[int, string] {
+  if !file_exists(source) { return Result.Err("Source path does not exist"); }
+  if file_exists(target) { return Result.Err("An item with that name already exists"); }
+  let status = rename(source, target);
+  if status != 0 || file_exists(source) || !file_exists(target) {
+    return Result.Err("The platform could not rename the item");
+  }
+  return Result.Ok(0);
+}
+
+pub fn backend_workspace_parent_in_root(root: string, parent: string)
+  -> Result[bool, string] {
+  let clean_root = portable_strip_trailing_slash(root);
+  let clean_parent = portable_strip_trailing_slash(parent);
+  if len(clean_root) == 0 || len(clean_parent) == 0 {
+    return Result.Err("Destination folder path is empty");
+  }
+  if clean_parent == clean_root { return Result.Ok(true); }
+  if len(clean_parent) <= len(clean_root) { return Result.Ok(false); }
+  if !portable_starts_with(clean_parent, clean_root) { return Result.Ok(false); }
+  return Result.Ok(byte_at(clean_parent, len(clean_root)) == 47);
+}
+
+pub fn backend_delete_workspace_entry(path: string, directory: bool)
+  -> Result[int, string] {
+  if !file_exists(path) { return Result.Err("Item no longer exists"); }
+  let status = remove(path);
+  if status != 0 || file_exists(path) {
+    if directory {
+      return Result.Err("Folder is not empty or could not be removed");
+    }
+    return Result.Err("The platform could not delete the item");
+  }
+  return Result.Ok(0);
+}
+
+fn portable_recovery_path() -> string {
+  return portable_state_dir() + "/recovery-v1.txt";
+}
+
+fn portable_recovery_temp_path() -> string {
+  return portable_state_dir() + "/recovery-v1.tmp";
+}
+
+fn portable_recovery_escape(text: string) -> string {
+  let out = "";
+  let start = 0;
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if b == 10 || b == 13 || b == 9 || b == 0 || b == 92 {
+      if i > start { out = out + text[start..i]; }
+      if b == 10 { out = out + "\\n"; }
+      else if b == 13 { out = out + "\\r"; }
+      else if b == 9 { out = out + "\\t"; }
+      else if b == 0 { out = out + "\\0"; }
+      else { out = out + "\\\\"; }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(text) { out = out + text[start..len(text)]; }
+  return out;
+}
+
+fn portable_recovery_unescape(text: string) -> Result[string, string] {
+  let out = "";
+  let start = 0;
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 92 {
+      if i > start { out = out + text[start..i]; }
+      if i + 1 >= len(text) { return Result.Err("truncated journal escape"); }
+      let e = byte_at(text, i + 1);
+      if e == 110 { out = out + str(rune(10)); }
+      else if e == 114 { out = out + str(rune(13)); }
+      else if e == 116 { out = out + str(rune(9)); }
+      else if e == 48 { out = out + str(rune(0)); }
+      else if e == 92 { out = out + str(rune(92)); }
+      else { return Result.Err("unknown journal escape"); }
+      i = i + 2;
+      start = i;
+    } else {
+      i = i + 1;
+    }
+  }
+  if start < len(text) { out = out + text[start..len(text)]; }
+  return Result.Ok(out);
+}
+
+fn portable_recovery_clear_loaded() {
+  portable_rec_clear();
+  G_REC_LOAD_COUNT = 0;
+}
+
+fn portable_recovery_load_file() -> int {
+  if G_REC_LOADED != 0 { return G_REC_LOAD_COUNT; }
+  G_REC_LOADED = 1;
+  let path = portable_recovery_path();
+  if !file_exists(path) {
+    G_REC_LOAD_COUNT = 0;
+    return 0;
+  }
+  let contents = "";
+  match try_read_file(path) {
+    Result.Ok(value) => { contents = value; }
+    Result.Err(_) => { G_REC_WRITE_ERROR = 1; return 0; }
+  }
+  if len(contents) > 33554432 {
+    let ignored_remove = remove(path);
+    G_REC_WRITE_ERROR = 1;
+    return 0;
+  }
+  let lines = text_split_all(contents, str(rune(10)));
+  let line_count = len(lines);
+  if line_count > 0 && len(get(ref lines, line_count - 1)) == 0 {
+    line_count = line_count - 1;
+  }
+  let valid = 1;
+  let count = 0;
+  if line_count < 2 || get(ref lines, 0) != "SPRTREC1" {
+    valid = 0;
+  }
+  if valid != 0 {
+    match text_to_int(get(ref lines, 1)) {
+      Option.Some(value) => { count = value; }
+      Option.None => { valid = 0; }
+    }
+  }
+  if valid != 0 && (count < 0 || count > 32 || line_count != 2 + count * 2) {
+    valid = 0;
+  }
+  if valid != 0 {
+    portable_rec_clear();
+    let i = 0;
+    while i < count && valid != 0 {
+      let key = "";
+      match portable_recovery_unescape(get(ref lines, 2 + i * 2)) {
+        Result.Ok(value) => { key = value; }
+        Result.Err(_) => { valid = 0; }
+      }
+      let text = "";
+      match portable_recovery_unescape(get(ref lines, 3 + i * 2)) {
+        Result.Ok(value) => { text = value; }
+        Result.Err(_) => { valid = 0; }
+      }
+      if valid != 0 {
+        let key_ok = text_starts_with(key, "L:") ||
+                     text_starts_with(key, "S:");
+        if len(key) < 3 || len(key) > 16384 || len(text) > 4194304 ||
+            !key_ok {
+          valid = 0;
+        }
+      }
+      if valid != 0 {
+        let slot = portable_rec_slot(key);
+        set(ref G_REC_KEYS, slot, key);
+        set(ref G_REC_TEXTS, slot, text);
+        set(ref G_REC_DIRTY, slot, 1);
+        set(ref G_REC_RECOVERED, slot, 1);
+      }
+      i = i + 1;
+    }
+  }
+  if valid == 0 {
+    portable_recovery_clear_loaded();
+    let ignored_remove = remove(path);
+    G_REC_WRITE_ERROR = 1;
+    return 0;
+  }
+  G_REC_LOAD_COUNT = count;
+  G_REC_WRITE_ERROR = 0;
+  return count;
+}
+
+fn portable_recovery_write() {
+  let directory = portable_state_dir();
+  if !file_exists(directory) { let ignored_mkdir = mkdir(directory); }
+  let path = portable_recovery_path();
+  let temporary = portable_recovery_temp_path();
+  let body = "";
+  let count = 0;
+  let truncated = 0;
+  let i = 0;
+  while i < len(G_REC_KEYS) {
+    let key = get(ref G_REC_KEYS, i);
+    if len(key) > 0 && get(ref G_REC_DIRTY, i) != 0 {
+      let text = get(ref G_REC_TEXTS, i);
+      if count >= 32 || len(key) > 16384 || len(text) > 4194304 {
+        truncated = 1;
+      } else {
+        let line = portable_recovery_escape(key) + str(rune(10)) +
+                   portable_recovery_escape(text) + str(rune(10));
+        if len(body) + len(line) > 33554432 {
+          truncated = 1;
+        } else {
+          body = body + line;
+          count = count + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  G_REC_TRUNCATED = truncated;
+  if count == 0 {
+    if file_exists(temporary) { let ignored_temp = remove(temporary); }
+    if file_exists(path) {
+      if remove(path) != 0 { G_REC_WRITE_ERROR = 1; return; }
+    }
+    G_REC_WRITE_ERROR = 0;
+    return;
+  }
+  let output = "SPRTREC1" + str(rune(10)) + str(count) + str(rune(10)) + body;
+  match try_open(temporary, "w") {
+    Result.Ok(handle) => {
+      let written = write(handle, output);
+      match try_close(handle) {
+        Result.Ok(_) => {
+          if written != len(output) {
+            let ignored_temp = remove(temporary);
+            G_REC_WRITE_ERROR = 1;
+            return;
+          }
+          if rename(temporary, path) != 0 {
+            let ignored_temp = remove(temporary);
+            G_REC_WRITE_ERROR = 1;
+            return;
+          }
+          G_REC_WRITE_ERROR = 0;
+          return;
+        }
+        Result.Err(_) => {
+          let ignored_temp = remove(temporary);
+          G_REC_WRITE_ERROR = 1;
+          return;
+        }
+      }
+    }
+    Result.Err(_) => { G_REC_WRITE_ERROR = 1; return; }
+  }
+}
+
+pub fn backend_user_recovery_load() -> int {
+  return portable_recovery_load_file();
+}
+
+pub fn backend_user_recovery_status() -> int {
+  if G_REC_WRITE_ERROR != 0 { return -1; }
+  if G_REC_TRUNCATED != 0 { return 1; }
+  return 0;
+}
+
+pub fn backend_user_recovery_contains(key: string) -> bool {
+  if len(key) == 0 || len(key) > 16384 { return false; }
+  portable_recovery_load_file();
+  let slot = portable_rec_find(key);
+  return slot >= 0 && get(ref G_REC_RECOVERED, slot) != 0;
+}
+
+fn portable_dialog_platform() -> Result[int, string] {
+  let platform = linux_platform();
+  if platform < 0 { return Result.Err("no display available for native dialogs"); }
+  return Result.Ok(platform);
+}
+
+pub fn backend_clipboard_get() -> Result[string, string] {
+  let platform = 0;
+  match portable_dialog_platform() {
+    Result.Ok(value) => { platform = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return native_bridge_clipboard_get(platform);
+}
+
+pub fn backend_clipboard_set(text: string) -> Result[int, string] {
+  let platform = 0;
+  match portable_dialog_platform() {
+    Result.Ok(value) => { platform = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return native_bridge_clipboard_set(platform, text);
+}
+
+pub fn backend_pick_folder(window: int) -> Result[string, string] {
+  let platform = 0;
+  match portable_dialog_platform() {
+    Result.Ok(value) => { platform = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return native_bridge_pick_folder(platform, "Open Folder");
+}
+
+pub fn backend_dialog_input(window: int, title: string, prompt: string,
+                            action: string) -> Result[string, string] {
+  let platform = 0;
+  match portable_dialog_platform() {
+    Result.Ok(value) => { platform = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return native_bridge_dialog_input(platform, title, prompt, action);
+}
+
+pub fn backend_dialog_password(window: int, title: string, prompt: string)
+  -> Result[string, string] {
+  let platform = 0;
+  match portable_dialog_platform() {
+    Result.Ok(value) => { platform = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return native_bridge_dialog_password(platform, title, prompt);
+}
+
+pub fn backend_dialog_select(window: int, title: string, prompt: string,
+                             items: string) -> Result[string, string] {
+  let platform = 0;
+  match portable_dialog_platform() {
+    Result.Ok(value) => { platform = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return native_bridge_dialog_select(platform, title, prompt, items);
+}
+
+pub fn backend_dialog_quick_open(window: int, title: string, prompt: string,
+                                 items: string) -> Result[string, string] {
+  let platform = 0;
+  match portable_dialog_platform() {
+    Result.Ok(value) => { platform = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return native_bridge_dialog_quick_open(platform, title, prompt, items);
+}
+
+pub fn backend_widget_set_rtf(widget: int, rtf: string) -> Result[int, string] {
+  return Result.Err("not available in the Linux GUI slice");
+}
+
+pub fn backend_widget_document_set_key(widget: int, key: string)
+  -> Result[int, string] {
+  if len(key) == 0 || len(key) > 16384 {
+    return Result.Err("Editor document key is empty or exceeds 16 KiB");
+  }
+  let s = linux_state();
+  let index = portable_doc_index(widget);
+  if index < 0 || index >= len(s.widgets) {
+    return Result.Err("Invalid editor document widget");
+  }
+  let w = get(ref s.widgets, index);
+  if w.kind != GUI_TEXT {
+    return Result.Err("Editor document key requires a text widget");
+  }
+  portable_doc_ensure(index);
+  let current = get(ref G_DOC_KEY, index);
+  if len(current) > 0 && current == key {
+    set(ref G_DOC_PENDING, index, 0);
+    return Result.Ok(0);
+  }
+  if len(current) > 0 { portable_doc_capture(widget); }
+  set(ref G_DOC_KEY, index, key);
+  set(ref G_DOC_DIRTY, index, 0);
+  set(ref G_DOC_PENDING, index, 1);
+  let slot = portable_rec_find(key);
+  if slot >= 0 { set(ref G_DOC_DIRTY, index, get(ref G_REC_DIRTY, slot)); }
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_document_set_dirty(widget: int, dirty: bool)
+  -> Result[int, string] {
+  let s = linux_state();
+  let index = portable_doc_index(widget);
+  if index < 0 || index >= len(s.widgets) || index >= len(G_DOC_KEY) ||
+      len(get(ref G_DOC_KEY, index)) == 0 {
+    return Result.Err("Editor document has no buffer key");
+  }
+  let value = 0;
+  if dirty { value = 1; }
+  set(ref G_DOC_DIRTY, index, value);
+  portable_doc_capture(widget);
+  let key = get(ref G_DOC_KEY, index);
+  let slot = portable_rec_find(key);
+  if slot >= 0 {
+    set(ref G_REC_DIRTY, slot, value);
+    if !dirty { set(ref G_REC_RECOVERED, slot, 0); }
+  }
+  portable_recovery_write();
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_document_get_dirty(widget: int)
+  -> Result[bool, string] {
+  let s = linux_state();
+  let index = portable_doc_index(widget);
+  if index < 0 || index >= len(s.widgets) || index >= len(G_DOC_KEY) ||
+      len(get(ref G_DOC_KEY, index)) == 0 {
+    return Result.Err("Editor document has no buffer key");
+  }
+  return Result.Ok(get(ref G_DOC_DIRTY, index) != 0);
+}
+
+pub fn backend_widget_document_discard(widget: int) -> Result[int, string] {
+  let s = linux_state();
+  let index = portable_doc_index(widget);
+  if index < 0 || index >= len(s.widgets) || index >= len(G_DOC_KEY) ||
+      len(get(ref G_DOC_KEY, index)) == 0 {
+    return Result.Err("Editor document has no buffer key");
+  }
+  if get(ref G_DOC_DIRTY, index) != 0 {
+    return Result.Err("Cannot discard an unsaved editor document buffer");
+  }
+  let key = get(ref G_DOC_KEY, index);
+  let slot = portable_rec_find(key);
+  if slot >= 0 {
+    set(ref G_REC_KEYS, slot, "");
+    set(ref G_REC_TEXTS, slot, "");
+    set(ref G_REC_DIRTY, slot, 0);
+    set(ref G_REC_RECOVERED, slot, 0);
+  }
+  set(ref G_DOC_KEY, index, "");
+  set(ref G_DOC_DIRTY, index, 0);
+  set(ref G_DOC_PENDING, index, 0);
+  portable_recovery_write();
+  return Result.Ok(0);
+}
+
+
+
+
+
+
+
+
+
+
+fn portable_term_widget_kind(widget: int) -> int {
+  let s = linux_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return 0; }
+  let w = get(ref s.widgets, index);
+  return w.kind;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+pub fn backend_widget_append_terminal_output(widget: int, text: string)
+  -> Result[int, string] {
+  return backend_widget_terminal_feed(widget, text);
+}
+
+pub fn backend_widget_terminal_readback(widget: int)
+  -> Result[string, string] {
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  let output = "";
+  let row = 0;
+  while row < t.rows {
+    let row_id = portable_term_visible_row(t, row);
+    let base = portable_term_cell_base(slot, row_id);
+    let end = t.cols;
+    while end > 0 &&
+          portable_term_list_str_get(ref G_TERM_CHARS, base + end - 1, " ") == " " {
+      end = end - 1;
+    }
+    let col = 0;
+    while col < end {
+      output = output +
+        portable_term_list_str_get(ref G_TERM_CHARS, base + col, " ");
+      col = col + 1;
+    }
+    if row + 1 < t.rows { output = output + str(rune(13)) + str(rune(10)); }
+    if len(output) > TERMINAL_MAX_OUTPUT {
+      return Result.Err("terminal screen exceeds 1 MiB");
+    }
+    row = row + 1;
+  }
+  return Result.Ok(output);
+}
+
+pub fn backend_widget_terminal_scrollback_count(widget: int)
+  -> Result[int, string] {
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  return Result.Ok(t.history_count);
+}
+
+pub fn backend_widget_terminal_scroll(widget: int, lines: int)
+  -> Result[int, string] {
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  t.scroll_offset = t.scroll_offset + lines;
+  if t.scroll_offset < 0 { t.scroll_offset = 0; }
+  if t.scroll_offset > t.history_count { t.scroll_offset = t.history_count; }
+  let offset = t.scroll_offset;
+  set(ref G_TERMINALS, slot, t);
+  linux_sync_widget(widget);
+  return Result.Ok(offset);
+}
+
+pub fn backend_widget_terminal_cell_style(widget: int, row: int,
+    column: int) -> Result[int, string] {
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  if row < 0 || row >= t.rows || column < 0 || column >= t.cols {
+    return Result.Err("terminal cell is outside the screen buffer");
+  }
+  let row_id = portable_term_visible_row(t, row);
+  let index = portable_term_cell_base(slot, row_id) + column;
+  return Result.Ok(portable_term_list_int_get(ref G_TERM_STYLES, index,
+    7 + (255 << 8)));
+}
+
+pub fn backend_widget_terminal_cell_rgb(widget: int, row: int,
+    column: int, background_color: int) -> Result[int, string] {
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  if row < 0 || row >= t.rows || column < 0 || column >= t.cols {
+    return Result.Err("terminal cell is outside the screen buffer");
+  }
+  let row_id = portable_term_visible_row(t, row);
+  let index = portable_term_cell_base(slot, row_id) + column;
+  let style = portable_term_list_int_get(ref G_TERM_STYLES, index,
+    7 + (255 << 8));
+  let flags = (style >> 16) & 255;
+  if background_color != 0 {
+    if (flags & 32) != 0 {
+      return Result.Ok(portable_term_list_int_get(ref G_TERM_BGRGB, index, 0));
+    }
+    return Result.Ok(0);
+  }
+  if (flags & 16) != 0 {
+    return Result.Ok(portable_term_list_int_get(ref G_TERM_FGRGB, index, 0));
+  }
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_terminal_key_read(widget: int)
+  -> Result[string, string] {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 { return Result.Err("widget is not a terminal input"); }
+  portable_term_grow(index);
+  let sequence = get(ref G_TERM_KEY, index);
+  if len(sequence) == 0 {
+    return Result.Err("terminal key buffer is empty");
+  }
+  set(ref G_TERM_KEY, index, "");
+  return Result.Ok(sequence);
+}
+
+pub fn backend_widget_terminal_feed(widget: int, text: string)
+  -> Result[int, string] {
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  portable_term_feed_text(ref t, slot, text);
+  set(ref G_TERMINALS, slot, t);
+  linux_sync_widget(widget);
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_set_terminal_input(widget: int, enabled: bool)
+  -> Result[int, string] {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || portable_term_widget_kind(widget) != GUI_TEXT {
+    return Result.Err("terminal input requires a text widget");
+  }
+  portable_term_grow(index);
+  let value = 0;
+  if enabled { value = 1; }
+  set(ref G_TERM_INPUT, index, value);
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_set_terminal_surface(widget: int, enabled: bool)
+  -> Result[int, string] {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || portable_term_widget_kind(widget) != GUI_TEXT {
+    return Result.Err("terminal surface requires a text widget");
+  }
+  portable_term_grow(index);
+  portable_term_clear_selection(index);
+  if enabled {
+    let slot = get(ref G_TERM_SLOT, index);
+    if slot < 0 {
+      push(ref G_TERMINALS, portable_term_default());
+      slot = len(G_TERMINALS) - 1;
+      set(ref G_TERM_SLOT, index, slot);
+    }
+    portable_term_reset_slot(slot);
+    set(ref G_TERM_SURFACE, index, 1);
+  } else {
+    set(ref G_TERM_SURFACE, index, 0);
+  }
+  linux_sync_widget(widget);
+  return Result.Ok(0);
+}
+
+fn portable_ed_text_index(widget: int) -> int {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 { return -1; }
+  let s = linux_state();
+  if index >= len(s.widgets) { return -1; }
+  let w = get(ref s.widgets, index);
+  if w.kind != GUI_TEXT { return -1; }
+  return index;
+}
+
+fn portable_ed_code_index(widget: int) -> int {
+  let index = portable_ed_text_index(widget);
+  if index < 0 { return -1; }
+  let s = linux_state();
+  let w = get(ref s.widgets, index);
+  if !w.code_surface { return -1; }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) != 0 { return -1; }
+  return index;
+}
+
+fn portable_ed_text(index: int) -> string {
+  let s = linux_state();
+  if index < 0 || index >= len(s.widgets) { return ""; }
+  let w = get(ref s.widgets, index);
+  return w.text;
+}
+
+fn portable_ed_grow(index: int) {
+  while len(G_ED_UNDO_COUNT) <= index { push(ref G_ED_UNDO_COUNT, 0); }
+  while len(G_ED_REDO_COUNT) <= index { push(ref G_ED_REDO_COUNT, 0); }
+  while len(G_ED_DIAG) <= index { push(ref G_ED_DIAG, ""); }
+}
+
+fn portable_ed_clear_history(index: int) {
+  if index < 0 { return; }
+  portable_ed_grow(index);
+  set(ref G_ED_UNDO_COUNT, index, 0);
+  set(ref G_ED_REDO_COUNT, index, 0);
+}
+
+fn portable_ed_history_set(ref list: List[string], index: int, depth: int,
+    value: string) {
+  portable_term_list_str_set(ref list, index * ED_HISTORY_DEPTH + depth, value);
+}
+
+fn portable_ed_record_text(widget: int, old_text: string) {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 { return; }
+  if len(old_text) > ED_TEXT_LIMIT {
+    portable_ed_clear_history(index);
+    return;
+  }
+  portable_ed_grow(index);
+  let count = get(ref G_ED_UNDO_COUNT, index);
+  if count >= ED_HISTORY_DEPTH {
+    let i = 1;
+    while i < ED_HISTORY_DEPTH {
+      let value = portable_term_list_str_get(ref G_ED_UNDO,
+        index * ED_HISTORY_DEPTH + i, "");
+      portable_ed_history_set(ref G_ED_UNDO, index, i - 1, value);
+      i = i + 1;
+    }
+    count = ED_HISTORY_DEPTH - 1;
+  }
+  portable_ed_history_set(ref G_ED_UNDO, index, count, old_text);
+  set(ref G_ED_UNDO_COUNT, index, count + 1);
+  set(ref G_ED_REDO_COUNT, index, 0);
+}
+
+fn portable_ed_commit(widget: int, new_text: string) {
+  let s = linux_state();
+  linux_ignore(gui_core_widget_set_text(ref s, widget, new_text));
+  linux_store(s);
+  linux_sync_widget(widget);
+}
+
+fn portable_ed_line_start(text: string, line: int) -> int {
+  if line < 0 { return -1; }
+  if line == 0 { return 0; }
+  let offset = 0;
+  let current = 0;
+  while current < line {
+    while offset < len(text) && byte_at(text, offset) != 10 {
+      offset = offset + 1;
+    }
+    if offset >= len(text) { return -1; }
+    offset = offset + 1;
+    current = current + 1;
+  }
+  return offset;
+}
+
+fn portable_ed_line_end(text: string, start: int) -> int {
+  let offset = start;
+  while offset < len(text) {
+    let b = byte_at(text, offset);
+    if b == 10 || b == 13 { return offset; }
+    offset = offset + 1;
+  }
+  return offset;
+}
+
+// Returns -1 when the line is missing and -2 when the column exceeds the line.
+fn portable_ed_offset_at(text: string, line: int, column: int) -> int {
+  let start = portable_ed_line_start(text, line);
+  if start < 0 { return -1; }
+  let end = portable_ed_line_end(text, start);
+  let offset = start;
+  let used = 0;
+  while used < column {
+    if offset >= end { return -2; }
+    offset = offset + 1;
+    while offset < end && (byte_at(text, offset) & 0xC0) == 0x80 {
+      offset = offset + 1;
+    }
+    used = used + 1;
+  }
+  return offset;
+}
+
+fn portable_ed_cursor_line(text: string, offset: int) -> int {
+  if offset < 0 { offset = 0; }
+  if offset > len(text) { offset = len(text); }
+  let line = 1;
+  let i = 0;
+  while i < offset {
+    if byte_at(text, i) == 10 { line = line + 1; }
+    i = i + 1;
+  }
+  return line;
+}
+
+fn portable_ed_cursor_column(text: string, offset: int) -> int {
+  if offset < 0 { offset = 0; }
+  if offset > len(text) { offset = len(text); }
+  let start = offset;
+  while start > 0 && byte_at(text, start - 1) != 10 { start = start - 1; }
+  let column = 1;
+  let i = start;
+  while i < offset {
+    if (byte_at(text, i) & 0xC0) != 0x80 { column = column + 1; }
+    i = i + 1;
+  }
+  return column;
+}
+
+fn portable_ed_cursor_offset(text: string, line: int, column: int) -> int {
+  if line < 1 || column < 1 { return 0; }
+  let offset = portable_ed_offset_at(text, line - 1, column - 1);
+  if offset < 0 { return len(text); }
+  return offset;
+}
+
+fn portable_ed_set_cursor_offset(widget: int, text: string, offset: int) {
+  let line = portable_ed_cursor_line(text, offset);
+  let column = portable_ed_cursor_column(text, offset);
+  let s = linux_state();
+  linux_ignore(gui_core_widget_set_cursor(ref s, widget, line, column));
+  linux_store(s);
+  portable_sync_accessible(widget);
+}
+
+fn portable_ed_key_at(index: int, key_list: List[string]) -> string {
+  if index < 0 || index >= len(key_list) { return ""; }
+  return get(ref key_list, index);
+}
+
+fn portable_ed_doc_keys_match(first_widget: int, second_widget: int) -> bool {
+  let first = first_widget - GUI_WIDGET_BASE;
+  let second = second_widget - GUI_WIDGET_BASE;
+  if first < 0 || second < 0 || first >= len(G_DOC_KEY) ||
+     second >= len(G_DOC_KEY) {
+    return true;
+  }
+  let first_key = get(ref G_DOC_KEY, first);
+  let second_key = get(ref G_DOC_KEY, second);
+  if len(first_key) > 0 && len(second_key) > 0 && first_key != second_key {
+    return false;
+  }
+  return true;
+}
+
+fn portable_ed_sync_linked_after_change(widget: int) {
+  if G_ED_LINK_PRIMARY == 0 || G_ED_LINK_SECONDARY == 0 { return; }
+  let peer = 0;
+  if widget == G_ED_LINK_PRIMARY { peer = G_ED_LINK_SECONDARY; }
+  else if widget == G_ED_LINK_SECONDARY { peer = G_ED_LINK_PRIMARY; }
+  else { return; }
+  let source_index = portable_ed_text_index(widget);
+  let peer_index = portable_ed_code_index(peer);
+  if source_index < 0 || peer_index < 0 { return; }
+  if !portable_ed_doc_keys_match(widget, peer) { return; }
+  let s = linux_state();
+  let source = get(ref s.widgets, source_index);
+  let target = get(ref s.widgets, peer_index);
+  if source.text == target.text { return; }
+  if len(source.text) > ED_TEXT_LIMIT { return; }
+  linux_ignore(gui_core_widget_set_text(ref s, peer, source.text));
+  linux_store(s);
+  linux_sync_widget(peer);
+  let key = portable_ed_key_at(peer_index, G_DOC_KEY);
+  if len(key) > 0 && peer_index < len(G_DOC_KEY) &&
+     key == get(ref G_DOC_KEY, source_index) {
+    portable_doc_ensure(peer_index);
+    set(ref G_DOC_DIRTY, peer_index, 1);
+    portable_doc_capture(peer);
+    let slot = portable_rec_find(key);
+    if slot >= 0 { set(ref G_REC_DIRTY, slot, 1); }
+  }
+}
+
+pub fn backend_widget_link_editors(primary: int, secondary: int,
+    enabled: bool) -> Result[int, string] {
+  if primary == secondary {
+    return Result.Err("Linked editor views must be different widgets");
+  }
+  if portable_ed_code_index(primary) < 0 ||
+     portable_ed_code_index(secondary) < 0 {
+    return Result.Err("Editor view linking requires code-surface text widgets");
+  }
+  if enabled {
+    if G_ED_LINK_SECONDARY != 0 && G_ED_LINK_SECONDARY != secondary {
+      return Result.Err("Another split editor view is already linked");
+    }
+    G_ED_LINK_PRIMARY = primary;
+    G_ED_LINK_SECONDARY = secondary;
+    if portable_ed_doc_keys_match(primary, secondary) {
+      let source = portable_ed_text(primary - GUI_WIDGET_BASE);
+      let s = linux_state();
+      let peer_index = secondary - GUI_WIDGET_BASE;
+      linux_ignore(gui_core_widget_set_text(ref s, secondary, source));
+      linux_store(s);
+      linux_sync_widget(secondary);
+    }
+  } else if G_ED_LINK_SECONDARY == secondary {
+    G_ED_LINK_PRIMARY = 0;
+    G_ED_LINK_SECONDARY = 0;
+  }
+  return Result.Ok(0);
+}
+
+fn portable_ed_sync_diagnostics_peer(widget: int, widget_index: int,
+    ranges: string) {
+  if G_ED_LINK_PRIMARY == 0 || G_ED_LINK_SECONDARY == 0 { return; }
+  let peer = 0;
+  if widget == G_ED_LINK_PRIMARY { peer = G_ED_LINK_SECONDARY; }
+  else if widget == G_ED_LINK_SECONDARY { peer = G_ED_LINK_PRIMARY; }
+  else { return; }
+  let peer_index = portable_ed_code_index(peer);
+  if peer_index < 0 || !portable_ed_doc_keys_match(widget, peer) { return; }
+  portable_ed_grow(peer_index);
+  set(ref G_ED_DIAG, peer_index, ranges);
+}
+
+pub fn backend_widget_set_diagnostics(widget: int, ranges: string)
+  -> Result[int, string] {
+  let index = portable_ed_code_index(widget);
+  if index < 0 {
+    return Result.Err("Editor diagnostics require a code-surface text widget");
+  }
+  if len(ranges) >= 32768 {
+    return Result.Err("Editor diagnostics exceed the 32 KiB range buffer");
+  }
+  portable_ed_grow(index);
+  set(ref G_ED_DIAG, index, ranges);
+  portable_ed_sync_diagnostics_peer(widget, index, ranges);
+  return Result.Ok(0);
+}
+
+fn portable_ed_apply_undo(widget: int) -> Result[int, string] {
+  let index = portable_ed_text_index(widget);
+  if index < 0 { return Result.Err("Editor action requires a text widget"); }
+  portable_ed_grow(index);
+  let count = get(ref G_ED_UNDO_COUNT, index);
+  if count <= 0 { return Result.Err("There is no editor action to undo"); }
+  let old_text = portable_ed_text(index);
+  let restored = portable_term_list_str_get(ref G_ED_UNDO,
+    index * ED_HISTORY_DEPTH + count - 1, "");
+  set(ref G_ED_UNDO_COUNT, index, count - 1);
+  let redo_count = get(ref G_ED_REDO_COUNT, index);
+  if redo_count >= ED_HISTORY_DEPTH {
+    let i = 1;
+    while i < ED_HISTORY_DEPTH {
+      let value = portable_term_list_str_get(ref G_ED_REDO,
+        index * ED_HISTORY_DEPTH + i, "");
+      portable_ed_history_set(ref G_ED_REDO, index, i - 1, value);
+      i = i + 1;
+    }
+    redo_count = ED_HISTORY_DEPTH - 1;
+  }
+  portable_ed_history_set(ref G_ED_REDO, index, redo_count, old_text);
+  set(ref G_ED_REDO_COUNT, index, redo_count + 1);
+  portable_ed_commit(widget, restored);
+  portable_doc_user_changed(widget);
+  return Result.Ok(0);
+}
+
+fn portable_ed_apply_redo(widget: int) -> Result[int, string] {
+  let index = portable_ed_text_index(widget);
+  if index < 0 { return Result.Err("Editor action requires a text widget"); }
+  portable_ed_grow(index);
+  let count = get(ref G_ED_REDO_COUNT, index);
+  if count <= 0 { return Result.Err("There is no editor action to redo"); }
+  let old_text = portable_ed_text(index);
+  let restored = portable_term_list_str_get(ref G_ED_REDO,
+    index * ED_HISTORY_DEPTH + count - 1, "");
+  set(ref G_ED_REDO_COUNT, index, count - 1);
+  let undo_count = get(ref G_ED_UNDO_COUNT, index);
+  if undo_count >= ED_HISTORY_DEPTH {
+    let i = 1;
+    while i < ED_HISTORY_DEPTH {
+      let value = portable_term_list_str_get(ref G_ED_UNDO,
+        index * ED_HISTORY_DEPTH + i, "");
+      portable_ed_history_set(ref G_ED_UNDO, index, i - 1, value);
+      i = i + 1;
+    }
+    undo_count = ED_HISTORY_DEPTH - 1;
+  }
+  portable_ed_history_set(ref G_ED_UNDO, index, undo_count, old_text);
+  set(ref G_ED_UNDO_COUNT, index, undo_count + 1);
+  portable_ed_commit(widget, restored);
+  portable_doc_user_changed(widget);
+  return Result.Ok(0);
+}
+
+fn portable_ed_bracket_partner(text: string, position: int) -> int {
+  if position < 0 || position >= len(text) { return -1; }
+  let ch = byte_at(text, position);
+  let open = 0;
+  let close = 0;
+  let forward = 1;
+  if ch == 40 { open = 40; close = 41; }
+  else if ch == 91 { open = 91; close = 93; }
+  else if ch == 123 { open = 123; close = 125; }
+  else if ch == 41 { open = 40; close = 41; forward = 0; }
+  else if ch == 93 { open = 91; close = 93; forward = 0; }
+  else if ch == 125 { open = 123; close = 125; forward = 0; }
+  else { return -1; }
+  let depth = 1;
+  let step = -1;
+  let opener_delta = -1;
+  let closer_delta = 1;
+  if forward == 1 {
+    step = 1;
+    opener_delta = 1;
+    closer_delta = -1;
+  }
+  let i = position + step;
+  while i >= 0 && i < len(text) {
+    let b = byte_at(text, i);
+    if b == open { depth = depth + opener_delta; }
+    else if b == close { depth = depth + closer_delta; }
+    if depth == 0 { return i; }
+    i = i + step;
+  }
+  return -1;
+}
+
+fn portable_ed_editor_action(widget: int, action: int)
+  -> Result[int, string] {
+  if action < 0 || action > 3 {
+    return Result.Err("Unsupported editor action");
+  }
+  if action == 2 { return portable_ed_apply_undo(widget); }
+  if action == 3 { return portable_ed_apply_redo(widget); }
+  let index = portable_ed_code_index(widget);
+  if index < 0 {
+    return Result.Err("Editor bracket actions require a code-surface text widget");
+  }
+  let s = linux_state();
+  let w = get(ref s.widgets, index);
+  let text = w.text;
+  let offset = portable_ed_cursor_offset(text, w.cursor_line, w.cursor_column);
+  let origin = -1;
+  let partner = -1;
+  let first = offset - 1;
+  if first >= 0 && first < len(text) {
+    let candidate = portable_ed_bracket_partner(text, first);
+    if candidate >= 0 { origin = first; partner = candidate; }
+  }
+  if partner < 0 && offset >= 0 && offset < len(text) {
+    let candidate = portable_ed_bracket_partner(text, offset);
+    if candidate >= 0 { origin = offset; partner = candidate; }
+  }
+  if partner < 0 {
+    return Result.Err("No matching bracket at the caret");
+  }
+  portable_ed_set_cursor_offset(widget, text, partner);
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_editor_action(widget: int, action: int)
+  -> Result[int, string] {
+  return portable_ed_editor_action(widget, action);
+}
+
+pub fn backend_widget_zoom(widget: int, delta: int) -> Result[int, string] {
+  if portable_ed_code_index(widget) < 0 {
+    return Result.Err("Editor zoom requires a code-surface text widget");
+  }
+  if delta != -10 && delta != 0 && delta != 10 {
+    return Result.Err("Editor zoom changes by -10, 0, or 10 percent");
+  }
+  if delta == 0 {
+    G_ED_ZOOM = 100;
+  } else {
+    G_ED_ZOOM = G_ED_ZOOM + delta;
+    if G_ED_ZOOM < 70 { G_ED_ZOOM = 70; }
+    if G_ED_ZOOM > 200 { G_ED_ZOOM = 200; }
+  }
+  return Result.Ok(G_ED_ZOOM);
+}
+
+pub fn backend_editor_toggle_word_wrap() -> Result[bool, string] {
+  if G_ED_WORD_WRAP != 0 { G_ED_WORD_WRAP = 0; }
+  else { G_ED_WORD_WRAP = 1; }
+  return Result.Ok(G_ED_WORD_WRAP != 0);
+}
+
+pub fn backend_editor_set_indentation(tab_size: int, insert_spaces: int)
+  -> Result[int, string] {
+  if tab_size != 0 && tab_size != 2 && tab_size != 4 && tab_size != 8 {
+    return Result.Err("Editor tab size must be 2, 4, or 8");
+  }
+  if insert_spaces != -1 && insert_spaces != 0 && insert_spaces != 1 {
+    return Result.Err("Editor indent style must be spaces or tabs");
+  }
+  if tab_size != 0 { G_ED_TAB_SIZE = tab_size; }
+  if insert_spaces >= 0 { G_ED_INSERT_SPACES = insert_spaces; }
+  return Result.Ok(G_ED_TAB_SIZE * 10 + G_ED_INSERT_SPACES);
+}
+
+pub fn backend_widget_hover_position(widget: int, part: int)
+  -> Result[int, string] {
+  if portable_ed_code_index(widget) < 0 {
+    return Result.Err("Hover position requires a code-surface text widget");
+  }
+  if part != 0 && part != 1 {
+    return Result.Err("Unsupported hover position component");
+  }
+  if G_ED_HOVER_WIDGET != widget || G_ED_HOVER_LINE < 1 ||
+     G_ED_HOVER_COLUMN < 1 {
+    return Result.Err("No current mouse hover position");
+  }
+  if part == 0 { return Result.Ok(G_ED_HOVER_LINE); }
+  return Result.Ok(G_ED_HOVER_COLUMN);
+}
+
+pub fn backend_widget_show_hover(widget: int, text: string, keyboard: bool)
+  -> Result[int, string] {
+  let index = portable_ed_code_index(widget);
+  if index < 0 {
+    return Result.Err("Hover target requires a code-surface text widget");
+  }
+  if len(text) == 0 {
+    return Result.Err("Hover text is empty");
+  }
+  if len(text) > 12000 {
+    return Result.Err("Hover text exceeds the 12 KiB display limit");
+  }
+  let s = linux_state();
+  let w = get(ref s.widgets, index);
+  G_ED_HOVER_WIDGET = widget;
+  G_ED_HOVER_LINE = w.cursor_line;
+  G_ED_HOVER_COLUMN = w.cursor_column;
+  G_ED_HOVER_TEXT = text;
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_hide_hover() -> Result[int, string] {
+  G_ED_HOVER_WIDGET = 0;
+  G_ED_HOVER_LINE = 0;
+  G_ED_HOVER_COLUMN = 0;
+  G_ED_HOVER_TEXT = "";
+  return Result.Ok(0);
+}
+
+fn portable_ed_count_completion_labels(labels: string) -> int {
+  let count = 0;
+  let cursor = 0;
+  while cursor < len(labels) && count < 100 {
+    let end = cursor;
+    while end < len(labels) && byte_at(labels, end) != 10 &&
+          byte_at(labels, end) != 13 {
+      end = end + 1;
+    }
+    if end > cursor {
+      if end - cursor > 4096 { return -1; }
+      count = count + 1;
+    }
+    cursor = end;
+    while cursor < len(labels) && (byte_at(labels, cursor) == 10 ||
+          byte_at(labels, cursor) == 13) {
+      cursor = cursor + 1;
+    }
+  }
+  return count;
+}
+
+pub fn backend_widget_show_completion(widget: int, labels: string)
+  -> Result[int, string] {
+  if portable_ed_code_index(widget) < 0 {
+    return Result.Err("Completion target requires a code-surface text widget");
+  }
+  if len(labels) == 0 || len(labels) > 65536 {
+    return Result.Err("Completion labels are empty or exceed the 64 KiB limit");
+  }
+  let count = portable_ed_count_completion_labels(labels);
+  if count == 0 {
+    return Result.Err("No completion items to display");
+  }
+  if count < 0 {
+    return Result.Err("A completion label is too long");
+  }
+  G_ED_COMPLETION_WIDGET = widget;
+  G_ED_COMPLETION_COUNT = count;
+  G_ED_COMPLETION_SELECTED = 0;
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_completion_selection() -> Result[int, string] {
+  let selected = G_ED_COMPLETION_SELECTED;
+  G_ED_COMPLETION_SELECTED = -1;
+  return Result.Ok(selected);
+}
+
+pub fn backend_widget_hide_completion() -> Result[int, string] {
+  G_ED_COMPLETION_WIDGET = 0;
+  G_ED_COMPLETION_COUNT = 0;
+  G_ED_COMPLETION_SELECTED = -1;
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_goto_line(widget: int, line: int)
+  -> Result[int, string] {
+  let index = portable_ed_text_index(widget);
+  if index < 0 || line < 1 {
+    return Result.Err("Line is outside the active document");
+  }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) != 0 {
+    return Result.Err("Terminal surfaces do not navigate editor lines");
+  }
+  let s = linux_state();
+  let w = get(ref s.widgets, index);
+  let start = portable_ed_line_start(w.text, line - 1);
+  if start < 0 {
+    return Result.Err("Line is outside the active document");
+  }
+  portable_text_scroll_to_line(widget, line - 1);
+  linux_ignore(gui_core_widget_set_cursor(ref s, widget, line, 1));
+  linux_ignore(gui_core_widget_focus(ref s, widget));
+  linux_store(s);
+  linux_sync_widget(widget);
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_goto_position(widget: int, line: int, column: int)
+  -> Result[int, string] {
+  let index = portable_ed_text_index(widget);
+  if index < 0 || line < 1 || column < 1 {
+    return Result.Err("Diagnostic position is outside the active document");
+  }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) != 0 {
+    return Result.Err("Terminal surfaces do not navigate editor positions");
+  }
+  let s = linux_state();
+  let w = get(ref s.widgets, index);
+  let offset = portable_ed_offset_at(w.text, line - 1, column - 1);
+  if offset < 0 {
+    return Result.Err("Diagnostic position is outside the active document");
+  }
+  portable_text_scroll_to_line(widget, line - 1);
+  linux_ignore(gui_core_widget_set_cursor(ref s, widget, line, column));
+  linux_ignore(gui_core_widget_focus(ref s, widget));
+  linux_store(s);
+  linux_sync_widget(widget);
+  return Result.Ok(0);
+}
+
+pub fn backend_widget_replace_range(widget: int, start_line: int,
+    start_column: int, end_line: int, end_column: int, replacement: string)
+  -> Result[int, string] {
+  if start_line < 0 || start_column < 0 || end_line < start_line ||
+     end_column < 0 {
+    return Result.Err("Text edit range is invalid");
+  }
+  let index = portable_ed_text_index(widget);
+  if index < 0 {
+    return Result.Err("Editor text edit target is invalid");
+  }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) != 0 {
+    return Result.Err("Terminal surfaces cannot be edited as editor text");
+  }
+  let s = linux_state();
+  let w = get(ref s.widgets, index);
+  let old_text = w.text;
+  let start = portable_ed_offset_at(old_text, start_line, start_column);
+  if start == -1 { return Result.Err("LSP text edit line is outside the editor buffer"); }
+  if start == -2 { return Result.Err("LSP text edit column is outside its logical document line"); }
+  let end = portable_ed_offset_at(old_text, end_line, end_column);
+  if end == -1 { return Result.Err("LSP text edit line is outside the editor buffer"); }
+  if end == -2 { return Result.Err("LSP text edit column is outside its logical document line"); }
+  if start > end || end > len(old_text) {
+    return Result.Err("LSP text edit position is outside the editor buffer");
+  }
+  if old_text[start..end] == replacement {
+    return Result.Ok(0);
+  }
+  let old_cursor = portable_ed_cursor_offset(old_text, w.cursor_line,
+    w.cursor_column);
+  let new_text = old_text[0..start] + replacement + old_text[end..len(old_text)];
+  let delta = len(replacement) - (end - start);
+  let mapped = old_cursor;
+  if old_cursor == start {
+    mapped = start + len(replacement);
+  } else if old_cursor > end {
+    mapped = old_cursor + delta;
+  } else if old_cursor > start && old_cursor < end {
+    mapped = start + len(replacement);
+  }
+  if mapped < 0 { mapped = 0; }
+  if mapped > len(new_text) { mapped = len(new_text); }
+  portable_ed_record_text(widget, old_text);
+  portable_ed_commit(widget, new_text);
+  portable_ed_set_cursor_offset(widget, new_text, mapped);
+  portable_doc_user_changed(widget);
+  return Result.Ok(0);
+}
+
+fn portable_ed_lower(byte: int) -> int {
+  if byte >= 65 && byte <= 90 { return byte + 32; }
+  return byte;
+}
+
+fn portable_ed_is_word(byte: int) -> bool {
+  if (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+     (byte >= 97 && byte <= 122) || byte == 95 || byte >= 128 {
+    return true;
+  }
+  return false;
+}
+
+fn portable_ed_match_at(text: string, query: string, offset: int,
+    match_case: bool, whole_word: bool) -> bool {
+  if offset < 0 || offset + len(query) > len(text) { return false; }
+  let i = 0;
+  while i < len(query) {
+    let left = byte_at(text, offset + i);
+    let right = byte_at(query, i);
+    if !match_case {
+      left = portable_ed_lower(left);
+      right = portable_ed_lower(right);
+    }
+    if left != right { return false; }
+    i = i + 1;
+  }
+  if whole_word {
+    if offset > 0 && portable_ed_is_word(byte_at(text, offset - 1)) &&
+       portable_ed_is_word(byte_at(query, 0)) {
+      return false;
+    }
+    let after = offset + len(query);
+    if after < len(text) &&
+       portable_ed_is_word(byte_at(text, after)) &&
+       portable_ed_is_word(byte_at(query, len(query) - 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn portable_ed_find_from(text: string, query: string, start: int,
+    match_case: bool, whole_word: bool) -> int {
+  if len(query) == 0 { return -1; }
+  if start < 0 { start = 0; }
+  let last = len(text) - len(query);
+  let i = start;
+  while i <= last {
+    if portable_ed_match_at(text, query, i, match_case, whole_word) {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn portable_ed_find_last(text: string, query: string, limit: int,
+    match_case: bool, whole_word: bool) -> int {
+  if len(query) == 0 || limit <= 0 { return -1; }
+  let best = -1;
+  let i = 0;
+  let last_limit = limit;
+  if last_limit > len(text) { last_limit = len(text); }
+  while i + len(query) <= last_limit {
+    if portable_ed_match_at(text, query, i, match_case, whole_word) {
+      best = i;
+    }
+    i = i + 1;
+  }
+  return best;
+}
+
+fn portable_ed_remember_find(query: string, match_case: bool,
+    whole_word: bool) {
+  G_ED_FIND_QUERY = query;
+  if match_case { G_ED_FIND_CASE = 1; } else { G_ED_FIND_CASE = 0; }
+  if whole_word { G_ED_FIND_WORD = 1; } else { G_ED_FIND_WORD = 0; }
+}
+
+pub fn backend_widget_find_text(widget: int, query: string,
+    match_case: bool, whole_word: bool) -> Result[bool, string] {
+  if len(query) == 0 { return Result.Err("Search text cannot be empty"); }
+  let index = portable_ed_text_index(widget);
+  if index < 0 {
+    return Result.Err("Editor search requires a text widget");
+  }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) != 0 {
+    return Result.Err("Terminal surfaces do not search editor text");
+  }
+  let s = linux_state();
+  let w = get(ref s.widgets, index);
+  let text = w.text;
+  let cursor = portable_ed_cursor_offset(text, w.cursor_line, w.cursor_column);
+  let found = portable_ed_find_from(text, query, cursor, match_case, whole_word);
+  if found < 0 && cursor > 0 {
+    found = portable_ed_find_from(text, query, 0, match_case, whole_word);
+  }
+  portable_ed_remember_find(query, match_case, whole_word);
+  if found < 0 {
+    G_ED_LAST_MATCH_START = -1;
+    G_ED_LAST_MATCH_END = -1;
+    return Result.Ok(false);
+  }
+  G_ED_LAST_MATCH_START = found;
+  G_ED_LAST_MATCH_END = found + len(query);
+  portable_ed_set_cursor_offset(widget, text, found);
+  return Result.Ok(true);
+}
+
+pub fn backend_widget_count_text(widget: int, query: string,
+    match_case: bool, whole_word: bool) -> Result[int, string] {
+  if len(query) == 0 { return Result.Err("Search text cannot be empty"); }
+  let index = portable_ed_text_index(widget);
+  if index < 0 {
+    return Result.Err("Editor search requires a text widget");
+  }
+  let text = portable_ed_text(index);
+  let cursor = 0;
+  let count = 0;
+  while cursor <= len(text) && count < 100000 {
+    let found = portable_ed_find_from(text, query, cursor, match_case,
+      whole_word);
+    if found < 0 { break; }
+    count = count + 1;
+    cursor = found + len(query);
+  }
+  return Result.Ok(count);
+}
+
+pub fn backend_widget_find_again(widget: int, reverse: bool)
+  -> Result[bool, string] {
+  if len(G_ED_FIND_QUERY) == 0 {
+    return Result.Err("Run Find before searching again");
+  }
+  let index = portable_ed_text_index(widget);
+  if index < 0 {
+    return Result.Err("Editor search requires a text widget");
+  }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) != 0 {
+    return Result.Err("Terminal surfaces do not search editor text");
+  }
+  let s = linux_state();
+  let w = get(ref s.widgets, index);
+  let text = w.text;
+  let cursor = portable_ed_cursor_offset(text, w.cursor_line, w.cursor_column);
+  let match_case = G_ED_FIND_CASE != 0;
+  let whole_word = G_ED_FIND_WORD != 0;
+  let found = -1;
+  if reverse {
+    let limit = cursor;
+    if cursor == G_ED_LAST_MATCH_START { limit = G_ED_LAST_MATCH_START; }
+    found = portable_ed_find_last(text, G_ED_FIND_QUERY, limit, match_case,
+      whole_word);
+    if found < 0 {
+      found = portable_ed_find_last(text, G_ED_FIND_QUERY, len(text),
+        match_case, whole_word);
+    }
+  } else {
+    let start = cursor;
+    if cursor == G_ED_LAST_MATCH_START {
+      start = G_ED_LAST_MATCH_END;
+    }
+    found = portable_ed_find_from(text, G_ED_FIND_QUERY, start, match_case,
+      whole_word);
+    if found < 0 && start > 0 {
+      found = portable_ed_find_from(text, G_ED_FIND_QUERY, 0, match_case,
+        whole_word);
+    }
+  }
+  if found < 0 {
+    return Result.Ok(false);
+  }
+  G_ED_LAST_MATCH_START = found;
+  G_ED_LAST_MATCH_END = found + len(G_ED_FIND_QUERY);
+  portable_ed_set_cursor_offset(widget, text, found);
+  return Result.Ok(true);
+}
+
+pub fn backend_widget_replace_all(widget: int, query: string,
+    replacement: string, match_case: bool, whole_word: bool)
+  -> Result[int, string] {
+  if len(query) == 0 { return Result.Err("Search text cannot be empty"); }
+  let index = portable_ed_text_index(widget);
+  if index < 0 {
+    return Result.Err("Editor replace requires a text widget");
+  }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) != 0 {
+    return Result.Err("Terminal surfaces cannot be replaced as editor text");
+  }
+  let old_text = portable_ed_text(index);
+  let new_text = "";
+  let cursor = 0;
+  let count = 0;
+  while cursor <= len(old_text) && count < 100000 {
+    let found = portable_ed_find_from(old_text, query, cursor, match_case,
+      whole_word);
+    if found < 0 { break; }
+    new_text = new_text + old_text[cursor..found] + replacement;
+    cursor = found + len(query);
+    count = count + 1;
+  }
+  portable_ed_remember_find(query, match_case, whole_word);
+  if count > 0 {
+    new_text = new_text + old_text[cursor..len(old_text)];
+    portable_ed_record_text(widget, old_text);
+    portable_ed_commit(widget, new_text);
+    portable_doc_user_changed(widget);
+  }
+  return Result.Ok(count);
+}
+
+pub fn backend_widget_replace_one(widget: int, query: string,
+    replacement: string, match_case: bool, whole_word: bool)
+  -> Result[bool, string] {
+  if len(query) == 0 { return Result.Err("Search text cannot be empty"); }
+  let index = portable_ed_text_index(widget);
+  if index < 0 {
+    return Result.Err("Editor replace requires a text widget");
+  }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) != 0 {
+    return Result.Err("Terminal surfaces cannot be replaced as editor text");
+  }
+  let s = linux_state();
+  let w = get(ref s.widgets, index);
+  let old_text = w.text;
+  let cursor = portable_ed_cursor_offset(old_text, w.cursor_line,
+    w.cursor_column);
+  let found = portable_ed_find_from(old_text, query, cursor, match_case,
+    whole_word);
+  if found < 0 && cursor > 0 {
+    found = portable_ed_find_from(old_text, query, 0, match_case, whole_word);
+  }
+  portable_ed_remember_find(query, match_case, whole_word);
+  if found < 0 { return Result.Ok(false); }
+  let new_text = old_text[0..found] + replacement +
+    old_text[found + len(query)..len(old_text)];
+  portable_ed_record_text(widget, old_text);
+  portable_ed_commit(widget, new_text);
+  G_ED_LAST_MATCH_START = found;
+  G_ED_LAST_MATCH_END = found + len(replacement);
+  portable_ed_set_cursor_offset(widget, new_text, G_ED_LAST_MATCH_END);
+  portable_doc_user_changed(widget);
+  return Result.Ok(true);
+}
+pub fn backend_test_accessibility_notifications(window: int) -> int {
+  let native_window = backend_test_native_window(window);
+  if native_window == 0 { return 0; }
+  match gui_platform_test_accessibility_notifications(backend_test_platform(),
+      native_window) {
+    Result.Ok(value) => { return value; }
+    Result.Err(_) => { return 0; }
+  }
+  return 0;
+}
+
+pub fn backend_test_run_external_ax_probe(probe_path: string, label: string)
+  -> Result[int, string] {
+  return gui_platform_test_run_external_ax_probe(probe_path, label, 3000);
+}

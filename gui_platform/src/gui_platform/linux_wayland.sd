@@ -18,6 +18,58 @@ extern fn sgpwl_window_create(platform: int, parent: int, x: int, y: int,
 extern fn sgpwl_window_destroy(platform: int, window: int)
   -> int from "libseed_gui_wayland.so.1";
 
+pub fn gui_platform_wl_text_width(platform: int, text: string)
+  -> Result[int, string] {
+  if len(text) == 0 { return Result.Ok(0); }
+  if len(text) > 65536 { return Result.Err("text width input is too large"); }
+  let raw = bytes(text);
+  let width = 0;
+  unsafe { width = sgpwl_text_width(platform, bytes_ptr(raw), len(raw)); }
+  if width < 0 { width = len(text) * 8; }
+  return Result.Ok(width);
+}
+
+pub fn gui_platform_wl_text_run_width(platform: int, text: string,
+    family: string, size: int, weight: int, italic: bool, underline: bool,
+    strike: bool) -> Result[int, string] {
+  if len(text) == 0 { return Result.Ok(0); }
+  if len(text) > 65536 || len(family) == 0 || len(family) > 64 ||
+     size < 1 || size > 256 || weight < 1 || weight > 1000 {
+    return Result.Err("styled text run arguments are out of range");
+  }
+  let flags = gui_platform_wl_text_run_flags(italic, underline, strike);
+  let packed = gui_platform_wl_pack_text_run(12, 0, 0, 0, text, family,
+    size, weight, flags);
+  let width = 0;
+  unsafe {
+    width = sgpwl_text_run_width(platform, bytes_ptr(packed), len(packed));
+  }
+  if width < 0 { return Result.Err("Wayland styled text width failed"); }
+  return Result.Ok(width);
+}
+
+pub fn gui_platform_wl_window_text_run(platform: int, window: int, x: int,
+    y: int, rgb: int, text: string, family: string, size: int, weight: int,
+    italic: bool, underline: bool, strike: bool) -> Result[int, string] {
+  if len(text) == 0 { return Result.Ok(0); }
+  if len(text) > 65536 || len(family) == 0 || len(family) > 64 ||
+     size < 1 || size > 256 || weight < 1 || weight > 1000 ||
+     x < 0 - 32768 || x > 32767 || y < 0 - 32768 || y > 32767 ||
+     rgb < 0 || rgb > 16777215 {
+    return Result.Err("styled text run arguments are out of range");
+  }
+  let flags = gui_platform_wl_text_run_flags(italic, underline, strike);
+  let packed = gui_platform_wl_pack_text_run(24, x, y, rgb, text, family,
+    size, weight, flags);
+  let status = 0;
+  unsafe {
+    status = sgpwl_window_text_run(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("Wayland styled text draw failed"); }
+  return Result.Ok(0);
+}
+
 extern fn sgpwl_window_show(platform: int, window: int, visible: int)
   -> int from "libseed_gui_wayland.so.1";
 
@@ -47,6 +99,12 @@ extern fn sgpwl_window_pixel(platform: int, window: int, x: int, y: int)
 extern fn sgpwl_window_fill_rect(platform: int, window: int, packed: ptr u8,
     packed_len: int) -> int from "libseed_gui_wayland.so.1";
 extern fn sgpwl_window_text_rgb(platform: int, window: int, packed: ptr u8,
+    packed_len: int) -> int from "libseed_gui_wayland.so.1";
+extern fn sgpwl_text_width(platform: int, text: ptr u8, text_len: int)
+  -> int from "libseed_gui_wayland.so.1";
+extern fn sgpwl_text_run_width(platform: int, packed: ptr u8, packed_len: int)
+  -> int from "libseed_gui_wayland.so.1";
+extern fn sgpwl_window_text_run(platform: int, window: int, packed: ptr u8,
     packed_len: int) -> int from "libseed_gui_wayland.so.1";
 
 extern fn sgpwl_next_event(platform: int) -> int from "libseed_gui_wayland.so.1";
@@ -334,6 +392,45 @@ fn gui_platform_wl_pack_i32(ref data: bytes, offset: int, value: int) {
   data[offset + 1] = u8((v >> 8) & 255);
   data[offset + 2] = u8((v >> 16) & 255);
   data[offset + 3] = u8((v >> 24) & 255);
+}
+
+fn gui_platform_wl_pack_text_run(header: int, x: int, y: int, rgb: int,
+    text: string, family: string, size: int, weight: int, flags: int) -> bytes {
+  let packed = buffer(header + len(family) + 1 + len(text));
+  if header == 24 {
+    gui_platform_wl_pack_i32(ref packed, 0, x);
+    gui_platform_wl_pack_i32(ref packed, 4, y);
+    gui_platform_wl_pack_i32(ref packed, 8, rgb);
+    gui_platform_wl_pack_i32(ref packed, 12, size);
+    gui_platform_wl_pack_i32(ref packed, 16, weight);
+    gui_platform_wl_pack_i32(ref packed, 20, flags);
+  } else {
+    gui_platform_wl_pack_i32(ref packed, 0, size);
+    gui_platform_wl_pack_i32(ref packed, 4, weight);
+    gui_platform_wl_pack_i32(ref packed, 8, flags);
+  }
+  let i = 0;
+  while i < len(family) {
+    packed[header + i] = u8(byte_at(family, i));
+    i = i + 1;
+  }
+  packed[header + len(family)] = 0;
+  let pos = header + len(family) + 1;
+  i = 0;
+  while i < len(text) {
+    packed[pos + i] = u8(byte_at(text, i));
+    i = i + 1;
+  }
+  return packed;
+}
+
+fn gui_platform_wl_text_run_flags(italic: bool, underline: bool,
+    strike: bool) -> int {
+  let flags = 0;
+  if italic { flags = flags | 1; }
+  if underline { flags = flags | 2; }
+  if strike { flags = flags | 4; }
+  return flags;
 }
 
 pub fn gui_platform_wl_window_fill_rect(platform: int, window: int, x: int,

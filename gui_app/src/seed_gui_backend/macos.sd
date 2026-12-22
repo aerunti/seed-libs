@@ -1,0 +1,45 @@
+// seed_gui_backend/macos.sd — macOS target override of seed_gui_backend.sd.
+//
+// Shares the target-neutral mapping logic in portable.sd; the AppKit native
+// backend is selected through gui_platform's macos target file. The gate
+// cannot rely on OS-level synthetic events under SSH (Accessibility permission),
+// so test hooks inject NSEvents through the NSApplication event queue.
+import "portable.sd";
+
+pub fn backend_test_self_driven() -> bool {
+  return true;
+}
+
+pub fn backend_test_inject_click(window: int, x: int, y: int)
+  -> Result[int, string] {
+  let native_window = backend_test_native_window(window);
+  if native_window == 0 { return Result.Err("unknown window for click injection"); }
+  return gui_platform_test_inject_click_window(backend_test_platform(),
+    native_window, x, y);
+}
+
+pub fn backend_test_inject_key(window: int, character: int)
+  -> Result[int, string] {
+  return gui_platform_test_inject_key(backend_test_platform(), character);
+}
+
+pub fn backend_test_inject_dialog_click(window: int, x: int, y: int)
+  -> Result[int, string] {
+  if backend_test_platform() == 0 {
+    return Result.Err("no macOS display available for dialog click injection");
+  }
+  return gui_platform_test_inject_dialog_click(backend_test_platform(), x, y);
+}
+
+pub fn backend_test_inject_drag(window: int, x1: int, y1: int,
+    x2: int, y2: int) -> Result[int, string] {
+  let native_window = backend_test_native_window(window);
+  if native_window == 0 { return Result.Err("unknown window for drag injection"); }
+  return gui_platform_test_inject_drag_window(backend_test_platform(),
+    native_window, x1, y1, x2, y2);
+}
+
+pub fn backend_test_resize(window: int, width: int, height: int)
+  -> Result[int, string] {
+  return gui_platform_test_resize(backend_test_platform(), width, height);
+}

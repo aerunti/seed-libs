@@ -366,6 +366,7 @@ pub fn gui_gesture_pinch_end(ref g: GuiGestureTracker) {
 // ---- Per-frame consumer -------------------------------------------------
 struct GuiMobileFrame {
   lifecycle: int;   // lifecycle events drained
+  lifecycle_event: int; // last lifecycle event drained
   touches: int;     // touch events drained
   keys: int;        // key events drained
   key: int;         // last keycode
@@ -432,6 +433,7 @@ pub fn gui_mobile_frame(ref s: GuiState, ref lc: GuiLifecycle,
                         now_ms: int, threshold_ms: int,
                         slop: int) -> GuiMobileFrame {
   let lifecycle = 0;
+  let lifecycle_event = 0 - 1;
   let touches = 0;
   let keys = 0;
   let key = 0 - 1;
@@ -460,6 +462,7 @@ pub fn gui_mobile_frame(ref s: GuiState, ref lc: GuiLifecycle,
       ref y, ref text) {
     if ekind == GUI_MOBILE_EVENT_LIFECYCLE {
       lifecycle = lifecycle + 1;
+      lifecycle_event = code;
       if code == GUI_MOBILE_PAUSE || code == GUI_MOBILE_STOP ||
          code == GUI_MOBILE_DESTROY {
         let dropped = gui_touch_cancel_all(ref t);
@@ -548,7 +551,8 @@ pub fn gui_mobile_frame(ref s: GuiState, ref lc: GuiLifecycle,
     cancel_local_y = gui_touch_platform_cancel_y(ref t);
     gui_touch_platform_clear_cancel(ref t);
   }
-  return GuiMobileFrame { lifecycle: lifecycle, touches: touches,
+  return GuiMobileFrame { lifecycle: lifecycle, lifecycle_event: lifecycle_event,
+    touches: touches,
     keys: keys, key: key, char: char, imes: imes, ime_cursor: ime_cursor,
     ime_text: ime_text, target: target, kind: target_kind,
     text_input: text_input, platform_view: platform_view, local_x: local_x,
@@ -556,4 +560,56 @@ pub fn gui_mobile_frame(ref s: GuiState, ref lc: GuiLifecycle,
     pinch: pinch, gesture: gesture, cancelled: cancelled,
     cancel_widget: cancel_widget, cancel_pointer: cancel_pointer,
     cancel_local_x: cancel_local_x, cancel_local_y: cancel_local_y };
+}
+
+// Resolve the native handle for a frame's forwarded platform-view touch;
+// fails closed unless the host attached that widget with TOUCH capability.
+pub fn gui_mobile_platform_view_touch(ref s: GuiState,
+    ref h: GuiPlatformViewHost, ref frame: GuiMobileFrame)
+  -> Result[int, string] {
+  if frame.forwarded != 1 || frame.target == 0 {
+    return Result.Err("frame has no forwarded platform-view touch");
+  }
+  return gui_core_platform_view_forward_touch(ref s, ref h, frame.target,
+    frame.action, frame.pointer, frame.local_x, frame.local_y);
+}
+
+// Resolve the native handle for a capture cancellation reported by the frame.
+pub fn gui_mobile_platform_view_cancel(ref s: GuiState,
+    ref h: GuiPlatformViewHost, ref frame: GuiMobileFrame)
+  -> Result[int, string] {
+  if frame.cancelled != 1 || frame.cancel_widget == 0 {
+    return Result.Err("frame has no platform-view cancel");
+  }
+  return gui_core_platform_view_forward_touch(ref s, ref h, frame.cancel_widget,
+    GUI_MOBILE_TOUCH_CANCEL, frame.cancel_pointer, frame.cancel_local_x,
+    frame.cancel_local_y);
+}
+
+
+// Resolve the native handle for a lifecycle-bearing frame (pause/stop/resume/
+// destroy etc.) for a hosted platform view; requires the view to still be a
+// platform view and to carry GUI_PV_CAP_LIFECYCLE.
+pub fn gui_mobile_platform_view_lifecycle(ref s: GuiState,
+    ref h: GuiPlatformViewHost, ref frame: GuiMobileFrame, widget: int)
+  -> Result[int, string] {
+  if frame.lifecycle <= 0 || frame.lifecycle_event < 0 ||
+     frame.lifecycle_event > 5 {
+    return Result.Err("frame has no platform-view lifecycle event");
+  }
+  let is_pv = false;
+  match gui_core_widget_is_platform_view(ref s, widget) {
+    Result.Ok(v) => { is_pv = v; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  if !is_pv { return Result.Err("widget is not a platform view"); }
+  let has_cap = false;
+  match gui_core_platform_view_has(ref h, widget, GUI_PV_CAP_LIFECYCLE) {
+    Result.Ok(v) => { has_cap = v; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  if !has_cap {
+    return Result.Err("platform view has no lifecycle capability");
+  }
+  return gui_platform_view_handle(ref h, widget);
 }

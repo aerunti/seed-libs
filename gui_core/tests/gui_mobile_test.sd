@@ -23,6 +23,13 @@ fn must(r: Result[int, string]) -> int {
   return 0;
 }
 
+fn rejected(r: Result[int, string], msg: string) {
+  match r {
+    Result.Ok(_) => { die(msg + " was accepted"); }
+    Result.Err(_) => { }
+  }
+}
+
 fn main() {
   let lc = gui_lifecycle_new();
   check(gui_mobile_lifecycle(ref lc, GUI_MOBILE_CREATE), "create");
@@ -310,6 +317,10 @@ fn main() {
   let pv = must(gui_core_widget_create(ref ps, pp, "button", "V"));
   let pvs = must(gui_core_widget_set_bounds(ref ps, pv, 20, 30, 100, 50));
   let pvset = must(gui_core_widget_set_platform_view(ref ps, pv, true));
+  let pvh = gui_platform_view_host_new();
+  check(must(gui_platform_view_attach(ref ps, ref pvh, pv, "native", 900,
+    GUI_PV_CAP_TOUCH | GUI_PV_CAP_LIFECYCLE)) == 1,
+    "mobile pv host attach");
   let pq = gui_mobile_queue_new(8);
   let plc = gui_lifecycle_new();
   let pt = gui_touch_new();
@@ -327,6 +338,14 @@ fn main() {
     160, 1000, 500, 4);
   check(pf1.forwarded == 1 && pf1.target == pv && pf1.local_x == 5 &&
         pf1.local_y == 5, "platform view receives local coordinates");
+  check(must(gui_mobile_platform_view_touch(ref ps, ref pvh, ref pf1)) == 900,
+    "forwarded touch resolves the native handle");
+  rejected(gui_mobile_platform_view_cancel(ref ps, ref pvh, ref pf1),
+    "touch frame has no cancel");
+  rejected(gui_mobile_platform_view_touch(ref ps, ref pvh, ref pf0),
+    "frame without forwarded touch");
+  rejected(gui_mobile_platform_view_cancel(ref ps, ref pvh, ref pf0),
+    "frame without cancel");
   check(gui_touch_platform_widget(ref pt) == pv,
     "platform view captured the pointer");
   check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_MOVE, 1,
@@ -335,6 +354,8 @@ fn main() {
     160, 1000, 500, 4);
   check(pf2.forwarded == 1 && pf2.target == pv && pf2.local_x == 130 &&
         pf2.local_y == 150, "captured move keeps local coordinates");
+  check(must(gui_mobile_platform_view_touch(ref ps, ref pvh, ref pf2)) == 900,
+    "captured move resolves the same native handle");
   check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_UP, 1,
     30, 40, 200, 200, 8) == GUI_TOUCH_TAP, "pv up in bounds");
   let pf3 = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
@@ -370,6 +391,10 @@ fn main() {
   check(pf6.cancelled == 1 && pf6.cancel_widget == pv &&
         pf6.cancel_pointer == 3 && pf6.cancel_local_x == 5 &&
         pf6.cancel_local_y == 5, "resize reports platform-view cancel");
+  check(must(gui_mobile_platform_view_cancel(ref ps, ref pvh, ref pf6)) == 900,
+    "resize cancel resolves the native handle");
+  rejected(gui_mobile_platform_view_touch(ref ps, ref pvh, ref pf6),
+    "cancel frame has no forwarded touch");
   check(gui_touch_platform_widget(ref pt) == 0, "resize cleared capture");
   // Pause cancels an active platform-view capture.
   check(gui_mobile_dispatch_touch(ref pt, ref pq, GUI_MOBILE_TOUCH_DOWN, 4,
@@ -384,8 +409,25 @@ fn main() {
   check(pf8.cancelled == 1 && pf8.cancel_widget == pv &&
         pf8.cancel_pointer == 4 && pf8.lifecycle == 1,
     "pause reports platform-view cancel");
+  check(must(gui_mobile_platform_view_cancel(ref ps, ref pvh, ref pf8)) == 900,
+    "pause cancel resolves the native handle");
   check(gui_touch_platform_widget(ref pt) == 0, "pause cleared capture");
 
+  // Platform-view lifecycle forwarding requires LIFECYCLE capability.
+  let pfempty = gui_mobile_frame(ref ps, ref plc, ref pt, ref pq, ref pg, pw,
+    160, 1000, 500, 4);
+  rejected(gui_mobile_platform_view_lifecycle(ref ps, ref pvh, ref pfempty,
+    pv), "frame without lifecycle event");
+  check(must(gui_mobile_platform_view_lifecycle(ref ps, ref pvh, ref pf8,
+      pv)) == 900 && pf8.lifecycle_event == GUI_MOBILE_PAUSE,
+    "pause frame resolves lifecycle handle");
+  let pvnl = gui_platform_view_host_new();
+  check(must(gui_platform_view_attach(ref ps, ref pvnl, pv, "native", 901,
+    GUI_PV_CAP_TOUCH)) == 1, "no-lifecycle pv attach");
+  rejected(gui_mobile_platform_view_lifecycle(ref ps, ref pvnl, ref pf8, pv),
+    "platform view without lifecycle capability");
+  rejected(gui_mobile_platform_view_lifecycle(ref ps, ref pvh, ref pf8,
+    999), "lifecycle invalid widget");
   // Widget kind survives later key events in the same frame.
   let pvset2 = must(gui_core_widget_set_platform_view(ref ps, pv, false));
   check(gui_mobile_dispatch_lifecycle(ref plc, ref pq, GUI_MOBILE_RESUME),
@@ -399,5 +441,27 @@ fn main() {
     160, 1000, 500, 4);
   check(kf1.target == pv && kf1.kind == GUI_BUTTON && kf1.keys == 1,
     "frame kind is the widget kind, not the last event kind");
+  // Disabled widgets do not intercept mobile touch routing.
+  let ds = gui_core_new();
+  let dw = must(gui_core_window_create(ref ds, "Disabled", 200, 200));
+  let dp = must(gui_core_widget_create(ref ds, dw, "panel", ""));
+  let dpb = must(gui_core_widget_set_bounds(ref ds, dp, 0, 0, 200, 200));
+  let db = must(gui_core_widget_create(ref ds, dp, "button", "Off"));
+  let dbb = must(gui_core_widget_set_bounds(ref ds, db, 20, 30, 100, 50));
+  let ddis = must(gui_core_widget_set_enabled(ref ds, db, false));
+  let dq = gui_mobile_queue_new(4);
+  let dlc = gui_lifecycle_new();
+  let dt = gui_touch_new();
+  let dg = gui_gesture_new();
+  check(gui_mobile_dispatch_lifecycle(ref dlc, ref dq, GUI_MOBILE_START),
+    "disabled touch start");
+  check(gui_mobile_dispatch_lifecycle(ref dlc, ref dq, GUI_MOBILE_RESUME),
+    "disabled touch resume");
+  check(gui_mobile_dispatch_touch(ref dt, ref dq, GUI_MOBILE_TOUCH_DOWN, 1,
+    25, 35, 200, 200, 4) == 1, "disabled touch down queued");
+  let df = gui_mobile_frame(ref ds, ref dlc, ref dt, ref dq, ref dg, dw,
+    160, 1000, 500, 4);
+  check(df.target == dp && df.kind == GUI_PANEL && df.forwarded == 0,
+    "mobile touch skips disabled button to the panel beneath");
   print("ok");
 }

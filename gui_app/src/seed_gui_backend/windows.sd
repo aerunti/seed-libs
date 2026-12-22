@@ -1,0 +1,1263 @@
+// seed_gui_backend/windows.sd - Windows target of the app-facing GUI layer
+// over the neutral gui_platform Windows surface (sgp_window_* drawing, events
+// and clipboard). No sprout_win32 shim is used. Widget state, lists, tabs and
+// stacks live in gui_core; this file only mirrors them onto surface windows.
+//
+// Functions still marked "not implemented" are the remaining work (editor
+// history, dialogs, IME, accessibility, terminal widget surface).
+import "../../../gui_core/src/gui_core.sd";
+import "../../../gui_platform/src/gui_platform.sd";
+import "../../../text/src/text.sd";
+import "terminal_emulator.sd";
+
+let G_STATE = List[GuiState]();
+let G_PLATFORM = List[int]();
+let G_MAIN_WINDOW = List[int]();
+let G_WIDGET_NATIVE = List[int]();
+let G_POINTER = List[int]();
+
+// shortcut: one global undo/redo stack, enough while the editor logic moves
+// from portable.sd into a shared module; per-widget history after that.
+let G_UNDO = List[string]();
+let G_REDO = List[string]();
+let G_DIAGNOSTICS = List[string]();
+fn win_widget_kind(widget: int) -> int {
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return 0; }
+  return get(ref s.widgets, index).kind;
+}
+
+fn win_history_push(old_text: string) {
+  push(ref G_UNDO, old_text);
+  while len(G_REDO) > 0 { pop(ref G_REDO); }
+}
+
+fn win_lower(b: int) -> int {
+  if b >= 65 && b <= 90 { return b + 32; }
+  return b;
+}
+
+// Byte index of query in text at or after from, or -1.
+fn win_text_find(text: string, query: string, from: int,
+                 match_case: bool) -> int {
+  if len(query) == 0 { return -1; }
+  let i = from;
+  while i + len(query) <= len(text) {
+    let j = 0;
+    let matched = true;
+    while j < len(query) {
+      let a = byte_at(text, i + j);
+      let b = byte_at(query, j);
+      if !match_case {
+        a = win_lower(a);
+        b = win_lower(b);
+      }
+      if a != b {
+        matched = false;
+        j = len(query);
+      } else {
+        j = j + 1;
+      }
+    }
+    if matched { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+// Offset of a 1-based line/column in text, or -1.
+fn win_offset_at(text: string, line: int, column: int) -> int {
+  if line < 0 || column < 0 { return -1; }
+  let current_line = 0;
+  let i = 0;
+  while i < len(text) && current_line < line {
+    if byte_at(text, i) == 10 { current_line = current_line + 1; }
+    i = i + 1;
+  }
+  if current_line != line { return -1; }
+  let column_index = 0;
+  while i < len(text) && column_index < column {
+    if byte_at(text, i) == 10 { return -1; }
+    if byte_at(text, i) & 0xC0 != 0x80 { column_index = column_index + 1; }
+    i = i + 1;
+  }
+  return i;
+}
+
+// 1-based line and column of a byte offset, into out[0], out[1].
+fn win_line_column_at(text: string, offset: int, ref out: List[int]) {
+  let line = 1;
+  let column = 1;
+  let i = 0;
+  while i < offset && i < len(text) {
+    if byte_at(text, i) == 10 {
+      line = line + 1;
+      column = 1;
+    } else if byte_at(text, i) & 0xC0 != 0x80 {
+      column = column + 1;
+    }
+    i = i + 1;
+  }
+  while len(out) < 2 { push(ref out, 0); }
+  set(ref out, 0, line);
+  set(ref out, 1, column);
+}
+
+fn win_state() -> GuiState {
+  if len(G_STATE) == 0 { push(ref G_STATE, gui_core_new()); }
+  return get(ref G_STATE, 0);
+}
+
+fn win_store(s: GuiState) {
+  if len(G_STATE) == 0 { push(ref G_STATE, s); return; }
+  set(ref G_STATE, 0, s);
+}
+
+fn win_int_at(ref xs: List[int], index: int) -> int {
+  if index >= 0 && index < len(xs) { return get(ref xs, index); }
+  return 0;
+}
+
+fn win_int_set(ref xs: List[int], index: int, value: int) {
+  while len(xs) <= index { push(ref xs, 0); }
+  set(ref xs, index, value);
+}
+
+fn win_platform() -> int {
+  if len(G_PLATFORM) > 0 && get(ref G_PLATFORM, 0) >= 0 {
+    return get(ref G_PLATFORM, 0);
+  }
+  let value = -1;
+  match gui_platform_open() {
+    Result.Ok(handle) => { value = handle; }
+    Result.Err(_) => { }
+  }
+  win_int_set(ref G_PLATFORM, 0, value);
+  return value;
+}
+
+fn win_native_window(window: int) -> int {
+  return win_int_at(ref G_MAIN_WINDOW, window - 1);
+}
+
+fn win_native_widget(widget: int) -> int {
+  return win_int_at(ref G_WIDGET_NATIVE, widget - GUI_WIDGET_BASE);
+}
+
+fn win_parent_native(parent: int) -> int {
+  if parent >= GUI_WIDGET_BASE { return win_native_widget(parent); }
+  return win_native_window(parent);
+}
+
+fn win_ignore(result: Result[int, string]) {
+  match result {
+    Result.Ok(_) => { }
+    Result.Err(_) => { }
+  }
+}
+
+fn win_region_name(region: int) -> string {
+  if region == 0 { return "explorer"; }
+  if region == 1 { return "editor"; }
+  if region == 2 { return "agent"; }
+  if region == 3 { return "terminal"; }
+  if region == 4 { return "preview"; }
+  return "";
+}
+
+fn win_create_window(title: string, width: int, height: int,
+                     hidden: bool) -> Result[int, string] {
+  let platform = win_platform();
+  if platform < 0 { return Result.Err("Windows GUI surface is unavailable"); }
+  match gui_platform_window_create(platform, 0, 0, 0, width, height) {
+    Result.Ok(native) => {
+      let window = 0;
+      let s = win_state();
+      match gui_core_window_create(ref s, title, width, height) {
+        Result.Ok(value) => { window = value; }
+        Result.Err(error) => { return Result.Err(error); }
+      }
+      win_store(s);
+      win_int_set(ref G_MAIN_WINDOW, window - 1, native);
+      if !hidden { win_ignore(gui_platform_window_show(platform, native, true)); }
+      return Result.Ok(window);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("Windows GUI window creation failed");
+}
+
+fn win_sync_widget(widget: int) {
+  let platform = win_platform();
+  if platform < 0 { return; }
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return; }
+  let w = get(ref s.widgets, index);
+  let native = win_native_widget(widget);
+  if native == 0 { return; }
+  win_ignore(gui_platform_window_move(platform, native, w.x, w.y, w.width,
+    w.height));
+  win_ignore(gui_platform_window_show(platform, native, w.visible));
+  win_ignore(gui_platform_window_fill(platform, native, 0xFFFFFF));
+  if len(w.text) > 0 {
+    win_ignore(gui_platform_window_text(platform, native, 4, 4, w.text));
+  }
+  win_ignore(gui_platform_flush(platform));
+}
+
+fn win_sync_stack_children(s: GuiState, container: int) {
+  let origin_x = 0;
+  let origin_y = 0;
+  if container >= GUI_WIDGET_BASE {
+    let rect = get(ref s.widgets, container - GUI_WIDGET_BASE);
+    origin_x = rect.x;
+    origin_y = rect.y;
+  }
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.parent == container && !w.layout_only {
+      win_sync_widget(GUI_WIDGET_BASE + i);
+    }
+    i = i + 1;
+  }
+}
+
+fn win_native_widget_lookup(native: int) -> int {
+  let i = 0;
+  while i < len(G_WIDGET_NATIVE) {
+    if get(ref G_WIDGET_NATIVE, i) == native { return GUI_WIDGET_BASE + i; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn win_native_window_lookup(native: int) -> int {
+  let i = 0;
+  while i < len(G_MAIN_WINDOW) {
+    if get(ref G_MAIN_WINDOW, i) == native { return i + 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// Inserts text at the caret of a text widget and advances it.
+fn win_insert_text(ref s: GuiState, widget: int, text: string) -> bool {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return false; }
+  let w = get(ref s.widgets, index);
+  if w.kind != GUI_TEXT || w.readonly { return false; }
+  let offset = win_offset_at(w.text, w.cursor_line - 1, w.cursor_column - 1);
+  if offset < 0 { offset = len(w.text); }
+  let updated = w.text[0 .. offset] + text + w.text[offset .. len(w.text)];
+  w.text = updated;
+  let position = List[int]();
+  win_line_column_at(updated, offset + len(text), ref position);
+  w.cursor_line = get(ref position, 0);
+  w.cursor_column = get(ref position, 1);
+  set(ref s.widgets, index, w);
+  return true;
+}
+
+// Deletes the rune before the caret of a text widget.
+fn win_delete_before(ref s: GuiState, widget: int) -> bool {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return false; }
+  let w = get(ref s.widgets, index);
+  if w.kind != GUI_TEXT || w.readonly { return false; }
+  let offset = win_offset_at(w.text, w.cursor_line - 1, w.cursor_column - 1);
+  if offset <= 0 { return false; }
+  let cut = offset - 1;
+  while cut > 0 && byte_at(w.text, cut) & 0xC0 == 0x80 { cut = cut - 1; }
+  let updated = w.text[0 .. cut] + w.text[offset .. len(w.text)];
+  w.text = updated;
+  let position = List[int]();
+  win_line_column_at(updated, cut, ref position);
+  w.cursor_line = get(ref position, 0);
+  w.cursor_column = get(ref position, 1);
+  set(ref s.widgets, index, w);
+  return true;
+}
+
+// Turns one neutral platform event into app events. Returns the app event kind
+// to report, or 0 to keep pumping.
+fn win_translate_event(platform: int, window: int, native_event: int) -> int {
+  let target_native = 0;
+  match gui_platform_event_window(platform) {
+    Result.Ok(value) => { target_native = value; }
+    Result.Err(_) => { target_native = 0; }
+  }
+  if native_event == 1 {
+    let target = win_native_widget_lookup(target_native);
+    if target == 0 { target = win_native_window_lookup(target_native); }
+    if target == 0 { return 0; }
+    let s = win_state();
+    if target >= GUI_WIDGET_BASE {
+      match gui_core_widget_focus(ref s, target) {
+        Result.Ok(_) => { }
+        Result.Err(_) => { }
+      }
+    }
+    match gui_core_post_event(ref s, window, GUI_EVENT_BUTTON_CLICK, target) {
+      Result.Ok(_) => { }
+      Result.Err(_) => { }
+    }
+    win_store(s);
+    win_sync_widget(target);
+    return GUI_EVENT_BUTTON_CLICK;
+  }
+  if native_event == 2 {
+    let width = 0;
+    let height = 0;
+    match gui_platform_event_x(platform) {
+      Result.Ok(value) => { width = value; }
+      Result.Err(_) => { }
+    }
+    match gui_platform_event_y(platform) {
+      Result.Ok(value) => { height = value; }
+      Result.Err(_) => { }
+    }
+    let s = win_state();
+    match gui_core_window_resize(ref s, window, width, height) {
+      Result.Ok(_) => { win_store(s); }
+      Result.Err(_) => { }
+    }
+    return GUI_EVENT_POLL;
+  }
+  if native_event == 3 {
+    let s = win_state();
+    match gui_core_post_event(ref s, window, GUI_EVENT_CLOSED, 0) {
+      Result.Ok(_) => { }
+      Result.Err(_) => { }
+    }
+    win_store(s);
+    return GUI_EVENT_CLOSED;
+  }
+  if native_event == 4 {
+    let character = 0;
+    match gui_platform_event_char(platform) {
+      Result.Ok(value) => { character = value; }
+      Result.Err(_) => { }
+    }
+    if character <= 0 { return 0; }
+    let s = win_state();
+    let owner = get(ref s.windows, window - 1);
+    let focused = owner.focused;
+    if focused < GUI_WIDGET_BASE { win_store(s); return 0; }
+    let changed = false;
+    if character == 8 {
+      changed = win_delete_before(ref s, focused);
+    } else if character == 13 {
+      changed = win_insert_text(ref s, focused, str(rune(10)));
+    } else if character == 9 {
+      changed = win_insert_text(ref s, focused, "  ");
+    } else if character >= 32 {
+      changed = win_insert_text(ref s, focused, str(rune(character)));
+    }
+    if changed {
+      match gui_core_post_event(ref s, window, GUI_EVENT_TEXT_CHANGED, focused) {
+        Result.Ok(_) => { }
+        Result.Err(_) => { }
+      }
+    }
+    win_store(s);
+    if changed {
+      win_sync_widget(focused);
+      return GUI_EVENT_TEXT_CHANGED;
+    }
+    return 0;
+  }
+  return 0;
+}
+
+fn win_mirror_container_size(ref s: GuiState, container: int) {
+
+  let native = 0;
+  if container >= GUI_WIDGET_BASE {
+    native = win_native_widget(container);
+  } else {
+    native = win_native_window(container);
+  }
+  if native == 0 { return; }
+  match gui_platform_win32_window_client_extent(native) {
+    Result.Ok(packed) => {
+      let width = packed & 0xFFFF;
+      let height = (packed >> 16) & 0xFFFF;
+      if width <= 0 || height <= 0 { return; }
+      if container >= GUI_WIDGET_BASE {
+        match gui_core_widget_set_extent(ref s, container, width, height) {
+          Result.Ok(_) => { }
+          Result.Err(_) => { }
+        }
+      } else {
+        let win = get(ref s.windows, container - 1);
+        win.width = width;
+        win.height = height;
+        set(ref s.windows, container - 1, win);
+      }
+    }
+    Result.Err(_) => { }
+  }
+}
+
+pub fn backend_window_create(title: string, width: int, height: int) -> Result[int, string] {
+  return win_create_window(title, width, height, false);
+}
+pub fn backend_window_create_hidden(title: string, width: int, height: int) -> Result[int, string] {
+  return win_create_window(title, width, height, true);
+}
+pub fn backend_window_show(window: int) -> Result[int, string] {
+  let platform = win_platform();
+  let native = win_native_window(window);
+  if platform < 0 || native == 0 { return Result.Err("Windows GUI window is unavailable"); }
+  return gui_platform_window_show(platform, native, true);
+}
+pub fn backend_window_run(window: int) -> Result[int, string] {
+  let platform = win_platform();
+  if platform < 0 { return Result.Err("Windows GUI surface is unavailable"); }
+  let running = true;
+  while running {
+    match backend_window_next_event(window) {
+      Result.Ok(event) => { if event == GUI_EVENT_CLOSED { running = false; } }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+  }
+  return Result.Ok(0);
+}
+pub fn backend_window_next_event(window: int) -> Result[int, string] {
+  let platform = win_platform();
+  if platform < 0 { return Result.Err("Windows GUI surface is unavailable"); }
+  let s = win_state();
+  let pending = 0;
+  match gui_core_next_event(ref s, window) {
+    Result.Ok(value) => { pending = value; }
+    Result.Err(error) => { win_store(s); return Result.Err(error); }
+  }
+  if pending > 0 {
+    win_store(s);
+    return Result.Ok(pending);
+  }
+  win_store(s);
+  let native_event = 0;
+  match gui_platform_next_event(platform) {
+    Result.Ok(value) => { native_event = value; }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  let reported = win_translate_event(platform, window, native_event);
+  if reported == 0 { return Result.Ok(GUI_EVENT_POLL); }
+  return Result.Ok(reported);
+}
+pub fn backend_window_event_target(window: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_menu_set_enabled(command: int, enabled: bool) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn backend_window_size(window: int, axis: int) -> Result[int, string] {
+  if window <= 0 { return Result.Err("invalid window"); }
+  let s = win_state();
+  if window > len(s.windows) { return Result.Err("invalid window"); }
+  let w = get(ref s.windows, window - 1);
+  if axis == 1 { return Result.Ok(w.height); }
+  return Result.Ok(w.width);
+}
+pub fn backend_pointer_position(axis: int) -> int {
+  if axis != 0 && axis != 1 { return -1; }
+  if len(G_POINTER) < 2 { return 0; }
+  return get(ref G_POINTER, axis);
+}
+pub fn backend_window_region_size(window: int, region: int, axis: int) -> Result[int, string] {
+  let s = win_state();
+  let name = win_region_name(region);
+  if len(name) == 0 { return Result.Err("unknown region"); }
+  let result = gui_core_window_region_size(ref s, window, name, axis);
+  win_store(s);
+  return result;
+}
+pub fn backend_window_panel_visible(panel: int, fallback: bool) -> Result[bool, string] {
+  let s = win_state();
+  let result = gui_core_panel_visible(ref s, panel, fallback);
+  win_store(s);
+  return result;
+}
+pub fn backend_window_set_panel_visible(panel: int, visible: bool) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_set_panel_visible(ref s, panel, visible) {
+    Result.Ok(_) => { win_store(s); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("panel visibility failed");
+}
+pub fn backend_window_close(window: int) -> Result[int, string] {
+  let platform = win_platform();
+  let native = win_native_window(window);
+  if platform < 0 || native == 0 { return Result.Err("Windows GUI window is unavailable"); }
+  return gui_platform_window_close_protocol(platform, native);
+}
+pub fn backend_window_confirm_close(window: int) -> Result[int, string] {
+  let platform = win_platform();
+  let native = win_native_window(window);
+  if platform < 0 || native == 0 { return Result.Err("Windows GUI window is unavailable"); }
+  let ignored = gui_platform_window_close_protocol(platform, native);
+  return Result.Ok(0);
+}
+pub fn backend_user_session_read() -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_user_session_write(contents: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_user_recovery_load() -> int {
+  return 0;
+}
+pub fn backend_user_recovery_status() -> int {
+  return 0;
+}
+pub fn backend_user_recovery_contains(key: string) -> bool {
+  return false;
+}
+pub fn backend_pick_folder(window: int) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_dialog_input(window: int, title: string, prompt: string, action: string) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_dialog_password(window: int, title: string, prompt: string) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_dialog_select(window: int, title: string, prompt: string, items: string) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_dialog_quick_open(window: int, title: string, prompt: string, items: string) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_clipboard_get() -> Result[string, string] {
+  let platform = win_platform();
+  if platform < 0 { return Result.Err("Windows GUI surface is unavailable"); }
+  return gui_platform_clipboard_get(platform);
+}
+pub fn backend_clipboard_set(text: string) -> Result[int, string] {
+  let platform = win_platform();
+  if platform < 0 { return Result.Err("Windows GUI surface is unavailable"); }
+  return gui_platform_clipboard_set(platform, text);
+}
+pub fn backend_create_workspace_entry(path: string, directory: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_move_workspace_entry(source: string, target: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_workspace_parent_in_root(root: string, parent: string) -> Result[bool, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_delete_workspace_entry(path: string, directory: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_window_set_region(window: int, region: int, widget: int) -> Result[int, string] {
+  let s = win_state();
+  let name = win_region_name(region);
+  if len(name) == 0 { return Result.Err("unknown region"); }
+  let result = gui_core_window_set_region(ref s, window, name, widget);
+  win_store(s);
+  return result;
+}
+pub fn backend_widget_create(parent: int, kind: int, text: string) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_widget_create_kind(ref s, parent, kind, text) {
+    Result.Ok(widget) => {
+      let platform = win_platform();
+      if platform >= 0 {
+        match gui_platform_window_create(platform, win_parent_native(parent), 0, 0,
+            10, 10) {
+          Result.Ok(native) => { win_int_set(ref G_WIDGET_NATIVE,
+              widget - GUI_WIDGET_BASE, native); }
+          Result.Err(_) => { }
+        }
+      }
+      win_store(s);
+      win_sync_widget(widget);
+      return Result.Ok(widget);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("Windows backend could not create the widget");
+}
+pub fn backend_widget_set_bounds(widget: int, x: int, y: int, width: int, height: int) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_widget_set_bounds(ref s, widget, x, y, width, height) {
+    Result.Ok(_) => { win_store(s); win_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget bounds failed");
+}
+pub fn backend_widget_set_layout(widget: int, anchor: int, x: int, y: int, width: int, height: int) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_widget_set_layout_code(ref s, widget, anchor, x, y, width,
+      height) {
+    Result.Ok(_) => { win_store(s); win_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget layout failed");
+}
+pub fn backend_widget_set_layout_only(widget: int, layout_only: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_constraints(widget: int, min_w: int, min_h: int, pref_w: int, pref_h: int, grow_w: int, grow_h: int, shrink: int) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_widget_set_constraints(ref s, widget, min_w, min_h, pref_w,
+      pref_h, grow_w, grow_h, shrink) {
+    Result.Ok(_) => { win_store(s); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget constraints failed");
+}
+pub fn backend_layout_stack(panel: int, orientation: int, gap: int, padding: int) -> Result[int, string] {
+  let s = win_state();
+  win_mirror_container_size(ref s, panel);
+  match gui_core_layout_stack(ref s, panel, orientation, gap, padding) {
+    Result.Ok(placed) => {
+      win_store(s);
+      win_sync_stack_children(s, panel);
+      return Result.Ok(placed);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("Windows backend could not apply the stack layout");
+}
+pub fn backend_layout_stack_resize(panel: int, boundary: int, delta: int) -> Result[int, string] {
+  let s = win_state();
+  win_mirror_container_size(ref s, panel);
+  match gui_core_stack_resize(ref s, panel, boundary, delta) {
+    Result.Ok(size) => {
+      win_store(s);
+      win_sync_stack_children(s, panel);
+      return Result.Ok(size);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("Windows backend could not resize the stack");
+}
+pub fn backend_layout_refresh(window: int) -> int {
+  let s = win_state();
+  let refreshed = 0;
+  let i = 0;
+  while i < len(s.stacks) {
+    let st = get(ref s.stacks, i);
+    let index = st.panel - GUI_WIDGET_BASE;
+    if index >= 0 && index < len(s.widgets) {
+      let owner = get(ref s.widgets, index);
+      if owner.window == window {
+        win_mirror_container_size(ref s, st.panel);
+        match gui_core_layout_stack_group(ref s, st.panel, st.group, st.orientation,
+            st.gap, st.padding) {
+          Result.Ok(_) => { refreshed = refreshed + 1; }
+          Result.Err(_) => { }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  win_store(s);
+  let j = 0;
+  while j < len(s.stacks) {
+    let st = get(ref s.stacks, j);
+    let index = st.panel - GUI_WIDGET_BASE;
+    if index >= 0 && index < len(s.widgets) {
+      let owner = get(ref s.widgets, index);
+      if owner.window == window { win_sync_stack_children(s, st.panel); }
+    }
+    j = j + 1;
+  }
+  return refreshed;
+}
+pub fn backend_widget_set_text(widget: int, text: string) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_widget_set_text(ref s, widget, text) {
+    Result.Ok(_) => { win_store(s); win_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget text failed");
+}
+pub fn backend_widget_set_tooltip(widget: int, text: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_glyph(widget: int, text: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_symbol_font(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_rtf(widget: int, rtf: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_background(widget: int, color: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_image(widget: int, path: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_semantic_role(widget: int) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_labeled_by(widget: int, label_widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_controller_for(widget: int, target_widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_flows_to(widget: int, target_widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_described_by(widget: int, description_widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_form_state(widget: int, required: bool, data_valid: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_semantic_label(widget: int, label: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_semantic_label(widget: int) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_semantic_actions(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_semantic_states(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_focusable(widget: int) -> Result[bool, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_focus_next(window: int, current: int, reverse: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_semantic_snapshot(window: int) -> string {
+  return "";
+}
+pub fn backend_test_ime_mark(window: int, text: string, cursor: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_test_ime_compose(widget: int, text: string, cursor_chars: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_test_ime_commit(widget: int, text: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_test_ime_cancel(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_test_ime_candidate_commit(widget: int, index: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_test_native_widget(widget: int) -> int {
+  return 0;
+}
+pub fn backend_test_run_uia_probe(probe_path: string, widget: int,
+    new_text: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_test_accessibility_snapshot(window: int) -> string {
+  return "";
+}
+pub fn backend_test_accessibility_press(window: int, label: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_test_accessibility_focus(window: int, label: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_ime_set_preedit(widget: int, text: string, cursor: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_ime_preedit(widget: int) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_ime_cursor(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_ime_commit(widget: int) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_ime_cancel(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_document_set_key(widget: int, key: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_document_set_dirty(widget: int, dirty: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_document_get_dirty(widget: int) -> Result[bool, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_document_discard(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_append_terminal_output(widget: int, text: string) -> Result[int, string] {
+  return backend_widget_terminal_feed(widget, text);
+}
+pub fn backend_widget_terminal_readback(widget: int) -> Result[string, string] {
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  let output = "";
+  let row = 0;
+  while row < t.rows {
+    let row_id = portable_term_visible_row(t, row);
+    let base = portable_term_cell_base(slot, row_id);
+    let end = t.cols;
+    while end > 0 &&
+          portable_term_list_str_get(ref G_TERM_CHARS, base + end - 1, " ") == " " {
+      end = end - 1;
+    }
+    let col = 0;
+    while col < end {
+      output = output +
+        portable_term_list_str_get(ref G_TERM_CHARS, base + col, " ");
+      col = col + 1;
+    }
+    if row + 1 < t.rows { output = output + str(rune(13)) + str(rune(10)); }
+    if len(output) > TERMINAL_MAX_OUTPUT {
+      return Result.Err("terminal screen exceeds 1 MiB");
+    }
+    row = row + 1;
+  }
+  return Result.Ok(output);
+}
+pub fn backend_widget_terminal_scrollback_count(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_terminal_scroll(widget: int, lines: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_terminal_cell_style(widget: int, row: int, column: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_terminal_cell_rgb(widget: int, row: int, column: int, background_color: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_terminal_key_read(widget: int) -> Result[string, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_terminal_feed(widget: int, text: string) -> Result[int, string] {
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  portable_term_feed_text(ref t, slot, text);
+  set(ref G_TERMINALS, slot, t);
+  win_sync_widget(widget);
+  return Result.Ok(0);
+}
+pub fn backend_widget_set_terminal_input(widget: int, enabled: bool) -> Result[int, string] {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || win_widget_kind(widget) != GUI_TEXT {
+    return Result.Err("terminal input requires a text widget");
+  }
+  portable_term_grow(index);
+  let value = 0;
+  if enabled { value = 1; }
+  set(ref G_TERM_INPUT, index, value);
+  return Result.Ok(0);
+}
+pub fn backend_widget_set_terminal_surface(widget: int, enabled: bool) -> Result[int, string] {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || win_widget_kind(widget) != GUI_TEXT {
+    return Result.Err("terminal surface requires a text widget");
+  }
+  portable_term_grow(index);
+  portable_term_clear_selection(index);
+  if enabled {
+    let slot = get(ref G_TERM_SLOT, index);
+    if slot < 0 {
+      push(ref G_TERMINALS, portable_term_default());
+      slot = len(G_TERMINALS) - 1;
+      set(ref G_TERM_SLOT, index, slot);
+    }
+    portable_term_reset_slot(slot);
+    set(ref G_TERM_SURFACE, index, 1);
+  } else {
+    set(ref G_TERM_SURFACE, index, 0);
+  }
+  win_sync_widget(widget);
+  return Result.Ok(0);
+}
+pub fn backend_widget_set_readonly(widget: int, readonly: bool) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_widget_set_readonly(ref s, widget, readonly) {
+    Result.Ok(_) => { win_store(s); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget readonly failed");
+}
+pub fn backend_widget_set_enabled(widget: int, enabled: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_is_enabled(widget: int) -> Result[bool, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_checkable(widget: int, checkable: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_is_checkable(widget: int) -> Result[bool, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_checked(widget: int, checked: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_is_checked(widget: int) -> Result[bool, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_code_surface(widget: int, enabled: bool) -> Result[int, string] {
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  let w = get(ref s.widgets, index);
+  w.code_surface = enabled;
+  set(ref s.widgets, index, w);
+  win_store(s);
+  return Result.Ok(0);
+}
+pub fn backend_widget_link_editors(primary: int, secondary: int, enabled: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_language(widget: int, language: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_diagnostics(widget: int, ranges: string) -> Result[int, string] {
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  while len(G_DIAGNOSTICS) <= index { push(ref G_DIAGNOSTICS, ""); }
+  set(ref G_DIAGNOSTICS, index, ranges);
+  return Result.Ok(0);
+}
+pub fn backend_widget_cursor_position(widget: int, part: int) -> Result[int, string] {
+  let s = win_state();
+  let result = gui_core_widget_cursor_position(ref s, widget, part);
+  win_store(s);
+  return result;
+}
+pub fn backend_widget_editor_action(widget: int, action: int) -> Result[int, string] {
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  let w = get(ref s.widgets, index);
+  if action == 2 {
+    if len(G_UNDO) == 0 { return Result.Err("There is no editor action to undo"); }
+    let previous = get(ref G_UNDO, len(G_UNDO) - 1);
+    pop(ref G_UNDO);
+    push(ref G_REDO, w.text);
+    match gui_core_widget_set_text(ref s, widget, previous) {
+      Result.Ok(_) => { }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+  } else if action == 3 {
+    if len(G_REDO) == 0 { return Result.Err("There is no editor action to redo"); }
+    let next = get(ref G_REDO, len(G_REDO) - 1);
+    pop(ref G_REDO);
+    push(ref G_UNDO, w.text);
+    match gui_core_widget_set_text(ref s, widget, next) {
+      Result.Ok(_) => { }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+  } else {
+    return Result.Err("Unsupported editor action");
+  }
+  win_store(s);
+  win_sync_widget(widget);
+  return Result.Ok(0);
+}
+pub fn backend_widget_zoom(widget: int, delta: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_editor_toggle_word_wrap() -> Result[bool, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_editor_set_indentation(tab_size: int, insert_spaces: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_hover_position(widget: int, part: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_show_hover(widget: int, text: string, keyboard: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_hide_hover() -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_show_completion(widget: int, labels: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_completion_selection() -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_hide_completion() -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_goto_line(widget: int, line: int) -> Result[int, string] {
+  return backend_widget_goto_position(widget, line, 1);
+}
+pub fn backend_widget_goto_position(widget: int, line: int, column: int) -> Result[int, string] {
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  let w = get(ref s.widgets, index);
+  let lines = text_lines(w.text);
+  let target_line = line;
+  if target_line < 1 { target_line = 1; }
+  if target_line > len(lines) { target_line = len(lines); }
+  let target_column = column;
+  if target_column < 1 { target_column = 1; }
+  w.cursor_line = target_line;
+  w.cursor_column = target_column;
+  set(ref s.widgets, index, w);
+  win_store(s);
+  return Result.Ok(0);
+}
+pub fn backend_widget_replace_range(widget: int, start_line: int, start_column: int, end_line: int, end_column: int, replacement: string) -> Result[int, string] {
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  let w = get(ref s.widgets, index);
+  let old_text = w.text;
+  let start = win_offset_at(old_text, start_line, start_column);
+  let end = win_offset_at(old_text, end_line, end_column);
+  if start < 0 || end < start { return Result.Err("text edit range is invalid"); }
+  let updated = old_text[0 .. start] + replacement + old_text[end .. len(old_text)];
+  match gui_core_widget_set_text(ref s, widget, updated) {
+    Result.Ok(_) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  win_history_push(old_text);
+  win_store(s);
+  win_sync_widget(widget);
+  return Result.Ok(0);
+}
+pub fn backend_widget_find_text(widget: int, query: string, match_case: bool, whole_word: bool) -> Result[bool, string] {
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  let w = get(ref s.widgets, index);
+  let found = win_text_find(w.text, query, 0, match_case);
+  if found >= 0 {
+    let position = List[int]();
+    win_line_column_at(w.text, found, ref position);
+    w.cursor_line = get(ref position, 0);
+    w.cursor_column = get(ref position, 1);
+    set(ref s.widgets, index, w);
+  }
+  win_store(s);
+  win_sync_widget(widget);
+  return Result.Ok(found >= 0);
+}
+pub fn backend_widget_count_text(widget: int, query: string, match_case: bool, whole_word: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_find_again(widget: int, reverse: bool) -> Result[bool, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_replace_all(widget: int, query: string, replacement: string, match_case: bool, whole_word: bool) -> Result[int, string] {
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  let w = get(ref s.widgets, index);
+  let result = "";
+  let count = 0;
+  let position = 0;
+  let found = win_text_find(w.text, query, position, match_case);
+  while found >= 0 {
+    result = result + w.text[position .. found] + replacement;
+    count = count + 1;
+    position = found + len(query);
+    found = win_text_find(w.text, query, position, match_case);
+  }
+  result = result + w.text[position .. len(w.text)];
+  if count > 0 {
+    win_history_push(w.text);
+    match gui_core_widget_set_text(ref s, widget, result) {
+      Result.Ok(_) => { }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+    win_store(s);
+    win_sync_widget(widget);
+  }
+  return Result.Ok(count);
+}
+pub fn backend_widget_replace_one(widget: int, query: string, replacement: string, match_case: bool, whole_word: bool) -> Result[bool, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_set_password(widget: int, enabled: bool) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_get_text(widget: int) -> Result[string, string] {
+  let s = win_state();
+  let result = gui_core_widget_get_text(ref s, widget);
+  win_store(s);
+  return result;
+}
+pub fn backend_widget_size(widget: int, axis: int) -> Result[int, string] {
+  let s = win_state();
+  let result = gui_core_widget_size(ref s, widget, axis);
+  win_store(s);
+  return result;
+}
+pub fn backend_list_clear(widget: int) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_list_clear(ref s, widget) {
+    Result.Ok(value) => { win_store(s); win_sync_widget(widget); return Result.Ok(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("list clear failed");
+}
+pub fn backend_list_count(widget: int) -> Result[int, string] {
+  let s = win_state();
+  let result = gui_core_list_count(ref s, widget);
+  win_store(s);
+  return result;
+}
+pub fn backend_list_add(widget: int, text: string) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_list_add(ref s, widget, text) {
+    Result.Ok(value) => { win_store(s); win_sync_widget(widget); return Result.Ok(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("list add failed");
+}
+pub fn backend_list_set_item_text(widget: int, item_index: int, text: string) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_list_set_item_text(ref s, widget, item_index, text) {
+    Result.Ok(value) => { win_store(s); win_sync_widget(widget); return Result.Ok(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("list item text failed");
+}
+pub fn backend_list_get_selected(widget: int) -> Result[string, string] {
+  let s = win_state();
+  let result = gui_core_list_get_selected(ref s, widget);
+  win_store(s);
+  return result;
+}
+pub fn backend_list_set_selected(widget: int, item_index: int) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_list_set_selected(ref s, widget, item_index) {
+    Result.Ok(value) => { win_store(s); win_sync_widget(widget); return Result.Ok(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("list select failed");
+}
+pub fn backend_list_get_selected_index(widget: int) -> Result[int, string] {
+  let s = win_state();
+  let result = gui_core_list_get_selected_index(ref s, widget);
+  win_store(s);
+  return result;
+}
+pub fn backend_list_select_all(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_list_remove(widget: int, item_index: int) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_list_remove(ref s, widget, item_index) {
+    Result.Ok(value) => { win_store(s); win_sync_widget(widget); return Result.Ok(value); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("list remove failed");
+}
+pub fn backend_widget_focus(widget: int) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_widget_focus(ref s, widget) {
+    Result.Ok(_) => {
+      win_store(s);
+      let platform = win_platform();
+      let native = win_native_widget(widget);
+      if platform >= 0 && native != 0 {
+        win_ignore(gui_platform_window_focus(platform, native));
+      }
+      return Result.Ok(0);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget focus failed");
+}
+pub fn backend_widget_set_visible(widget: int, visible: bool) -> Result[int, string] {
+  let s = win_state();
+  match gui_core_widget_set_visible(ref s, widget, visible) {
+    Result.Ok(_) => {
+      let panel = gui_core_stack_parent(ref s, widget);
+      if panel > 0 {
+        win_mirror_container_size(ref s, panel);
+        let ignored = gui_core_stack_reapply(ref s, widget);
+      }
+      win_store(s);
+      win_sync_widget(widget);
+      if panel > 0 { win_sync_stack_children(s, panel); }
+      return Result.Ok(0);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget visibility failed");
+}
+pub fn backend_splitter_create(window: int, orientation: int, edge: int, position: int, minimum: int, maximum: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn backend_splitter_set_collapsed(window: int, splitter: int, collapsed: bool) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn backend_splitter_set_auto_collapse(window: int, splitter: int, threshold: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn backend_splitter_toggle(window: int, splitter: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn backend_splitter_resize(window: int, splitter: int, delta: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn backend_splitter_is_collapsed(window: int, splitter: int) -> Result[bool, string] {
+  return Result.Ok(false);
+}
+pub fn backend_layout_leaf(widget: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn backend_layout_split(window: int, orientation: int, splitter: int, first: int, second: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn backend_layout_set_root(window: int, node: int) -> Result[int, string] {
+  return Result.Ok(0);
+}
+pub fn backend_test_inject_dialog_click(window: int, x: int, y: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_test_inject_key(window: int, key: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_test_accessibility_notifications(window: int) -> int {
+  return 0;
+}
+pub fn backend_test_run_external_ax_probe(probe_path: string, label: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+
+pub fn backend_widget_add_text_style(widget: int, start: int, end: int,
+    family: string, size: int, weight: int, style: string) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_add_text_style_color(widget: int, start: int, end: int,
+    family: string, size: int, weight: int, style: string, color: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_add_text_style_colors(widget: int, start: int,
+    end: int, family: string, size: int, weight: int, style: string,
+    color: int, background: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_clear_text_styles(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}
+pub fn backend_widget_text_style_count(widget: int) -> Result[int, string] {
+  return Result.Err("not implemented on the Windows surface yet");
+}

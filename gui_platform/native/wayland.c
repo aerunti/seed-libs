@@ -37,6 +37,11 @@ typedef struct SGPWLText {
   int x;
   int y;
   uint32_t rgb;
+  int styled;
+  char family[64];
+  int size;
+  int weight;
+  int flags;
 } SGPWLText;
 
 typedef struct SGPWLRect {
@@ -202,7 +207,27 @@ static void wl_draw_node(cairo_t *cr, SGPWLWindow *node, int offset_x,
       uint32_t rgb = node->texts[i].rgb;
       cairo_set_source_rgb(cr, ((rgb >> 16) & 255) / 255.0,
                            ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0);
-      if (sgp_text_draw_cairo(cr, ax + node->texts[i].x,
+      if (node->texts[i].styled) {
+        int width = 0;
+        int text_length = (int)strlen(node->texts[i].text);
+        if (sgp_text_draw_styled_cairo(cr, ax + node->texts[i].x,
+              ay + node->texts[i].y, node->texts[i].text, text_length,
+              node->texts[i].family, node->texts[i].size,
+              node->texts[i].weight, (node->texts[i].flags & 1) != 0,
+              (node->texts[i].flags & 2) != 0,
+              (node->texts[i].flags & 4) != 0, &width) != 0) {
+          cairo_move_to(cr, ax + node->texts[i].x, ay + node->texts[i].y);
+          cairo_show_text(cr, node->texts[i].text);
+          width = (int)strlen(node->texts[i].text) * 8;
+          if ((node->texts[i].flags & 2) != 0)
+            cairo_rectangle(cr, ax + node->texts[i].x,
+              ay + node->texts[i].y + 2, width, 1);
+          if ((node->texts[i].flags & 4) != 0)
+            cairo_rectangle(cr, ax + node->texts[i].x,
+              ay + node->texts[i].y - 5, width, 1);
+          if ((node->texts[i].flags & 6) != 0) cairo_fill(cr);
+        }
+      } else if (sgp_text_draw_cairo(cr, ax + node->texts[i].x,
             ay + node->texts[i].y, node->texts[i].text, -1) != 0) {
         cairo_move_to(cr, ax + node->texts[i].x, ay + node->texts[i].y);
         cairo_show_text(cr, node->texts[i].text);
@@ -1111,6 +1136,11 @@ int64_t sgpwl_window_text(int64_t platform, int64_t window, int64_t x,
   handle->texts[handle->text_count].x = (int)x;
   handle->texts[handle->text_count].y = (int)y;
   handle->texts[handle->text_count].rgb = 0;
+  handle->texts[handle->text_count].styled = 0;
+  handle->texts[handle->text_count].family[0] = 0;
+  handle->texts[handle->text_count].size = 12;
+  handle->texts[handle->text_count].weight = 400;
+  handle->texts[handle->text_count].flags = 0;
   handle->text_count++;
   wl_redraw(handle);
   return 0;
@@ -1142,6 +1172,95 @@ int64_t sgpwl_window_text_rgb(int64_t platform, int64_t window,
   handle->texts[handle->text_count].x = x;
   handle->texts[handle->text_count].y = y;
   handle->texts[handle->text_count].rgb = rgb;
+  handle->texts[handle->text_count].styled = 0;
+  handle->texts[handle->text_count].family[0] = 0;
+  handle->texts[handle->text_count].size = 12;
+  handle->texts[handle->text_count].weight = 400;
+  handle->texts[handle->text_count].flags = 0;
+  handle->text_count++;
+  wl_redraw(handle);
+  return 0;
+}
+
+static int sgpwl_extract_run(const uint8_t *packed, int64_t length,
+    int header, const char **family, const char **text, int *text_length) {
+  if (packed == 0 || length <= header + 1) return 0;
+  const uint8_t *base = packed + header;
+  int64_t available = length - header;
+  int64_t family_length = 0;
+  while (family_length < available && base[family_length] != 0)
+    family_length++;
+  if (family_length <= 0 || family_length >= 64 ||
+      family_length + 1 >= available) return 0;
+  int64_t body_length = available - family_length - 1;
+  if (body_length <= 0 || body_length > 65535) return 0;
+  *family = (const char *)base;
+  *text = (const char *)(base + family_length + 1);
+  *text_length = (int)body_length;
+  return 1;
+}
+
+int64_t sgpwl_text_run_width(int64_t platform, const uint8_t *packed,
+                             int64_t length) {
+  (void)platform;
+  if (packed == 0 || length < 12 + 2) return -1;
+  int size = (int)wl_unpack_i32(packed + 0);
+  int weight = (int)wl_unpack_i32(packed + 4);
+  int flags = (int)wl_unpack_i32(packed + 8);
+  const char *family = 0;
+  const char *text = 0;
+  int text_length = 0;
+  if (size < 1 || size > 256 || weight < 1 || weight > 1000 ||
+      flags < 0 || flags > 7 ||
+      !sgpwl_extract_run(packed, length, 12, &family, &text,
+        &text_length)) return -1;
+  int width = sgp_text_styled_width_px(text, text_length, family, size,
+    weight, (flags & 1) != 0);
+  if (width < 0) width = text_length * 8;
+  return (int64_t)width;
+}
+
+int64_t sgpwl_window_text_run(int64_t platform, int64_t window,
+    const uint8_t *packed, int64_t length) {
+  (void)platform;
+  if (packed == 0 || length < 24 + 2) return -1;
+  int x = (int)wl_unpack_i32(packed + 0);
+  int y = (int)wl_unpack_i32(packed + 4);
+  uint32_t rgb = (uint32_t)(wl_unpack_i32(packed + 8) & 0xFFFFFF);
+  int size = (int)wl_unpack_i32(packed + 12);
+  int weight = (int)wl_unpack_i32(packed + 16);
+  int flags = (int)wl_unpack_i32(packed + 20);
+  const char *family = 0;
+  const char *text = 0;
+  int text_length = 0;
+  if (size < 1 || size > 256 || weight < 1 || weight > 1000 ||
+      flags < 0 || flags > 7 ||
+      !sgpwl_extract_run(packed, length, 24, &family, &text,
+        &text_length)) return -1;
+  SGPWLWindow *handle = wl_handle(window);
+  if (handle == 0) return -1;
+  if (handle->text_count == handle->text_capacity) {
+    int capacity = handle->text_capacity == 0 ? 8 : handle->text_capacity * 2;
+    SGPWLText *grown = (SGPWLText *)realloc(handle->texts,
+        (size_t)capacity * sizeof(SGPWLText));
+    if (grown == 0) return -1;
+    handle->texts = grown;
+    handle->text_capacity = capacity;
+  }
+  char *copy = (char *)malloc((size_t)text_length + 1);
+  if (copy == 0) return -1;
+  memcpy(copy, text, (size_t)text_length);
+  copy[text_length] = 0;
+  SGPWLText *entry = &handle->texts[handle->text_count];
+  entry->text = copy;
+  entry->x = x;
+  entry->y = y;
+  entry->rgb = rgb;
+  entry->styled = 1;
+  snprintf(entry->family, sizeof(entry->family), "%s", family);
+  entry->size = size;
+  entry->weight = weight;
+  entry->flags = flags;
   handle->text_count++;
   wl_redraw(handle);
   return 0;

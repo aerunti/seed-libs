@@ -232,7 +232,7 @@
             "notes": "O(n log n) through sort; the output is parallel key/count lists in deterministic order."
         },
         "gui_core": {
-            "summary": "Portable GUI model: window/widget identity, all nine Sprout widget kinds, list items and selection, event values, region assignments, a binary layout tree, semantic roles/actions/focus order, bounded IME pre-edit and deterministic headless snapshots.",
+            "summary": "Portable GUI model: window/widget identity, all nine Sprout widget kinds, list items and selection, event values, region assignments, binary layout tree plus constraint-based stack layout (min/preferred/grow/shrink), semantic roles/actions/focus order, bounded IME pre-edit and deterministic headless snapshots. Contract: gui_core/GUI_SPEC.md (generic GUI first; per-target backends are thin translations).",
             "status": "experimental",
             "platforms": [
                 "linux-x86_64",
@@ -240,6 +240,16 @@
                 "macos-x86-64"
             ],
             "notes": "UI1 plus UI5A semantic/IME core of the adaptive UI framework. No FFI, window or renderer; backends consume this state. Golden/semantic snapshots are stable strings; tests executed on Linux x86-64 and macOS arm64/x86-64. Public semantic/IME wrappers are exposed; native Linux AT-SPI (including Text/EditableText with real clipboard and multi-selection/Cache/attributes/events), macOS NSAccessibility role/value/action, and UI5C native IME composition (Linux IBus and macOS NSTextInputClient gates) are delivered; full production IME/accessibility and shaping remain open."
+        },
+        "gui_app": {
+            "summary": "App-facing GUI layer over gui_core: the public gui_* widget/window/event API plus the shared portable backend for Linux and macOS.",
+            "status": "experimental",
+            "platforms": [
+                "linux-x86_64",
+                "macos-arm64",
+                "macos-x86-64"
+            ],
+            "notes": "Promoted from Sprout's experiments after the workbench was archived in seed-apps/sprout-old; the restarted seed-apps/sprout notepad is its first consumer. Needs a live display; evidence comes from the app smoke and the archived gui_gates runner, not a unit test in tests/units.txt. The Windows backend still lives with the frozen legacy shim in sprout-old; gui_app has no Windows target yet."
         },
         "gui_platform": {
             "summary": "Portable window/surface/text/focus/DPI/pixel/event contract over per-target backends: X11/Xft and Wayland on Linux, AppKit on macOS and a GDI Win32 shim.",

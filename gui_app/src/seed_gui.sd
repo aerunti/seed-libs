@@ -1,0 +1,760 @@
+// First backend-neutral Seed API slice for Sprout's GUI foundation.
+// The backend is selected by target import: seed_gui_backend/linux.sd or
+// seed_gui_backend/windows.sd. Numeric tables come from seed-libs/gui_core.
+import "seed_gui_backend.sd";
+import "../../gui_core/src/gui_core.sd";
+
+pub fn gui_window_create(title: string, width: int,
+                         height: int) -> Result[int, string] {
+  return backend_window_create(title, width, height);
+}
+
+pub fn gui_window_create_hidden(title: string, width: int,
+                                height: int) -> Result[int, string] {
+  return backend_window_create_hidden(title, width, height);
+}
+
+pub fn gui_window_show(window: int) -> Result[int, string] {
+  return backend_window_show(window);
+}
+
+pub fn gui_window_run(window: int) -> Result[int, string] {
+  return backend_window_run(window);
+}
+
+// Returns 1 for a button click, 2 for a list activation, 3 when the window
+// closes, 4 for text changes, 5 for a periodic UI poll, 6 for Ctrl+J, and 7
+// when Enter is pressed in a terminal line-input widget, 8 when a list
+// selection changes, 9 when a terminal surface receives key input, 15 for
+// New File, and 16 for New Folder.
+pub fn gui_window_next_event(window: int) -> Result[int, string] {
+  return backend_window_next_event(window);
+}
+
+// Pointer position at the last press or drag, in the target widget's space.
+pub fn gui_pointer_position(axis: string) -> Result[int, string] {
+  let axis_id = 0;
+  if axis == "horizontal" { axis_id = 0; }
+  else if axis == "vertical" { axis_id = 1; }
+  else { return Result.Err("Unsupported GUI pointer axis"); }
+  let value = backend_pointer_position(axis_id);
+  if value < 0 { return Result.Err("Unsupported GUI pointer axis"); }
+  return Result.Ok(value);
+}
+
+pub fn gui_window_size(window: int, axis: string) -> Result[int, string] {
+  let axis_id = 0;
+  if axis == "horizontal" { axis_id = 0; }
+  else if axis == "vertical" { axis_id = 1; }
+  else { return Result.Err("Unsupported GUI window size axis"); }
+  return backend_window_size(window, axis_id);
+}
+
+pub fn gui_window_region_size(window: int, region: string,
+                              axis: string) -> Result[int, string] {
+  let region_id = gui_core_region_from_name(region);
+  if region_id < 0 { return Result.Err("Unsupported GUI region"); }
+  let axis_id = 0;
+  if axis == "horizontal" { axis_id = 0; }
+  else if axis == "vertical" { axis_id = 1; }
+  else { return Result.Err("Unsupported GUI region size axis"); }
+  return backend_window_region_size(window, region_id, axis_id);
+}
+
+pub fn gui_window_panel_visible(panel: string, fallback: bool) -> Result[bool, string] {
+  let panel_id = gui_core_panel_from_name(panel);
+  if panel_id < 0 { return Result.Err("Unsupported GUI panel preference"); }
+  return backend_window_panel_visible(panel_id, fallback);
+}
+
+pub fn gui_window_set_panel_visible(panel: string, visible: bool) -> Result[int, string] {
+  let panel_id = gui_core_panel_from_name(panel);
+  if panel_id < 0 { return Result.Err("Unsupported GUI panel preference"); }
+  return backend_window_set_panel_visible(panel_id, visible);
+}
+
+pub fn gui_window_event_target(window: int) -> Result[int, string] {
+  return backend_window_event_target(window);
+}
+
+pub fn gui_menu_set_enabled(command: int, enabled: bool)
+  -> Result[int, string] {
+  return backend_menu_set_enabled(command, enabled);
+}
+
+pub fn gui_window_close(window: int) -> Result[int, string] {
+  return backend_window_close(window);
+}
+
+pub fn gui_window_confirm_close(window: int) -> Result[int, string] {
+  return backend_window_confirm_close(window);
+}
+
+pub fn gui_user_session_read() -> Result[string, string] {
+  return backend_user_session_read();
+}
+
+pub fn gui_user_session_write(contents: string) -> Result[int, string] {
+  return backend_user_session_write(contents);
+}
+
+pub fn gui_user_recovery_load() -> Result[int, string] {
+  let count = backend_user_recovery_load();
+  if count < 0 { return Result.Err("Could not load the local crash-recovery journal"); }
+  return Result.Ok(count);
+}
+
+pub fn gui_user_recovery_status() -> int {
+  return backend_user_recovery_status();
+}
+
+pub fn gui_user_recovery_contains(document_key: string) -> bool {
+  return backend_user_recovery_contains(document_key);
+}
+
+pub fn gui_dialog_pick_folder(window: int) -> Result[string, string] {
+  return backend_pick_folder(window);
+}
+
+pub fn gui_dialog_input(window: int, title: string, prompt: string)
+  -> Result[string, string] {
+  return backend_dialog_input(window, title, prompt, "Create");
+}
+
+pub fn gui_dialog_input_action(window: int, title: string, prompt: string,
+                               action: string) -> Result[string, string] {
+  return backend_dialog_input(window, title, prompt, action);
+}
+
+pub fn gui_dialog_password(window: int, title: string, prompt: string)
+  -> Result[string, string] {
+  return backend_dialog_password(window, title, prompt);
+}
+
+pub fn gui_dialog_select(window: int, title: string, prompt: string,
+                         items: string) -> Result[string, string] {
+  return backend_dialog_select(window, title, prompt, items);
+}
+
+pub fn gui_dialog_quick_open(window: int, title: string, prompt: string,
+                             items: string) -> Result[string, string] {
+  return backend_dialog_quick_open(window, title, prompt, items);
+}
+
+pub fn gui_clipboard_get() -> Result[string, string] {
+  return backend_clipboard_get();
+}
+
+pub fn gui_clipboard_set(text: string) -> Result[int, string] {
+  return backend_clipboard_set(text);
+}
+
+pub fn gui_create_workspace_entry(path: string, directory: bool)
+  -> Result[int, string] {
+  return backend_create_workspace_entry(path, directory);
+}
+
+pub fn gui_move_workspace_entry(source: string, target: string)
+  -> Result[int, string] {
+  return backend_move_workspace_entry(source, target);
+}
+
+pub fn gui_workspace_parent_in_root(root: string, parent: string)
+  -> Result[bool, string] {
+  return backend_workspace_parent_in_root(root, parent);
+}
+
+pub fn gui_delete_workspace_entry(path: string, directory: bool)
+  -> Result[int, string] {
+  return backend_delete_workspace_entry(path, directory);
+}
+
+pub fn gui_widget_create(parent: int, kind: string,
+                         text: string) -> Result[int, string] {
+  let widget_kind = gui_core_kind_from_name(kind);
+  if widget_kind == 0 { return Result.Err("Unsupported GUI widget kind"); }
+  return backend_widget_create(parent, widget_kind, text);
+}
+
+pub fn gui_window_set_region(window: int, region: string,
+                             widget: int) -> Result[int, string] {
+  let region_id = gui_core_region_from_name(region);
+  if region_id < 0 { return Result.Err("Unsupported GUI workbench region"); }
+  return backend_window_set_region(window, region_id, widget);
+}
+
+pub fn gui_widget_set_bounds(widget: int, x: int, y: int,
+                             width: int, height: int) -> Result[int, string] {
+  return backend_widget_set_layout(widget, 0, x, y, width, height);
+}
+
+pub fn gui_widget_set_layout(widget: int, anchor: string, x: int, y: int,
+                             width: int, height: int) -> Result[int, string] {
+  let layout_anchor = gui_core_anchor_from_name(anchor);
+  if layout_anchor < 0 { return Result.Err("Unsupported GUI widget layout anchor"); }
+  return backend_widget_set_layout(widget, layout_anchor, x, y, width, height);
+}
+
+pub fn gui_widget_set_layout_only(widget: int, layout_only: bool)
+  -> Result[int, string] {
+  return backend_widget_set_layout_only(widget, layout_only);
+}
+
+pub fn gui_widget_set_constraints(widget: int, min_w: int, min_h: int,
+    pref_w: int, pref_h: int, grow_w: int, grow_h: int,
+    shrink: int) -> Result[int, string] {
+  return backend_widget_set_constraints(widget, min_w, min_h, pref_w, pref_h,
+    grow_w, grow_h, shrink);
+}
+
+pub fn gui_widget_size(widget: int, axis: string) -> Result[int, string] {
+  let axis_id = 0;
+  if axis == "horizontal" { axis_id = 0; }
+  else if axis == "vertical" { axis_id = 1; }
+  else { return Result.Err("Unsupported GUI widget size axis"); }
+  return backend_widget_size(widget, axis_id);
+}
+
+pub fn gui_widget_set_text(widget: int, text: string) -> Result[int, string] {
+  return backend_widget_set_text(widget, text);
+}
+
+pub fn gui_widget_set_rtf(widget: int, rtf: string) -> Result[int, string] {
+  return backend_widget_set_rtf(widget, rtf);
+}
+
+pub fn gui_widget_set_tooltip(widget: int, text: string)
+  -> Result[int, string] {
+  return backend_widget_set_tooltip(widget, text);
+}
+
+pub fn gui_widget_set_glyph(widget: int, text: string) -> Result[int, string] {
+  return backend_widget_set_glyph(widget, text);
+}
+
+pub fn gui_widget_set_symbol_font(widget: int) -> Result[int, string] {
+  return backend_widget_set_symbol_font(widget);
+}
+
+pub fn gui_widget_set_background(widget: int, color: int)
+  -> Result[int, string] {
+  return backend_widget_set_background(widget, color);
+}
+
+pub fn gui_widget_set_image(widget: int, path: string)
+  -> Result[int, string] {
+  return backend_widget_set_image(widget, path);
+}
+
+pub fn gui_widget_document_set_key(widget: int, key: string)
+  -> Result[int, string] {
+  return backend_widget_document_set_key(widget, key);
+}
+
+pub fn gui_widget_document_set_dirty(widget: int, dirty: bool)
+  -> Result[int, string] {
+  return backend_widget_document_set_dirty(widget, dirty);
+}
+
+pub fn gui_widget_document_get_dirty(widget: int) -> Result[bool, string] {
+  return backend_widget_document_get_dirty(widget);
+}
+
+pub fn gui_widget_document_discard(widget: int) -> Result[int, string] {
+  return backend_widget_document_discard(widget);
+}
+
+pub fn gui_widget_append_terminal_output(widget: int, text: string)
+  -> Result[int, string] {
+  return backend_widget_append_terminal_output(widget, text);
+}
+
+pub fn gui_widget_terminal_readback(widget: int) -> Result[string, string] {
+  return backend_widget_terminal_readback(widget);
+}
+
+pub fn gui_widget_terminal_scrollback_count(widget: int)
+  -> Result[int, string] {
+  return backend_widget_terminal_scrollback_count(widget);
+}
+
+pub fn gui_widget_terminal_scroll(widget: int, lines: int)
+  -> Result[int, string] {
+  return backend_widget_terminal_scroll(widget, lines);
+}
+
+pub fn gui_widget_terminal_cell_style(widget: int, row: int,
+                                      column: int) -> Result[int, string] {
+  return backend_widget_terminal_cell_style(widget, row, column);
+}
+
+pub fn gui_widget_terminal_cell_rgb(widget: int, row: int,
+                                    column: int,
+                                    background_color: int) -> Result[int, string] {
+  return backend_widget_terminal_cell_rgb(widget, row, column, background_color);
+}
+
+pub fn gui_widget_terminal_key_read(widget: int) -> Result[string, string] {
+  return backend_widget_terminal_key_read(widget);
+}
+
+pub fn gui_widget_terminal_feed(widget: int, text: string) -> Result[int, string] {
+  return backend_widget_terminal_feed(widget, text);
+}
+
+pub fn gui_widget_set_terminal_input(widget: int, enabled: bool)
+  -> Result[int, string] {
+  return backend_widget_set_terminal_input(widget, enabled);
+}
+
+pub fn gui_widget_set_terminal_surface(widget: int, enabled: bool)
+  -> Result[int, string] {
+  return backend_widget_set_terminal_surface(widget, enabled);
+}
+
+pub fn gui_widget_set_readonly(widget: int, readonly: bool)
+  -> Result[int, string] {
+  return backend_widget_set_readonly(widget, readonly);
+}
+
+pub fn gui_widget_set_enabled(widget: int, enabled: bool)
+  -> Result[int, string] {
+  return backend_widget_set_enabled(widget, enabled);
+}
+
+pub fn gui_widget_is_enabled(widget: int) -> Result[bool, string] {
+  return backend_widget_is_enabled(widget);
+}
+
+pub fn gui_widget_set_checkable(widget: int, checkable: bool)
+  -> Result[int, string] {
+  return backend_widget_set_checkable(widget, checkable);
+}
+
+pub fn gui_widget_is_checkable(widget: int) -> Result[bool, string] {
+  return backend_widget_is_checkable(widget);
+}
+
+pub fn gui_widget_set_checked(widget: int, checked: bool)
+  -> Result[int, string] {
+  return backend_widget_set_checked(widget, checked);
+}
+
+pub fn gui_widget_is_checked(widget: int) -> Result[bool, string] {
+  return backend_widget_is_checked(widget);
+}
+
+pub fn gui_widget_set_code_surface(widget: int, enabled: bool)
+  -> Result[int, string] {
+  return backend_widget_set_code_surface(widget, enabled);
+}
+
+pub fn gui_widget_link_editors(primary: int, secondary: int, enabled: bool)
+  -> Result[int, string] {
+  return backend_widget_link_editors(primary, secondary, enabled);
+}
+
+pub fn gui_widget_set_language(widget: int, language: string)
+  -> Result[int, string] {
+  return backend_widget_set_language(widget, language);
+}
+
+pub fn gui_widget_add_text_style(widget: int, start: int, end: int,
+    family: string, size: int, weight: int, style: string)
+  -> Result[int, string] {
+  return backend_widget_add_text_style(widget, start, end, family, size,
+    weight, style);
+}
+
+pub fn gui_widget_add_text_style_color(widget: int, start: int, end: int,
+    family: string, size: int, weight: int, style: string, color: int)
+  -> Result[int, string] {
+  return backend_widget_add_text_style_color(widget, start, end, family,
+    size, weight, style, color);
+}
+
+pub fn gui_widget_add_text_style_colors(widget: int, start: int, end: int,
+    family: string, size: int, weight: int, style: string, color: int,
+    background: int) -> Result[int, string] {
+  return backend_widget_add_text_style_colors(widget, start, end, family,
+    size, weight, style, color, background);
+}
+
+pub fn gui_widget_clear_text_styles(widget: int) -> Result[int, string] {
+  return backend_widget_clear_text_styles(widget);
+}
+
+pub fn gui_widget_text_style_count(widget: int) -> Result[int, string] {
+  return backend_widget_text_style_count(widget);
+}
+
+pub fn gui_widget_set_diagnostics(widget: int, ranges: string)
+  -> Result[int, string] {
+  return backend_widget_set_diagnostics(widget, ranges);
+}
+
+pub fn gui_widget_cursor_position(widget: int, part: string)
+  -> Result[int, string] {
+  let part_id = 0;
+  if part == "line" { part_id = 0; }
+  else if part == "column" { part_id = 1; }
+  else { return Result.Err("Unsupported editor cursor position component"); }
+  return backend_widget_cursor_position(widget, part_id);
+}
+
+pub fn gui_widget_editor_action(widget: int, action: int)
+  -> Result[int, string] {
+  return backend_widget_editor_action(widget, action);
+}
+
+pub fn gui_widget_zoom(widget: int, delta: int) -> Result[int, string] {
+  if delta != -10 && delta != 0 && delta != 10 {
+    return Result.Err("Editor zoom changes by -10, 0, or 10 percent");
+  }
+  return backend_widget_zoom(widget, delta);
+}
+
+pub fn gui_editor_toggle_word_wrap() -> Result[bool, string] {
+  return backend_editor_toggle_word_wrap();
+}
+
+pub fn gui_editor_set_indent_style(insert_spaces: bool) -> Result[int, string] {
+  let style = 0;
+  if insert_spaces { style = 1; }
+  return backend_editor_set_indentation(0, style);
+}
+
+pub fn gui_editor_set_tab_size(tab_size: int) -> Result[int, string] {
+  if tab_size != 2 && tab_size != 4 && tab_size != 8 {
+    return Result.Err("Editor tab size must be 2, 4, or 8");
+  }
+  return backend_editor_set_indentation(tab_size, -1);
+}
+
+pub fn gui_widget_hover_position(widget: int, part: string)
+  -> Result[int, string] {
+  let part_id = 0;
+  if part == "line" { part_id = 0; }
+  else if part == "column" { part_id = 1; }
+  else { return Result.Err("Unsupported editor hover position component"); }
+  return backend_widget_hover_position(widget, part_id);
+}
+
+pub fn gui_widget_show_hover(widget: int, text: string, keyboard: bool)
+  -> Result[int, string] {
+  return backend_widget_show_hover(widget, text, keyboard);
+}
+
+pub fn gui_widget_hide_hover() -> Result[int, string] {
+  return backend_widget_hide_hover();
+}
+
+pub fn gui_widget_show_completion(widget: int, labels: string)
+  -> Result[int, string] {
+  return backend_widget_show_completion(widget, labels);
+}
+
+pub fn gui_widget_completion_selection() -> Result[int, string] {
+  return backend_widget_completion_selection();
+}
+
+pub fn gui_widget_hide_completion() -> Result[int, string] {
+  return backend_widget_hide_completion();
+}
+
+pub fn gui_widget_goto_line(widget: int, line: int) -> Result[int, string] {
+  return backend_widget_goto_line(widget, line);
+}
+
+pub fn gui_widget_goto_position(widget: int, line: int, column: int)
+  -> Result[int, string] {
+  return backend_widget_goto_position(widget, line, column);
+}
+
+pub fn gui_widget_replace_range(widget: int, start_line: int, start_column: int,
+    end_line: int, end_column: int, replacement: string) -> Result[int, string] {
+  return backend_widget_replace_range(widget, start_line, start_column,
+    end_line, end_column, replacement);
+}
+
+pub fn gui_widget_find_text(widget: int, query: string, match_case: bool,
+                            whole_word: bool) -> Result[bool, string] {
+  return backend_widget_find_text(widget, query, match_case, whole_word);
+}
+
+pub fn gui_widget_count_text(widget: int, query: string, match_case: bool,
+                             whole_word: bool) -> Result[int, string] {
+  return backend_widget_count_text(widget, query, match_case, whole_word);
+}
+
+pub fn gui_widget_find_again(widget: int, reverse: bool)
+  -> Result[bool, string] {
+  return backend_widget_find_again(widget, reverse);
+}
+
+pub fn gui_widget_replace_all(widget: int, query: string,
+                              replacement: string, match_case: bool,
+                              whole_word: bool) -> Result[int, string] {
+  return backend_widget_replace_all(widget, query, replacement, match_case,
+                                    whole_word);
+}
+
+pub fn gui_widget_replace_one(widget: int, query: string,
+    replacement: string, match_case: bool, whole_word: bool)
+  -> Result[bool, string] {
+  return backend_widget_replace_one(widget, query, replacement,
+                                    match_case, whole_word);
+}
+
+pub fn gui_widget_set_password(widget: int, enabled: bool)
+  -> Result[int, string] {
+  return backend_widget_set_password(widget, enabled);
+}
+
+pub fn gui_widget_get_text(widget: int) -> Result[string, string] {
+  return backend_widget_get_text(widget);
+}
+
+// UI5 public wrappers over the semantic/IME model.
+pub fn gui_widget_semantic_role(widget: int) -> Result[string, string] {
+  return backend_widget_semantic_role(widget);
+}
+
+pub fn gui_widget_set_semantic_label(widget: int, label: string)
+  -> Result[int, string] {
+  return backend_widget_set_semantic_label(widget, label);
+}
+
+pub fn gui_widget_set_labeled_by(widget: int, label_widget: int)
+  -> Result[int, string] {
+  return backend_widget_set_labeled_by(widget, label_widget);
+}
+
+pub fn gui_widget_set_described_by(widget: int, description_widget: int)
+  -> Result[int, string] {
+  return backend_widget_set_described_by(widget, description_widget);
+}
+
+pub fn gui_widget_set_flows_to(widget: int, target_widget: int)
+  -> Result[int, string] {
+  return backend_widget_set_flows_to(widget, target_widget);
+}
+
+pub fn gui_widget_set_controller_for(widget: int, target_widget: int)
+  -> Result[int, string] {
+  return backend_widget_set_controller_for(widget, target_widget);
+}
+
+pub fn gui_widget_set_form_state(widget: int, required: bool,
+    data_valid: bool) -> Result[int, string] {
+  return backend_widget_set_form_state(widget, required, data_valid);
+}
+
+pub fn gui_widget_semantic_label(widget: int) -> Result[string, string] {
+  return backend_widget_semantic_label(widget);
+}
+
+pub fn gui_widget_semantic_actions(widget: int) -> Result[int, string] {
+  return backend_widget_semantic_actions(widget);
+}
+
+pub fn gui_widget_semantic_states(widget: int) -> Result[int, string] {
+  return backend_widget_semantic_states(widget);
+}
+
+pub fn gui_widget_focusable(widget: int) -> Result[bool, string] {
+  return backend_widget_focusable(widget);
+}
+
+pub fn gui_focus_next(window: int, current: int, reverse: bool)
+  -> Result[int, string] {
+  return backend_focus_next(window, current, reverse);
+}
+
+pub fn gui_semantic_snapshot(window: int) -> string {
+  return backend_semantic_snapshot(window);
+}
+
+// UI5 headless text measurement stays backend-independent.
+pub fn gui_text_measure(text: string, tab_width: int, max_width: int,
+                        ref metrics: GuiTextMetrics) -> Result[int, string] {
+  return gui_core_text_measure(text, tab_width, max_width, ref metrics);
+}
+
+pub fn gui_text_shape(text: string, tab_width: int, max_width: int,
+                      ref shape: GuiTextShape) -> Result[int, string] {
+  return gui_core_text_shape(text, tab_width, max_width, ref shape);
+}
+
+pub fn gui_text_shape_trace(text: string, tab_width: int, max_width: int)
+  -> Result[string, string] {
+  return gui_core_text_shape_trace(text, tab_width, max_width);
+}
+
+pub fn gui_widget_ime_set_preedit(widget: int, text: string, cursor: int)
+  -> Result[int, string] {
+  return backend_widget_ime_set_preedit(widget, text, cursor);
+}
+
+pub fn gui_widget_ime_preedit(widget: int) -> Result[string, string] {
+  return backend_widget_ime_preedit(widget);
+}
+
+pub fn gui_widget_ime_cursor(widget: int) -> Result[int, string] {
+  return backend_widget_ime_cursor(widget);
+}
+
+pub fn gui_widget_ime_commit(widget: int) -> Result[string, string] {
+  return backend_widget_ime_commit(widget);
+}
+
+pub fn gui_widget_ime_cancel(widget: int) -> Result[int, string] {
+  return backend_widget_ime_cancel(widget);
+}
+
+pub fn gui_list_clear(widget: int) -> Result[int, string] {
+  return backend_list_clear(widget);
+}
+
+pub fn gui_list_count(widget: int) -> Result[int, string] {
+  return backend_list_count(widget);
+}
+
+pub fn gui_list_add(widget: int, text: string) -> Result[int, string] {
+  return backend_list_add(widget, text);
+}
+
+pub fn gui_list_set_item_text(widget: int, item_index: int, text: string)
+  -> Result[int, string] {
+  return backend_list_set_item_text(widget, item_index, text);
+}
+
+pub fn gui_list_get_selected(widget: int) -> Result[string, string] {
+  return backend_list_get_selected(widget);
+}
+
+pub fn gui_list_set_selected(widget: int, item_index: int) -> Result[int, string] {
+  return backend_list_set_selected(widget, item_index);
+}
+
+pub fn gui_list_get_selected_index(widget: int) -> Result[int, string] {
+  return backend_list_get_selected_index(widget);
+}
+
+pub fn gui_list_select_all(widget: int) -> Result[int, string] {
+  return backend_list_select_all(widget);
+}
+
+pub fn gui_list_remove(widget: int, item_index: int) -> Result[int, string] {
+  return backend_list_remove(widget, item_index);
+}
+
+pub fn gui_widget_focus(widget: int) -> Result[int, string] {
+  return backend_widget_focus(widget);
+}
+
+pub fn gui_widget_set_visible(widget: int, visible: bool)
+  -> Result[int, string] {
+  return backend_widget_set_visible(widget, visible);
+}
+
+pub fn gui_splitter_create(window: int, orientation: string, edge: string, position: int,
+                           minimum: int, maximum: int) -> Result[int, string] {
+  let axis = gui_core_orientation_from_name(orientation);
+  if axis < 0 { return Result.Err("Unsupported GUI splitter orientation"); }
+  let edge_id = gui_core_edge_from_name(edge);
+  if edge_id < 0 { return Result.Err("Unsupported GUI splitter edge"); }
+  return backend_splitter_create(window, axis, edge_id, position, minimum, maximum);
+}
+
+pub fn gui_splitter_set_collapsed(window: int, splitter: int,
+                                  collapsed: bool) -> Result[int, string] {
+  return backend_splitter_set_collapsed(window, splitter, collapsed);
+}
+
+pub fn gui_splitter_set_auto_collapse(window: int, splitter: int,
+                                      threshold: int) -> Result[int, string] {
+  return backend_splitter_set_auto_collapse(window, splitter, threshold);
+}
+
+pub fn gui_splitter_toggle(window: int, splitter: int) -> Result[int, string] {
+  return backend_splitter_toggle(window, splitter);
+}
+
+pub fn gui_splitter_resize(window: int, splitter: int, delta: int)
+  -> Result[int, string] {
+  return backend_splitter_resize(window, splitter, delta);
+}
+
+pub fn gui_splitter_is_collapsed(window: int, splitter: int)
+  -> Result[bool, string] {
+  return backend_splitter_is_collapsed(window, splitter);
+}
+
+pub fn gui_layout_leaf(widget: int) -> Result[int, string] {
+  return backend_layout_leaf(widget);
+}
+
+pub fn gui_layout_split(window: int, orientation: string, splitter: int,
+                        first: int, second: int) -> Result[int, string] {
+  let axis = gui_core_orientation_from_name(orientation);
+  if axis < 0 { return Result.Err("Unsupported GUI layout split orientation"); }
+  return backend_layout_split(window, axis, splitter, first, second);
+}
+
+pub fn gui_layout_set_root(window: int, node: int) -> Result[int, string] {
+  return backend_layout_set_root(window, node);
+}
+
+pub fn gui_layout_stack(panel: int, orientation: string, gap: int,
+                        padding: int) -> Result[int, string] {
+  let axis = gui_core_orientation_from_name(orientation);
+  if axis < 0 { return Result.Err("Unsupported GUI stack orientation"); }
+  return backend_layout_stack(panel, axis, gap, padding);
+}
+
+pub fn gui_layout_stack_resize(panel: int, boundary: int, delta: int)
+  -> Result[int, string] {
+  return backend_layout_stack_resize(panel, boundary, delta);
+}
+
+// Reapplies every stack of the window in order (parents before nested
+// children) and resyncs native bounds. Call it after toggling visibility of
+// panels that resize nested containers.
+pub fn gui_layout_refresh(window: int) -> int {
+  return backend_layout_refresh(window);
+}
+
+
+pub fn gui_test_native_widget(widget: int) -> int {
+  return backend_test_native_widget(widget);
+}
+
+pub fn gui_test_run_uia_probe(probe_path: string, widget: int,
+    new_text: string) -> Result[int, string] {
+  return backend_test_run_uia_probe(probe_path, widget, new_text);
+}
+
+pub fn gui_test_ime_compose(widget: int, text: string, cursor_chars: int)
+  -> Result[int, string] {
+  return backend_test_ime_compose(widget, text, cursor_chars);
+}
+pub fn gui_test_ime_commit(widget: int, text: string) -> Result[int, string] {
+  return backend_test_ime_commit(widget, text);
+}
+pub fn gui_test_ime_cancel(widget: int) -> Result[int, string] {
+  return backend_test_ime_cancel(widget);
+}
+pub fn gui_test_ime_candidate_commit(widget: int, index: int)
+  -> Result[int, string] {
+  return backend_test_ime_candidate_commit(widget, index);
+}
+
+pub fn gui_test_accessibility_notifications(window: int) -> int {
+  return backend_test_accessibility_notifications(window);
+}
+
+pub fn gui_test_run_external_ax_probe(probe_path: string, label: string)
+  -> Result[int, string] {
+  return backend_test_run_external_ax_probe(probe_path, label);
+}

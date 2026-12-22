@@ -1,0 +1,44 @@
+// seed_gui_backend/linux.sd — Linux target override of seed_gui_backend.sd.
+//
+// The mapping logic is shared with macOS in portable.sd; only the platform
+// target file in gui_platform and the Linux gate automation differ.
+import "portable.sd";
+
+pub fn backend_test_self_driven() -> bool {
+  return gui_platform_self_driven();
+}
+
+pub fn backend_test_inject_click(window: int, x: int, y: int)
+  -> Result[int, string] {
+  if !gui_platform_self_driven() {
+    return Result.Err("Linux X11 gate input is injected by xdotool, not in-process");
+  }
+  let native_window = backend_test_native_window(window);
+  if native_window == 0 { return Result.Err("unknown window for click injection"); }
+  return gui_platform_test_inject_click_window(backend_test_platform(),
+    native_window, x, y);
+}
+
+pub fn backend_test_inject_key(window: int, character: int)
+  -> Result[int, string] {
+  if !gui_platform_self_driven() {
+    return Result.Err("Linux X11 gate input is injected by xdotool, not in-process");
+  }
+  return gui_platform_test_inject_key(backend_test_platform(), character);
+}
+
+pub fn backend_test_inject_drag(window: int, x1: int, y1: int,
+    x2: int, y2: int) -> Result[int, string] {
+  return Result.Err("Linux gate mouse input is injected by xdotool/Wayland seat");
+}
+
+pub fn backend_test_inject_dialog_click(window: int, x: int, y: int)
+  -> Result[int, string] {
+  return Result.Err("Linux dialog mouse input is injected by xdotool");
+}
+
+pub fn backend_test_resize(window: int, width: int, height: int)
+  -> Result[int, string] {
+  if !gui_platform_self_driven() { return Result.Ok(0); }
+  return gui_platform_test_resize(backend_test_platform(), width, height);
+}

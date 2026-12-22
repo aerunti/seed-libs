@@ -15,6 +15,8 @@ pub const GUI_EVENT_TERMINAL_SUBMIT = 7;
 pub const GUI_EVENT_LIST_SELECTION = 8;
 pub const GUI_EVENT_TERMINAL_INPUT = 9;
 pub const GUI_EVENT_MENU_COMMAND = 10;
+pub const GUI_EVENT_POINTER_DRAG = 17;
+pub const GUI_EVENT_POINTER_RELEASE = 18;
 pub const GUI_EVENT_MAX = 65;
 
 // Input/presentation events are 1..9. Codes 10..65 are application-command
@@ -64,6 +66,19 @@ pub const GUI_SEMANTIC_ACTION_SELECT = 8;
 pub const GUI_SEMANTIC_ACTION_SCROLL = 16;
 pub const GUI_IME_PREEDIT_MAX = 256;
 
+// UI5/MF3 semantic state bits for accessibility nodes.
+pub const GUI_SEMANTIC_STATE_VISIBLE = 1;
+pub const GUI_SEMANTIC_STATE_FOCUSABLE = 2;
+pub const GUI_SEMANTIC_STATE_FOCUSED = 4;
+pub const GUI_SEMANTIC_STATE_EDITABLE = 8;
+pub const GUI_SEMANTIC_STATE_READONLY = 16;
+pub const GUI_SEMANTIC_STATE_SELECTABLE = 32;
+pub const GUI_SEMANTIC_STATE_SELECTED = 64;
+pub const GUI_SEMANTIC_STATE_MASKED = 128;
+pub const GUI_SEMANTIC_STATE_HAS_IME = 256;
+pub const GUI_SEMANTIC_STATE_DISABLED = 512;
+pub const GUI_SEMANTIC_STATE_CHECKED = 1024;
+
 pub const GUI_COLUMNS = 0;
 pub const GUI_ROWS = 1;
 pub const GUI_LEADING = 0;
@@ -93,6 +108,17 @@ pub struct GuiWindow {
   region_preview: int;
 }
 
+pub struct GuiTextStyle {
+  start: int;
+  end: int;
+  family: string;
+  size: int;
+  weight: int;
+  style: string;
+  color: int;
+  background: int;
+}
+
 pub struct GuiWidget {
   window: int;
   parent: int;
@@ -104,13 +130,28 @@ pub struct GuiWidget {
   width: int;
   height: int;
   visible: bool;
+  enabled: bool;
+  checkable: bool;
+  checked: bool;
   platform_view: bool;  // hosts a native view; the backend forwards its input
   items: List[string];
   selected: int;
+  selected_items: List[int];
   spec_x: int;
   spec_y: int;
   spec_w: int;
   spec_h: int;
+  // Generic stack-layout constraints (GUI_SPEC). pref 0 means "use min";
+  // grow weights share surplus; shrink orders shrink/collapse (higher first).
+  min_w: int;
+  min_h: int;
+  pref_w: int;
+  pref_h: int;
+  grow_w: int;
+  grow_h: int;
+  shrink: int;
+  stack_group: int;
+  layout_only: bool;
   tooltip: string;
   glyph: string;
   background: int;
@@ -123,8 +164,15 @@ pub struct GuiWidget {
   cursor_line: int;
   cursor_column: int;
   semantic_label: string;
+  labeled_by: int;
+  described_by: int;
+  flows_to: int;
+  controller_for: int;
+  form_required: bool;
+  form_valid: bool;
   ime_preedit: string;
   ime_cursor: int;
+  text_styles: List[GuiTextStyle];
 }
 
 pub struct GuiSplitter {
@@ -162,6 +210,14 @@ pub struct GuiMenu {
   enabled: bool;
 }
 
+pub struct GuiStack {
+  panel: int;
+  group: int;
+  orientation: int;
+  gap: int;
+  padding: int;
+}
+
 pub struct GuiState {
   windows: List[GuiWindow];
   widgets: List[GuiWidget];
@@ -170,6 +226,7 @@ pub struct GuiState {
   events: List[GuiEvent];
   panels: List[int];
   menus: List[GuiMenu];
+  stacks: List[GuiStack];
 }
 
 // Single-source tables. Backends and the public wrapper call these instead of
@@ -319,6 +376,7 @@ pub fn gui_core_new() -> GuiState {
     events: List[GuiEvent](),
     panels: panels,
     menus: List[GuiMenu](),
+    stacks: List[GuiStack](),
   };
 }
 
@@ -371,14 +429,20 @@ pub fn gui_core_widget_create_kind(ref s: GuiState, parent: int, kind: int,
   let masked = kind == GUI_PASSWORD;
   push(ref s.widgets, GuiWidget {
     window: window, parent: parent, kind: kind, text: text,
-    anchor: GUI_FIXED, x: 0, y: 0, width: 0, height: 0, visible: true, platform_view: false,
-    items: List[string](), selected: -1,
+    anchor: GUI_FIXED, x: 0, y: 0, width: 0, height: 0, visible: true,
+    enabled: true, checkable: false, checked: false, platform_view: false,
+    items: List[string](), selected: -1, selected_items: List[int](),
     spec_x: 0, spec_y: 0, spec_w: 0, spec_h: 0,
+    min_w: 0, min_h: 0, pref_w: 0, pref_h: 0, grow_w: 0, grow_h: 0,
+    shrink: 0, stack_group: 0, layout_only: false,
     tooltip: "", glyph: "", background: 0,
     readonly: false, masked: masked, symbol_font: false, code_surface: false,
     image_path: "", language: "",
     cursor_line: 1, cursor_column: 1,
-    semantic_label: "", ime_preedit: "", ime_cursor: 0,
+    semantic_label: "", labeled_by: 0, described_by: 0, flows_to: 0,
+    controller_for: 0, form_required: false, form_valid: false,
+    ime_preedit: "", ime_cursor: 0,
+    text_styles: List[GuiTextStyle](),
   });
   let widget = GUI_WIDGET_BASE + len(s.widgets) - 1;
   gui_widget_cursor_from_text(ref s, widget);
@@ -414,11 +478,147 @@ fn gui_widget_cursor_from_text(ref s: GuiState, widget: int) {
   gui_store_widget(ref s, widget, w);
 }
 
+fn gui_text_char_count(text: string) -> int {
+  let count = 0;
+  let i = 0;
+  while i < len(text) {
+    if (byte_at(text, i) & 0xC0) != 0x80 { count = count + 1; }
+    i = i + 1;
+  }
+  return count;
+}
+
+fn gui_text_style_token_rank(token: string) -> int {
+  if token == "italic" || token == "oblique" { return 1; }
+  if token == "underline" { return 2; }
+  if token == "strikethrough" { return 3; }
+  if token == "superscript" || token == "subscript" { return 4; }
+  return 0;
+}
+
+fn gui_text_style_valid(style: string) -> bool {
+  if style == "normal" { return true; }
+  if len(style) == 0 { return false; }
+  let last = 0;
+  let count = 0;
+  let offset = 0;
+  while offset < len(style) {
+    let end = offset;
+    while end < len(style) && byte_at(style, end) != 45 { end = end + 1; }
+    if end == offset { return false; }
+    let rank = gui_text_style_token_rank(style[offset..end]);
+    if rank == 0 || rank <= last { return false; }
+    last = rank;
+    count = count + 1;
+    if end == len(style) { break; }
+    offset = end + 1;
+    if offset == len(style) { return false; }
+  }
+  return count > 0;
+}
+
+pub fn gui_core_widget_add_text_style(ref s: GuiState, widget: int,
+    start: int, end: int, family: string, size: int, weight: int,
+    style: string) -> Result[int, string] {
+  return gui_core_widget_add_text_style_colors(ref s, widget, start, end,
+    family, size, weight, style, -1, -1);
+}
+
+pub fn gui_core_widget_add_text_style_color(ref s: GuiState, widget: int,
+    start: int, end: int, family: string, size: int, weight: int,
+    style: string, color: int) -> Result[int, string] {
+  return gui_core_widget_add_text_style_colors(ref s, widget, start, end,
+    family, size, weight, style, color, -1);
+}
+
+pub fn gui_core_widget_add_text_style_colors(ref s: GuiState, widget: int,
+    start: int, end: int, family: string, size: int, weight: int,
+    style: string, color: int, background: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if w.kind != GUI_TEXT {
+    return Result.Err("text styles require a text widget");
+  }
+  if start < 0 || end <= start {
+    return Result.Err("invalid text style range");
+  }
+  if len(family) == 0 || len(family) > 64 {
+    return Result.Err("text style family is outside 1..64 bytes");
+  }
+  if size < 1 || size > 256 {
+    return Result.Err("text style size is outside 1..256");
+  }
+  if weight < 1 || weight > 1000 {
+    return Result.Err("text style weight is outside 1..1000");
+  }
+  if !gui_text_style_valid(style) {
+    return Result.Err("text style must be a canonical combination of italic/oblique, underline, strikethrough and superscript/subscript");
+  }
+  if color < -1 || color > 16777215 {
+    return Result.Err("text style color is outside -1..16777215");
+  }
+  if background < -1 || background > 16777215 {
+    return Result.Err("text style background is outside -1..16777215");
+  }
+  if end > gui_text_char_count(w.text) {
+    return Result.Err("text style range is outside the text");
+  }
+  if len(w.text_styles) >= 32 {
+    return Result.Err("text style limit of 32 runs exceeded");
+  }
+  let runs = w.text_styles;
+  let i = 0;
+  while i < len(runs) {
+    let r = get(ref runs, i);
+    if start < r.end && end > r.start {
+      return Result.Err("text style range overlaps an existing run");
+    }
+    i = i + 1;
+  }
+  let added = GuiTextStyle {
+    start: start, end: end, family: family, size: size, weight: weight,
+    style: style, color: color, background: background,
+  };
+  let sorted = List[GuiTextStyle]();
+  let placed = 0;
+  i = 0;
+  while i < len(runs) {
+    let r = get(ref runs, i);
+    if placed == 0 && start < r.start {
+      push(ref sorted, added);
+      placed = 1;
+    }
+    push(ref sorted, r);
+    i = i + 1;
+  }
+  if placed == 0 { push(ref sorted, added); }
+  w.text_styles = sorted;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_clear_text_styles(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.text_styles = List[GuiTextStyle]();
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_text_style_count(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  return Result.Ok(len(w.text_styles));
+}
+
 pub fn gui_core_widget_set_text(ref s: GuiState, widget: int,
                                 text: string) -> Result[int, string] {
   if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
   let w = gui_widget_at(ref s, widget);
   w.text = text;
+  w.text_styles = List[GuiTextStyle]();
   gui_store_widget(ref s, widget, w);
   gui_widget_cursor_from_text(ref s, widget);
   return Result.Ok(0);
@@ -442,6 +642,20 @@ pub fn gui_core_widget_set_bounds(ref s: GuiState, widget: int, x: int, y: int,
   w.spec_h = height;
   w.x = x;
   w.y = y;
+  w.width = width;
+  w.height = height;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+// Updates only the resolved size, keeping anchor and spec: backends use it to
+// mirror native geometry into the model without destroying reflow.
+pub fn gui_core_widget_set_extent(ref s: GuiState, widget: int,
+                                  width: int, height: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  if width < 0 || height < 0 { return Result.Err("extent must be non-negative"); }
+  let w = gui_widget_at(ref s, widget);
   w.width = width;
   w.height = height;
   gui_store_widget(ref s, widget, w);
@@ -485,6 +699,66 @@ pub fn gui_core_widget_set_visible(ref s: GuiState, widget: int,
   w.visible = visible;
   gui_store_widget(ref s, widget, w);
   return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_enabled(ref s: GuiState, widget: int,
+                                   enabled: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.enabled = enabled;
+  gui_store_widget(ref s, widget, w);
+  if !enabled {
+    let owner = get(ref s.windows, w.window - 1);
+    if owner.focused == widget {
+      owner.focused = 0;
+      set(ref s.windows, w.window - 1, owner);
+    }
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_is_enabled(ref s: GuiState, widget: int)
+  -> Result[bool, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  return Result.Ok(w.enabled);
+}
+
+pub fn gui_core_widget_set_checkable(ref s: GuiState, widget: int,
+                                     checkable: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if checkable && w.kind != GUI_BUTTON {
+    return Result.Err("only buttons can be checkable");
+  }
+  w.checkable = checkable;
+  if !checkable { w.checked = false; }
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_is_checkable(ref s: GuiState, widget: int)
+  -> Result[bool, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  return Result.Ok(w.checkable);
+}
+
+pub fn gui_core_widget_set_checked(ref s: GuiState, widget: int,
+                                   checked: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !w.checkable { return Result.Err("widget is not checkable"); }
+  w.checked = checked;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_is_checked(ref s: GuiState, widget: int)
+  -> Result[bool, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  return Result.Ok(w.checked);
 }
 
 pub fn gui_core_widget_set_platform_view(ref s: GuiState, widget: int,
@@ -588,6 +862,7 @@ pub fn gui_core_widget_focus(ref s: GuiState,
                              widget: int) -> Result[int, string] {
   if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
   let w = gui_widget_at(ref s, widget);
+  if !w.enabled { return Result.Err("widget is disabled"); }
   let owner = get(ref s.windows, w.window - 1);
   owner.focused = widget;
   set(ref s.windows, w.window - 1, owner);
@@ -662,6 +937,112 @@ pub fn gui_core_widget_set_semantic_label(ref s: GuiState, widget: int,
   return Result.Ok(0);
 }
 
+pub fn gui_core_widget_set_labeled_by(ref s: GuiState, widget: int,
+    label_widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) ||
+     !gui_valid_widget(ref s, label_widget) {
+    return Result.Err("invalid widget");
+  }
+  if widget == label_widget {
+    return Result.Err("widget cannot label itself");
+  }
+  let w = gui_widget_at(ref s, widget);
+  w.labeled_by = label_widget;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_labeled_by(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  return Result.Ok(gui_widget_at(ref s, widget).labeled_by);
+}
+
+pub fn gui_core_widget_set_described_by(ref s: GuiState, widget: int,
+    description_widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) ||
+     !gui_valid_widget(ref s, description_widget) {
+    return Result.Err("invalid widget");
+  }
+  if widget == description_widget {
+    return Result.Err("widget cannot describe itself");
+  }
+  let w = gui_widget_at(ref s, widget);
+  w.described_by = description_widget;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_described_by(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  return Result.Ok(gui_widget_at(ref s, widget).described_by);
+}
+
+pub fn gui_core_widget_set_flows_to(ref s: GuiState, widget: int,
+    target_widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) ||
+     !gui_valid_widget(ref s, target_widget) {
+    return Result.Err("invalid widget");
+  }
+  if widget == target_widget {
+    return Result.Err("widget cannot flow to itself");
+  }
+  let w = gui_widget_at(ref s, widget);
+  w.flows_to = target_widget;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_flows_to(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  return Result.Ok(gui_widget_at(ref s, widget).flows_to);
+}
+
+pub fn gui_core_widget_set_controller_for(ref s: GuiState, widget: int,
+    target_widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) ||
+     !gui_valid_widget(ref s, target_widget) {
+    return Result.Err("invalid widget");
+  }
+  if widget == target_widget {
+    return Result.Err("widget cannot control itself");
+  }
+  let w = gui_widget_at(ref s, widget);
+  w.controller_for = target_widget;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_controller_for(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  return Result.Ok(gui_widget_at(ref s, widget).controller_for);
+}
+
+pub fn gui_core_widget_set_form_state(ref s: GuiState, widget: int,
+    required: bool, data_valid: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.form_required = required;
+  w.form_valid = data_valid;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_form_required(ref s: GuiState, widget: int)
+  -> Result[bool, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  return Result.Ok(gui_widget_at(ref s, widget).form_required);
+}
+
+pub fn gui_core_widget_form_valid(ref s: GuiState, widget: int)
+  -> Result[bool, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  return Result.Ok(gui_widget_at(ref s, widget).form_valid);
+}
+
 pub fn gui_core_widget_semantic_label(ref s: GuiState, widget: int)
   -> Result[string, string] {
   if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
@@ -681,7 +1062,7 @@ pub fn gui_core_widget_semantic_actions(ref s: GuiState, widget: int)
   -> Result[int, string] {
   if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
   let w = gui_widget_at(ref s, widget);
-  if !w.visible { return Result.Ok(0); }
+  if !w.visible || !w.enabled { return Result.Ok(0); }
   if w.kind == GUI_BUTTON {
     return Result.Ok(GUI_SEMANTIC_ACTION_FOCUS | GUI_SEMANTIC_ACTION_ACTIVATE);
   }
@@ -704,6 +1085,50 @@ pub fn gui_core_widget_focusable(ref s: GuiState, widget: int)
     Result.Err(e) => { return Result.Err(e); }
   }
   return Result.Ok((actions & GUI_SEMANTIC_ACTION_FOCUS) != 0);
+}
+
+// Accessibility state bitmask for one widget. Intrinsic states (readonly,
+// masked) remain visible for hidden widgets; focus/selection/IME reflect the
+// current model state.
+pub fn gui_core_widget_semantic_states(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  let actions = 0;
+  match gui_core_widget_semantic_actions(ref s, widget) {
+    Result.Ok(v) => { actions = v; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  let states = 0;
+  if w.visible { states = states | GUI_SEMANTIC_STATE_VISIBLE; }
+  if !w.enabled { states = states | GUI_SEMANTIC_STATE_DISABLED; }
+  if w.checked { states = states | GUI_SEMANTIC_STATE_CHECKED; }
+  if (actions & GUI_SEMANTIC_ACTION_FOCUS) != 0 {
+    states = states | GUI_SEMANTIC_STATE_FOCUSABLE;
+  }
+  let win = get(ref s.windows, w.window - 1);
+  if win.focused == widget {
+    states = states | GUI_SEMANTIC_STATE_FOCUSED;
+  }
+  if (actions & GUI_SEMANTIC_ACTION_SET_TEXT) != 0 {
+    states = states | GUI_SEMANTIC_STATE_EDITABLE;
+  }
+  if (w.kind == GUI_TEXT || w.kind == GUI_PASSWORD) && w.readonly {
+    states = states | GUI_SEMANTIC_STATE_READONLY;
+  }
+  if gui_is_list_kind(w.kind) && w.visible && w.enabled {
+    states = states | GUI_SEMANTIC_STATE_SELECTABLE;
+    if w.selected >= 0 && w.selected < len(w.items) {
+      states = states | GUI_SEMANTIC_STATE_SELECTED;
+    }
+  }
+  if w.kind == GUI_PASSWORD || w.masked {
+    states = states | GUI_SEMANTIC_STATE_MASKED;
+  }
+  if len(w.ime_preedit) > 0 {
+    states = states | GUI_SEMANTIC_STATE_HAS_IME;
+  }
+  return Result.Ok(states);
 }
 
 // Returns the next focusable widget in stable widget order, wrapping around.
@@ -747,6 +1172,188 @@ pub fn gui_core_focus_next(ref s: GuiState, window: int, current: int,
   if next < 0 { next = len(order) - 1; }
   if next >= len(order) { next = 0; }
   return Result.Ok(get(ref order, next));
+}
+
+// Directional focus navigation across visible focusable widgets in a window.
+// Candidate centers are compared by distance along the requested axis plus a
+// tripled perpendicular penalty; ties keep the earlier widget in stable order.
+pub const GUI_FOCUS_UP = 0;
+pub const GUI_FOCUS_DOWN = 1;
+pub const GUI_FOCUS_LEFT = 2;
+pub const GUI_FOCUS_RIGHT = 3;
+
+fn gui_focus_abs(value: int) -> int {
+  if value < 0 { return 0 - value; }
+  return value;
+}
+
+pub fn gui_core_focus_move(ref s: GuiState, window: int, current: int,
+    direction: int) -> Result[int, string] {
+  if !gui_valid_window(ref s, window) { return Result.Err("invalid window"); }
+  if direction < GUI_FOCUS_UP || direction > GUI_FOCUS_RIGHT {
+    return Result.Err("invalid focus direction");
+  }
+  let have_current = false;
+  let cur_x = 0;
+  let cur_y = 0;
+  if current != 0 {
+    if !gui_valid_widget(ref s, current) { return Result.Err("invalid widget"); }
+    let cw = gui_widget_at(ref s, current);
+    if cw.window != window {
+      return Result.Err("widget is in another window");
+    }
+    let c_focusable = false;
+    match gui_core_widget_focusable(ref s, current) {
+      Result.Ok(v) => { c_focusable = v; }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+    if !c_focusable {
+      return Result.Err("widget is not focusable");
+    }
+    cur_x = cw.x + cw.width / 2;
+    cur_y = cw.y + cw.height / 2;
+    have_current = true;
+  }
+  let best = 0;
+  let best_score = 0;
+  let found = false;
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.window == window && w.visible {
+      let id = GUI_WIDGET_BASE + i;
+      if id != current {
+        let focusable = false;
+        match gui_core_widget_focusable(ref s, id) {
+          Result.Ok(v) => { focusable = v; }
+          Result.Err(e) => { return Result.Err(e); }
+        }
+        if focusable {
+          if !have_current { return Result.Ok(id); }
+          let cx = w.x + w.width / 2;
+          let cy = w.y + w.height / 2;
+          let primary = 0;
+          let secondary = 0;
+          if direction == GUI_FOCUS_RIGHT {
+            primary = cx - cur_x;
+            secondary = gui_focus_abs(cy - cur_y);
+          } else if direction == GUI_FOCUS_LEFT {
+            primary = cur_x - cx;
+            secondary = gui_focus_abs(cy - cur_y);
+          } else if direction == GUI_FOCUS_DOWN {
+            primary = cy - cur_y;
+            secondary = gui_focus_abs(cx - cur_x);
+          } else {
+            primary = cur_y - cy;
+            secondary = gui_focus_abs(cx - cur_x);
+          }
+          if primary > 0 {
+            let score = primary + secondary * 3;
+            if !found || score < best_score {
+              found = true;
+              best_score = score;
+              best = id;
+            }
+          }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return Result.Ok(best);
+}
+
+// Stack-based screen navigation with bounded history and per-entry focus.
+// Pushing from a back-stepped position drops redo entries; back/forward
+// restore the focus saved on the destination route.
+pub const GUI_NAV_MAX_DEPTH = 32;
+pub const GUI_NAV_MAX_ROUTE = 256;
+
+struct GuiNavEntry {
+  route: string;
+  focus: int;
+}
+
+pub struct GuiNavigator {
+  entries: List[GuiNavEntry];
+  index: int;
+}
+
+pub fn gui_nav_new(root: string) -> GuiNavigator {
+  if len(root) == 0 { root = "/"; }
+  let entries = List[GuiNavEntry]();
+  push(ref entries, GuiNavEntry { route: root, focus: 0 });
+  return GuiNavigator { entries: entries, index: 0 };
+}
+
+fn gui_nav_route_ok(route: string) -> bool {
+  return len(route) > 0 && len(route) <= GUI_NAV_MAX_ROUTE;
+}
+
+pub fn gui_nav_current(ref nav: GuiNavigator) -> string {
+  return get(ref nav.entries, nav.index).route;
+}
+
+pub fn gui_nav_focus(ref nav: GuiNavigator) -> int {
+  return get(ref nav.entries, nav.index).focus;
+}
+
+pub fn gui_nav_depth(ref nav: GuiNavigator) -> int {
+  return len(nav.entries);
+}
+
+pub fn gui_nav_can_back(ref nav: GuiNavigator) -> bool {
+  return nav.index > 0;
+}
+
+pub fn gui_nav_can_forward(ref nav: GuiNavigator) -> bool {
+  return nav.index + 1 < len(nav.entries);
+}
+
+pub fn gui_nav_push(ref nav: GuiNavigator, route: string, focus: int)
+  -> Result[int, string] {
+  if !gui_nav_route_ok(route) {
+    return Result.Err("navigation route must be 1..256 bytes");
+  }
+  if focus < 0 { return Result.Err("navigation focus must be non-negative"); }
+  if nav.index + 1 < len(nav.entries) {
+    let kept = List[GuiNavEntry]();
+    let i = 0;
+    while i <= nav.index {
+      push(ref kept, get(ref nav.entries, i));
+      i = i + 1;
+    }
+    nav.entries = kept;
+  }
+  if len(nav.entries) >= GUI_NAV_MAX_DEPTH {
+    return Result.Err("navigation history is full");
+  }
+  push(ref nav.entries, GuiNavEntry { route: route, focus: focus });
+  nav.index = len(nav.entries) - 1;
+  return Result.Ok(nav.index);
+}
+
+pub fn gui_nav_set_focus(ref nav: GuiNavigator, focus: int)
+  -> Result[int, string] {
+  if focus < 0 { return Result.Err("navigation focus must be non-negative"); }
+  let entry = get(ref nav.entries, nav.index);
+  entry.focus = focus;
+  set(ref nav.entries, nav.index, entry);
+  return Result.Ok(focus);
+}
+
+pub fn gui_nav_back(ref nav: GuiNavigator) -> Result[string, string] {
+  if nav.index <= 0 { return Result.Err("no navigation history"); }
+  nav.index = nav.index - 1;
+  return Result.Ok(get(ref nav.entries, nav.index).route);
+}
+
+pub fn gui_nav_forward(ref nav: GuiNavigator) -> Result[string, string] {
+  if nav.index + 1 >= len(nav.entries) {
+    return Result.Err("no forward navigation history");
+  }
+  nav.index = nav.index + 1;
+  return Result.Ok(get(ref nav.entries, nav.index).route);
 }
 
 fn gui_widget_ime_editable(w: GuiWidget) -> bool {
@@ -800,7 +1407,10 @@ pub fn gui_core_widget_ime_commit(ref s: GuiState, widget: int)
   let committed = w.ime_preedit;
   w.ime_preedit = "";
   w.ime_cursor = 0;
-  if len(committed) > 0 { w.text = w.text + committed; }
+  if len(committed) > 0 {
+    w.text = w.text + committed;
+    w.text_styles = List[GuiTextStyle]();
+  }
   gui_store_widget(ref s, widget, w);
   if len(committed) > 0 { gui_widget_cursor_from_text(ref s, widget); }
   return Result.Ok(committed);
@@ -842,8 +1452,14 @@ pub fn gui_core_semantic_snapshot(ref s: GuiState, window: int) -> string {
         Result.Ok(v) => { actions = v; }
         Result.Err(_) => { }
       }
+      let states = 0;
+      match gui_core_widget_semantic_states(ref s, widget) {
+        Result.Ok(v) => { states = v; }
+        Result.Err(_) => { }
+      }
       out = out + "semantic widget=" + str(widget) + " role=" + role +
         " label=" + label + " actions=" + str(actions) +
+        " states=" + str(states) +
         " ime=" + w.ime_preedit + "@" + str(w.ime_cursor) + "\n";
     }
     i = i + 1;
@@ -868,6 +1484,7 @@ pub fn gui_core_list_clear(ref s: GuiState, widget: int) -> Result[int, string] 
   if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
   w.items = List[string]();
   w.selected = -1;
+  w.selected_items = List[int]();
   gui_store_widget(ref s, widget, w);
   return Result.Ok(0);
 }
@@ -901,7 +1518,57 @@ pub fn gui_core_list_set_selected(ref s: GuiState, widget: int,
     return Result.Err("list index is outside the item range");
   }
   w.selected = index;
+  w.selected_items = List[int]();
+  push(ref w.selected_items, index);
   gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_list_select_all(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  let count = len(w.items);
+  let old_count = len(w.selected_items);
+  let old_selected = w.selected;
+  let selected = List[int]();
+  let i = 0;
+  while i < count {
+    push(ref selected, i);
+    i = i + 1;
+  }
+  w.selected_items = selected;
+  w.selected = 0 - 1;
+  if count > 0 { w.selected = 0; }
+  gui_store_widget(ref s, widget, w);
+  if old_count != count || old_selected != w.selected {
+    match gui_core_post_event(ref s, w.window, GUI_EVENT_LIST_SELECTION,
+      widget) {
+      Result.Ok(_) => { }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  return Result.Ok(0);
+}
+
+pub fn gui_core_list_clear_selection(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  let old = w.selected;
+  let old_count = len(w.selected_items);
+  w.selected = -1;
+  w.selected_items = List[int]();
+  gui_store_widget(ref s, widget, w);
+  if old >= 0 || old_count > 0 {
+    match gui_core_post_event(ref s, w.window, GUI_EVENT_LIST_SELECTION,
+      widget) {
+      Result.Ok(_) => { }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
   return Result.Ok(0);
 }
 
@@ -942,10 +1609,176 @@ pub fn gui_core_list_remove(ref s: GuiState, widget: int,
     i = i + 1;
   }
   w.items = kept;
-  if w.selected == index { w.selected = -1; }
-  else if w.selected > index { w.selected = w.selected - 1; }
+  let kept_selected = List[int]();
+  let si = 0;
+  while si < len(w.selected_items) {
+    let old_index = get(ref w.selected_items, si);
+    if old_index != index {
+      if old_index > index { old_index = old_index - 1; }
+      push(ref kept_selected, old_index);
+    }
+    si = si + 1;
+  }
+  w.selected_items = kept_selected;
+  if w.selected == index {
+    if len(w.selected_items) > 0 { w.selected = get(ref w.selected_items, 0); }
+    else { w.selected = -1; }
+  } else if w.selected > index { w.selected = w.selected - 1; }
   gui_store_widget(ref s, widget, w);
   return Result.Ok(0);
+}
+
+fn gui_core_list_step(ref s: GuiState, widget: int, delta: int,
+                       wrap: bool) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !gui_is_list_kind(w.kind) { return Result.Err("widget is not a list"); }
+  if !w.enabled { return Result.Err("widget is disabled"); }
+  let count = len(w.items);
+  if count == 0 { return Result.Err("list has no items"); }
+  let old = w.selected;
+  let next = 0;
+  if old < 0 || old >= count {
+    if delta > 0 { next = 0; } else { next = count - 1; }
+  } else {
+    next = old + delta;
+    if next < 0 {
+      if wrap { next = count - 1; } else { next = 0; }
+    } else if next >= count {
+      if wrap { next = 0; } else { next = count - 1; }
+    }
+  }
+  w.selected = next;
+  w.selected_items = List[int]();
+  push(ref w.selected_items, next);
+  gui_store_widget(ref s, widget, w);
+  if next != old {
+    match gui_core_post_event(ref s, w.window, GUI_EVENT_LIST_SELECTION,
+      widget) {
+      Result.Ok(_) => { }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  return Result.Ok(next);
+}
+
+// Move a list/tabs selection by one item. With wrap the selection cycles;
+// without wrap it clamps at the ends. A change queues GUI_EVENT_LIST_SELECTION
+// targeting the widget; an unchanged clamp queues nothing.
+pub fn gui_core_list_select_next(ref s: GuiState, widget: int, wrap: bool)
+  -> Result[int, string] {
+  return gui_core_list_step(ref s, widget, 1, wrap);
+}
+
+pub fn gui_core_list_select_prev(ref s: GuiState, widget: int, wrap: bool)
+  -> Result[int, string] {
+  return gui_core_list_step(ref s, widget, 0 - 1, wrap);
+}
+
+// Activate a visible component through its semantic action and queue the
+// corresponding input event: buttons emit BUTTON_CLICK, list/tabs with a
+// selected item emit LIST_ACTIVATE. Returns the queued event kind.
+pub fn gui_core_widget_activate(ref s: GuiState, widget: int)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !w.visible { return Result.Err("widget is hidden"); }
+  if !w.enabled { return Result.Err("widget is disabled"); }
+  if w.kind == GUI_BUTTON {
+    if w.checkable {
+      w.checked = !w.checked;
+      gui_store_widget(ref s, widget, w);
+    }
+    match gui_core_post_event(ref s, w.window, GUI_EVENT_BUTTON_CLICK,
+      widget) {
+      Result.Ok(_) => { return Result.Ok(GUI_EVENT_BUTTON_CLICK); }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  if gui_is_list_kind(w.kind) {
+    if w.selected < 0 || w.selected >= len(w.items) {
+      return Result.Err("no list item is selected");
+    }
+    match gui_core_post_event(ref s, w.window, GUI_EVENT_LIST_ACTIVATE,
+      widget) {
+      Result.Ok(_) => { return Result.Ok(GUI_EVENT_LIST_ACTIVATE); }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  return Result.Err("widget has no activate action");
+}
+
+// Commit edited text to a visible, editable text/password widget. Queues
+// TEXT_CHANGED only when the value differs; returns the event kind or 0.
+pub fn gui_core_widget_commit_text(ref s: GuiState, widget: int,
+    text: string) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !w.visible { return Result.Err("widget is hidden"); }
+  if !w.enabled { return Result.Err("widget is disabled"); }
+  if w.kind != GUI_TEXT && w.kind != GUI_PASSWORD {
+    return Result.Err("widget is not editable text");
+  }
+  if w.readonly { return Result.Err("widget is read-only"); }
+  if w.text == text { return Result.Ok(0); }
+  w.text = text;
+  w.text_styles = List[GuiTextStyle]();
+  gui_store_widget(ref s, widget, w);
+  gui_widget_cursor_from_text(ref s, widget);
+  match gui_core_post_event(ref s, w.window, GUI_EVENT_TEXT_CHANGED, widget) {
+    Result.Ok(_) => { return Result.Ok(GUI_EVENT_TEXT_CHANGED); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Ok(0);
+}
+
+// Execute one accessibility semantic action through the widget's own action
+// bits. Returns the queued event kind (or 0 when the state did not change);
+// SET_TEXT/unknown actions require their text payload entry point instead.
+pub fn gui_core_widget_perform_action(ref s: GuiState, widget: int,
+    action: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  if action != GUI_SEMANTIC_ACTION_FOCUS &&
+     action != GUI_SEMANTIC_ACTION_ACTIVATE &&
+     action != GUI_SEMANTIC_ACTION_SET_TEXT &&
+     action != GUI_SEMANTIC_ACTION_SELECT &&
+     action != GUI_SEMANTIC_ACTION_SCROLL {
+    return Result.Err("unknown semantic action");
+  }
+  let w = gui_widget_at(ref s, widget);
+  if !w.visible { return Result.Err("widget is hidden"); }
+  if !w.enabled { return Result.Err("widget is disabled"); }
+  let actions = 0;
+  match gui_core_widget_semantic_actions(ref s, widget) {
+    Result.Ok(v) => { actions = v; }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  if (actions & action) == 0 {
+    return Result.Err("action is not supported by widget");
+  }
+  if action == GUI_SEMANTIC_ACTION_FOCUS {
+    match gui_core_widget_focus(ref s, widget) {
+      Result.Ok(_) => { return Result.Ok(0); }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  if action == GUI_SEMANTIC_ACTION_ACTIVATE {
+    return gui_core_widget_activate(ref s, widget);
+  }
+  if action == GUI_SEMANTIC_ACTION_SELECT {
+    if len(w.items) == 0 { return Result.Err("list has no items"); }
+    if w.selected >= 0 && w.selected < len(w.items) {
+      return Result.Ok(0);
+    }
+    match gui_core_list_select_next(ref s, widget, true) {
+      Result.Ok(_) => { return Result.Ok(GUI_EVENT_LIST_SELECTION); }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  if action == GUI_SEMANTIC_ACTION_SET_TEXT {
+    return Result.Err("SET_TEXT action requires text input");
+  }
+  return Result.Err("SCROLL action requires a scroll delta");
 }
 
 pub fn gui_core_window_set_region(ref s: GuiState, window: int,
@@ -1286,7 +2119,653 @@ pub fn gui_core_layout_apply(ref s: GuiState,
   if w.root == 0 { return Result.Err("window has no layout root"); }
   gui_apply_node(ref s, w.root, 0, 0, w.width, w.height);
   gui_reflow_anchors(ref s, window);
+  gui_apply_stacks(ref s, window);
   return Result.Ok(0);
+}
+
+// Members of a stack group; 0 is the default group used by plain stacks.
+pub fn gui_core_widget_set_stack_group(ref s: GuiState, widget: int,
+                                       group: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  if group < 0 { return Result.Err("stack group must be non-negative"); }
+  let w = gui_widget_at(ref s, widget);
+  w.stack_group = group;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+// Layout-only widgets take part in stacks but must not be drawn: backends
+// keep their native window hidden and skip moving it.
+pub fn gui_core_widget_set_layout_only(ref s: GuiState, widget: int,
+                                       layout_only: bool)
+  -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  w.layout_only = layout_only;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+pub fn gui_core_widget_set_constraints(ref s: GuiState, widget: int,
+                                        min_w: int, min_h: int,
+                                        pref_w: int, pref_h: int,
+                                        grow_w: int, grow_h: int,
+                                        shrink: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  if min_w < 0 || min_h < 0 || pref_w < 0 || pref_h < 0 ||
+     grow_w < 0 || grow_h < 0 || shrink < 0 {
+    return Result.Err("constraints must be non-negative");
+  }
+  if (pref_w > 0 && pref_w < min_w) || (pref_h > 0 && pref_h < min_h) {
+    return Result.Err("preferred size is below minimum");
+  }
+  let w = gui_widget_at(ref s, widget);
+  w.min_w = min_w;
+  w.min_h = min_h;
+  w.pref_w = pref_w;
+  w.pref_h = pref_h;
+  w.grow_w = grow_w;
+  w.grow_h = grow_h;
+  w.shrink = shrink;
+  gui_store_widget(ref s, widget, w);
+  return Result.Ok(0);
+}
+
+fn gui_stack_main_min(w: GuiWidget, columns: bool) -> int {
+  if columns { return w.min_w; }
+  return w.min_h;
+}
+
+fn gui_stack_main_pref(w: GuiWidget, columns: bool) -> int {
+  let pref = 0;
+  if columns { pref = w.pref_w; } else { pref = w.pref_h; }
+  let minv = gui_stack_main_min(w, columns);
+  if pref > 0 { return pref; }
+  return minv;
+}
+
+fn gui_stack_main_grow(w: GuiWidget, columns: bool) -> int {
+  if columns { return w.grow_w; }
+  return w.grow_h;
+}
+
+fn gui_stack_record(ref s: GuiState, panel: int, group: int,
+                    orientation: int, gap: int, padding: int) {
+  let i = 0;
+  while i < len(s.stacks) {
+    let st = get(ref s.stacks, i);
+    if st.panel == panel && st.group == group {
+      set(ref s.stacks, i, GuiStack {
+        panel: panel, group: group, orientation: orientation, gap: gap,
+        padding: padding,
+      });
+      return;
+    }
+    i = i + 1;
+  }
+  push(ref s.stacks, GuiStack {
+    panel: panel, group: group, orientation: orientation, gap: gap,
+    padding: padding,
+  });
+}
+
+fn gui_apply_stack(ref s: GuiState, index: int) -> int {
+  if index < 0 || index >= len(s.stacks) { return 0; }
+  let st = get(ref s.stacks, index);
+  if !gui_valid_stack_container(ref s, st.panel) { return 0; }
+  match gui_core_layout_stack_group(ref s, st.panel, st.group, st.orientation,
+    st.gap, st.padding) {
+    Result.Ok(_) => { return 1; }
+    Result.Err(_) => { return 0; }
+  }
+}
+
+fn gui_apply_stacks(ref s: GuiState, window: int) -> int {
+  let applied = 0;
+  let i = 0;
+  while i < len(s.stacks) {
+    let st = get(ref s.stacks, i);
+    if gui_valid_stack_container(ref s, st.panel) && gui_stack_owner(ref s,
+        st.panel) == window {
+      applied = applied + gui_apply_stack(ref s, i);
+    }
+    i = i + 1;
+  }
+  return applied;
+}
+
+// Re-applies every registered stack of a window in the model. Backends call
+// it after native-driven changes; visibility changes do it automatically.
+pub fn gui_core_layout_reapply(ref s: GuiState, window: int) -> int {
+  if !gui_valid_window(ref s, window) { return 0; }
+  let applied = gui_apply_stacks(ref s, window);
+  return applied;
+}
+
+// The panel whose stack contains widget, or 0. Backends use it to resync
+// native bounds after a visibility change.
+pub fn gui_core_stack_parent(ref s: GuiState, widget: int) -> int {
+  if !gui_valid_widget(ref s, widget) { return 0; }
+  let w = get(ref s.widgets, widget - GUI_WIDGET_BASE);
+  if !gui_valid_stack_container(ref s, w.parent) { return 0; }
+  if gui_find_stack_group(ref s, w.parent, w.stack_group) >= 0 {
+    return w.parent;
+  }
+  return 0;
+}
+
+// Re-applies the stack that contains widget after its visibility changed and
+// returns 1 when it did. Backends call it from set_visible and then resync the
+// panel's native bounds.
+pub fn gui_core_stack_reapply(ref s: GuiState, widget: int) -> int {
+  let panel = gui_core_stack_parent(ref s, widget);
+  if panel == 0 { return 0; }
+  let w = get(ref s.widgets, widget - GUI_WIDGET_BASE);
+  return gui_apply_stack(ref s, gui_find_stack_group(ref s, panel,
+    w.stack_group));
+}
+
+// Generic stack layout (GUI_SPEC): arrange the panel's visible children in a
+// row (GUI_COLUMNS) or column (GUI_ROWS) inside its current bounds. Sizes
+// start at preferred (or minimum when pref is 0), shrink by descending
+// shrink priority toward their minimums, collapse highest-priority items to
+// zero when minimums do not fit, then share surplus by grow weights. The
+// cross axis fills the padded panel unless a preferred size is set. Hidden
+// children get a zero-size rect. Results are written to both bounds and the
+// fixed spec so anchor reflow cannot corrupt them. The stack config is
+// persisted in the state and reapplied automatically on window resize and
+// layout apply, after anchor reflow. Returns placed visible children.
+pub fn gui_core_layout_stack(ref s: GuiState, panel: int, orientation: int,
+                             gap: int, padding: int) -> Result[int, string] {
+  return gui_core_layout_stack_group(ref s, panel, 0, orientation, gap,
+    padding);
+}
+
+// Stacks the visible children of container that belong to group (0 is the
+// default group). container may be a panel or a window, so a shell can be
+// arranged over direct window children without extra containers.
+pub fn gui_core_layout_stack_group(ref s: GuiState, container: int, group: int,
+    orientation: int, gap: int, padding: int) -> Result[int, string] {
+  if group < 0 { return Result.Err("stack group must be non-negative"); }
+  let x = 0;
+  let y = 0;
+  let width = 0;
+  let height = 0;
+  if gui_valid_widget(ref s, container) {
+    let p = gui_widget_at(ref s, container);
+    if p.kind != GUI_PANEL { return Result.Err("stack parent must be a panel"); }
+    x = p.x;
+    y = p.y;
+    width = p.width;
+    height = p.height;
+  } else if gui_valid_window(ref s, container) {
+    let win = get(ref s.windows, container - 1);
+    width = win.width;
+    height = win.height;
+  } else {
+    return Result.Err("invalid stack container");
+  }
+  return gui_layout_stack_at(ref s, container, group, orientation, x, y,
+    width, height, gap, padding);
+}
+
+// Same as the group stack, but the rect comes from another widget's resolved
+// bounds. Nested window-level groups use the slot widget an outer stack placed.
+pub fn gui_core_layout_stack_within(ref s: GuiState, container: int,
+    group: int, source: int, orientation: int, gap: int, padding: int)
+  -> Result[int, string] {
+  if !gui_valid_stack_container(ref s, container) {
+    return Result.Err("invalid stack container");
+  }
+  if !gui_valid_widget(ref s, source) {
+    return Result.Err("invalid stack rect source");
+  }
+  let p = gui_widget_at(ref s, source);
+  return gui_layout_stack_at(ref s, container, group, orientation, p.x, p.y,
+    p.width, p.height, gap, padding);
+}
+
+fn gui_layout_stack_at(ref s: GuiState, container: int, group: int,
+    orientation: int, panel_x: int, panel_y: int, panel_width: int,
+    panel_height: int, gap: int, padding: int) -> Result[int, string] {
+  if orientation != GUI_COLUMNS && orientation != GUI_ROWS {
+    return Result.Err("unknown stack orientation");
+  }
+  if gap < 0 || padding < 0 { return Result.Err("gap/padding must be non-negative"); }
+  gui_stack_record(ref s, container, group, orientation, gap, padding);
+  let columns = orientation == GUI_COLUMNS;
+  let panel_main = 0;
+  let panel_cross = 0;
+  if columns {
+    panel_main = panel_width;
+    panel_cross = panel_height;
+  } else {
+    panel_main = panel_height;
+    panel_cross = panel_width;
+  }
+  let avail_main = panel_main - padding * 2;
+  let avail_cross = panel_cross - padding * 2;
+  let kids = List[int]();
+  let mins = List[int]();
+  let sizes = List[int]();
+  let grows = List[int]();
+  let shrinks = List[int]();
+  let crosses = List[int]();
+  let collapsed = List[int]();
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.parent == container && w.stack_group == group {
+      let handle = GUI_WIDGET_BASE + i;
+      if !w.visible {
+        w.anchor = GUI_FIXED;
+        w.x = panel_x + padding;
+        w.y = panel_y + padding;
+        w.width = 0;
+        w.height = 0;
+        w.spec_x = w.x;
+        w.spec_y = w.y;
+        w.spec_w = 0;
+        w.spec_h = 0;
+        set(ref s.widgets, i, w);
+      } else {
+        push(ref kids, i);
+        push(ref mins, gui_stack_main_min(w, columns));
+        push(ref sizes, 0);
+        push(ref grows, gui_stack_main_grow(w, columns));
+        push(ref shrinks, w.shrink);
+        push(ref collapsed, 0);
+        let pref_cross = 0;
+        let min_cross = 0;
+        let grow_cross = 0;
+        if columns {
+          pref_cross = w.pref_h;
+          min_cross = w.min_h;
+          grow_cross = w.grow_h;
+        } else {
+          pref_cross = w.pref_w;
+          min_cross = w.min_w;
+          grow_cross = w.grow_w;
+        }
+        let cross = avail_cross;
+        if grow_cross == 0 && pref_cross > 0 { cross = pref_cross; }
+        if cross < min_cross { cross = min_cross; }
+        if cross > avail_cross { cross = avail_cross; }
+        if cross < 0 { cross = 0; }
+        push(ref crosses, cross);
+      }
+    }
+    i = i + 1;
+  }
+  let n = len(kids);
+  if n == 0 { return Result.Ok(0); }
+  let budget = avail_main - gap * (n - 1);
+  let usable = budget;
+  if usable < 0 { usable = 0; }
+  let sum_min = 0;
+  let j0 = 0;
+  while j0 < n {
+    sum_min = sum_min + get(ref mins, j0);
+    j0 = j0 + 1;
+  }
+  // Collapse highest-shrink items until minimums fit (or none remain).
+  let running_min = sum_min;
+  while running_min > usable {
+    let best = -1;
+    let best_prio = -1;
+    let j = 0;
+    while j < n {
+      if get(ref mins, j) > 0 && get(ref shrinks, j) >= best_prio {
+        best_prio = get(ref shrinks, j);
+        best = j;
+      }
+      j = j + 1;
+    }
+    if best < 0 { break; }
+    running_min = running_min - get(ref mins, best);
+    set(ref mins, best, 0);
+    set(ref collapsed, best, 1);
+  }
+  let total = 0;
+  let j1 = 0;
+  while j1 < n {
+    if get(ref collapsed, j1) != 0 {
+      set(ref sizes, j1, 0);
+    } else {
+      let w = get(ref s.widgets, get(ref kids, j1));
+      let size = gui_stack_main_pref(w, columns);
+      let minv = get(ref mins, j1);
+      if size < minv { size = minv; }
+      if size > usable { size = usable; }
+      set(ref sizes, j1, size);
+      total = total + size;
+    }
+    j1 = j1 + 1;
+  }
+  // Shrink by descending priority toward minimums.
+  let running = total;
+  while running > usable {
+    let best = -1;
+    let best_prio = -1;
+    let j = 0;
+    while j < n {
+      if get(ref collapsed, j) == 0 &&
+         get(ref sizes, j) > get(ref mins, j) &&
+         get(ref shrinks, j) >= best_prio {
+        best_prio = get(ref shrinks, j);
+        best = j;
+      }
+      j = j + 1;
+    }
+    if best < 0 { break; }
+    let cut = running - usable;
+    let can = get(ref sizes, best) - get(ref mins, best);
+    if cut > can { cut = can; }
+    set(ref sizes, best, get(ref sizes, best) - cut);
+    running = running - cut;
+  }
+  // A single minimum larger than the budget is clamped to the budget.
+  let j2 = 0;
+  while j2 < n {
+    if get(ref collapsed, j2) == 0 && get(ref sizes, j2) > usable {
+      running = running - (get(ref sizes, j2) - usable);
+      set(ref sizes, j2, usable);
+    }
+    j2 = j2 + 1;
+  }
+  // Share surplus by grow weights; remainder cycles through growers.
+  let surplus = usable - running;
+  if surplus > 0 {
+    let total_grow = 0;
+    let j3 = 0;
+    while j3 < n {
+      if get(ref collapsed, j3) == 0 { total_grow = total_grow + get(ref grows, j3); }
+      j3 = j3 + 1;
+    }
+    if total_grow > 0 {
+      let given = 0;
+      let j4 = 0;
+      while j4 < n {
+        if get(ref collapsed, j4) == 0 && get(ref grows, j4) > 0 {
+          let add = surplus * get(ref grows, j4) / total_grow;
+          if add > 0 {
+            set(ref sizes, j4, get(ref sizes, j4) + add);
+            given = given + add;
+          }
+        }
+        j4 = j4 + 1;
+      }
+      let rem = surplus - given;
+      let j5 = 0;
+      while rem > 0 {
+        if get(ref collapsed, j5) == 0 && get(ref grows, j5) > 0 {
+          set(ref sizes, j5, get(ref sizes, j5) + 1);
+          rem = rem - 1;
+        }
+        j5 = j5 + 1;
+        if j5 >= n { j5 = 0; }
+      }
+    }
+  }
+  let pos = padding;
+  let cross_pos = padding;
+  if columns {
+    pos = panel_x + padding;
+    cross_pos = panel_y + padding;
+  } else {
+    pos = panel_y + padding;
+    cross_pos = panel_x + padding;
+  }
+  let placed = 0;
+  let k = 0;
+  while k < n {
+    let idx = get(ref kids, k);
+    let w = get(ref s.widgets, idx);
+    let size = get(ref sizes, k);
+    let cross = get(ref crosses, k);
+    w.anchor = GUI_FIXED;
+    if columns {
+      w.x = pos;
+      w.y = cross_pos;
+      w.width = size;
+      w.height = cross;
+    } else {
+      w.x = cross_pos;
+      w.y = pos;
+      w.width = cross;
+      w.height = size;
+    }
+    w.spec_x = w.x;
+    w.spec_y = w.y;
+    w.spec_w = w.width;
+    w.spec_h = w.height;
+    set(ref s.widgets, idx, w);
+    if size > 0 {
+      placed = placed + 1;
+      pos = pos + size + gap;
+    }
+    k = k + 1;
+  }
+  return Result.Ok(placed);
+}
+
+fn gui_find_stack(ref s: GuiState, panel: int) -> int {
+  let i = 0;
+  while i < len(s.stacks) {
+    let st = get(ref s.stacks, i);
+    if st.panel == panel { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+// Children of a panel in placement order: visible and non-zero, the same set a
+// stack arranges.
+fn gui_stack_visible_children(ref s: GuiState, panel: int,
+                              group: int) -> List[int] {
+  let kids = List[int]();
+  let i = 0;
+  while i < len(s.widgets) {
+    let w = get(ref s.widgets, i);
+    if w.parent == panel && w.stack_group == group && w.visible &&
+       w.width > 0 && w.height > 0 {
+      push(ref kids, GUI_WIDGET_BASE + i);
+    }
+    i = i + 1;
+  }
+  return kids;
+}
+
+fn gui_valid_stack_container(ref s: GuiState, id: int) -> bool {
+  return gui_valid_widget(ref s, id) || gui_valid_window(ref s, id);
+}
+
+fn gui_stack_owner(ref s: GuiState, container: int) -> int {
+  if gui_valid_widget(ref s, container) {
+    let w = get(ref s.widgets, container - GUI_WIDGET_BASE);
+    return w.window;
+  }
+  if gui_valid_window(ref s, container) { return container; }
+  return 0;
+}
+
+fn gui_find_stack_group(ref s: GuiState, panel: int, group: int) -> int {
+  let i = 0;
+  while i < len(s.stacks) {
+    let st = get(ref s.stacks, i);
+    if st.panel == panel && st.group == group { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+// 1-based boundary between adjacent placed children of a stack (boundary b sits
+// between placement b-1 and b), or 0 when the point is not within tolerance of
+// one. Backends use it to start a drag in Seed instead of native code.
+pub fn gui_core_stack_boundary(ref s: GuiState, panel: int, x: int, y: int,
+                               tolerance: int) -> int {
+  if !gui_valid_stack_container(ref s, panel) { return 0; }
+  if tolerance < 0 { tolerance = 0; }
+  let si = gui_find_stack(ref s, panel);
+  if si < 0 { return 0; }
+  let st = get(ref s.stacks, si);
+  let columns = st.orientation == GUI_COLUMNS;
+  let main = y;
+  if columns { main = x; }
+  let kids = gui_stack_visible_children(ref s, panel, st.group);
+  let i = 0;
+  while i + 1 < len(kids) {
+    let a = get(ref s.widgets, get(ref kids, i) - GUI_WIDGET_BASE);
+    let b = get(ref s.widgets, get(ref kids, i + 1) - GUI_WIDGET_BASE);
+    let end = a.y + a.height;
+    let start = b.y;
+    if columns {
+      end = a.x + a.width;
+      start = b.x;
+    }
+    if main >= end - tolerance && main <= start + tolerance {
+      return i + 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// Serializes the main-axis sizes of a stack's placed children as
+// "size,size,...". Apps persist this string and decode it on startup.
+pub fn gui_core_stack_encode(ref s: GuiState, container: int, group: int)
+  -> Result[string, string] {
+  let index = gui_find_stack_group(ref s, container, group);
+  if index < 0 { return Result.Err("container has no stack"); }
+  let st = get(ref s.stacks, index);
+  let columns = st.orientation == GUI_COLUMNS;
+  let kids = gui_stack_visible_children(ref s, container, group);
+  let out = "";
+  let i = 0;
+  while i < len(kids) {
+    let w = get(ref s.widgets, get(ref kids, i) - GUI_WIDGET_BASE);
+    let size = w.width;
+    if !columns { size = w.height; }
+    if i > 0 { out = out + ","; }
+    out = out + str(size);
+    i = i + 1;
+  }
+  return Result.Ok(out);
+}
+
+// Applies persisted sizes to the stack's children (clamped by minimums) and
+// reapplies the stack. Returns how many children were restored.
+pub fn gui_core_stack_decode(ref s: GuiState, container: int, group: int,
+                             data: string) -> Result[int, string] {
+  let index = gui_find_stack_group(ref s, container, group);
+  if index < 0 { return Result.Err("container has no stack"); }
+  let st = get(ref s.stacks, index);
+  let columns = st.orientation == GUI_COLUMNS;
+  let kids = gui_stack_visible_children(ref s, container, group);
+  let values = List[int]();
+  let current = 0;
+  let has_digit = false;
+  let i = 0;
+  while i <= len(data) {
+    let done = i == len(data);
+    let c = 32;
+    if !done { c = byte_at(data, i); }
+    if done || c == 44 {
+      if has_digit { push(ref values, current); }
+      current = 0;
+      has_digit = false;
+    } else if c >= 48 && c <= 57 {
+      current = current * 10 + (c - 48);
+      has_digit = true;
+    }
+    i = i + 1;
+  }
+  let applied = 0;
+  let k = 0;
+  while k < len(kids) && k < len(values) {
+    let handle = get(ref kids, k);
+    let w = get(ref s.widgets, handle - GUI_WIDGET_BASE);
+    let minv = gui_stack_main_min(w, columns);
+    let value = get(ref values, k);
+    if value < minv { value = minv; }
+    if columns { w.pref_w = value; } else { w.pref_h = value; }
+    set(ref s.widgets, handle - GUI_WIDGET_BASE, w);
+    applied = applied + 1;
+    k = k + 1;
+  }
+  match gui_core_layout_stack_group(ref s, container, group, st.orientation,
+    st.gap, st.padding) {
+    Result.Ok(_) => { }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Ok(applied);
+}
+
+// Moves a boundary by delta pixels, clamped by both neighbors' minimums, and
+// reapplies the stack. The neighbor on each side that does not grow has its
+// preferred size adjusted, so the boundary lands exactly at the requested
+// position. Returns the new size of the child before the boundary.
+pub fn gui_core_stack_resize(ref s: GuiState, panel: int, boundary: int,
+                             delta: int) -> Result[int, string] {
+  let index = gui_find_stack(ref s, panel);
+  let group = 0;
+  if index >= 0 { group = get(ref s.stacks, index).group; }
+  return gui_core_stack_resize_group(ref s, panel, group, boundary, delta);
+}
+
+pub fn gui_core_stack_resize_group(ref s: GuiState, panel: int, group: int,
+    boundary: int, delta: int) -> Result[int, string] {
+  if !gui_valid_stack_container(ref s, panel) {
+    return Result.Err("invalid stack container");
+  }
+  let si = gui_find_stack_group(ref s, panel, group);
+  if si < 0 { return Result.Err("panel has no stack"); }
+  let st = get(ref s.stacks, si);
+  let columns = st.orientation == GUI_COLUMNS;
+  let kids = gui_stack_visible_children(ref s, panel, st.group);
+  if boundary < 1 || boundary >= len(kids) {
+    return Result.Err("unknown stack boundary");
+  }
+  let a_handle = get(ref kids, boundary - 1);
+  let b_handle = get(ref kids, boundary);
+  let a = get(ref s.widgets, a_handle - GUI_WIDGET_BASE);
+  let b = get(ref s.widgets, b_handle - GUI_WIDGET_BASE);
+  let size_a = a.width;
+  let size_b = b.width;
+  if !columns {
+    size_a = a.height;
+    size_b = b.height;
+  }
+  let min_a = gui_stack_main_min(a, columns);
+  let min_b = gui_stack_main_min(b, columns);
+  let total = size_a + size_b;
+  if min_a + min_b > total {
+    return Result.Err("stack neighbors do not fit");
+  }
+  let grow_a = gui_stack_main_grow(a, columns);
+  let grow_b = gui_stack_main_grow(b, columns);
+  if grow_a > 0 && grow_b > 0 {
+    return Result.Err("cannot resize between two growing widgets");
+  }
+  let new_a = size_a + delta;
+  if new_a < min_a { new_a = min_a; }
+  if new_a > total - min_b { new_a = total - min_b; }
+  if grow_a == 0 {
+    let wa = get(ref s.widgets, a_handle - GUI_WIDGET_BASE);
+    if columns { wa.pref_w = new_a; } else { wa.pref_h = new_a; }
+    set(ref s.widgets, a_handle - GUI_WIDGET_BASE, wa);
+  }
+  if grow_b == 0 {
+    let wb = get(ref s.widgets, b_handle - GUI_WIDGET_BASE);
+    if columns { wb.pref_w = total - new_a; } else { wb.pref_h = total - new_a; }
+    set(ref s.widgets, b_handle - GUI_WIDGET_BASE, wb);
+  }
+  match gui_core_layout_stack_group(ref s, panel, st.group, st.orientation,
+    st.gap, st.padding) {
+    Result.Ok(_) => { }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Ok(new_a);
 }
 
 pub fn gui_core_window_resize(ref s: GuiState, window: int, width: int,
@@ -1299,6 +2778,7 @@ pub fn gui_core_window_resize(ref s: GuiState, window: int, width: int,
   set(ref s.windows, window - 1, w);
   if w.root != 0 { gui_apply_node(ref s, w.root, 0, 0, width, height); }
   gui_reflow_anchors(ref s, window);
+  gui_apply_stacks(ref s, window);
   return Result.Ok(0);
 }
 
@@ -2339,7 +3819,7 @@ pub fn gui_core_widget_at(ref s: GuiState, window: int, x: int,
   let i = len(s.widgets) - 1;
   while i >= 0 {
     let w = get(ref s.widgets, i);
-    if w.window == window && w.visible && x >= w.x && y >= w.y &&
+    if w.window == window && w.visible && w.enabled && x >= w.x && y >= w.y &&
        x < w.x + w.width && y < w.y + w.height {
       return GUI_WIDGET_BASE + i;
     }
@@ -2579,6 +4059,66 @@ fn gui_font_hex() -> string {
     "00e030301c3030e0000076dc00000000000000";
 }
 
+
+// Latin-1 subset present in the console PSF face (41 glyphs).
+fn gui_font_latin_index(code: int) -> int {
+  if code == 161 { return 0; }
+  if code == 170 { return 1; }
+  if code == 176 { return 2; }
+  if code == 183 { return 3; }
+  if code == 186 { return 4; }
+  if code == 191 { return 5; }
+  if code == 196 { return 6; }
+  if code == 197 { return 7; }
+  if code == 198 { return 8; }
+  if code == 199 { return 9; }
+  if code == 201 { return 10; }
+  if code == 209 { return 11; }
+  if code == 214 { return 12; }
+  if code == 220 { return 13; }
+  if code == 223 { return 14; }
+  if code == 224 { return 15; }
+  if code == 225 { return 16; }
+  if code == 226 { return 17; }
+  if code == 228 { return 18; }
+  if code == 229 { return 19; }
+  if code == 230 { return 20; }
+  if code == 231 { return 21; }
+  if code == 232 { return 22; }
+  if code == 233 { return 23; }
+  if code == 234 { return 24; }
+  if code == 235 { return 25; }
+  if code == 236 { return 26; }
+  if code == 237 { return 27; }
+  if code == 238 { return 28; }
+  if code == 239 { return 29; }
+  if code == 241 { return 30; }
+  if code == 242 { return 31; }
+  if code == 243 { return 32; }
+  if code == 244 { return 33; }
+  if code == 246 { return 34; }
+  if code == 247 { return 35; }
+  if code == 249 { return 36; }
+  if code == 250 { return 37; }
+  if code == 251 { return 38; }
+  if code == 252 { return 39; }
+  if code == 255 { return 40; }
+  return 0 - 1;
+}
+
+fn gui_font_latin_hex() -> string {
+  return "1818001818181800003c6c6c3e007e000000386c6c380000000000000000001800000000386c" +
+    "6c38007c00000030003060c0cc780000c6386cc6fec6c6000030300078ccfccc00003e6cccfe" +
+    "ccccce000078ccc0cc78180c78001c00fc607860fc0000fc00ccecfcdccc0000c3183c66663c" +
+    "180000cc00cccccccc78000078ccccd8c6c6cc0000e000780c7ccc7e00001c00780c7ccc7e00" +
+    "007ec33c063e663f0000cc00780c7ccc7e00003030780c7ccc7e000000007f0c7fcc7f000000" +
+    "0078c0c0780c3800e00078ccfcc07800001c0078ccfcc07800007ec33c667e603c0000cc0078" +
+    "ccfcc0780000e000703030307800003800703030307800007cc6381818183c0000cc00703030" +
+    "3078000000f800f8cccccc000000e00078cccc780000001c0078cccc78000078cc0078cccc78" +
+    "000000cc0078cccc780000303000fc003030000000e000cccccc7e0000001c00cccccc7e0000" +
+    "78cc00cccccc7e000000cc00cccccc7e000000cc00cccc7c0cf800";
+}
+
 fn gui_hex_nibble(b: int) -> int {
   if b >= 48 && b <= 57 { return b - 48; }
   if b >= 97 && b <= 102 { return b - 87; }
@@ -2586,20 +4126,31 @@ fn gui_hex_nibble(b: int) -> int {
   return 0;
 }
 
-// One glyph row (bits 7..0, left to right) for ASCII `code`, or 0 outside
-// 32..126/0..8.
+// One glyph row (bits 7..0, left to right) for ASCII 32..126 or a supported
+// Latin-1 codepoint, or 0 outside the face/row range.
 pub fn gui_font_row(code: int, row: int) -> int {
-  if code < 32 || code > 126 || row < 0 || row > 8 { return 0; }
-  let hex = gui_font_hex();
-  let at = ((code - 32) * 9 + row) * 2;
+  if row < 0 || row > 8 { return 0; }
+  if code >= 32 && code <= 126 {
+    let hex = gui_font_hex();
+    let at = ((code - 32) * 9 + row) * 2;
+    if at < 0 || at + 1 >= len(hex) { return 0; }
+    return gui_hex_nibble(byte_at(hex, at)) * 16 +
+      gui_hex_nibble(byte_at(hex, at + 1));
+  }
+  let li = gui_font_latin_index(code);
+  if li < 0 { return 0; }
+  let hex = gui_font_latin_hex();
+  let at = ((li * 9) + row) * 2;
   if at < 0 || at + 1 >= len(hex) { return 0; }
   return gui_hex_nibble(byte_at(hex, at)) * 16 +
     gui_hex_nibble(byte_at(hex, at + 1));
 }
 
-// Draw upright ASCII text at (x, y) with 8 px advance and 9 px rows; `\n`
-// moves to the next line at the original x. Pixels outside the canvas are
-// clipped; non-ASCII bytes draw '?'. Returns the number of pixels written.
+// Draw upright UTF-8 text at (x, y) with 8 px advance and 9 px rows; `\n`
+// moves to the next line at the original x. ASCII and the embedded Latin-1
+// subset render glyphs; unsupported/invalid codepoints consume one UTF-8
+// sequence and draw '?'. Pixels outside the canvas are clipped. Returns the
+// number of pixels written.
 pub fn gui_canvas_draw_text(ref c: GuiCanvas, x: int, y: int,
                             text: string, color: int) -> int {
   let start_x = x;
@@ -2616,7 +4167,37 @@ pub fn gui_canvas_draw_text(ref c: GuiCanvas, x: int, y: int,
       continue;
     }
     let code = b;
-    if code < 32 || code > 126 { code = 63; }
+    let step = 1;
+    if b >= 0xC2 && b <= 0xDF && i + 1 < len(text) {
+      let b1 = byte_at(text, i + 1);
+      if (b1 & 0xC0) == 0x80 {
+        code = ((b & 0x1F) << 6) | (b1 & 0x3F);
+        step = 2;
+      }
+    } else if b >= 0xE0 && b <= 0xEF && i + 2 < len(text) {
+      let b1 = byte_at(text, i + 1);
+      let b2 = byte_at(text, i + 2);
+      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+        code = ((b & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        step = 3;
+      }
+    } else if b >= 0xF0 && b <= 0xF4 && i + 3 < len(text) {
+      let b1 = byte_at(text, i + 1);
+      let b2 = byte_at(text, i + 2);
+      let b3 = byte_at(text, i + 3);
+      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 &&
+         (b3 & 0xC0) == 0x80 {
+        code = ((b & 0x07) << 18) | ((b1 & 0x3F) << 12) |
+          ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+        step = 4;
+      }
+    }
+    let valid = false;
+    if code >= 32 && code <= 126 { valid = true; }
+    else if code >= 160 && code <= 255 {
+      if gui_font_latin_index(code) >= 0 { valid = true; }
+    }
+    if !valid { code = 63; }
     let row = 0;
     while row < 9 {
       let bits = gui_font_row(code, row);
@@ -2635,7 +4216,7 @@ pub fn gui_canvas_draw_text(ref c: GuiCanvas, x: int, y: int,
       row = row + 1;
     }
     cx = cx + 8;
-    i = i + 1;
+    i = i + step;
   }
   return written;
 }
@@ -2659,4 +4240,1035 @@ pub fn gui_core_render_tree_text(ref s: GuiState, window: int,
     i = i + 1;
   }
   return painted;
+}
+
+// ---- Deterministic property animation (MF2) --------------------------------
+// Frame-driven tween: the caller supplies elapsed time; no wall clock, so the
+// same inputs produce the same values on every target.
+pub const GUI_EASE_LINEAR = 0;
+pub const GUI_EASE_IN = 1;
+pub const GUI_EASE_OUT = 2;
+pub const GUI_EASE_IN_OUT = 3;
+
+struct GuiAnimation {
+  from: int;
+  to: int;
+  duration_ms: int;
+  elapsed_ms: int;
+  easing: int;
+}
+
+pub fn gui_animation_new(from: int, to: int, duration_ms: int,
+                         easing: int) -> GuiAnimation {
+  if duration_ms < 0 { duration_ms = 0; }
+  if easing < GUI_EASE_LINEAR || easing > GUI_EASE_IN_OUT {
+    easing = GUI_EASE_LINEAR;
+  }
+  return GuiAnimation { from: from, to: to, duration_ms: duration_ms,
+    elapsed_ms: 0, easing: easing };
+}
+
+pub fn gui_animation_reset(ref a: GuiAnimation, from: int, to: int,
+                           duration_ms: int, easing: int) {
+  if duration_ms < 0 { duration_ms = 0; }
+  if easing < GUI_EASE_LINEAR || easing > GUI_EASE_IN_OUT {
+    easing = GUI_EASE_LINEAR;
+  }
+  a.from = from;
+  a.to = to;
+  a.duration_ms = duration_ms;
+  a.elapsed_ms = 0;
+  a.easing = easing;
+}
+
+// Advance by dt milliseconds (negative dt is ignored). Returns 1 once the
+// animation has reached its end, 0 while still running.
+pub fn gui_animation_advance(ref a: GuiAnimation, dt_ms: int) -> int {
+  if dt_ms > 0 { a.elapsed_ms = a.elapsed_ms + dt_ms; }
+  if a.elapsed_ms >= a.duration_ms {
+    a.elapsed_ms = a.duration_ms;
+    return 1;
+  }
+  return 0;
+}
+
+pub fn gui_animation_done(ref a: GuiAnimation) -> bool {
+  return a.elapsed_ms >= a.duration_ms;
+}
+
+// Linear progress in per-mille (0..1000).
+pub fn gui_animation_progress(ref a: GuiAnimation) -> int {
+  if a.duration_ms <= 0 { return 1000; }
+  if a.elapsed_ms <= 0 { return 0; }
+  if a.elapsed_ms >= a.duration_ms { return 1000; }
+  return a.elapsed_ms * 1000 / a.duration_ms;
+}
+
+// Eased per-mille progress for a linear per-mille progress (0..1000).
+pub fn gui_animation_ease(easing: int, progress: int) -> int {
+  if progress <= 0 { return 0; }
+  if progress >= 1000 { return 1000; }
+  if easing == GUI_EASE_IN {
+    return progress * progress / 1000;
+  }
+  if easing == GUI_EASE_OUT {
+    let inv = 1000 - progress;
+    return 1000 - inv * inv / 1000;
+  }
+  if easing == GUI_EASE_IN_OUT {
+    if progress < 500 {
+      return 2 * progress * progress / 1000;
+    }
+    let inv = 1000 - progress;
+    return 1000 - 2 * inv * inv / 1000;
+  }
+  return progress;
+}
+
+pub fn gui_animation_value(ref a: GuiAnimation) -> int {
+  let eased = gui_animation_ease(a.easing, gui_animation_progress(ref a));
+  return a.from + (a.to - a.from) * eased / 1000;
+}
+
+// ---- Localization catalog (MF3) --------------------------------------------
+// Bounded locale/key -> string table with deterministic fallback: exact
+// locale, its base language (before '-' or '_'), default locale, then the
+// default's base language.
+pub const GUI_LOCALE_MAX_ENTRIES = 64;
+pub const GUI_LOCALE_MAX_LOCALE = 32;
+pub const GUI_LOCALE_MAX_KEY = 128;
+pub const GUI_LOCALE_MAX_TEXT = 512;
+
+struct GuiLocalizer {
+  default_locale: string;
+  locales: List[string];
+  keys: List[string];
+  values: List[string];
+}
+
+pub fn gui_localizer_new(default_locale: string) -> GuiLocalizer {
+  if len(default_locale) == 0 || len(default_locale) > GUI_LOCALE_MAX_LOCALE {
+    default_locale = "en";
+  }
+  return GuiLocalizer {
+    default_locale: default_locale,
+    locales: List[string](),
+    keys: List[string](),
+    values: List[string](),
+  };
+}
+
+pub fn gui_localizer_default(ref l: GuiLocalizer) -> string {
+  return l.default_locale;
+}
+
+pub fn gui_localizer_count(ref l: GuiLocalizer) -> int {
+  return len(l.keys);
+}
+
+fn gui_locale_base(locale: string) -> string {
+  let i = 0;
+  while i < len(locale) {
+    let b = byte_at(locale, i);
+    if b == 45 || b == 95 {
+      if i > 0 { return locale[0 .. i]; }
+      return locale;
+    }
+    i = i + 1;
+  }
+  return locale;
+}
+
+fn gui_localizer_find(ref l: GuiLocalizer, locale: string, key: string) -> int {
+  let i = 0;
+  while i < len(l.keys) {
+    if get(ref l.locales, i) == locale && get(ref l.keys, i) == key {
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+pub fn gui_localizer_set(ref l: GuiLocalizer, locale: string, key: string,
+    text: string) -> Result[int, string] {
+  if len(locale) == 0 || len(locale) > GUI_LOCALE_MAX_LOCALE {
+    return Result.Err("locale must be 1..32 bytes");
+  }
+  if len(key) == 0 || len(key) > GUI_LOCALE_MAX_KEY {
+    return Result.Err("localization key must be 1..128 bytes");
+  }
+  if len(text) > GUI_LOCALE_MAX_TEXT {
+    return Result.Err("localization text exceeds 512 bytes");
+  }
+  let at = gui_localizer_find(ref l, locale, key);
+  if at >= 0 {
+    set(ref l.values, at, text);
+    return Result.Ok(0);
+  }
+  if len(l.keys) >= GUI_LOCALE_MAX_ENTRIES {
+    return Result.Err("localization catalog is full");
+  }
+  push(ref l.locales, locale);
+  push(ref l.keys, key);
+  push(ref l.values, text);
+  return Result.Ok(0);
+}
+
+pub fn gui_localizer_get(ref l: GuiLocalizer, locale: string, key: string)
+  -> Result[string, string] {
+  if len(locale) > GUI_LOCALE_MAX_LOCALE {
+    return Result.Err("locale must be 1..32 bytes");
+  }
+  if len(key) == 0 || len(key) > GUI_LOCALE_MAX_KEY {
+    return Result.Err("localization key must be 1..128 bytes");
+  }
+  let requested = locale;
+  if len(requested) == 0 { requested = l.default_locale; }
+  let at = gui_localizer_find(ref l, requested, key);
+  if at >= 0 { return Result.Ok(get(ref l.values, at)); }
+  let base = gui_locale_base(requested);
+  if base != requested {
+    at = gui_localizer_find(ref l, base, key);
+    if at >= 0 { return Result.Ok(get(ref l.values, at)); }
+  }
+  if requested != l.default_locale {
+    at = gui_localizer_find(ref l, l.default_locale, key);
+    if at >= 0 { return Result.Ok(get(ref l.values, at)); }
+  }
+  let dbase = gui_locale_base(l.default_locale);
+  if dbase != l.default_locale {
+    at = gui_localizer_find(ref l, dbase, key);
+    if at >= 0 { return Result.Ok(get(ref l.values, at)); }
+  }
+  return Result.Err("missing translation");
+}
+
+// ---- Adaptive style tokens (MF3) -------------------------------------------
+// Density/font-scale conversion plus width size classes and responsive
+// spacing tokens. Invalid inputs return -1.
+pub const GUI_SIZE_COMPACT = 0;
+pub const GUI_SIZE_MEDIUM = 1;
+pub const GUI_SIZE_EXPANDED = 2;
+pub const GUI_STYLE_BREAKPOINT_MEDIUM = 600;
+pub const GUI_STYLE_BREAKPOINT_EXPANDED = 840;
+pub const GUI_STYLE_FONT_SCALE_MAX = 2000;
+
+pub fn gui_style_dp_to_px(dp: int, density: int) -> int {
+  if dp < 0 || density <= 0 { return 0 - 1; }
+  return (dp * density + 80) / 160;
+}
+
+// `font_scale` is per-mille (1000 = 1.0x, max 2000 = 2.0x).
+pub fn gui_style_sp_to_px(sp: int, density: int, font_scale: int) -> int {
+  if sp < 0 || density <= 0 || font_scale <= 0 ||
+     font_scale > GUI_STYLE_FONT_SCALE_MAX { return 0 - 1; }
+  return (sp * density * font_scale + 80000) / 160000;
+}
+
+pub fn gui_style_size_class(width_dp: int) -> int {
+  if width_dp <= 0 { return 0 - 1; }
+  if width_dp >= GUI_STYLE_BREAKPOINT_EXPANDED {
+    return GUI_SIZE_EXPANDED;
+  }
+  if width_dp >= GUI_STYLE_BREAKPOINT_MEDIUM { return GUI_SIZE_MEDIUM; }
+  return GUI_SIZE_COMPACT;
+}
+
+pub fn gui_style_columns(size_class: int) -> int {
+  if size_class == GUI_SIZE_COMPACT { return 1; }
+  if size_class == GUI_SIZE_MEDIUM { return 2; }
+  if size_class == GUI_SIZE_EXPANDED { return 3; }
+  return 0 - 1;
+}
+
+pub fn gui_style_gutter_dp(size_class: int) -> int {
+  if size_class == GUI_SIZE_COMPACT { return 8; }
+  if size_class == GUI_SIZE_MEDIUM { return 12; }
+  if size_class == GUI_SIZE_EXPANDED { return 16; }
+  return 0 - 1;
+}
+
+pub fn gui_style_gutter_px(size_class: int, density: int) -> int {
+  let dp = gui_style_gutter_dp(size_class);
+  if dp < 0 { return 0 - 1; }
+  return gui_style_dp_to_px(dp, density);
+}
+
+// ---- Typed platform-view host registry (MF4) -------------------------------
+// Attaching a native view requires the widget to be marked as a platform
+// view, a bounded non-empty kind, a positive native handle and a non-empty
+// subset of known capabilities. Forwarding requires the widget to remain a
+// platform view and to carry the capability being used.
+pub const GUI_PV_CAP_TOUCH = 1;
+pub const GUI_PV_CAP_TEXT = 2;
+pub const GUI_PV_CAP_ACCESSIBILITY = 4;
+pub const GUI_PV_CAP_LIFECYCLE = 8;
+pub const GUI_PV_CAP_ALL = 15;
+pub const GUI_PV_MAX = 32;
+pub const GUI_PV_KIND_MAX = 64;
+
+struct GuiPlatformViewEntry {
+  widget: int;
+  kind: string;
+  handle: int;
+  caps: int;
+  x: int;
+  y: int;
+  width: int;
+  height: int;
+}
+
+struct GuiPlatformViewHost {
+  entries: List[GuiPlatformViewEntry];
+}
+
+pub fn gui_platform_view_host_new() -> GuiPlatformViewHost {
+  return GuiPlatformViewHost { entries: List[GuiPlatformViewEntry]() };
+}
+
+pub fn gui_platform_view_host_count(ref h: GuiPlatformViewHost) -> int {
+  return len(h.entries);
+}
+
+fn gui_platform_view_index(ref h: GuiPlatformViewHost, widget: int) -> int {
+  let i = 0;
+  while i < len(h.entries) {
+    if get(ref h.entries, i).widget == widget { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+pub fn gui_platform_view_attach(ref s: GuiState,
+    ref h: GuiPlatformViewHost, widget: int, kind: string, handle: int,
+    caps: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !w.platform_view {
+    return Result.Err("widget is not a platform view");
+  }
+  if len(kind) == 0 || len(kind) > GUI_PV_KIND_MAX {
+    return Result.Err("platform view kind must be 1..64 bytes");
+  }
+  if handle <= 0 {
+    return Result.Err("platform view handle must be positive");
+  }
+  if caps <= 0 || caps > GUI_PV_CAP_ALL {
+    return Result.Err("platform view capabilities must be known and non-empty");
+  }
+  if gui_platform_view_index(ref h, widget) >= 0 {
+    return Result.Err("platform view is already attached");
+  }
+  if len(h.entries) >= GUI_PV_MAX {
+    return Result.Err("platform view host is full");
+  }
+  push(ref h.entries, GuiPlatformViewEntry { widget: widget, kind: kind,
+    handle: handle, caps: caps, x: w.x, y: w.y, width: w.width,
+    height: w.height });
+  return Result.Ok(len(h.entries));
+}
+
+pub fn gui_platform_view_detach(ref h: GuiPlatformViewHost, widget: int)
+  -> Result[int, string] {
+  let idx = gui_platform_view_index(ref h, widget);
+  if idx < 0 { return Result.Err("platform view is not attached"); }
+  let kept = List[GuiPlatformViewEntry]();
+  let i = 0;
+  while i < len(h.entries) {
+    if i != idx { push(ref kept, get(ref h.entries, i)); }
+    i = i + 1;
+  }
+  h.entries = kept;
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_view_handle(ref h: GuiPlatformViewHost, widget: int)
+  -> Result[int, string] {
+  let idx = gui_platform_view_index(ref h, widget);
+  if idx < 0 { return Result.Err("platform view is not attached"); }
+  return Result.Ok(get(ref h.entries, idx).handle);
+}
+
+pub fn gui_platform_view_kind(ref h: GuiPlatformViewHost, widget: int)
+  -> Result[string, string] {
+  let idx = gui_platform_view_index(ref h, widget);
+  if idx < 0 { return Result.Err("platform view is not attached"); }
+  return Result.Ok(get(ref h.entries, idx).kind);
+}
+
+pub fn gui_platform_view_caps(ref h: GuiPlatformViewHost, widget: int)
+  -> Result[int, string] {
+  let idx = gui_platform_view_index(ref h, widget);
+  if idx < 0 { return Result.Err("platform view is not attached"); }
+  return Result.Ok(get(ref h.entries, idx).caps);
+}
+
+fn gui_platform_view_entry_bounds(ref h: GuiPlatformViewHost, widget: int,
+    part: int) -> Result[int, string] {
+  let idx = gui_platform_view_index(ref h, widget);
+  if idx < 0 { return Result.Err("platform view is not attached"); }
+  let e = get(ref h.entries, idx);
+  if part == 0 { return Result.Ok(e.x); }
+  if part == 1 { return Result.Ok(e.y); }
+  if part == 2 { return Result.Ok(e.width); }
+  return Result.Ok(e.height);
+}
+
+pub fn gui_platform_view_x(ref h: GuiPlatformViewHost, widget: int)
+  -> Result[int, string] {
+  return gui_platform_view_entry_bounds(ref h, widget, 0);
+}
+
+pub fn gui_platform_view_y(ref h: GuiPlatformViewHost, widget: int)
+  -> Result[int, string] {
+  return gui_platform_view_entry_bounds(ref h, widget, 1);
+}
+
+pub fn gui_platform_view_width(ref h: GuiPlatformViewHost, widget: int)
+  -> Result[int, string] {
+  return gui_platform_view_entry_bounds(ref h, widget, 2);
+}
+
+pub fn gui_platform_view_height(ref h: GuiPlatformViewHost, widget: int)
+  -> Result[int, string] {
+  return gui_platform_view_entry_bounds(ref h, widget, 3);
+}
+
+// Re-read the widget's current layout bounds into the host cache. Returns 1
+// when the native view must be moved/resized, 0 when unchanged; fails closed
+// if the widget is detached, invalid, or no longer a platform view.
+pub fn gui_core_platform_view_sync_bounds(ref s: GuiState,
+    ref h: GuiPlatformViewHost, widget: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !w.platform_view {
+    return Result.Err("widget is no longer a platform view");
+  }
+  let idx = gui_platform_view_index(ref h, widget);
+  if idx < 0 { return Result.Err("platform view is not attached"); }
+  let e = get(ref h.entries, idx);
+  if e.x == w.x && e.y == w.y && e.width == w.width &&
+     e.height == w.height {
+    return Result.Ok(0);
+  }
+  e.x = w.x;
+  e.y = w.y;
+  e.width = w.width;
+  e.height = w.height;
+  set(ref h.entries, idx, e);
+  return Result.Ok(1);
+}
+
+pub fn gui_core_platform_view_has(ref h: GuiPlatformViewHost, widget: int,
+    capability: int) -> Result[bool, string] {
+  if capability != GUI_PV_CAP_TOUCH && capability != GUI_PV_CAP_TEXT &&
+     capability != GUI_PV_CAP_ACCESSIBILITY &&
+     capability != GUI_PV_CAP_LIFECYCLE {
+    return Result.Err("unknown platform view capability");
+  }
+  let idx = gui_platform_view_index(ref h, widget);
+  if idx < 0 { return Result.Err("platform view is not attached"); }
+  let caps = get(ref h.entries, idx).caps;
+  return Result.Ok((caps & capability) == capability);
+}
+
+// Validate a touch destined to a hosted native view and return its native
+// handle. Fails closed if the widget was unset as a platform view, detached,
+// lacks TOUCH, or the action/pointer is outside the contract.
+pub fn gui_core_platform_view_forward_touch(ref s: GuiState,
+    ref h: GuiPlatformViewHost, widget: int, action: int, pointer: int,
+    local_x: int, local_y: int) -> Result[int, string] {
+  if !gui_valid_widget(ref s, widget) { return Result.Err("invalid widget"); }
+  let w = gui_widget_at(ref s, widget);
+  if !w.platform_view {
+    return Result.Err("widget is no longer a platform view");
+  }
+  let idx = gui_platform_view_index(ref h, widget);
+  if idx < 0 { return Result.Err("platform view is not attached"); }
+  let entry = get(ref h.entries, idx);
+  if (entry.caps & GUI_PV_CAP_TOUCH) == 0 {
+    return Result.Err("platform view has no touch capability");
+  }
+  if action < 0 || action > 3 { return Result.Err("invalid touch action"); }
+  if pointer < 0 { return Result.Err("invalid touch pointer"); }
+  return Result.Ok(entry.handle);
+}
+
+// ---- Bounded typed application state slots (MF2/MP4) -----------------------
+// A small key -> int/bool/text store for screen/component state with bounded
+// keys/values and fail-closed type checks.
+pub const GUI_STATE_INT = 0;
+pub const GUI_STATE_BOOL = 1;
+pub const GUI_STATE_TEXT = 2;
+pub const GUI_STATE_MAX_ENTRIES = 64;
+pub const GUI_STATE_MAX_KEY = 64;
+pub const GUI_STATE_MAX_TEXT = 1024;
+
+struct GuiStateStore {
+  keys: List[string];
+  kinds: List[int];
+  ints: List[int];
+  texts: List[string];
+}
+
+pub fn gui_state_store_new() -> GuiStateStore {
+  return GuiStateStore {
+    keys: List[string](),
+    kinds: List[int](),
+    ints: List[int](),
+    texts: List[string](),
+  };
+}
+
+pub fn gui_state_store_count(ref st: GuiStateStore) -> int {
+  return len(st.keys);
+}
+
+fn gui_state_key_ok(key: string) -> bool {
+  return len(key) > 0 && len(key) <= GUI_STATE_MAX_KEY;
+}
+
+fn gui_state_index(ref st: GuiStateStore, key: string) -> int {
+  let i = 0;
+  while i < len(st.keys) {
+    if get(ref st.keys, i) == key { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+pub fn gui_state_store_has(ref st: GuiStateStore, key: string) -> bool {
+  if !gui_state_key_ok(key) { return false; }
+  return gui_state_index(ref st, key) >= 0;
+}
+
+fn gui_state_store_put(ref st: GuiStateStore, key: string, kind: int,
+    value: int, text: string) -> Result[int, string] {
+  if !gui_state_key_ok(key) {
+    return Result.Err("state key must be 1..64 bytes");
+  }
+  if kind == GUI_STATE_TEXT && len(text) > GUI_STATE_MAX_TEXT {
+    return Result.Err("state text exceeds 1024 bytes");
+  }
+  let at = gui_state_index(ref st, key);
+  if at < 0 {
+    if len(st.keys) >= GUI_STATE_MAX_ENTRIES {
+      return Result.Err("state store is full");
+    }
+    push(ref st.keys, key);
+    push(ref st.kinds, kind);
+    push(ref st.ints, value);
+    push(ref st.texts, text);
+    return Result.Ok(0);
+  }
+  set(ref st.kinds, at, kind);
+  set(ref st.ints, at, value);
+  set(ref st.texts, at, text);
+  return Result.Ok(0);
+}
+
+pub fn gui_state_set_int(ref st: GuiStateStore, key: string, value: int)
+  -> Result[int, string] {
+  return gui_state_store_put(ref st, key, GUI_STATE_INT, value, "");
+}
+
+pub fn gui_state_set_bool(ref st: GuiStateStore, key: string, value: bool)
+  -> Result[int, string] {
+  let v = 0;
+  if value { v = 1; }
+  return gui_state_store_put(ref st, key, GUI_STATE_BOOL, v, "");
+}
+
+pub fn gui_state_set_text(ref st: GuiStateStore, key: string, text: string)
+  -> Result[int, string] {
+  return gui_state_store_put(ref st, key, GUI_STATE_TEXT, 0, text);
+}
+
+pub fn gui_state_get_kind(ref st: GuiStateStore, key: string)
+  -> Result[int, string] {
+  if !gui_state_key_ok(key) {
+    return Result.Err("state key must be 1..64 bytes");
+  }
+  let at = gui_state_index(ref st, key);
+  if at < 0 { return Result.Err("state key is missing"); }
+  return Result.Ok(get(ref st.kinds, at));
+}
+
+pub fn gui_state_get_int(ref st: GuiStateStore, key: string)
+  -> Result[int, string] {
+  if !gui_state_key_ok(key) {
+    return Result.Err("state key must be 1..64 bytes");
+  }
+  let at = gui_state_index(ref st, key);
+  if at < 0 { return Result.Err("state key is missing"); }
+  if get(ref st.kinds, at) != GUI_STATE_INT {
+    return Result.Err("state type mismatch");
+  }
+  return Result.Ok(get(ref st.ints, at));
+}
+
+pub fn gui_state_get_bool(ref st: GuiStateStore, key: string)
+  -> Result[bool, string] {
+  if !gui_state_key_ok(key) {
+    return Result.Err("state key must be 1..64 bytes");
+  }
+  let at = gui_state_index(ref st, key);
+  if at < 0 { return Result.Err("state key is missing"); }
+  if get(ref st.kinds, at) != GUI_STATE_BOOL {
+    return Result.Err("state type mismatch");
+  }
+  return Result.Ok(get(ref st.ints, at) == 1);
+}
+
+pub fn gui_state_get_text(ref st: GuiStateStore, key: string)
+  -> Result[string, string] {
+  if !gui_state_key_ok(key) {
+    return Result.Err("state key must be 1..64 bytes");
+  }
+  let at = gui_state_index(ref st, key);
+  if at < 0 { return Result.Err("state key is missing"); }
+  if get(ref st.kinds, at) != GUI_STATE_TEXT {
+    return Result.Err("state type mismatch");
+  }
+  return Result.Ok(get(ref st.texts, at));
+}
+
+pub fn gui_state_store_remove(ref st: GuiStateStore, key: string)
+  -> Result[int, string] {
+  if !gui_state_key_ok(key) {
+    return Result.Err("state key must be 1..64 bytes");
+  }
+  let at = gui_state_index(ref st, key);
+  if at < 0 { return Result.Err("state key is missing"); }
+  let keys = List[string]();
+  let kinds = List[int]();
+  let ints = List[int]();
+  let texts = List[string]();
+  let i = 0;
+  while i < len(st.keys) {
+    if i != at {
+      push(ref keys, get(ref st.keys, i));
+      push(ref kinds, get(ref st.kinds, i));
+      push(ref ints, get(ref st.ints, i));
+      push(ref texts, get(ref st.texts, i));
+    }
+    i = i + 1;
+  }
+  st.keys = keys;
+  st.kinds = kinds;
+  st.ints = ints;
+  st.texts = texts;
+  return Result.Ok(0);
+}
+
+pub fn gui_state_store_clear(ref st: GuiStateStore) -> int {
+  let removed = len(st.keys);
+  st.keys = List[string]();
+  st.kinds = List[int]();
+  st.ints = List[int]();
+  st.texts = List[string]();
+  return removed;
+}
+
+// Deterministic persistence snapshot for GuiStateStore:
+//   seed-state-v1\n
+//   i:<hex-key>=<signed decimal>\n
+//   b:<hex-key>=0|1\n
+//   t:<hex-key>=<hex-text>\n
+// Loading validates the whole snapshot into a scratch store and only replaces
+// the destination on success (fail-closed).
+pub const GUI_STATE_SNAPSHOT_MAX = 160000;
+
+fn gui_state_hex_char(v: int) -> int {
+  if v < 10 { return 48 + v; }
+  return 97 + (v - 10);
+}
+
+fn gui_state_hex_value(b: int) -> int {
+  if b >= 48 && b <= 57 { return b - 48; }
+  if b >= 97 && b <= 102 { return b - 87; }
+  if b >= 65 && b <= 70 { return b - 55; }
+  return 0 - 1;
+}
+
+fn gui_state_hex_encode(text: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    append_u8(ref out, gui_state_hex_char(b / 16));
+    append_u8(ref out, gui_state_hex_char(b % 16));
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn gui_state_hex_decode(encoded: string) -> Result[string, string] {
+  if len(encoded) % 2 != 0 {
+    return Result.Err("state snapshot hex has an odd length");
+  }
+  let out = Buf();
+  let i = 0;
+  while i < len(encoded) {
+    let hi = gui_state_hex_value(byte_at(encoded, i));
+    let lo = gui_state_hex_value(byte_at(encoded, i + 1));
+    if hi < 0 || lo < 0 {
+      return Result.Err("state snapshot hex is invalid");
+    }
+    append_u8(ref out, hi * 16 + lo);
+    i = i + 2;
+  }
+  return Result.Ok(str(bytes(out)));
+}
+
+pub fn gui_state_store_encode(ref st: GuiStateStore) -> string {
+  let out = "seed-state-v1\n";
+  let i = 0;
+  while i < len(st.keys) {
+    let key = gui_state_hex_encode(get(ref st.keys, i));
+    let kind = get(ref st.kinds, i);
+    if kind == GUI_STATE_INT {
+      out = out + "i:" + key + "=" + str(get(ref st.ints, i)) + "\n";
+    } else if kind == GUI_STATE_BOOL {
+      let v = "0";
+      if get(ref st.ints, i) == 1 { v = "1"; }
+      out = out + "b:" + key + "=" + v + "\n";
+    } else {
+      out = out + "t:" + key + "=" +
+        gui_state_hex_encode(get(ref st.texts, i)) + "\n";
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn gui_state_parse_int(value: string) -> Result[int, string] {
+  if len(value) == 0 || len(value) > 18 {
+    return Result.Err("state snapshot integer is invalid");
+  }
+  let i = 0;
+  let neg = false;
+  if byte_at(value, 0) == 45 {
+    neg = true;
+    i = 1;
+  }
+  if i >= len(value) {
+    return Result.Err("state snapshot integer is invalid");
+  }
+  let n = 0;
+  while i < len(value) {
+    let b = byte_at(value, i);
+    if b < 48 || b > 57 {
+      return Result.Err("state snapshot integer is invalid");
+    }
+    n = n * 10 + (b - 48);
+    i = i + 1;
+  }
+  if neg { n = 0 - n; }
+  return Result.Ok(n);
+}
+
+pub fn gui_state_store_load(ref st: GuiStateStore, snapshot: string)
+  -> Result[int, string] {
+  let header = "seed-state-v1\n";
+  if len(snapshot) < len(header) || len(snapshot) > GUI_STATE_SNAPSHOT_MAX {
+    return Result.Err("state snapshot header is invalid");
+  }
+  let hi = 0;
+  while hi < len(header) {
+    if byte_at(snapshot, hi) != byte_at(header, hi) {
+      return Result.Err("state snapshot header is invalid");
+    }
+    hi = hi + 1;
+  }
+  let tmp = gui_state_store_new();
+  let pos = len(header);
+  while pos < len(snapshot) {
+    let end = pos;
+    while end < len(snapshot) && byte_at(snapshot, end) != 10 {
+      end = end + 1;
+    }
+    if end >= len(snapshot) {
+      return Result.Err("state snapshot line is not terminated");
+    }
+    let line = snapshot[pos .. end];
+    pos = end + 1;
+    if len(line) < 4 {
+      return Result.Err("state snapshot line is invalid");
+    }
+    let kind = byte_at(line, 0);
+    if kind != 105 && kind != 98 && kind != 116 {
+      return Result.Err("state snapshot type is invalid");
+    }
+    if byte_at(line, 1) != 58 {
+      return Result.Err("state snapshot line is invalid");
+    }
+    let eq = 2;
+    while eq < len(line) && byte_at(line, eq) != 61 { eq = eq + 1; }
+    if eq <= 2 || eq + 1 >= len(line) {
+      if eq <= 2 { return Result.Err("state snapshot key is invalid"); }
+    }
+    let key_hex = line[2 .. eq];
+    let value = "";
+    if eq < len(line) {
+      value = line[eq + 1 .. len(line)];
+    }
+    let key = "";
+    match gui_state_hex_decode(key_hex) {
+      Result.Ok(v) => { key = v; }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+    if gui_state_index(ref tmp, key) >= 0 {
+      return Result.Err("duplicate state snapshot key");
+    }
+    if kind == 105 {
+      let parsed = 0;
+      match gui_state_parse_int(value) {
+        Result.Ok(v) => { parsed = v; }
+        Result.Err(e) => { return Result.Err(e); }
+      }
+      match gui_state_set_int(ref tmp, key, parsed) {
+        Result.Ok(_) => { }
+        Result.Err(e) => { return Result.Err(e); }
+      }
+    } else if kind == 98 {
+      if value == "0" {
+        match gui_state_set_bool(ref tmp, key, false) {
+          Result.Ok(_) => { }
+          Result.Err(e) => { return Result.Err(e); }
+        }
+      } else if value == "1" {
+        match gui_state_set_bool(ref tmp, key, true) {
+          Result.Ok(_) => { }
+          Result.Err(e) => { return Result.Err(e); }
+        }
+      } else {
+        return Result.Err("state snapshot boolean is invalid");
+      }
+    } else {
+      let decoded = "";
+      match gui_state_hex_decode(value) {
+        Result.Ok(v) => { decoded = v; }
+        Result.Err(e) => { return Result.Err(e); }
+      }
+      match gui_state_set_text(ref tmp, key, decoded) {
+        Result.Ok(_) => { }
+        Result.Err(e) => { return Result.Err(e); }
+      }
+    }
+  }
+  st.keys = tmp.keys;
+  st.kinds = tmp.kinds;
+  st.ints = tmp.ints;
+  st.texts = tmp.texts;
+  return Result.Ok(len(st.keys));
+}
+
+// ---- Bounded permission/service states (MP4/IOS5) -------------------------
+// Fail-closed permission model shared by mobile backends. A missing service
+// is NOT_DETERMINED; request outcomes can only be DENIED/AUTHORIZED/LIMITED
+// and only apply once. LIMITED never satisfies a normal check unless the
+// caller explicitly accepts partial access.
+pub const GUI_PERMISSION_NOT_DETERMINED = 0;
+pub const GUI_PERMISSION_DENIED = 1;
+pub const GUI_PERMISSION_AUTHORIZED = 2;
+pub const GUI_PERMISSION_LIMITED = 3;
+pub const GUI_PERMISSION_MAX_ENTRIES = 32;
+pub const GUI_PERMISSION_MAX_SERVICE = 64;
+pub const GUI_PERMISSION_MAX_SNAPSHOT = 4096;
+
+struct GuiPermissions {
+  services: List[string];
+  states: List[int];
+}
+
+pub fn gui_permissions_new() -> GuiPermissions {
+  return GuiPermissions {
+    services: List[string](),
+    states: List[int](),
+  };
+}
+
+pub fn gui_permissions_count(ref p: GuiPermissions) -> int {
+  return len(p.services);
+}
+
+fn gui_permission_service_ok(service: string) -> bool {
+  if len(service) < 1 || len(service) > GUI_PERMISSION_MAX_SERVICE {
+    return false;
+  }
+  let i = 0;
+  while i < len(service) {
+    let b = byte_at(service, i);
+    let allowed = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) ||
+      (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46 || b == 58;
+    if !allowed { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn gui_permission_state_ok(state: int) -> bool {
+  return state >= GUI_PERMISSION_NOT_DETERMINED &&
+    state <= GUI_PERMISSION_LIMITED;
+}
+
+fn gui_permissions_index(ref p: GuiPermissions, service: string) -> int {
+  let i = 0;
+  while i < len(p.services) {
+    if get(ref p.services, i) == service { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+pub fn gui_permissions_has(ref p: GuiPermissions, service: string) -> bool {
+  if !gui_permission_service_ok(service) { return false; }
+  return gui_permissions_index(ref p, service) >= 0;
+}
+
+pub fn gui_permission_get(ref p: GuiPermissions, service: string) -> int {
+  if !gui_permission_service_ok(service) { return 0 - 1; }
+  let at = gui_permissions_index(ref p, service);
+  if at < 0 { return GUI_PERMISSION_NOT_DETERMINED; }
+  return get(ref p.states, at);
+}
+
+fn gui_permissions_store(ref p: GuiPermissions, service: string,
+    state: int) -> Result[int, string] {
+  if !gui_permission_service_ok(service) {
+    return Result.Err("permission service is invalid");
+  }
+  if !gui_permission_state_ok(state) {
+    return Result.Err("permission state is invalid");
+  }
+  let at = gui_permissions_index(ref p, service);
+  if at >= 0 {
+    set(ref p.states, at, state);
+    return Result.Ok(0);
+  }
+  if len(p.services) >= GUI_PERMISSION_MAX_ENTRIES {
+    return Result.Err("permission store is full");
+  }
+  push(ref p.services, service);
+  push(ref p.states, state);
+  return Result.Ok(0);
+}
+
+pub fn gui_permission_sync(ref p: GuiPermissions, service: string,
+    state: int) -> Result[int, string] {
+  match gui_permissions_store(ref p, service, state) {
+    Result.Ok(_) => { return Result.Ok(state); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("permission sync failed");
+}
+
+pub fn gui_permission_request(ref p: GuiPermissions, service: string,
+    outcome: int) -> Result[int, string] {
+  if !gui_permission_service_ok(service) {
+    return Result.Err("permission service is invalid");
+  }
+  if !gui_permission_state_ok(outcome) ||
+     outcome == GUI_PERMISSION_NOT_DETERMINED {
+    return Result.Err("permission request outcome is invalid");
+  }
+  let current = gui_permission_get(ref p, service);
+  if current != GUI_PERMISSION_NOT_DETERMINED {
+    return Result.Err("permission is already determined");
+  }
+  match gui_permissions_store(ref p, service, outcome) {
+    Result.Ok(_) => { return Result.Ok(outcome); }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("permission request failed");
+}
+
+pub fn gui_permission_check(ref p: GuiPermissions, service: string,
+    accept_limited: int) -> bool {
+  if !gui_permission_service_ok(service) { return false; }
+  let at = gui_permissions_index(ref p, service);
+  if at < 0 { return false; }
+  let state = get(ref p.states, at);
+  if state == GUI_PERMISSION_AUTHORIZED { return true; }
+  if state == GUI_PERMISSION_LIMITED && accept_limited != 0 { return true; }
+  return false;
+}
+
+pub fn gui_permissions_clear(ref p: GuiPermissions) -> int {
+  let removed = len(p.services);
+  let i = 0;
+  while i < removed {
+    pop(ref p.services);
+    pop(ref p.states);
+    i = i + 1;
+  }
+  return removed;
+}
+
+pub fn gui_permission_encode(ref p: GuiPermissions) -> string {
+  let out = "seed-permission-v1\n";
+  let i = 0;
+  while i < len(p.services) {
+    out = out + get(ref p.services, i) + "=" +
+      str(get(ref p.states, i)) + "\n";
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn gui_permission_load(ref p: GuiPermissions, snapshot: string)
+  -> Result[int, string] {
+  let header = "seed-permission-v1\n";
+  if len(snapshot) < len(header) ||
+     len(snapshot) > GUI_PERMISSION_MAX_SNAPSHOT {
+    return Result.Err("permission snapshot header is invalid");
+  }
+  let hi = 0;
+  while hi < len(header) {
+    if byte_at(snapshot, hi) != byte_at(header, hi) {
+      return Result.Err("permission snapshot header is invalid");
+    }
+    hi = hi + 1;
+  }
+  let tmp = gui_permissions_new();
+  let pos = len(header);
+  while pos < len(snapshot) {
+    let end = pos;
+    while end < len(snapshot) && byte_at(snapshot, end) != 10 {
+      end = end + 1;
+    }
+    if end >= len(snapshot) {
+      return Result.Err("permission snapshot line is not terminated");
+    }
+    let line = snapshot[pos .. end];
+    pos = end + 1;
+    if len(line) < 3 {
+      return Result.Err("permission snapshot line is invalid");
+    }
+    let eq = 0;
+    while eq < len(line) && byte_at(line, eq) != 61 { eq = eq + 1; }
+    if eq < 1 || eq + 2 != len(line) {
+      return Result.Err("permission snapshot line is invalid");
+    }
+    let service = line[0 .. eq];
+    let code = byte_at(line, eq + 1);
+    if code < 48 || code > 51 {
+      return Result.Err("permission snapshot state is invalid");
+    }
+    if !gui_permission_service_ok(service) {
+      return Result.Err("permission snapshot service is invalid");
+    }
+    if gui_permissions_index(ref tmp, service) >= 0 {
+      return Result.Err("duplicate permission snapshot service");
+    }
+    match gui_permissions_store(ref tmp, service, code - 48) {
+      Result.Ok(_) => { }
+      Result.Err(e) => { return Result.Err(e); }
+    }
+  }
+  p.services = tmp.services;
+  p.states = tmp.states;
+  return Result.Ok(len(p.services));
 }

@@ -558,6 +558,12 @@ static int sgp_term_start_impl(const uint8_t *program_utf8,
   STARTUPINFOEXW startup;
   ZeroMemory(&startup, sizeof(startup));
   startup.StartupInfo.cb = sizeof(startup);
+  // With a pseudoconsole the child must attach to it instead of inheriting
+  // the parent's stdio: Windows copies redirected parent handles into the
+  // child unless STARTF_USESTDHANDLES is set. The std handles stay null, so
+  // the child opens the pseudoconsole ones. (Same pattern as node-pty and
+  // wezterm/portable-pty.)
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
   startup.lpAttributeList = attributes;
   PROCESS_INFORMATION information;
   ZeroMemory(&information, sizeof(information));

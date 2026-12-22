@@ -517,6 +517,12 @@ extern fn sgp_window_fill_rect(platform: int, window: int, packed: ptr u8,
     packed_len: int) -> int from "libseed_gui_linux.so.1";
 extern fn sgp_window_text_rgb(platform: int, window: int, packed: ptr u8,
     packed_len: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_text_width(platform: int, text: ptr u8, text_len: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_text_run_width(platform: int, packed: ptr u8, packed_len: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_text_run(platform: int, window: int, packed: ptr u8,
+                              packed_len: int) -> int from "libseed_gui_linux.so.1";
 extern fn sgp_sandbox_confine(root: ptr u8, control: ptr u8, program: ptr u8,
     capabilities: int) -> int from "libseed_gui_linux.so.1";
 extern fn sgp_clipboard_set(platform: int, text: ptr u8, length: int)
@@ -544,6 +550,18 @@ extern fn sgp_window_accessible_state(platform: int, window: int, flags: int,
 extern fn sgp_window_accessible_text(platform: int, window: int,
                                      text: ptr u8, text_len: int, caret: int)
   -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_accessible_styles(platform: int, window: int,
+                                       packed: ptr u8, packed_len: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_accessible_items(platform: int, window: int,
+                                      packed: ptr u8, packed_len: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_accessible_relations(platform: int, window: int,
+                                          packed: ptr u8, packed_len: int)
+  -> int from "libseed_gui_linux.so.1";
+extern fn sgp_window_accessible_scroll(platform: int, window: int, top: int,
+                                        left: int) -> int
+  from "libseed_gui_linux.so.1";
 extern fn sgp_event_ime_text(platform: int, out: ptr u8, capacity: int)
   -> int from "libseed_gui_linux.so.1";
 extern fn sgp_event_ime_cursor(platform: int) -> int
@@ -582,6 +600,48 @@ fn gui_platform_x11_window_accessible_text(platform: int, window: int,
       len(raw), caret);
   }
   if status != 0 { return Result.Err("X11 accessibility text update failed"); }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_accessible_styles(platform: int, window: int,
+    styles: string) -> Result[int, string] {
+  let raw = bytes(styles);
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible_styles(platform, window, bytes_ptr(raw),
+      len(raw));
+  }
+  if status != 0 {
+    return Result.Err("X11 accessibility style update failed");
+  }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_accessible_items(platform: int, window: int,
+    items: string) -> Result[int, string] {
+  let raw = bytes(items);
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible_items(platform, window, bytes_ptr(raw),
+      len(raw));
+  }
+  if status != 0 {
+    return Result.Err("X11 accessibility items update failed");
+  }
+  return Result.Ok(0);
+}
+
+fn gui_platform_x11_window_accessible_relations(platform: int, window: int,
+    relations: string) -> Result[int, string] {
+  let raw = bytes(relations);
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible_relations(platform, window,
+      bytes_ptr(raw), len(raw));
+  }
+  if status != 0 {
+    return Result.Err("X11 accessibility relations update failed");
+  }
   return Result.Ok(0);
 }
 
@@ -981,6 +1041,36 @@ pub fn gui_platform_window_accessible_text(platform: int, window: int,
   return gui_platform_x11_window_accessible_text(platform, window, text, caret);
 }
 
+pub fn gui_platform_window_accessible_styles(platform: int, window: int,
+    styles: string) -> Result[int, string] {
+  if gui_platform_use_wayland() { return Result.Ok(0); }
+  return gui_platform_x11_window_accessible_styles(platform, window, styles);
+}
+
+pub fn gui_platform_window_accessible_items(platform: int, window: int,
+    items: string) -> Result[int, string] {
+  if gui_platform_use_wayland() { return Result.Ok(0); }
+  return gui_platform_x11_window_accessible_items(platform, window, items);
+}
+
+pub fn gui_platform_window_accessible_relations(platform: int, window: int,
+    relations: string) -> Result[int, string] {
+  if gui_platform_use_wayland() { return Result.Ok(0); }
+  return gui_platform_x11_window_accessible_relations(platform, window,
+    relations);
+}
+
+pub fn gui_platform_window_accessible_scroll(platform: int, window: int,
+    top: int, left: int) -> Result[int, string] {
+  if gui_platform_use_wayland() { return Result.Ok(0); }
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible_scroll(platform, window, top, left);
+  }
+  if status != 0 { return Result.Err("X11 accessibility scroll update failed"); }
+  return Result.Ok(0);
+}
+
 pub fn gui_platform_event_ime_text(platform: int) -> Result[string, string] {
   if gui_platform_use_wayland() { return Result.Ok(""); }
   let output = buffer(8192);
@@ -1010,6 +1100,11 @@ pub fn gui_platform_test_accessibility_snapshot(platform: int, window: int)
 pub fn gui_platform_test_accessibility_press(platform: int, window: int,
     label: string) -> Result[int, string] {
   return Result.Err("Linux AT-SPI gate drives accessibility through the desktop client");
+}
+
+pub fn gui_platform_test_accessibility_focus(platform: int, window: int,
+    label: string) -> Result[int, string] {
+  return Result.Err("accessibility focus test hook is macOS-only");
 }
 
 pub fn gui_platform_clipboard_get(platform: int) -> Result[string, string] {
@@ -1083,6 +1178,36 @@ pub fn gui_platform_win32_test_dialog_action(action: int, value: string)
   return Result.Err("Windows dialog test hook is Windows-only");
 }
 
+fn gui_platform_x11_pack_text_run(header: int, x: int, y: int, rgb: int,
+    text: string, family: string, size: int, weight: int, flags: int) -> bytes {
+  let packed = buffer(header + len(family) + 1 + len(text));
+  if header == 24 {
+    gui_platform_x11_pack_i32(ref packed, 0, x);
+    gui_platform_x11_pack_i32(ref packed, 4, y);
+    gui_platform_x11_pack_i32(ref packed, 8, rgb);
+    gui_platform_x11_pack_i32(ref packed, 12, size);
+    gui_platform_x11_pack_i32(ref packed, 16, weight);
+    gui_platform_x11_pack_i32(ref packed, 20, flags);
+  } else {
+    gui_platform_x11_pack_i32(ref packed, 0, size);
+    gui_platform_x11_pack_i32(ref packed, 4, weight);
+    gui_platform_x11_pack_i32(ref packed, 8, flags);
+  }
+  let i = 0;
+  while i < len(family) {
+    packed[header + i] = u8(byte_at(family, i));
+    i = i + 1;
+  }
+  packed[header + len(family)] = 0;
+  let pos = header + len(family) + 1;
+  i = 0;
+  while i < len(text) {
+    packed[pos + i] = u8(byte_at(text, i));
+    i = i + 1;
+  }
+  return packed;
+}
+
 fn gui_platform_x11_pack_i32(ref data: bytes, offset: int, value: int) {
   let v = value;
   if v < 0 { v = v + 4294967296; }
@@ -1143,6 +1268,78 @@ pub fn gui_platform_window_text_rgb(platform: int, window: int, x: int,
       len(packed));
   }
   if status != 0 { return Result.Err("window text color draw failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_text_width(platform: int, text: string)
+  -> Result[int, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_text_width(platform, text);
+  }
+  if len(text) == 0 { return Result.Ok(0); }
+  if len(text) > 65536 { return Result.Err("text width input is too large"); }
+  let raw = bytes(text);
+  let width = 0;
+  unsafe { width = sgp_text_width(platform, bytes_ptr(raw), len(raw)); }
+  if width < 0 { width = len(text) * 8; }
+  return Result.Ok(width);
+}
+
+fn gui_platform_text_run_flags(italic: bool, underline: bool,
+    strike: bool) -> int {
+  let flags = 0;
+  if italic { flags = flags | 1; }
+  if underline { flags = flags | 2; }
+  if strike { flags = flags | 4; }
+  return flags;
+}
+
+pub fn gui_platform_text_run_width(platform: int, text: string,
+    family: string, size: int, weight: int, italic: bool, underline: bool,
+    strike: bool) -> Result[int, string] {
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_text_run_width(platform, text, family, size,
+      weight, italic, underline, strike);
+  }
+  if len(text) == 0 { return Result.Ok(0); }
+  if len(text) > 65536 || len(family) == 0 || len(family) > 64 ||
+     size < 1 || size > 256 || weight < 1 || weight > 1000 {
+    return Result.Err("styled text run arguments are out of range");
+  }
+  let flags = gui_platform_text_run_flags(italic, underline, strike);
+  let packed = gui_platform_x11_pack_text_run(12, 0, 0, 0, text, family,
+    size, weight, flags);
+  let width = 0;
+  unsafe {
+    width = sgp_text_run_width(platform, bytes_ptr(packed), len(packed));
+  }
+  if width < 0 { return Result.Err("X11 styled text width failed"); }
+  return Result.Ok(width);
+}
+
+pub fn gui_platform_window_text_run(platform: int, window: int, x: int,
+    y: int, rgb: int, text: string, family: string, size: int, weight: int,
+    italic: bool, underline: bool, strike: bool) -> Result[int, string] {
+  if len(text) == 0 { return Result.Ok(0); }
+  if len(text) > 65536 || len(family) == 0 || len(family) > 64 ||
+     size < 1 || size > 256 || weight < 1 || weight > 1000 ||
+     x < 0 - 32768 || x > 32767 || y < 0 - 32768 || y > 32767 ||
+     rgb < 0 || rgb > 16777215 {
+    return Result.Err("styled text run arguments are out of range");
+  }
+  if gui_platform_use_wayland() {
+    return gui_platform_wl_window_text_run(platform, window, x, y, rgb,
+      text, family, size, weight, italic, underline, strike);
+  }
+  let flags = gui_platform_text_run_flags(italic, underline, strike);
+  let packed = gui_platform_x11_pack_text_run(24, x, y, rgb, text, family,
+    size, weight, flags);
+  let status = 0;
+  unsafe {
+    status = sgp_window_text_run(platform, window, bytes_ptr(packed),
+      len(packed));
+  }
+  if status != 0 { return Result.Err("X11 styled text draw failed"); }
   return Result.Ok(0);
 }
 

@@ -1,0 +1,226 @@
+// gui_backend_ios.sd — UI7/IOS6 iOS backend over the shared gui_core /
+// gui_mobile model. Pure Seed (no Swift/UIKit-specific raster): lifecycle,
+// surface resize, safe-area insets, touch/key/IME dispatch, frame draining and
+// tree rendering stay in the portable model; a Swift/UIKit host only forwards
+// callbacks and presents the rendered canvas or reads the checksum.
+
+import "../../gui_core/src/gui_core.sd";
+import "../../gui_core/src/gui_mobile.sd";
+
+pub struct GuiIosBackend {
+  width: int;
+  height: int;
+  density: int;
+  slop: int;
+  window: int;
+  background: int;
+  text_color: int;
+  safe_width: int;
+  safe_height: int;
+  last_lifecycle: int;
+  last_touches: int;
+  last_target: int;
+  last_action: int;
+  last_gesture: int;
+  last_key: int;
+  last_char: int;
+  last_imes: int;
+  last_ime_cursor: int;
+  last_ime_text: string;
+  tap_event: int;
+  painted: int;
+  checksum: int;
+}
+
+pub fn gui_backend_ios_new(width: int, height: int, density: int,
+    slop: int) -> GuiIosBackend {
+  let w = width;
+  let h = height;
+  let d = density;
+  let s = slop;
+  if w < 1 { w = 1; }
+  if w > 16384 { w = 16384; }
+  if h < 1 { h = 1; }
+  if h > 16384 { h = 16384; }
+  if d < 1 { d = 160; }
+  if d > 1000 { d = 1000; }
+  if s < 0 { s = 4; }
+  if s > 256 { s = 256; }
+  return GuiIosBackend {
+    width: w, height: h, density: d, slop: s, window: 0,
+    background: 0x101820, text_color: 0xFFFFFF,
+    safe_width: w, safe_height: h,
+    last_lifecycle: 0 - 1, last_touches: 0, last_target: 0,
+    last_action: 0 - 1, last_gesture: 0, last_key: 0 - 1, last_char: 0,
+    last_imes: 0, last_ime_cursor: 0, last_ime_text: "",
+    tap_event: 0, painted: 0, checksum: 0 - 1,
+  };
+}
+
+pub fn gui_backend_ios_set_theme(ref b: GuiIosBackend, background: int,
+    text_color: int) {
+  b.background = background;
+  b.text_color = text_color;
+}
+
+pub fn gui_backend_ios_create_window(ref b: GuiIosBackend,
+    ref s: GuiState, title: string) -> Result[int, string] {
+  if b.window > 0 {
+    return Result.Err("iOS backend already has a window");
+  }
+  match gui_core_window_create(ref s, title, b.width, b.height) {
+    Result.Ok(win) => {
+      b.window = win;
+      return Result.Ok(win);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("iOS window creation failed");
+}
+
+pub fn gui_backend_ios_lifecycle(ref b: GuiIosBackend,
+    ref lc: GuiLifecycle, ref q: GuiMobileQueue, event: int) -> bool {
+  if !gui_mobile_dispatch_lifecycle(ref lc, ref q, event) { return false; }
+  b.last_lifecycle = event;
+  return true;
+}
+
+pub fn gui_backend_ios_surface(ref b: GuiIosBackend, ref lc: GuiLifecycle,
+    ref t: GuiTouchState, ref s: GuiState, width: int, height: int,
+    density: int) -> bool {
+  if !gui_mobile_surface(ref lc, ref t, width, height, density) {
+    return false;
+  }
+  if b.window > 0 {
+    match gui_core_window_resize(ref s, b.window, width, height) {
+      Result.Ok(_) => { }
+      Result.Err(_) => { return false; }
+    }
+  }
+  b.width = width;
+  b.height = height;
+  b.density = density;
+  b.safe_width = gui_lifecycle_safe_width(ref lc);
+  b.safe_height = gui_lifecycle_safe_height(ref lc);
+  return true;
+}
+
+// iOS feeds real view safe-area insets; the shared lifecycle validates them
+// and computes the safe rectangle used by adaptive layouts.
+pub fn gui_backend_ios_insets(ref b: GuiIosBackend, ref lc: GuiLifecycle,
+    top: int, bottom: int, left: int, right: int) -> bool {
+  if !gui_lifecycle_set_insets(ref lc, top, bottom, left, right) {
+    return false;
+  }
+  b.safe_width = gui_lifecycle_safe_width(ref lc);
+  b.safe_height = gui_lifecycle_safe_height(ref lc);
+  return true;
+}
+
+pub fn gui_backend_ios_touch(ref b: GuiIosBackend, ref t: GuiTouchState,
+    ref q: GuiMobileQueue, action: int, id: int, x: int, y: int) -> int {
+  return gui_mobile_dispatch_touch(ref t, ref q, action, id, x, y, b.width,
+    b.height, b.slop);
+}
+
+pub fn gui_backend_ios_key(ref b: GuiIosBackend, ref q: GuiMobileQueue,
+    keycode: int, codepoint: int) -> bool {
+  return gui_mobile_dispatch_key(ref q, keycode, codepoint);
+}
+
+pub fn gui_backend_ios_ime(ref b: GuiIosBackend, ref q: GuiMobileQueue,
+    cursor: int, text: string) -> bool {
+  return gui_mobile_dispatch_ime(ref q, cursor, text);
+}
+
+pub fn gui_backend_ios_tick(ref b: GuiIosBackend, ref s: GuiState,
+    ref lc: GuiLifecycle, ref t: GuiTouchState, ref q: GuiMobileQueue,
+    ref g: GuiGestureTracker, now_ms: int,
+    threshold_ms: int) -> GuiMobileFrame {
+  let frame = gui_mobile_frame(ref s, ref lc, ref t, ref q, ref g, b.window,
+    b.density, now_ms, threshold_ms, b.slop);
+  b.last_lifecycle = frame.lifecycle_event;
+  b.last_touches = frame.touches;
+  b.last_target = frame.target;
+  b.last_action = frame.action;
+  b.last_gesture = frame.gesture;
+  b.last_key = frame.key;
+  b.last_char = frame.char;
+  b.last_imes = frame.imes;
+  b.last_ime_cursor = frame.ime_cursor;
+  b.last_ime_text = frame.ime_text;
+  b.tap_event = 0;
+  if frame.gesture == GUI_TOUCH_TAP &&
+     frame.action == GUI_MOBILE_TOUCH_UP && frame.target != 0 &&
+     frame.forwarded == 0 {
+    match gui_core_widget_perform_action(ref s, frame.target,
+        GUI_SEMANTIC_ACTION_FOCUS) {
+      Result.Ok(ev) => { if ev != 0 { b.tap_event = ev; } }
+      Result.Err(_) => { }
+    }
+    match gui_core_widget_perform_action(ref s, frame.target,
+        GUI_SEMANTIC_ACTION_ACTIVATE) {
+      Result.Ok(ev) => { if ev != 0 { b.tap_event = ev; } }
+      Result.Err(_) => { }
+    }
+  }
+  if frame.imes > 0 && b.window > 0 {
+    let focused = 0;
+    match gui_core_focused(ref s, b.window) {
+      Result.Ok(v) => { focused = v; }
+      Result.Err(_) => { focused = 0; }
+    }
+    if focused != 0 {
+      if len(frame.ime_text) > 0 {
+        match gui_core_widget_ime_set_preedit(ref s, focused,
+            frame.ime_text, frame.ime_cursor) {
+          Result.Ok(_) => { }
+          Result.Err(_) => { }
+        }
+      } else {
+        match gui_core_widget_ime_cancel(ref s, focused) {
+          Result.Ok(_) => { }
+          Result.Err(_) => { }
+        }
+      }
+    }
+  }
+  return frame;
+}
+
+pub fn gui_backend_ios_render(ref b: GuiIosBackend, ref s: GuiState,
+    ref c: GuiCanvas) -> int {
+  if b.window < 1 {
+    b.painted = 0;
+    b.checksum = 0 - 1;
+    return 0 - 1;
+  }
+  let painted = gui_core_render_tree_text(ref s, b.window, ref c, b.background,
+    b.text_color);
+  if painted < 0 {
+    b.painted = 0;
+    b.checksum = 0 - 1;
+    return painted;
+  }
+  let checksum = 17;
+  let width = gui_canvas_width(ref c);
+  let height = gui_canvas_height(ref c);
+  let py = 0;
+  while py < height {
+    let px = 0;
+    while px < width {
+      let pixel = gui_canvas_pixel(ref c, px, py);
+      if pixel < 0 {
+        b.painted = painted;
+        b.checksum = 0 - 1;
+        return 0 - 1;
+      }
+      checksum = (checksum * 31 + pixel) % 1000000007;
+      px = px + 1;
+    }
+    py = py + 1;
+  }
+  b.painted = painted;
+  b.checksum = checksum;
+  return painted;
+}

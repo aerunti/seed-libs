@@ -31,6 +31,7 @@ struct SurfaceState {
   int configured;
   int mapped;
   int has_buffer;
+  char *title;
 };
 
 static struct wl_display *g_display;
@@ -48,6 +49,8 @@ static size_t g_keymap_size;
 static uint32_t g_ctrl_mask;
 static uint32_t g_shift_mask;
 static uint32_t g_time_ms;
+static struct SurfaceState *g_keyboard_focus;
+static struct SurfaceState *g_pointer_focus;
 
 static uint32_t next_serial(void) {
   return g_display != 0 ? wl_display_next_serial(g_display) : 1;
@@ -60,14 +63,34 @@ static struct SurfaceState *top_mapped_surface(void) {
   return 0;
 }
 
+static struct SurfaceState *mapped_surface_by_title(const char *title) {
+  if (title == 0 || title[0] == 0) return 0;
+  for (int i = g_surface_count - 1; i >= 0; i--) {
+    if (g_surfaces[i] != 0 && g_surfaces[i]->mapped &&
+        g_surfaces[i]->title != 0 && strcmp(g_surfaces[i]->title, title) == 0) {
+      return g_surfaces[i];
+    }
+  }
+  return 0;
+}
+
 static void send_keyboard_enter(struct SurfaceState *state) {
   if (state == 0 || !state->mapped) return;
+  if (g_keyboard_focus != 0 && g_keyboard_focus != state &&
+      g_keyboard_focus->resource != 0) {
+    for (int i = 0; i < g_keyboard_count; i++) {
+      wl_keyboard_send_leave(g_keyboards[i], next_serial(),
+                             g_keyboard_focus->resource);
+    }
+  }
   struct wl_array keys;
   wl_array_init(&keys);
   for (int i = 0; i < g_keyboard_count; i++) {
     wl_keyboard_send_enter(g_keyboards[i], next_serial(), state->resource, &keys);
   }
   wl_array_release(&keys);
+  g_keyboard_focus = state;
+  if (state->resource != 0) wl_client_flush(wl_resource_get_client(state->resource));
 }
 
 static void surface_destroy(struct wl_client *client, struct wl_resource *resource) {
@@ -179,6 +202,9 @@ static void surface_resource_destroy(struct wl_resource *resource) {
       break;
     }
   }
+  if (g_keyboard_focus == state) g_keyboard_focus = 0;
+  if (g_pointer_focus == state) g_pointer_focus = 0;
+  free(state->title);
   free(state);
 }
 
@@ -308,7 +334,20 @@ static void xdg_toplevel_destroy(struct wl_client *client,
   wl_resource_destroy(resource);
 }
 static void toplevel_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p) { (void)c; (void)r; (void)p; }
-static void toplevel_set_title(struct wl_client *c, struct wl_resource *r, const char *t) { (void)c; (void)r; (void)t; }
+static void toplevel_set_title(struct wl_client *c, struct wl_resource *r, const char *t) {
+  (void)c;
+  struct SurfaceState *state = (struct SurfaceState *)wl_resource_get_user_data(r);
+  if (state == 0) return;
+  char *copy = 0;
+  if (t != 0) {
+    size_t length = strlen(t);
+    copy = (char *)malloc(length + 1);
+    if (copy == 0) return;
+    memcpy(copy, t, length + 1);
+  }
+  free(state->title);
+  state->title = copy;
+}
 static void toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *a) { (void)c; (void)r; (void)a; }
 static void toplevel_show_window_menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *s, uint32_t serial, int32_t x, int32_t y) { (void)c; (void)r; (void)s; (void)serial; (void)x; (void)y; }
 static void toplevel_move(struct wl_client *c, struct wl_resource *r, struct wl_resource *s, uint32_t serial) { (void)c; (void)r; (void)s; (void)serial; }
@@ -704,13 +743,8 @@ static void seat_get_keyboard(struct wl_client *client,
   wl_resource_set_implementation(keyboard, &keyboard_impl, 0,
                                  keyboard_destroy_cb);
   send_keymap_to(keyboard);
-  struct wl_array keys;
-  wl_array_init(&keys);
   struct SurfaceState *top = top_mapped_surface();
-  if (top != 0) {
-    wl_keyboard_send_enter(keyboard, next_serial(), top->resource, &keys);
-  }
-  wl_array_release(&keys);
+  if (top != 0) send_keyboard_enter(top);
   wl_keyboard_send_modifiers(keyboard, next_serial(), 0, 0, 0, 0);
 }
 static void seat_get_touch(struct wl_client *client,
@@ -879,17 +913,30 @@ static void key_command(const char *arg) {
   send_keysym_with_mods(sym, ctrl, shift);
 }
 
-static void pointer_enter_and_motion(int x, int y) {
-  struct SurfaceState *top = top_mapped_surface();
-  if (top == 0) return;
+static void pointer_enter_and_motion_on(struct SurfaceState *target,
+                                        int x, int y) {
+  if (target == 0 || !target->mapped) return;
+  if (g_pointer_focus != 0 && g_pointer_focus != target &&
+      g_pointer_focus->resource != 0) {
+    for (int i = 0; i < g_pointer_count; i++) {
+      wl_pointer_send_leave(g_pointers[i], next_serial(),
+                            g_pointer_focus->resource);
+    }
+  }
   for (int i = 0; i < g_pointer_count; i++) {
     uint32_t serial = next_serial();
-    wl_pointer_send_enter(g_pointers[i], serial, top->resource,
+    wl_pointer_send_enter(g_pointers[i], serial, target->resource,
                           wl_fixed_from_int(x), wl_fixed_from_int(y));
     g_time_ms += 10;
     wl_pointer_send_motion(g_pointers[i], g_time_ms,
                            wl_fixed_from_int(x), wl_fixed_from_int(y));
   }
+  g_pointer_focus = target;
+  if (target->resource != 0) wl_client_flush(wl_resource_get_client(target->resource));
+}
+
+static void pointer_enter_and_motion(int x, int y) {
+  pointer_enter_and_motion_on(top_mapped_surface(), x, y);
 }
 
 static void pointer_motion(int x, int y) {
@@ -908,10 +955,14 @@ static void pointer_button(uint32_t state) {
   }
 }
 
-static void pointer_click(int x, int y) {
-  pointer_enter_and_motion(x, y);
+static void pointer_click_on(struct SurfaceState *target, int x, int y) {
+  pointer_enter_and_motion_on(target, x, y);
   pointer_button(WL_POINTER_BUTTON_STATE_PRESSED);
   pointer_button(WL_POINTER_BUTTON_STATE_RELEASED);
+}
+
+static void pointer_click(int x, int y) {
+  pointer_click_on(top_mapped_surface(), x, y);
 }
 
 static void pointer_down(int x, int y) {
@@ -924,14 +975,49 @@ static void pointer_up(int x, int y) {
   pointer_button(WL_POINTER_BUTTON_STATE_RELEASED);
 }
 
-static void resize_surface(int width, int height) {
-  struct SurfaceState *top = top_mapped_surface();
+static void resize_surface_on(struct SurfaceState *top, int width, int height) {
   if (top == 0 || top->toplevel == 0 || top->xdg_surface == 0) return;
   struct wl_array states;
   wl_array_init(&states);
   xdg_toplevel_send_configure(top->toplevel, width, height, &states);
   wl_array_release(&states);
   xdg_surface_send_configure(top->xdg_surface, next_serial());
+  if (top->resource != 0) wl_client_flush(wl_resource_get_client(top->resource));
+}
+
+static void resize_surface(int width, int height) {
+  resize_surface_on(top_mapped_surface(), width, height);
+}
+
+/* Parse "[title] <a> <b>" where the last two tokens are integers. An empty
+ * title selects the most recently mapped surface (legacy top-window form). */
+static int parse_two_ints_with_title(const char *text, char *title,
+                                     size_t title_cap, int *a, int *b) {
+  const char *end = text + strlen(text);
+  while (end > text && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
+    end--;
+  const char *p = end;
+  while (p > text && p[-1] != ' ' && p[-1] != '\t') p--;
+  if (p == end) return 0;
+  char *ep = 0;
+  long vb = strtol(p, &ep, 10);
+  if (ep != end) return 0;
+  const char *q = p;
+  while (q > text && (q[-1] == ' ' || q[-1] == '\t')) q--;
+  const char *r = q;
+  while (r > text && r[-1] != ' ' && r[-1] != '\t') r--;
+  if (r == q) return 0;
+  ep = 0;
+  long va = strtol(r, &ep, 10);
+  if (ep != q) return 0;
+  size_t len = (size_t)(r - text);
+  while (len > 0 && (text[len - 1] == ' ' || text[len - 1] == '\t')) len--;
+  if (len >= title_cap) len = title_cap - 1;
+  memcpy(title, text, len);
+  title[len] = 0;
+  *a = (int)va;
+  *b = (int)vb;
+  return 1;
 }
 
 static void handle_control_line(char *line) {
@@ -939,6 +1025,8 @@ static void handle_control_line(char *line) {
     type_text(line + 5);
   } else if (strncmp(line, "key ", 4) == 0) {
     key_command(line + 4);
+  } else if (strncmp(line, "focus ", 6) == 0) {
+    send_keyboard_enter(mapped_surface_by_title(line + 6));
   } else if (strncmp(line, "pointer_down ", 13) == 0) {
     int x = 0, y = 0;
     if (sscanf(line + 13, "%d %d", &x, &y) == 2) pointer_down(x, y);
@@ -949,13 +1037,21 @@ static void handle_control_line(char *line) {
     int x = 0, y = 0;
     if (sscanf(line + 11, "%d %d", &x, &y) == 2) pointer_up(x, y);
   } else if (strncmp(line, "pointer ", 8) == 0) {
+    char title[256];
     int x = 0, y = 0;
-    if (sscanf(line + 8, "%d %d", &x, &y) == 2) pointer_click(x, y);
+    if (parse_two_ints_with_title(line + 8, title, sizeof(title), &x, &y)) {
+      struct SurfaceState *target = title[0] != 0
+        ? mapped_surface_by_title(title) : top_mapped_surface();
+      pointer_click_on(target, x, y);
+    }
   } else if (strncmp(line, "resize ", 7) == 0) {
+    char title[256];
     int width = 0, height = 0;
-    if (sscanf(line + 7, "%d %d", &width, &height) == 2 &&
-        width > 0 && height > 0) {
-      resize_surface(width, height);
+    if (parse_two_ints_with_title(line + 7, title, sizeof(title), &width,
+                                  &height) && width > 0 && height > 0) {
+      struct SurfaceState *target = title[0] != 0
+        ? mapped_surface_by_title(title) : top_mapped_surface();
+      resize_surface_on(target, width, height);
     }
   }
 }

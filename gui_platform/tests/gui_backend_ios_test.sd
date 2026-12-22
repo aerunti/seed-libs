@@ -1,0 +1,173 @@
+// gui_backend_ios_test.sd — UI7/IOS6 pure-Seed iOS backend over gui_core /
+// gui_mobile: lifecycle/surface/safe-area insets, tap focus/activation,
+// key/IME dispatch, frame draining, tree rendering checksum and fail-closed
+// teardown.
+import "../src/gui_backend_ios.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok {
+    print(msg);
+    die("gui backend ios test failed");
+  }
+}
+
+fn must(r: Result[int, string]) -> int {
+  match r {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(e); }
+  }
+  return 0;
+}
+
+fn must_bool(r: Result[bool, string]) -> bool {
+  match r {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(e); }
+  }
+  return false;
+}
+
+fn must_text(r: Result[string, string]) -> string {
+  match r {
+    Result.Ok(v) => { return v; }
+    Result.Err(e) => { die(e); }
+  }
+  return "";
+}
+
+fn main() {
+  let b = gui_backend_ios_new(200, 200, 160, 4);
+  gui_backend_ios_set_theme(ref b, 0x101820, 0xFFFFFF);
+  let s = gui_core_new();
+  let win = must(gui_backend_ios_create_window(ref b, ref s, "iOS"));
+  match gui_backend_ios_create_window(ref b, ref s, "Again") {
+    Result.Ok(_) => { die("second backend window was accepted"); }
+    Result.Err(_) => { }
+  }
+  let panel = must(gui_core_widget_create(ref s, win, "panel", ""));
+  let pset = must(gui_core_widget_set_bounds(ref s, panel, 0, 0, 200, 200));
+  let pbg = must(gui_core_widget_set_background(ref s, panel, 0x101820));
+  let button = must(gui_core_widget_create(ref s, panel, "button", "Go"));
+  let bset = must(gui_core_widget_set_bounds(ref s, button, 20, 30, 80, 40));
+  let bbg = must(gui_core_widget_set_background(ref s, button, 0x336699));
+  let bc = must(gui_core_widget_set_checkable(ref s, button, true));
+  let textw = must(gui_core_widget_create(ref s, panel, "text", "hi"));
+  let tset = must(gui_core_widget_set_bounds(ref s, textw, 20, 90, 160, 32));
+  let tbg = must(gui_core_widget_set_background(ref s, textw, 0x202020));
+
+  let lc = gui_lifecycle_new();
+  let t = gui_touch_new();
+  let q = gui_mobile_queue_new(16);
+  let g = gui_gesture_new();
+  check(!gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_RESUME), "resume before start was accepted");
+  check(gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_CREATE), "create");
+  check(gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_START), "start");
+  check(!gui_backend_ios_surface(ref b, ref lc, ref t, ref s, 0, 200,
+      160), "zero-width surface was accepted");
+  check(gui_backend_ios_surface(ref b, ref lc, ref t, ref s, 200, 200,
+      160), "surface");
+  check(b.safe_width == 200 && b.safe_height == 200,
+    "initial safe area matches surface");
+  check(gui_backend_ios_insets(ref b, ref lc, 10, 8, 4, 2),
+    "valid safe-area insets");
+  check(b.safe_width == 194 && b.safe_height == 182,
+    "backend records safe-area size");
+  check(!gui_backend_ios_insets(ref b, ref lc, 200, 0, 0, 0),
+    "oversized insets were accepted");
+  check(b.safe_width == 194 && b.safe_height == 182,
+    "rejected insets left safe area unchanged");
+  check(gui_backend_ios_surface(ref b, ref lc, ref t, ref s, 240, 220,
+    160), "surface resize preserves insets");
+  check(b.safe_width == 234 && b.safe_height == 202,
+    "resize recomputes safe-area size");
+  check(gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_RESUME), "resume");
+  check(b.last_lifecycle == GUI_MOBILE_RESUME, "backend tracks lifecycle");
+  check(gui_backend_ios_touch(ref b, ref t, ref q,
+      GUI_MOBILE_TOUCH_DOWN, 1, 25, 35) == 1, "button down queued");
+  check(gui_backend_ios_touch(ref b, ref t, ref q,
+      GUI_MOBILE_TOUCH_UP, 1, 27, 36) == GUI_TOUCH_TAP, "button tap queued");
+  let f1 = gui_backend_ios_tick(ref b, ref s, ref lc, ref t, ref q, ref g,
+    16, 500);
+  check(f1.lifecycle == 3 && f1.touches == 2,
+    "frame drained lifecycle and touch events");
+  check(f1.target == button && f1.action == GUI_MOBILE_TOUCH_UP &&
+        f1.gesture == GUI_TOUCH_TAP, "touch routed to button");
+  check(b.last_target == button && b.tap_event == GUI_EVENT_BUTTON_CLICK,
+    "tap focused and activated the button");
+  check(must_bool(gui_core_widget_is_checked(ref s, button)),
+    "checkable button toggled on tap");
+  check(must(gui_core_focused(ref s, win)) == button,
+    "button acquired focus through semantic focus action");
+
+  check(gui_backend_ios_touch(ref b, ref t, ref q,
+      GUI_MOBILE_TOUCH_DOWN, 2, 30, 100) == 1, "text down queued");
+  check(gui_backend_ios_touch(ref b, ref t, ref q,
+      GUI_MOBILE_TOUCH_UP, 2, 31, 101) == GUI_TOUCH_TAP, "text tap queued");
+  let f2 = gui_backend_ios_tick(ref b, ref s, ref lc, ref t, ref q, ref g,
+    32, 500);
+  check(f2.target == textw && f2.kind == GUI_TEXT && f2.text_input == 1,
+    "tap routed to editable text widget");
+  check(must(gui_core_focused(ref s, win)) == textw,
+    "text widget focused for IME");
+  check(gui_backend_ios_ime(ref b, ref q, 2, "çã"), "ime queued");
+  let f3 = gui_backend_ios_tick(ref b, ref s, ref lc, ref t, ref q, ref g,
+    48, 500);
+  check(f3.imes == 1 && f3.ime_cursor == 2 && f3.ime_text == "çã" &&
+        b.last_imes == 1 && b.last_ime_text == "çã",
+    "frame reports IME pre-edit");
+  check(must_text(gui_core_widget_ime_preedit(ref s, textw)) == "çã" &&
+        must(gui_core_widget_ime_cursor(ref s, textw)) == 2,
+    "IME pre-edit applied to focused widget");
+  check(gui_backend_ios_ime(ref b, ref q, 0, ""), "ime cancel queued");
+  let f4 = gui_backend_ios_tick(ref b, ref s, ref lc, ref t, ref q, ref g,
+    64, 500);
+  check(f4.imes == 1 && len(f4.ime_text) == 0 &&
+        len(must_text(gui_core_widget_ime_preedit(ref s, textw))) == 0,
+    "empty IME update cancels pre-edit");
+  check(gui_backend_ios_key(ref b, ref q, 29, 97), "key queued");
+  let f5 = gui_backend_ios_tick(ref b, ref s, ref lc, ref t, ref q, ref g,
+    80, 500);
+  check(f5.keys == 1 && f5.key == 29 && f5.char == 97 &&
+        b.last_key == 29 && b.last_char == 97, "frame reports key event");
+
+  let canvas = gui_canvas_new(200, 200);
+  let painted = gui_backend_ios_render(ref b, ref s, ref canvas);
+  check(painted == 3, "three visible widgets painted");
+  check(b.painted == painted && b.checksum > 0,
+    "backend records painted count and image checksum");
+  check(gui_canvas_pixel(ref canvas, 190, 190) == 0x101820,
+    "panel background rendered");
+  check(gui_canvas_pixel(ref canvas, 25, 35) == 0x336699,
+    "button background rendered");
+  check(gui_canvas_pixel(ref canvas, 5, 5) == 0x101820,
+    "default window background rendered");
+
+  let b2 = gui_backend_ios_new(32, 32, 160, 4);
+  let s2 = gui_core_new();
+  let c2 = gui_canvas_new(32, 32);
+  check(gui_backend_ios_render(ref b2, ref s2, ref c2) == 0 - 1 &&
+        b2.checksum == 0 - 1, "render without window failed closed");
+
+  check(gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_PAUSE), "pause");
+  let f6 = gui_backend_ios_tick(ref b, ref s, ref lc, ref t, ref q, ref g,
+    96, 500);
+  check(f6.lifecycle == 1 && f6.lifecycle_event == GUI_MOBILE_PAUSE &&
+        !gui_lifecycle_visible(ref lc), "pause drained and hidden");
+  check(gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_RESUME), "resume again");
+  check(gui_lifecycle_visible(ref lc), "resumed visible");
+  check(gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_PAUSE) &&
+      gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_STOP) &&
+      gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_DESTROY), "teardown lifecycle");
+  check(!gui_backend_ios_lifecycle(ref b, ref lc, ref q,
+      GUI_MOBILE_START), "destroyed state is terminal");
+  print("ok");
+}

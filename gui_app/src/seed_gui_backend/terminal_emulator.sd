@@ -1,0 +1,892 @@
+// terminal_emulator.sd - the VT terminal emulator shared by the GUI backends.
+//
+// It owns the terminal grid, styles, scrollback and selection state in
+// gui_core-style model lists; backends only translate native input/output and
+// widgets around it. Extracted from the portable backend so the Windows
+// surface backend renders the same terminal.
+import "../../../gui_core/src/gui_core.sd";
+import "../../../text/src/text.sd";
+
+let TERMINAL_MAX_OUTPUT = 1048576;
+
+struct PortableTerminal {
+  rows: int;
+  cols: int;
+  cursor_row: int;
+  cursor_col: int;
+  saved_row: int;
+  saved_col: int;
+  fg: int;
+  bg: int;
+  fg_rgb: int;
+  bg_rgb: int;
+  fg_direct: int;
+  fg_rgb_direct: int;
+  bg_rgb_direct: int;
+  bold: int;
+  inverse: int;
+  bg_bright: int;
+  autowrap: int;
+  alternate: int;
+  scroll_offset: int;
+  history_count: int;
+  last_char: string;
+  parser_state: int;
+  csi_buf: string;
+  primary_row: int;
+  primary_col: int;
+  primary_saved_row: int;
+  primary_saved_col: int;
+  primary_offset: int;
+  primary_history_count: int;
+}
+
+let TERMINAL_ROWS = 25;
+
+let TERMINAL_COLS = 80;
+
+let TERMINAL_SCROLLBACK = 200;
+
+let TERMINAL_GRID_BASE = 0;
+
+let TERMINAL_HISTORY_BASE = 25;
+
+let TERMINAL_PRIMARY_GRID_BASE = 225;
+
+let TERMINAL_PRIMARY_HISTORY_BASE = 250;
+
+let TERMINAL_TOTAL_CELLS = 36000;
+
+let G_TERM_SLOT = List[int]();
+
+let G_TERM_SURFACE = List[int]();
+
+let G_TERM_INPUT = List[int]();
+
+let G_TERM_KEY = List[string]();
+
+let G_TERMINALS = List[PortableTerminal]();
+
+let G_TERM_CHARS = List[string]();
+
+let G_TERM_STYLES = List[int]();
+
+let G_TERM_FGRGB = List[int]();
+
+let G_TERM_BGRGB = List[int]();
+
+let G_TERM_TABS = List[int]();
+
+let TERMINAL_CELL_WIDTH = 8;
+
+let TERMINAL_CELL_HEIGHT = 16;
+
+let G_TERM_SEL_ACTIVE = List[int]();
+
+let G_TERM_SEL_START_ROW = List[int]();
+
+let G_TERM_SEL_START_COL = List[int]();
+
+let G_TERM_SEL_END_ROW = List[int]();
+
+let G_TERM_SEL_END_COL = List[int]();
+
+pub fn portable_term_grow(index: int) {
+  while len(G_TERM_SLOT) <= index { push(ref G_TERM_SLOT, -1); }
+  while len(G_TERM_SURFACE) <= index { push(ref G_TERM_SURFACE, 0); }
+  while len(G_TERM_INPUT) <= index { push(ref G_TERM_INPUT, 0); }
+  while len(G_TERM_KEY) <= index { push(ref G_TERM_KEY, ""); }
+  while len(G_TERM_SEL_ACTIVE) <= index { push(ref G_TERM_SEL_ACTIVE, 0); }
+  while len(G_TERM_SEL_START_ROW) <= index { push(ref G_TERM_SEL_START_ROW, 0); }
+  while len(G_TERM_SEL_START_COL) <= index { push(ref G_TERM_SEL_START_COL, 0); }
+  while len(G_TERM_SEL_END_ROW) <= index { push(ref G_TERM_SEL_END_ROW, 0); }
+  while len(G_TERM_SEL_END_COL) <= index { push(ref G_TERM_SEL_END_COL, 0); }
+}
+
+pub fn portable_term_surface_index(widget: int) -> int {
+  if widget == 0 { return -1; }
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 { return -1; }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) == 0 { return -1; }
+  if get(ref G_TERM_SLOT, index) < 0 { return -1; }
+  return index;
+}
+
+pub fn portable_term_mouse_cell(index: int, x: int, y: int, ref row: int,
+    ref column: int) {
+  let col = x / TERMINAL_CELL_WIDTH;
+  let row_index = y / TERMINAL_CELL_HEIGHT;
+  if col < 0 { col = 0; }
+  if col >= TERMINAL_COLS { col = TERMINAL_COLS - 1; }
+  if row_index < 0 { row_index = 0; }
+  if row_index >= TERMINAL_ROWS { row_index = TERMINAL_ROWS - 1; }
+  row = row_index;
+  column = col;
+  let ignored = index;
+}
+
+pub fn portable_term_clear_selection(index: int) {
+  if index < 0 { return; }
+  portable_term_grow(index);
+  set(ref G_TERM_SEL_ACTIVE, index, 0);
+  set(ref G_TERM_SEL_START_ROW, index, 0);
+  set(ref G_TERM_SEL_START_COL, index, 0);
+  set(ref G_TERM_SEL_END_ROW, index, 0);
+  set(ref G_TERM_SEL_END_COL, index, 0);
+}
+
+pub fn portable_term_selection_text(index: int) -> string {
+  if index < 0 || index >= len(G_TERM_SEL_ACTIVE) ||
+     get(ref G_TERM_SEL_ACTIVE, index) == 0 {
+    return "";
+  }
+  let slot = get(ref G_TERM_SLOT, index);
+  if slot < 0 || slot >= len(G_TERMINALS) { return ""; }
+  let t = get(ref G_TERMINALS, slot);
+  let first_row = get(ref G_TERM_SEL_START_ROW, index);
+  let first_col = get(ref G_TERM_SEL_START_COL, index);
+  let last_row = get(ref G_TERM_SEL_END_ROW, index);
+  let last_col = get(ref G_TERM_SEL_END_COL, index);
+  if first_row * t.cols + first_col > last_row * t.cols + last_col {
+    let swap_row = first_row;
+    let swap_col = first_col;
+    first_row = last_row;
+    first_col = last_col;
+    last_row = swap_row;
+    last_col = swap_col;
+  }
+  let out = "";
+  let row = first_row;
+  while row <= last_row && row < t.rows {
+    let row_id = portable_term_visible_row(t, row);
+    let base = portable_term_cell_base(slot, row_id);
+    let start_col = 0;
+    if row == first_row { start_col = first_col; }
+    let end_col = t.cols;
+    if row == last_row { end_col = last_col + 1; }
+    if start_col < 0 { start_col = 0; }
+    if end_col > t.cols { end_col = t.cols; }
+    let col = start_col;
+    while col < end_col {
+      out = out + portable_term_list_str_get(ref G_TERM_CHARS, base + col, " ");
+      col = col + 1;
+    }
+    if row < last_row { out = out + str(rune(13)) + str(rune(10)); }
+    row = row + 1;
+  }
+  return out;
+}
+
+pub fn portable_term_list_int_get(ref list: List[int], index: int,
+    fallback: int) -> int {
+  if index < 0 || index >= len(list) { return fallback; }
+  return get(ref list, index);
+}
+
+pub fn portable_term_list_int_set(ref list: List[int], index: int, value: int) {
+  if index < 0 { return; }
+  while len(list) <= index { push(ref list, 0); }
+  set(ref list, index, value);
+}
+
+pub fn portable_term_list_str_get(ref list: List[string], index: int,
+    fallback: string) -> string {
+  if index < 0 || index >= len(list) { return fallback; }
+  return get(ref list, index);
+}
+
+pub fn portable_term_list_str_set(ref list: List[string], index: int,
+    value: string) {
+  if index < 0 { return; }
+  while len(list) <= index { push(ref list, ""); }
+  set(ref list, index, value);
+}
+
+pub fn portable_term_slot(widget: int) -> int {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 { return -1; }
+  portable_term_grow(index);
+  if get(ref G_TERM_SURFACE, index) == 0 { return -1; }
+  return get(ref G_TERM_SLOT, index);
+}
+
+pub fn portable_term_cell_base(slot: int, row_id: int) -> int {
+  return slot * TERMINAL_TOTAL_CELLS + row_id * TERMINAL_COLS;
+}
+
+pub fn portable_term_clear_row(slot: int, row_id: int) {
+  let base = portable_term_cell_base(slot, row_id);
+  let col = 0;
+  while col < TERMINAL_COLS {
+    let index = base + col;
+    portable_term_list_str_set(ref G_TERM_CHARS, index, " ");
+    portable_term_list_int_set(ref G_TERM_STYLES, index, 7 + (255 << 8));
+    portable_term_list_int_set(ref G_TERM_FGRGB, index, 0);
+    portable_term_list_int_set(ref G_TERM_BGRGB, index, 0);
+    col = col + 1;
+  }
+}
+
+pub fn portable_term_copy_row(slot: int, source_row: int, target_row: int) {
+  let source_base = portable_term_cell_base(slot, source_row);
+  let target_base = portable_term_cell_base(slot, target_row);
+  let col = 0;
+  while col < TERMINAL_COLS {
+    let source = source_base + col;
+    let target = target_base + col;
+    portable_term_list_str_set(ref G_TERM_CHARS, target,
+      portable_term_list_str_get(ref G_TERM_CHARS, source, " "));
+    portable_term_list_int_set(ref G_TERM_STYLES, target,
+      portable_term_list_int_get(ref G_TERM_STYLES, source, 7 + (255 << 8)));
+    portable_term_list_int_set(ref G_TERM_FGRGB, target,
+      portable_term_list_int_get(ref G_TERM_FGRGB, source, 0));
+    portable_term_list_int_set(ref G_TERM_BGRGB, target,
+      portable_term_list_int_get(ref G_TERM_BGRGB, source, 0));
+    col = col + 1;
+  }
+}
+
+pub fn portable_term_tabs_reset(slot: int) {
+  let base = slot * TERMINAL_COLS;
+  let col = 0;
+  while col < TERMINAL_COLS {
+    let stop = 0;
+    if col > 0 && col % 8 == 0 { stop = 1; }
+    portable_term_list_int_set(ref G_TERM_TABS, base + col, stop);
+    col = col + 1;
+  }
+}
+
+pub fn portable_term_tab_get(slot: int, column: int) -> int {
+  if column < 0 || column >= TERMINAL_COLS { return 0; }
+  return portable_term_list_int_get(ref G_TERM_TABS,
+    slot * TERMINAL_COLS + column, 0);
+}
+
+pub fn portable_term_tab_set(slot: int, column: int, value: int) {
+  if column < 0 || column >= TERMINAL_COLS { return; }
+  portable_term_list_int_set(ref G_TERM_TABS,
+    slot * TERMINAL_COLS + column, value);
+}
+
+pub fn portable_term_default() -> PortableTerminal {
+  return PortableTerminal {
+    rows: TERMINAL_ROWS, cols: TERMINAL_COLS,
+    cursor_row: 0, cursor_col: 0, saved_row: 0, saved_col: 0,
+    fg: 7, bg: -1, fg_rgb: 0, bg_rgb: 0,
+    fg_direct: 0, fg_rgb_direct: 0, bg_rgb_direct: 0,
+    bold: 0, inverse: 0, bg_bright: 0, autowrap: 1, alternate: 0,
+    scroll_offset: 0, history_count: 0, last_char: "",
+    parser_state: 0, csi_buf: "",
+    primary_row: 0, primary_col: 0, primary_saved_row: 0,
+    primary_saved_col: 0, primary_offset: 0, primary_history_count: 0,
+  };
+}
+
+pub fn portable_term_reset_slot(slot: int) {
+  let t = portable_term_default();
+  set(ref G_TERMINALS, slot, t);
+  portable_term_tabs_reset(slot);
+  let row = 0;
+  while row < TERMINAL_ROWS {
+    portable_term_clear_row(slot, TERMINAL_GRID_BASE + row);
+    row = row + 1;
+  }
+}
+
+pub fn portable_term_style(t: PortableTerminal) -> int {
+  let background = t.bg;
+  if background < 0 { background = 255; }
+  let flags = 0;
+  if t.bold != 0 { flags = flags | 1; }
+  if t.inverse != 0 { flags = flags | 2; }
+  if t.bg_bright != 0 { flags = flags | 4; }
+  if t.fg_direct != 0 { flags = flags | 8; }
+  if t.fg_rgb_direct != 0 { flags = flags | 16; }
+  if t.bg_rgb_direct != 0 { flags = flags | 32; }
+  return t.fg | (background << 8) | (flags << 16);
+}
+
+pub fn portable_term_clear_range(slot: int, row_index: int, first: int, end: int) {
+  if row_index < 0 || row_index >= TERMINAL_ROWS { return; }
+  if first < 0 { first = 0; }
+  if end > TERMINAL_COLS { end = TERMINAL_COLS; }
+  if end <= first { return; }
+  let base = portable_term_cell_base(slot, TERMINAL_GRID_BASE + row_index);
+  let col = first;
+  while col < end {
+    let index = base + col;
+    portable_term_list_str_set(ref G_TERM_CHARS, index, " ");
+    portable_term_list_int_set(ref G_TERM_STYLES, index, 7 + (255 << 8));
+    portable_term_list_int_set(ref G_TERM_FGRGB, index, 0);
+    portable_term_list_int_set(ref G_TERM_BGRGB, index, 0);
+    col = col + 1;
+  }
+}
+
+pub fn portable_term_scroll_up(ref t: PortableTerminal, slot: int) {
+  if t.history_count < TERMINAL_SCROLLBACK {
+    portable_term_copy_row(slot, TERMINAL_GRID_BASE,
+      TERMINAL_HISTORY_BASE + t.history_count);
+    t.history_count = t.history_count + 1;
+  } else {
+    let r = 0;
+    while r < TERMINAL_SCROLLBACK - 1 {
+      portable_term_copy_row(slot, TERMINAL_HISTORY_BASE + r + 1,
+        TERMINAL_HISTORY_BASE + r);
+      r = r + 1;
+    }
+    portable_term_copy_row(slot, TERMINAL_GRID_BASE,
+      TERMINAL_HISTORY_BASE + TERMINAL_SCROLLBACK - 1);
+  }
+  let row = 1;
+  while row < TERMINAL_ROWS {
+    portable_term_copy_row(slot, TERMINAL_GRID_BASE + row,
+      TERMINAL_GRID_BASE + row - 1);
+    row = row + 1;
+  }
+  portable_term_clear_row(slot, TERMINAL_GRID_BASE + TERMINAL_ROWS - 1);
+  if t.scroll_offset > 0 {
+    t.scroll_offset = t.scroll_offset + 1;
+    if t.scroll_offset > t.history_count { t.scroll_offset = t.history_count; }
+  }
+}
+
+pub fn portable_term_linefeed(ref t: PortableTerminal, slot: int) {
+  if t.cursor_row < t.rows - 1 {
+    t.cursor_row = t.cursor_row + 1;
+  } else {
+    portable_term_scroll_up(ref t, slot);
+  }
+}
+
+pub fn portable_term_tab_forward(ref t: PortableTerminal, slot: int, amount: int) {
+  let step = 0;
+  while step < amount {
+    let column = t.cursor_col + 1;
+    while column < t.cols && portable_term_tab_get(slot, column) == 0 {
+      column = column + 1;
+    }
+    if column < t.cols { t.cursor_col = column; }
+    else { t.cursor_col = t.cols - 1; }
+    step = step + 1;
+  }
+}
+
+pub fn portable_term_tab_backward(ref t: PortableTerminal, slot: int, amount: int) {
+  let step = 0;
+  while step < amount {
+    let column = t.cursor_col - 1;
+    while column > 0 && portable_term_tab_get(slot, column) == 0 {
+      column = column - 1;
+    }
+    if column > 0 && portable_term_tab_get(slot, column) == 0 { column = 0; }
+    if column < 0 { column = 0; }
+    t.cursor_col = column;
+    step = step + 1;
+  }
+}
+
+pub fn portable_term_set_cursor(ref t: PortableTerminal, row: int, column: int) {
+  if row < 0 { row = 0; }
+  if row >= t.rows { row = t.rows - 1; }
+  if column < 0 { column = 0; }
+  if column >= t.cols { column = t.cols - 1; }
+  t.cursor_row = row;
+  t.cursor_col = column;
+}
+
+pub fn portable_term_use_alternate(ref t: PortableTerminal, slot: int,
+    enabled: int) {
+  if enabled != 0 {
+    if t.alternate != 0 { return; }
+    t.primary_row = t.cursor_row;
+    t.primary_col = t.cursor_col;
+    t.primary_saved_row = t.saved_row;
+    t.primary_saved_col = t.saved_col;
+    t.primary_offset = t.scroll_offset;
+    t.primary_history_count = t.history_count;
+    let row = 0;
+    while row < TERMINAL_ROWS {
+      portable_term_copy_row(slot, TERMINAL_GRID_BASE + row,
+        TERMINAL_PRIMARY_GRID_BASE + row);
+      row = row + 1;
+    }
+    let h = 0;
+    while h < t.history_count {
+      portable_term_copy_row(slot, TERMINAL_HISTORY_BASE + h,
+        TERMINAL_PRIMARY_HISTORY_BASE + h);
+      h = h + 1;
+    }
+    let r = 0;
+    while r < TERMINAL_ROWS {
+      portable_term_clear_row(slot, TERMINAL_GRID_BASE + r);
+      r = r + 1;
+    }
+    t.history_count = 0;
+    t.cursor_row = 0;
+    t.cursor_col = 0;
+    t.saved_row = 0;
+    t.saved_col = 0;
+    t.scroll_offset = 0;
+    t.alternate = 1;
+  } else if t.alternate != 0 {
+    let row = 0;
+    while row < TERMINAL_ROWS {
+      portable_term_copy_row(slot, TERMINAL_PRIMARY_GRID_BASE + row,
+        TERMINAL_GRID_BASE + row);
+      row = row + 1;
+    }
+    let h = 0;
+    while h < t.primary_history_count {
+      portable_term_copy_row(slot, TERMINAL_PRIMARY_HISTORY_BASE + h,
+        TERMINAL_HISTORY_BASE + h);
+      h = h + 1;
+    }
+    t.history_count = t.primary_history_count;
+    t.cursor_row = t.primary_row;
+    t.cursor_col = t.primary_col;
+    t.saved_row = t.primary_saved_row;
+    t.saved_col = t.primary_saved_col;
+    t.scroll_offset = t.primary_offset;
+    t.alternate = 0;
+  }
+}
+
+pub fn portable_term_sgr_default(ref t: PortableTerminal) {
+  t.fg = 7;
+  t.bg = -1;
+  t.fg_rgb = 0;
+  t.bg_rgb = 0;
+  t.fg_direct = 0;
+  t.fg_rgb_direct = 0;
+  t.bg_rgb_direct = 0;
+  t.bold = 0;
+  t.inverse = 0;
+  t.bg_bright = 0;
+}
+
+pub fn portable_term_csi(ref t: PortableTerminal, slot: int, command: int) {
+  let raw = t.csi_buf;
+  t.csi_buf = "";
+  let private_mode = 0;
+  if len(raw) > 0 && byte_at(raw, 0) == 63 {
+    private_mode = 1;
+    raw = raw[1 .. len(raw)];
+  }
+  let params = List[int]();
+  if len(raw) > 0 {
+    let parts = text_split_all(raw, ";");
+    let i = 0;
+    while i < len(parts) {
+      let value = 0;
+      match text_to_int(get(ref parts, i)) {
+        Option.Some(number) => { value = number; }
+        Option.None => { value = 0; }
+      }
+      push(ref params, value);
+      i = i + 1;
+    }
+  }
+  let count = len(params);
+  let amount = 1;
+  if count > 0 && get(ref params, 0) > 0 { amount = get(ref params, 0); }
+  if command == 65 {
+    portable_term_set_cursor(ref t, t.cursor_row - amount, t.cursor_col);
+  } else if command == 66 {
+    portable_term_set_cursor(ref t, t.cursor_row + amount, t.cursor_col);
+  } else if command == 67 {
+    portable_term_set_cursor(ref t, t.cursor_row, t.cursor_col + amount);
+  } else if command == 68 {
+    portable_term_set_cursor(ref t, t.cursor_row, t.cursor_col - amount);
+  } else if command == 69 {
+    portable_term_set_cursor(ref t, t.cursor_row + amount, 0);
+  } else if command == 70 {
+    portable_term_set_cursor(ref t, t.cursor_row - amount, 0);
+  } else if command == 71 || command == 96 {
+    portable_term_set_cursor(ref t, t.cursor_row, amount - 1);
+  } else if command == 72 || command == 102 {
+    let row = 1;
+    let column = 1;
+    if count > 0 && get(ref params, 0) > 0 { row = get(ref params, 0); }
+    if count > 1 && get(ref params, 1) > 0 { column = get(ref params, 1); }
+    portable_term_set_cursor(ref t, row - 1, column - 1);
+  } else if command == 73 {
+    portable_term_tab_forward(ref t, slot, amount);
+  } else if command == 90 {
+    portable_term_tab_backward(ref t, slot, amount);
+  } else if command == 103 {
+    let mode = 0;
+    if count > 0 { mode = get(ref params, 0); }
+    if mode == 0 {
+      portable_term_tab_set(slot, t.cursor_col, 0);
+    } else if mode == 3 {
+      let c = 0;
+      while c < t.cols {
+        portable_term_tab_set(slot, c, 0);
+        c = c + 1;
+      }
+    }
+  } else if command == 98 {
+    let repeat = amount;
+    let step = 0;
+    while step < repeat && len(t.last_char) > 0 {
+      let ch = t.last_char;
+      if t.cursor_col >= t.cols {
+        if t.autowrap != 0 {
+          t.cursor_col = 0;
+          portable_term_linefeed(ref t, slot);
+        } else {
+          t.cursor_col = t.cols - 1;
+        }
+      }
+      let index = portable_term_cell_base(slot,
+        TERMINAL_GRID_BASE + t.cursor_row) + t.cursor_col;
+      portable_term_list_str_set(ref G_TERM_CHARS, index, ch);
+      portable_term_list_int_set(ref G_TERM_STYLES, index,
+        portable_term_style(t));
+      portable_term_list_int_set(ref G_TERM_FGRGB, index, t.fg_rgb);
+      portable_term_list_int_set(ref G_TERM_BGRGB, index, t.bg_rgb);
+      t.cursor_col = t.cursor_col + 1;
+      step = step + 1;
+    }
+  } else if command == 74 {
+    let mode = 0;
+    if count > 0 { mode = get(ref params, 0); }
+    if mode == 2 || mode == 3 {
+      let r = 0;
+      while r < t.rows {
+        portable_term_clear_range(slot, r, 0, t.cols);
+        r = r + 1;
+      }
+    } else if mode == 0 {
+      portable_term_clear_range(slot, t.cursor_row, t.cursor_col, t.cols);
+      let r = t.cursor_row + 1;
+      while r < t.rows {
+        portable_term_clear_range(slot, r, 0, t.cols);
+        r = r + 1;
+      }
+    } else if mode == 1 {
+      let r = 0;
+      while r < t.cursor_row {
+        portable_term_clear_range(slot, r, 0, t.cols);
+        r = r + 1;
+      }
+      portable_term_clear_range(slot, t.cursor_row, 0, t.cursor_col + 1);
+    }
+  } else if command == 75 {
+    let mode = 0;
+    if count > 0 { mode = get(ref params, 0); }
+    if mode == 0 {
+      portable_term_clear_range(slot, t.cursor_row, t.cursor_col, t.cols);
+    } else if mode == 1 {
+      portable_term_clear_range(slot, t.cursor_row, 0, t.cursor_col + 1);
+    } else if mode == 2 {
+      portable_term_clear_range(slot, t.cursor_row, 0, t.cols);
+    }
+  } else if command == 109 {
+    if count == 0 { portable_term_sgr_default(ref t); }
+    let i = 0;
+    while i < count {
+      let value = get(ref params, i);
+      if value == 0 {
+        portable_term_sgr_default(ref t);
+      } else if value == 1 {
+        t.bold = 1;
+      } else if value == 22 {
+        t.bold = 0;
+      } else if value == 7 {
+        t.inverse = 1;
+      } else if value == 27 {
+        t.inverse = 0;
+      } else if value >= 30 && value <= 37 {
+        t.fg = value - 30;
+        t.fg_rgb = 0;
+        t.fg_direct = 0;
+        t.fg_rgb_direct = 0;
+      } else if value >= 90 && value <= 97 {
+        t.fg = value - 90;
+        t.fg_rgb = 0;
+        t.fg_direct = 0;
+        t.fg_rgb_direct = 0;
+        t.bold = 1;
+      } else if value >= 40 && value <= 47 {
+        t.bg = value - 40;
+        t.bg_rgb = 0;
+        t.bg_rgb_direct = 0;
+        t.bg_bright = 0;
+      } else if value >= 100 && value <= 107 {
+        t.bg = value - 100;
+        t.bg_rgb = 0;
+        t.bg_rgb_direct = 0;
+        t.bg_bright = 1;
+      } else if value == 38 || value == 48 {
+        if i + 4 < count && get(ref params, i + 1) == 2 {
+          let r = get(ref params, i + 2);
+          let g = get(ref params, i + 3);
+          let b = get(ref params, i + 4);
+          if r >= 0 && r <= 255 && g >= 0 && g <= 255 &&
+             b >= 0 && b <= 255 {
+            let rgb = r | (g << 8) | (b << 16);
+            if value == 38 {
+              t.fg_rgb = rgb;
+              t.fg_rgb_direct = 1;
+              t.fg_direct = 1;
+            } else {
+              t.bg_rgb = rgb;
+              t.bg_rgb_direct = 1;
+              t.bg = 255;
+              t.bg_bright = 0;
+            }
+            i = i + 4;
+          }
+        } else if i + 2 < count && get(ref params, i + 1) == 5 {
+          let index = get(ref params, i + 2);
+          if index >= 0 && index <= 255 {
+            if value == 38 {
+              t.fg = index;
+              t.fg_rgb = 0;
+              t.fg_direct = 1;
+              t.fg_rgb_direct = 0;
+            } else {
+              t.bg = index;
+              t.bg_rgb = 0;
+              t.bg_rgb_direct = 0;
+              t.bg_bright = 0;
+            }
+            i = i + 2;
+          }
+        }
+      } else if value == 39 {
+        t.fg = 7;
+        t.fg_rgb = 0;
+        t.fg_direct = 0;
+        t.fg_rgb_direct = 0;
+      } else if value == 49 {
+        t.bg = -1;
+        t.bg_rgb = 0;
+        t.bg_bright = 0;
+        t.bg_rgb_direct = 0;
+      }
+      i = i + 1;
+    }
+  } else if command == 104 || command == 108 {
+    let enabled = 0;
+    if command == 104 { enabled = 1; }
+    let i = 0;
+    while i < count {
+      let mode = get(ref params, i);
+      if mode == 7 { t.autowrap = enabled; }
+      if (mode == 47 || mode == 1047 || mode == 1049) && private_mode != 0 {
+        portable_term_use_alternate(ref t, slot, enabled);
+      }
+      i = i + 1;
+    }
+  } else if command == 115 {
+    t.saved_row = t.cursor_row;
+    t.saved_col = t.cursor_col;
+  } else if command == 117 {
+    portable_term_set_cursor(ref t, t.saved_row, t.saved_col);
+  }
+}
+
+pub fn portable_term_decode_utf8(text: string, index: int, ref advance: int) -> string {
+  let b = byte_at(text, index);
+  if b < 0x80 {
+    advance = 1;
+    return text[index .. index + 1];
+  }
+  if (b & 0xE0) == 0xC0 && index + 1 < len(text) &&
+     (byte_at(text, index + 1) & 0xC0) == 0x80 {
+    advance = 2;
+    return text[index .. index + 2];
+  }
+  if (b & 0xF0) == 0xE0 && index + 2 < len(text) &&
+     (byte_at(text, index + 1) & 0xC0) == 0x80 &&
+     (byte_at(text, index + 2) & 0xC0) == 0x80 {
+    advance = 3;
+    return text[index .. index + 3];
+  }
+  if (b & 0xF8) == 0xF0 && index + 3 < len(text) &&
+     (byte_at(text, index + 1) & 0xC0) == 0x80 &&
+     (byte_at(text, index + 2) & 0xC0) == 0x80 &&
+     (byte_at(text, index + 3) & 0xC0) == 0x80 {
+    advance = 4;
+    return text[index .. index + 4];
+  }
+  advance = 1;
+  return "";
+}
+
+pub fn portable_term_put(ref t: PortableTerminal, slot: int, ch: string) {
+  if len(ch) == 0 { return; }
+  if t.cursor_row < 0 { t.cursor_row = 0; }
+  if t.cursor_row >= t.rows { t.cursor_row = t.rows - 1; }
+  if t.cursor_col >= t.cols {
+    if t.autowrap != 0 {
+      t.cursor_col = 0;
+      portable_term_linefeed(ref t, slot);
+    } else {
+      t.cursor_col = t.cols - 1;
+    }
+  }
+  if t.cursor_col < 0 { t.cursor_col = 0; }
+  let index = portable_term_cell_base(slot,
+    TERMINAL_GRID_BASE + t.cursor_row) + t.cursor_col;
+  portable_term_list_str_set(ref G_TERM_CHARS, index, ch);
+  portable_term_list_int_set(ref G_TERM_STYLES, index,
+    portable_term_style(t));
+  portable_term_list_int_set(ref G_TERM_FGRGB, index, t.fg_rgb);
+  portable_term_list_int_set(ref G_TERM_BGRGB, index, t.bg_rgb);
+  t.last_char = ch;
+  t.cursor_col = t.cursor_col + 1;
+}
+
+pub fn portable_term_feed_text(ref t: PortableTerminal, slot: int, text: string) {
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if t.parser_state == 3 {
+      if b == 27 {
+        t.parser_state = 4;
+      } else if b == 24 || b == 26 || b == 7 {
+        t.parser_state = 0;
+      }
+      i = i + 1;
+      continue;
+    }
+    if t.parser_state == 4 {
+      if b == 92 {
+        t.parser_state = 0;
+      } else if b != 27 {
+        t.parser_state = 3;
+      }
+      i = i + 1;
+      continue;
+    }
+    if t.parser_state == 2 {
+      if b == 27 {
+        t.parser_state = 1;
+        i = i + 1;
+        continue;
+      }
+      if b >= 0x40 && b <= 0x7E {
+        portable_term_csi(ref t, slot, b);
+        t.parser_state = 0;
+        i = i + 1;
+        continue;
+      }
+      if len(t.csi_buf) < 64 {
+        t.csi_buf = t.csi_buf + str(rune(b));
+      }
+      i = i + 1;
+      continue;
+    }
+    if t.parser_state == 5 {
+      t.parser_state = 0;
+      i = i + 1;
+      continue;
+    }
+    if t.parser_state == 1 {
+      if b == 91 {
+        t.parser_state = 2;
+        t.csi_buf = "";
+      } else if b == 93 || b == 80 || b == 88 || b == 94 || b == 95 {
+        t.parser_state = 3;
+      } else if b == 55 {
+        t.saved_row = t.cursor_row;
+        t.saved_col = t.cursor_col;
+        t.parser_state = 0;
+      } else if b == 56 {
+        portable_term_set_cursor(ref t, t.saved_row, t.saved_col);
+        t.parser_state = 0;
+      } else if b == 72 {
+        portable_term_tab_set(slot, t.cursor_col, 1);
+        t.parser_state = 0;
+      } else if b == 99 {
+        let slot_reset = slot;
+        portable_term_reset_slot(slot_reset);
+        t = portable_term_default();
+      } else if b == 68 {
+        portable_term_linefeed(ref t, slot);
+        t.parser_state = 0;
+      } else if b == 77 {
+        if t.cursor_row > 0 { t.cursor_row = t.cursor_row - 1; }
+        t.parser_state = 0;
+      } else if b == 69 {
+        t.cursor_col = 0;
+        portable_term_linefeed(ref t, slot);
+        t.parser_state = 0;
+      } else if b == 40 || b == 41 || b == 42 || b == 43 || b == 45 ||
+                b == 46 || b == 47 {
+        t.parser_state = 5;
+      } else {
+        t.parser_state = 0;
+      }
+      i = i + 1;
+      continue;
+    }
+    if b == 27 {
+      t.parser_state = 1;
+      i = i + 1;
+      continue;
+    }
+    if b == 13 {
+      t.cursor_col = 0;
+      i = i + 1;
+      continue;
+    }
+    if b == 10 {
+      portable_term_linefeed(ref t, slot);
+      i = i + 1;
+      continue;
+    }
+    if b == 8 {
+      if t.cursor_col > 0 { t.cursor_col = t.cursor_col - 1; }
+      i = i + 1;
+      continue;
+    }
+    if b == 9 {
+      portable_term_tab_forward(ref t, slot, 1);
+      i = i + 1;
+      continue;
+    }
+    if b < 32 || b == 127 {
+      i = i + 1;
+      continue;
+    }
+    let advance = 1;
+    let ch = portable_term_decode_utf8(text, i, ref advance);
+    if len(ch) > 0 { portable_term_put(ref t, slot, ch); }
+    i = i + advance;
+  }
+}
+
+pub fn portable_term_visible_row(t: PortableTerminal, row: int) -> int {
+  let count = t.history_count;
+  let global_row = count - t.scroll_offset + row;
+  if global_row < count {
+    if global_row < 0 { global_row = 0; }
+    return TERMINAL_HISTORY_BASE + global_row;
+  }
+  let live = global_row - count;
+  if live < 0 { live = 0; }
+  if live >= t.rows { live = t.rows - 1; }
+  return TERMINAL_GRID_BASE + live;
+}
+
+pub fn portable_terminal_key_sequence(character: int) -> string {
+  if character == 13 || character == 10 { return str(rune(13)); }
+  if character == 8 || character == 127 { return str(rune(127)); }
+  if character == 9 { return str(rune(9)); }
+  if character == 27 { return str(rune(27)); }
+  if character == 0xFF52 { return str(rune(27)) + "[A"; }
+  if character == 0xFF54 { return str(rune(27)) + "[B"; }
+  if character == 0xFF53 { return str(rune(27)) + "[C"; }
+  if character == 0xFF51 { return str(rune(27)) + "[D"; }
+  if character == 0xFF50 { return str(rune(27)) + "[H"; }
+  if character == 0xFF57 { return str(rune(27)) + "[F"; }
+  if character > 0 { return str(rune(character)); }
+  return "";
+}

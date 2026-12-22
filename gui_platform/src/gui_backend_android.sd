@@ -1,0 +1,216 @@
+// gui_backend_android.sd — UI7 Android backend over the shared gui_core /
+// gui_mobile model. Pure Seed (no Java/UIKit-specific raster): lifecycle,
+// surface resize, touch/key/IME dispatch, frame draining and tree rendering
+// all stay in the portable model; a host only forwards callbacks and presents
+// the rendered canvas or reads the checksum.
+
+import "../../gui_core/src/gui_core.sd";
+import "../../gui_core/src/gui_mobile.sd";
+
+pub struct GuiAndroidBackend {
+  width: int;
+  height: int;
+  density: int;
+  slop: int;
+  window: int;
+  background: int;
+  text_color: int;
+  last_lifecycle: int;
+  last_touches: int;
+  last_target: int;
+  last_action: int;
+  last_gesture: int;
+  last_key: int;
+  last_char: int;
+  last_imes: int;
+  last_ime_cursor: int;
+  last_ime_text: string;
+  tap_event: int;
+  painted: int;
+  checksum: int;
+}
+
+pub fn gui_backend_android_new(width: int, height: int, density: int,
+    slop: int) -> GuiAndroidBackend {
+  let w = width;
+  let h = height;
+  let d = density;
+  let s = slop;
+  if w < 1 { w = 1; }
+  if w > 16384 { w = 16384; }
+  if h < 1 { h = 1; }
+  if h > 16384 { h = 16384; }
+  if d < 1 { d = 160; }
+  if d > 1000 { d = 1000; }
+  if s < 0 { s = 4; }
+  if s > 256 { s = 256; }
+  return GuiAndroidBackend {
+    width: w, height: h, density: d, slop: s, window: 0,
+    background: 0x101820, text_color: 0xFFFFFF,
+    last_lifecycle: 0 - 1, last_touches: 0, last_target: 0,
+    last_action: 0 - 1, last_gesture: 0, last_key: 0 - 1, last_char: 0,
+    last_imes: 0, last_ime_cursor: 0, last_ime_text: "",
+    tap_event: 0, painted: 0, checksum: 0 - 1,
+  };
+}
+
+pub fn gui_backend_android_set_theme(ref b: GuiAndroidBackend,
+    background: int, text_color: int) {
+  b.background = background;
+  b.text_color = text_color;
+}
+
+pub fn gui_backend_android_create_window(ref b: GuiAndroidBackend,
+    ref s: GuiState, title: string) -> Result[int, string] {
+  if b.window > 0 {
+    return Result.Err("Android backend already has a window");
+  }
+  match gui_core_window_create(ref s, title, b.width, b.height) {
+    Result.Ok(win) => {
+      b.window = win;
+      return Result.Ok(win);
+    }
+    Result.Err(e) => { return Result.Err(e); }
+  }
+  return Result.Err("Android window creation failed");
+}
+
+pub fn gui_backend_android_lifecycle(ref b: GuiAndroidBackend,
+    ref lc: GuiLifecycle, ref q: GuiMobileQueue, event: int) -> bool {
+  if !gui_mobile_dispatch_lifecycle(ref lc, ref q, event) { return false; }
+  b.last_lifecycle = event;
+  return true;
+}
+
+pub fn gui_backend_android_surface(ref b: GuiAndroidBackend,
+    ref lc: GuiLifecycle, ref t: GuiTouchState, ref s: GuiState,
+    width: int, height: int, density: int) -> bool {
+  if !gui_mobile_surface(ref lc, ref t, width, height, density) {
+    return false;
+  }
+  if b.window > 0 {
+    match gui_core_window_resize(ref s, b.window, width, height) {
+      Result.Ok(_) => { }
+      Result.Err(_) => { return false; }
+    }
+  }
+  b.width = width;
+  b.height = height;
+  b.density = density;
+  return true;
+}
+
+pub fn gui_backend_android_touch(ref b: GuiAndroidBackend,
+    ref t: GuiTouchState, ref q: GuiMobileQueue, action: int, id: int,
+    x: int, y: int) -> int {
+  return gui_mobile_dispatch_touch(ref t, ref q, action, id, x, y, b.width,
+    b.height, b.slop);
+}
+
+pub fn gui_backend_android_key(ref b: GuiAndroidBackend,
+    ref q: GuiMobileQueue, keycode: int, codepoint: int) -> bool {
+  return gui_mobile_dispatch_key(ref q, keycode, codepoint);
+}
+
+pub fn gui_backend_android_ime(ref b: GuiAndroidBackend,
+    ref q: GuiMobileQueue, cursor: int, text: string) -> bool {
+  return gui_mobile_dispatch_ime(ref q, cursor, text);
+}
+
+// Drain one frame through gui_mobile_frame. A tap applies the target's
+// focus/activate semantic actions (button activation queues the shared model
+// event); an IME update applies to the focused editable widget.
+pub fn gui_backend_android_tick(ref b: GuiAndroidBackend, ref s: GuiState,
+    ref lc: GuiLifecycle, ref t: GuiTouchState, ref q: GuiMobileQueue,
+    ref g: GuiGestureTracker, now_ms: int,
+    threshold_ms: int) -> GuiMobileFrame {
+  let frame = gui_mobile_frame(ref s, ref lc, ref t, ref q, ref g, b.window,
+    b.density, now_ms, threshold_ms, b.slop);
+  b.last_lifecycle = frame.lifecycle_event;
+  b.last_touches = frame.touches;
+  b.last_target = frame.target;
+  b.last_action = frame.action;
+  b.last_gesture = frame.gesture;
+  b.last_key = frame.key;
+  b.last_char = frame.char;
+  b.last_imes = frame.imes;
+  b.last_ime_cursor = frame.ime_cursor;
+  b.last_ime_text = frame.ime_text;
+  b.tap_event = 0;
+  if frame.gesture == GUI_TOUCH_TAP &&
+     frame.action == GUI_MOBILE_TOUCH_UP && frame.target != 0 &&
+     frame.forwarded == 0 {
+    match gui_core_widget_perform_action(ref s, frame.target,
+        GUI_SEMANTIC_ACTION_FOCUS) {
+      Result.Ok(ev) => { if ev != 0 { b.tap_event = ev; } }
+      Result.Err(_) => { }
+    }
+    match gui_core_widget_perform_action(ref s, frame.target,
+        GUI_SEMANTIC_ACTION_ACTIVATE) {
+      Result.Ok(ev) => { if ev != 0 { b.tap_event = ev; } }
+      Result.Err(_) => { }
+    }
+  }
+  if frame.imes > 0 && b.window > 0 {
+    let focused = 0;
+    match gui_core_focused(ref s, b.window) {
+      Result.Ok(v) => { focused = v; }
+      Result.Err(_) => { focused = 0; }
+    }
+    if focused != 0 {
+      if len(frame.ime_text) > 0 {
+        match gui_core_widget_ime_set_preedit(ref s, focused,
+            frame.ime_text, frame.ime_cursor) {
+          Result.Ok(_) => { }
+          Result.Err(_) => { }
+        }
+      } else {
+        match gui_core_widget_ime_cancel(ref s, focused) {
+          Result.Ok(_) => { }
+          Result.Err(_) => { }
+        }
+      }
+    }
+  }
+  return frame;
+}
+
+// Render the bound window through gui_core_render_tree_text and checksum the
+// resulting canvas deterministically (same 31-multiplier checksum as the other
+// Seed Garden tree renderers). Returns painted widget count or -1.
+pub fn gui_backend_android_render(ref b: GuiAndroidBackend, ref s: GuiState,
+    ref c: GuiCanvas) -> int {
+  if b.window < 1 {
+    b.painted = 0;
+    b.checksum = 0 - 1;
+    return 0 - 1;
+  }
+  let painted = gui_core_render_tree_text(ref s, b.window, ref c, b.background,
+    b.text_color);
+  if painted < 0 {
+    b.painted = 0;
+    b.checksum = 0 - 1;
+    return painted;
+  }
+  let checksum = 17;
+  let width = gui_canvas_width(ref c);
+  let height = gui_canvas_height(ref c);
+  let py = 0;
+  while py < height {
+    let px = 0;
+    while px < width {
+      let pixel = gui_canvas_pixel(ref c, px, py);
+      if pixel < 0 {
+        b.painted = painted;
+        b.checksum = 0 - 1;
+        return 0 - 1;
+      }
+      checksum = (checksum * 31 + pixel) % 1000000007;
+      px = px + 1;
+    }
+    py = py + 1;
+  }
+  b.painted = painted;
+  b.checksum = checksum;
+  return painted;
+}

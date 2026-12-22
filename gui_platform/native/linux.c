@@ -140,7 +140,7 @@ int64_t sgp_window_create(int64_t platform, int64_t parent, int64_t x,
   if (height < 1) height = 1;
   Window window = XCreateSimpleWindow(d, host, (int)x, (int)y,
       (unsigned int)width, (unsigned int)height, 0, 0, 0xffffff);
-  XSelectInput(d, window, ExposureMask | StructureNotifyMask |
+  XSelectInput(d, window, ExposureMask | StructureNotifyMask | FocusChangeMask |
       ButtonPressMask | ButtonReleaseMask | PointerMotionMask | KeyPressMask);
   sgp_acc_node_create((int64_t)(uintptr_t)window,
     parent == 0 ? 0 : (int64_t)(uintptr_t)parent, parent == 0);
@@ -226,6 +226,7 @@ int64_t sgp_window_focus(int64_t platform, int64_t window) {
   Display *d = (Display *)(uintptr_t)platform;
   XSetInputFocus(d, (Window)(uintptr_t)window, RevertToPointerRoot,
                  CurrentTime);
+  sgp_acc_node_active((int64_t)(uintptr_t)window, 1);
   XFlush(d);
   return 0;
 }
@@ -271,6 +272,31 @@ int64_t sgp_window_accessible_text(int64_t platform, int64_t window,
                                    int64_t caret) {
   (void)platform;
   return sgp_acc_node_text(window, (const char *)text, length, (int)caret);
+}
+
+int64_t sgp_window_accessible_styles(int64_t platform, int64_t window,
+                                     const uint8_t *packed, int64_t length) {
+  (void)platform;
+  return sgp_acc_node_styles(window, (const char *)packed, length);
+}
+
+int64_t sgp_window_accessible_items(int64_t platform, int64_t window,
+                                    const uint8_t *packed, int64_t length) {
+  (void)platform;
+  return sgp_acc_node_items(window, (const char *)packed, length);
+}
+
+int64_t sgp_window_accessible_scroll(int64_t platform, int64_t window,
+                                     int64_t top, int64_t left) {
+  (void)platform;
+  return sgp_acc_node_text_scroll(window, (int)top, (int)left);
+}
+
+int64_t sgp_window_accessible_relations(int64_t platform, int64_t window,
+                                        const uint8_t *packed,
+                                        int64_t length) {
+  (void)platform;
+  return sgp_acc_node_relations(window, (const char *)packed, length);
 }
 
 int64_t sgp_event_ime_text(int64_t platform, uint8_t *out, int64_t capacity) {
@@ -623,6 +649,106 @@ int64_t sgp_text_width(int64_t platform, const uint8_t *text, int64_t length) {
   return (int64_t)sgp_text_width_px((const char *)text, (int)length, 0);
 }
 
+static int sgp_extract_text_run(const uint8_t *packed, int64_t length,
+    int header, const char **family, const char **text, int *text_length) {
+  if (packed == 0 || length <= header + 1) return 0;
+  const uint8_t *base = packed + header;
+  int64_t available = length - header;
+  int64_t family_length = 0;
+  while (family_length < available && base[family_length] != 0)
+    family_length++;
+  if (family_length <= 0 || family_length >= 64 ||
+      family_length + 1 >= available) return 0;
+  int64_t body_length = available - family_length - 1;
+  if (body_length <= 0 || body_length > 65535) return 0;
+  *family = (const char *)base;
+  *text = (const char *)(base + family_length + 1);
+  *text_length = (int)body_length;
+  return 1;
+}
+
+int64_t sgp_text_run_width(int64_t platform, const uint8_t *packed,
+                           int64_t length) {
+  (void)platform;
+  if (packed == 0 || length < 12 + 2) return -1;
+  int size = (int)sgp_unpack_i32(packed + 0);
+  int weight = (int)sgp_unpack_i32(packed + 4);
+  int flags = (int)sgp_unpack_i32(packed + 8);
+  const char *family = 0;
+  const char *text = 0;
+  int text_length = 0;
+  if (size < 1 || size > 256 || weight < 1 || weight > 1000 ||
+      flags < 0 || flags > 7 ||
+      !sgp_extract_text_run(packed, length, 12, &family, &text,
+        &text_length)) return -1;
+  int width = sgp_text_styled_width_px(text, text_length, family, size,
+    weight, (flags & 1) != 0);
+  if (width < 0) width = text_length * 8;
+  return (int64_t)width;
+}
+
+int64_t sgp_window_text_run(int64_t platform, int64_t window,
+                            const uint8_t *packed, int64_t length) {
+  if (packed == 0 || length < 24 + 2) return -1;
+  int x = (int)sgp_unpack_i32(packed + 0);
+  int y = (int)sgp_unpack_i32(packed + 4);
+  int64_t rgb = sgp_unpack_i32(packed + 8) & 0xFFFFFF;
+  int size = (int)sgp_unpack_i32(packed + 12);
+  int weight = (int)sgp_unpack_i32(packed + 16);
+  int flags = (int)sgp_unpack_i32(packed + 20);
+  const char *family = 0;
+  const char *text = 0;
+  int text_length = 0;
+  if (size < 1 || size > 256 || weight < 1 || weight > 1000 ||
+      flags < 0 || flags > 7 ||
+      !sgp_extract_text_run(packed, length, 24, &family, &text,
+        &text_length)) return -1;
+  Display *d = (Display *)(uintptr_t)platform;
+  Window w = (Window)(uintptr_t)window;
+  int screen = DefaultScreen(d);
+  double red = (double)((rgb >> 16) & 255) / 255.0;
+  double green = (double)((rgb >> 8) & 255) / 255.0;
+  double blue = (double)(rgb & 255) / 255.0;
+  if (sgp_text_ready()) {
+    XWindowAttributes attributes;
+    if (XGetWindowAttributes(d, w, &attributes) && attributes.width > 0 &&
+        attributes.height > 0) {
+      cairo_surface_t *surface = cairo_xlib_surface_create(d, w,
+        DefaultVisual(d, screen), attributes.width, attributes.height);
+      if (surface != 0) {
+        cairo_t *cr = cairo_create(surface);
+        if (cr != 0) {
+          cairo_set_source_rgb(cr, red, green, blue);
+          int shaped = sgp_text_draw_styled_cairo(cr, x, y, text,
+            text_length, family, size, weight, (flags & 1) != 0,
+            (flags & 2) != 0, (flags & 4) != 0, 0);
+          cairo_destroy(cr);
+          cairo_surface_flush(surface);
+          cairo_surface_destroy(surface);
+          if (shaped == 0) {
+            XFlush(d);
+            return 0;
+          }
+        } else {
+          cairo_surface_destroy(surface);
+        }
+      }
+    }
+  }
+  sgp_window_text_rgb_impl(platform, window, x, y, rgb,
+    (const uint8_t *)text, text_length);
+  if ((flags & 6) != 0) {
+    GC gc = XCreateGC(d, w, 0, 0);
+    XSetForeground(d, gc, (unsigned long)(rgb & 0xFFFFFF));
+    int width = text_length * 8;
+    if ((flags & 2) != 0) XFillRectangle(d, w, gc, x, y + 2, width, 1);
+    if ((flags & 4) != 0) XFillRectangle(d, w, gc, x, y - 5, width, 1);
+    XFreeGC(d, gc);
+    XFlush(d);
+  }
+  return 0;
+}
+
 /* Returns a Seed event kind, or 0 for presentation-only X events. */
 int64_t sgp_next_event(int64_t platform) {
   Display *d = (Display *)(uintptr_t)platform;
@@ -696,6 +822,20 @@ int64_t sgp_next_event(int64_t platform) {
       continue;
     }
     switch (event.type) {
+      case FocusIn:
+        sgp_acc_node_active((int64_t)(uintptr_t)event.xfocus.window, 1);
+        break;
+      case FocusOut: {
+        Window focus = None;
+        int revert = 0;
+        XGetInputFocus(d, &focus, &revert);
+        if (focus == None ||
+            !sgp_acc_xid_same_top((int64_t)(uintptr_t)focus,
+              (int64_t)(uintptr_t)event.xfocus.window)) {
+          sgp_acc_node_active((int64_t)(uintptr_t)event.xfocus.window, 0);
+        }
+        break;
+      }
       case ButtonPress:
         last_window = (int64_t)(uintptr_t)event.xbutton.window;
         last_x = event.xbutton.x;
@@ -745,8 +885,14 @@ int64_t sgp_next_event(int64_t platform) {
         else if ((event.xkey.state & ControlMask) != 0 &&
                  (keysym == XK_x || keysym == XK_X)) last_char = 24;
         else if (keysym == XK_BackSpace) last_char = 8;
-        else last_char = (int64_t)utf8_first_codepoint(
+        else if (count > 0) last_char = (int64_t)utf8_first_codepoint(
             (const unsigned char *)buffer, count);
+        else if (keysym == XK_Down || keysym == XK_Up ||
+                 keysym == XK_Left || keysym == XK_Right ||
+                 keysym == XK_Home || keysym == XK_End ||
+                 keysym == XK_Page_Up || keysym == XK_Page_Down)
+          last_char = (int64_t)keysym;
+        else last_char = 0;
         return 4;
       }
       case ClientMessage:
