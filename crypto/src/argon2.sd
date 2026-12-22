@@ -198,12 +198,10 @@ struct Argon2Ctx {
   scratch2: int;
 }
 
-// The GB gadget of the Argon2 permutation P (RFC 9106 section 3.6).
-fn argon2_gb(addr: int, a: int, b: int, c: int, d: int) {
-  let pa = addr + a * 8;
-  let pb = addr + b * 8;
-  let pc = addr + c * 8;
-  let pd = addr + d * 8;
+// The GB gadget of the Argon2 permutation P (RFC 9106 section 3.6). The four
+// word addresses arrive precomputed: at every call site the offsets are
+// constants, so the address arithmetic folds away.
+fn argon2_gb(pa: int, pb: int, pc: int, pd: int) {
   let va = 0;
   let vb = 0;
   let vc = 0;
@@ -214,14 +212,20 @@ fn argon2_gb(addr: int, a: int, b: int, c: int, d: int) {
     vc = peek64(pc);
     vd = peek64(pd);
   }
-  va = va + vb + 2 * (va & 4294967295) * (vb & 4294967295);
-  vd = argon2_rotr64(vd ^ va, 32);
+  // Constant rotations written out: a rotr64 call per step costs more than
+  // the two shifts it wraps.
+  let alo = va & 4294967295;
+  let blo = vb & 4294967295;
+  va = va + vb + 2 * alo * blo;
+  vd = (vd ^ va) >> 32 | (vd ^ va) << 32;
   vc = vc + vd + 2 * (vc & 4294967295) * (vd & 4294967295);
-  vb = argon2_rotr64(vb ^ vc, 24);
-  va = va + vb + 2 * (va & 4294967295) * (vb & 4294967295);
-  vd = argon2_rotr64(vd ^ va, 16);
+  vb = (vb ^ vc) >> 24 | (vb ^ vc) << 40;
+  alo = va & 4294967295;
+  blo = vb & 4294967295;
+  va = va + vb + 2 * alo * blo;
+  vd = (vd ^ va) >> 16 | (vd ^ va) << 48;
   vc = vc + vd + 2 * (vc & 4294967295) * (vd & 4294967295);
-  vb = argon2_rotr64(vb ^ vc, 63);
+  vb = (vb ^ vc) >> 63 | (vb ^ vc) << 1;
   unsafe {
     poke64(pa, va);
     poke64(pb, vb);
@@ -231,57 +235,60 @@ fn argon2_gb(addr: int, a: int, b: int, c: int, d: int) {
 }
 
 fn argon2_round_row(addr: int, base: int) {
-  argon2_gb(addr, base + 0, base + 4, base + 8, base + 12);
-  argon2_gb(addr, base + 1, base + 5, base + 9, base + 13);
-  argon2_gb(addr, base + 2, base + 6, base + 10, base + 14);
-  argon2_gb(addr, base + 3, base + 7, base + 11, base + 15);
-  argon2_gb(addr, base + 0, base + 5, base + 10, base + 15);
-  argon2_gb(addr, base + 1, base + 6, base + 11, base + 12);
-  argon2_gb(addr, base + 2, base + 7, base + 8, base + 13);
-  argon2_gb(addr, base + 3, base + 4, base + 9, base + 14);
+  argon2_gb(addr + (base + 0) * 8, addr + (base + 4) * 8, addr + (base + 8) * 8, addr + (base + 12) * 8);
+  argon2_gb(addr + (base + 1) * 8, addr + (base + 5) * 8, addr + (base + 9) * 8, addr + (base + 13) * 8);
+  argon2_gb(addr + (base + 2) * 8, addr + (base + 6) * 8, addr + (base + 10) * 8, addr + (base + 14) * 8);
+  argon2_gb(addr + (base + 3) * 8, addr + (base + 7) * 8, addr + (base + 11) * 8, addr + (base + 15) * 8);
+  argon2_gb(addr + (base + 0) * 8, addr + (base + 5) * 8, addr + (base + 10) * 8, addr + (base + 15) * 8);
+  argon2_gb(addr + (base + 1) * 8, addr + (base + 6) * 8, addr + (base + 11) * 8, addr + (base + 12) * 8);
+  argon2_gb(addr + (base + 2) * 8, addr + (base + 7) * 8, addr + (base + 8) * 8, addr + (base + 13) * 8);
+  argon2_gb(addr + (base + 3) * 8, addr + (base + 4) * 8, addr + (base + 9) * 8, addr + (base + 14) * 8);
 }
 
 fn argon2_round_col(addr: int, i: int) {
   let b = i * 2;
-  argon2_gb(addr, b + 0, b + 32, b + 64, b + 96);
-  argon2_gb(addr, b + 1, b + 33, b + 65, b + 97);
-  argon2_gb(addr, b + 16, b + 48, b + 80, b + 112);
-  argon2_gb(addr, b + 17, b + 49, b + 81, b + 113);
-  argon2_gb(addr, b + 0, b + 33, b + 80, b + 113);
-  argon2_gb(addr, b + 1, b + 48, b + 81, b + 96);
-  argon2_gb(addr, b + 16, b + 49, b + 64, b + 97);
-  argon2_gb(addr, b + 17, b + 32, b + 65, b + 112);
+  argon2_gb(addr + b * 8, addr + (b + 32) * 8, addr + (b + 64) * 8, addr + (b + 96) * 8);
+  argon2_gb(addr + (b + 1) * 8, addr + (b + 33) * 8, addr + (b + 65) * 8, addr + (b + 97) * 8);
+  argon2_gb(addr + (b + 16) * 8, addr + (b + 48) * 8, addr + (b + 80) * 8, addr + (b + 112) * 8);
+  argon2_gb(addr + (b + 17) * 8, addr + (b + 49) * 8, addr + (b + 81) * 8, addr + (b + 113) * 8);
+  argon2_gb(addr + b * 8, addr + (b + 33) * 8, addr + (b + 80) * 8, addr + (b + 113) * 8);
+  argon2_gb(addr + (b + 1) * 8, addr + (b + 48) * 8, addr + (b + 81) * 8, addr + (b + 96) * 8);
+  argon2_gb(addr + (b + 16) * 8, addr + (b + 49) * 8, addr + (b + 64) * 8, addr + (b + 97) * 8);
+  argon2_gb(addr + (b + 17) * 8, addr + (b + 32) * 8, addr + (b + 65) * 8, addr + (b + 112) * 8);
 }
 
 // G(prev, ref) -> dst, with optional XOR of dst's previous contents.
 fn argon2_fill_block(ref c: Argon2Ctx, prev: int, refb: int, dst: int,
     with_xor: int) {
+  // The scratch addresses are read once: the struct load per word was
+  // measurable.
+  let s1 = c.scratch1;
+  let s2 = c.scratch2;
   let w = 0;
   while w < 128 {
     let r = 0;
     unsafe {
       r = peek64(prev + w * 8) ^ peek64(refb + w * 8);
-      poke64(c.scratch1 + w * 8, r);
+      poke64(s1 + w * 8, r);
       if with_xor != 0 { r = r ^ peek64(dst + w * 8); }
-      poke64(c.scratch2 + w * 8, r);
+      poke64(s2 + w * 8, r);
     }
     w = w + 1;
   }
   let i = 0;
   while i < 8 {
-    argon2_round_row(c.scratch1, i * 16);
+    argon2_round_row(s1, i * 16);
     i = i + 1;
   }
   i = 0;
   while i < 8 {
-    argon2_round_col(c.scratch1, i);
+    argon2_round_col(s1, i);
     i = i + 1;
   }
   w = 0;
   while w < 128 {
     unsafe {
-      poke64(dst + w * 8,
-          peek64(c.scratch2 + w * 8) ^ peek64(c.scratch1 + w * 8));
+      poke64(dst + w * 8, peek64(s2 + w * 8) ^ peek64(s1 + w * 8));
     }
     w = w + 1;
   }
