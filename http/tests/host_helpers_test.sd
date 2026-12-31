@@ -1,0 +1,17 @@
+import "../src/http.sd";
+
+fn main() -> int {
+  if !http_host_name_valid("example.com") { print("FAIL valid"); return 1; }
+  if http_host_name_valid("Bad Host") { print("FAIL invalid"); return 1; }
+  let n = http_host_normalize("Example.COM.");
+  if n != "example.com" { print("FAIL normalize: " + n); return 1; }
+  let s = http_host_strip_port("example.com:8080");
+  if s != "example.com" { print("FAIL strip: " + s); return 1; }
+  let h = "Host: example.com\r\nX-Forwarded-Host: tenant.example.com\r\n";
+  let eff = http_effective_host(h, true);
+  if eff != "tenant.example.com" { print("FAIL effective: " + eff); return 1; }
+  let eff2 = http_effective_host(h, false);
+  if eff2 != "example.com" { print("FAIL effective2: " + eff2); return 1; }
+  print("host helpers ok");
+  return 0;
+}

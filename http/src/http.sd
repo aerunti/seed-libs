@@ -3013,7 +3013,7 @@ fn http_request_connected_limits(ref socket: file, host: string,
                                          response_body_limit, timeout_ms);
 }
 
-fn http_request_connected(ref socket: file, host: string, method: string,
+pub fn http_request_connected(ref socket: file, host: string, method: string,
                           path: string, headers: List[string], body: string,
                           timeout_ms: int) -> HttpResponse {
   return http_request_connected_limits(ref socket, host, method, path,
@@ -3496,4 +3496,81 @@ pub fn http_stream_end(ref socket: file,
   }
   let terminator = "0" + http_crlf() + http_crlf();
   return http_write_all_with_timeout(ref socket, terminator, timeout_ms);
+}
+// --- Generic host helpers (tenant/domain mapping primitives) ---
+
+pub fn http_host_normalize(host: string) -> string {
+  if len(host) == 0 { return ""; }
+  let out = buffer(len(host));
+  let n = 0;
+  let i = 0;
+  while i < len(host) {
+    let c = byte_at(host, i);
+    if c >= 65 && c <= 90 { out[n] = c + 32; }
+    else { out[n] = c; }
+    n = n + 1;
+    i = i + 1;
+  }
+  if n > 0 && out[n - 1] == 46 { n = n - 1; }
+  return str(bytes(out[0..n]));
+}
+
+pub fn http_host_name_valid(host: string) -> bool {
+  if len(host) == 0 || len(host) > 253 { return false; }
+  if byte_at(host, 0) == 45 || byte_at(host, len(host) - 1) == 45 ||
+     byte_at(host, len(host) - 1) == 46 {
+    return false;
+  }
+  let i = 0;
+  while i < len(host) {
+    let c = byte_at(host, i);
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) ||
+             c == 45 || c == 46;
+    if !ok { return false; }
+    if i > 0 && byte_at(host, i - 1) == 46 && c == 46 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn http_host_strip_port(host: string) -> string {
+  let i = len(host) - 1;
+  let colon = -1;
+  while i >= 0 {
+    let c = byte_at(host, i);
+    if c == 58 { colon = i; break; }
+    if c < 48 || c > 57 { return host; }
+    i = i - 1;
+  }
+  if colon <= 0 { return host; }
+  return host[0..colon];
+}
+
+pub fn http_effective_host(headers: string, trusted_proxy: bool) -> string {
+  let forwarded = "";
+  if trusted_proxy {
+    forwarded = http_header_value(headers, "x-forwarded-host");
+  }
+  let host = http_header_value(headers, "host");
+  let chosen = host;
+  if trusted_proxy && len(forwarded) > 0 {
+    let stop = 0;
+    while stop < len(forwarded) && byte_at(forwarded, stop) != 44 {
+      stop = stop + 1;
+    }
+    let candidate = forwarded[0..stop];
+    let i = 0;
+    while i < len(candidate) && (byte_at(candidate, i) == 32 ||
+          byte_at(candidate, i) == 9) {
+      i = i + 1;
+    }
+    let j = len(candidate);
+    while j > i && (byte_at(candidate, j - 1) == 32 ||
+          byte_at(candidate, j - 1) == 9) {
+      j = j - 1;
+    }
+    candidate = candidate[i..j];
+    if http_valid_host_header(candidate) { chosen = candidate; }
+  }
+  return http_host_normalize(chosen);
 }
