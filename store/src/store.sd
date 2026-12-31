@@ -92,6 +92,7 @@ let G_RES_GIT = "";
 let G_RES_REV = "";
 let G_RES_VER = "";
 let G_RES_TREE = "";
+let G_INDEX_FALLBACK = "";
 
 fn trim(s: string) -> string {
   let a = 0;
@@ -458,6 +459,7 @@ fn index_root(project: string) -> string {
     }
     return dir;
   }
+  if len(G_INDEX_FALLBACK) > 0 { return G_INDEX_FALLBACK; }
   return "";
 }
 
@@ -950,6 +952,81 @@ fn fetch_git_deps(project: string, only: string, force: int) {
   }
 }
 
+fn dep_identity(sec: string) -> string {
+  let pkg = get_toml(sec, "package");
+  if len(pkg) > 0 { return "pkg:" + pkg + "@" + get_toml(sec, "version"); }
+  let url = get_toml(sec, "git");
+  let tag = get_toml(sec, "tag");
+  let rev = get_toml(sec, "rev");
+  let at = tag;
+  if len(rev) > 0 { at = rev; }
+  return "git:" + url + "@" + at;
+}
+
+// Fetch the git/index dependencies declared by a fetched dependency's own
+// manifest into <dep>/src/deps/<name>. Their files are part of the parent's
+// locked tree, so the lock schema stays one level deep.
+fn fetch_transitive(dep_dir: string, depth: int, ref chain: List[string]) {
+  if depth > 16 { refuse("dependency tree exceeds depth 16"); }
+  let manifest = dep_dir + "/seed.toml";
+  if !file_exists(manifest) { return; }
+  let saved_keys = G_TD_KEYS;
+  let saved_vals = G_TD_VALS;
+  parse_toml(manifest);
+  let names = git_dep_names();
+  let identities = List[string]();
+  let i = 0;
+  while i < len(names) {
+    let dn = get(ref names, i);
+    let sec = "dependencies." + dn;
+    let id = dep_identity(sec);
+    if contains(ref chain, id) {
+      refuse("dependency cycle through " + dn + " (" + id + ")");
+    }
+    push(ref identities, id);
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(names) {
+    let dn = get(ref names, i);
+    git_fetch(dep_dir, dn, 0);
+    let child = dep_dir + "/src/deps/" + dn;
+    push(ref chain, get(ref identities, i));
+    fetch_transitive(child, depth + 1, ref chain);
+    let dropped = pop(ref chain);
+    i = i + 1;
+  }
+  G_TD_KEYS = saved_keys;
+  G_TD_VALS = saved_vals;
+}
+
+fn fetch_transitive_direct(project: string) {
+  // Root index fallback applies to nested packages that do not declare one.
+  let saved_keys = G_TD_KEYS;
+  let saved_vals = G_TD_VALS;
+  parse_toml(project + "/seed.toml");
+  let root_index = index_root(project);
+  let names = git_dep_names();
+  let ids = List[string]();
+  let i = 0;
+  while i < len(names) {
+    push(ref ids, dep_identity("dependencies." + get(ref names, i)));
+    i = i + 1;
+  }
+  G_TD_KEYS = saved_keys;
+  G_TD_VALS = saved_vals;
+  G_INDEX_FALLBACK = root_index;
+  i = 0;
+  while i < len(names) {
+    let dn = get(ref names, i);
+    let chain = List[string]();
+    push(ref chain, get(ref ids, i));
+    fetch_transitive(project + "/src/deps/" + dn, 1, ref chain);
+    i = i + 1;
+  }
+  G_INDEX_FALLBACK = "";
+}
+
 fn scan_dep(project: string, dn: string, rel: string) -> Dep {
   no_symlink_chain(project, rel);
   dep_scan(project + "/" + rel, 0);
@@ -1081,6 +1158,7 @@ fn count_sources_in_lock(lock: string) -> int {
 
 fn cmd_resolve(project: string) {
   fetch_git_deps(project, "", 0);
+  fetch_transitive_direct(project);
   let text = build_lock(project);
   let lock = project + "/seed.lock";
   write_canonical(text, lock);
