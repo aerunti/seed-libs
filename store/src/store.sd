@@ -87,6 +87,12 @@ let G_STORE = "";
 let G_TARGET = "x86_64-linux";
 let G_ABI = "seed-abi-1";
 
+// Resolution result for one index-backed dependency (set by index_resolve).
+let G_RES_GIT = "";
+let G_RES_REV = "";
+let G_RES_VER = "";
+let G_RES_TREE = "";
+
 fn trim(s: string) -> string {
   let a = 0;
   while a < len(s) && (byte_at(s, a) == 32 || byte_at(s, a) == 9 ||
@@ -343,6 +349,173 @@ fn parse_toml(path: string) -> int {
 fn toml_section_keys(sec: string) -> List[string] {
   return toml_keys_lists(ref G_TD_KEYS, sec);
 }
+
+// ---------------------------------------------------- static versioned index
+// An index is a directory (a checkout of the index repository) holding one
+// JSON file per package at packages/<package-id>.json:
+//   {"name":"example.com/x/net","versions":{
+//      "1.2.0":{"git":"https://...","rev":"<40-hex>","tree_hash":"sha256:..."}}}
+// "yanked": true removes a version from selection without deleting it.
+// A manifest declares:
+//   [dependencies.net]
+//   package = "example.com/x/net"
+//   version = "^1.2.0"            # or "=1.2.0", "1.2.0", "*"
+// The index location is SEED_INDEX or [index] path (relative to the project).
+
+fn ver_parts(v: string) -> List[int] {
+  let out = List[int]();
+  let parts = split_char(v, 46);
+  if len(parts) != 3 { return out; }
+  let i = 0;
+  while i < 3 {
+    let p = get(ref parts, i);
+    if len(p) == 0 || len(p) > 6 { return out; }
+    let n = 0;
+    let j = 0;
+    while j < len(p) {
+      let b = byte_at(p, j);
+      if b < 48 || b > 57 { return out; }
+      n = n * 10 + (b - 48);
+      j = j + 1;
+    }
+    push(ref out, n);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ver_cmp(a: List[int], b: List[int]) -> int {
+  let i = 0;
+  while i < 3 {
+    let x = get(ref a, i);
+    let y = get(ref b, i);
+    if x < y { return 0 - 1; }
+    if x > y { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn ver_constraint_ok(cand: List[int], constraint: string) -> bool {
+  if constraint == "*" || constraint == "latest" { return true; }
+  let text = constraint;
+  let op = "=";
+  if starts(text, "^") {
+    op = "^";
+    text = text[1 .. len(text)];
+  } else if starts(text, "=") {
+    text = text[1 .. len(text)];
+  }
+  let base = ver_parts(text);
+  if len(base) != 3 { refuse("invalid version constraint: " + constraint); }
+  if len(cand) != 3 { return false; }
+  let c = ver_cmp(cand, base);
+  if op == "=" { return c == 0; }
+  // caret: >= base and below the next breaking version
+  if c < 0 { return false; }
+  let bmaj = get(ref base, 0);
+  let bmin = get(ref base, 1);
+  let cmaj = get(ref cand, 0);
+  let cmin = get(ref cand, 1);
+  if bmaj > 0 { return cmaj == bmaj; }
+  if bmin > 0 { return cmaj == 0 && cmin == bmin; }
+  return cmaj == 0 && cmin == 0 && get(ref cand, 2) == get(ref base, 2);
+}
+
+fn index_root(project: string) -> string {
+  let e = env("SEED_INDEX");
+  if len(e) > 0 { return e; }
+  let p = get_toml("index", "path");
+  if len(p) == 0 { return ""; }
+  if starts(p, "/") { return p; }
+  return project + "/" + p;
+}
+
+fn index_resolve(project: string, sec: string, dep_name: string) {
+  let root = index_root(project);
+  if len(root) == 0 {
+    refuse("dependency " + dep_name + " uses the index but SEED_INDEX/[index] path is not set");
+  }
+  let id = get_toml(sec, "package");
+  if len(id) == 0 { id = dep_name; }
+  let constraint = get_toml(sec, "version");
+  if len(constraint) == 0 { constraint = "*"; }
+  let path = root + "/packages/" + id + ".json";
+  if !file_exists(path) { refuse("package not in index: " + id); }
+  let d = json_new();
+  json_parse_into_fatal(ref d, read_file(path));
+  let versions = json_object_get(ref d, 0, "versions");
+  if versions < 0 || json_kind(ref d, versions) != 6 {
+    refuse("index entry has no versions object: " + id);
+  }
+  let best = "";
+  let best_git = "";
+  let best_rev = "";
+  let best_tree = "";
+  let best_parts = List[int]();
+  let n = json_object_len(ref d, versions);
+  let i = 0;
+  while i < n {
+    let vtext = json_object_key(ref d, versions, i);
+    let entry = json_object_at(ref d, versions, i);
+    let yanked = false;
+    let yv = json_object_get(ref d, entry, "yanked");
+    if yv >= 0 && json_kind(ref d, yv) == 2 { yanked = true; }
+    if !yanked {
+      let parts = ver_parts(vtext);
+      if len(parts) == 3 && ver_constraint_ok(parts, constraint) {
+        let better = false;
+        if len(best) == 0 { better = true; }
+        else if ver_cmp(parts, best_parts) > 0 { better = true; }
+        if better {
+          let gv = json_object_get(ref d, entry, "git");
+          let rv = json_object_get(ref d, entry, "rev");
+          let tv = json_object_get(ref d, entry, "tree_hash");
+          if gv < 0 || json_kind(ref d, gv) != 4 ||
+             rv < 0 || json_kind(ref d, rv) != 4 ||
+             tv < 0 || json_kind(ref d, tv) != 4 {
+            refuse("index entry is incomplete for " + id + "@" + vtext);
+          }
+          best = vtext;
+          best_git = json_string(ref d, gv);
+          best_rev = json_string(ref d, rv);
+          best_tree = json_string(ref d, tv);
+          best_parts = parts;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  if len(best) == 0 {
+    refuse("no version of " + id + " satisfies " + constraint);
+  }
+  if starts(best_tree, "sha256:") { best_tree = best_tree[7 .. len(best_tree)]; }
+  G_RES_GIT = best_git;
+  G_RES_REV = best_rev;
+  G_RES_VER = best;
+  G_RES_TREE = best_tree;
+}
+
+fn tree_digest(root: string) -> string {
+  dep_scan(root, 0);
+  let raw = lines(files_from_scan());
+  let entries = List[string]();
+  let i = 0;
+  while i < len(raw) {
+    if len(get(ref raw, i)) > 0 { push(ref entries, get(ref raw, i)); }
+    i = i + 1;
+  }
+  let sorted = sort_list(ref entries);
+  let canon = "";
+  i = 0;
+  while i < len(sorted) {
+    canon = canon + get(ref sorted, i) + "\n";
+    i = i + 1;
+  }
+  let digest_file = tmp_path("tree.digest");
+  write_file(digest_file, canon);
+  return sha_file(digest_file);
+}
 fn check_path(v: string) -> string {
   if starts(v, "/") { refuse("absolute path is not allowed: " + v); }
   if v == "~" || starts(v, "~/") { refuse("absolute path is not allowed: " + v); }
@@ -496,13 +669,13 @@ fn dep_scan(root: string, all: int) {
         }
         if type == "l" { refuse("symlink in dependency: " + rel); }
         if type == "d" {
-          if depth_of(rel) >= 64 { refuse("dependency exceeds depth 64"); }
+          if depth_of(rel) >= 128 { refuse("dependency exceeds depth 128"); }
         } else if type == "f" {
           if all == 1 || ends(rel, ".sd") {
             count = count + 1;
-            if count > 64 { refuse("dependency with more than 64 files"); }
+            if count > 512 { refuse("dependency with more than 512 files"); }
             G_TOTAL = G_TOTAL + file_size(root + "/" + rel);
-            if G_TOTAL > 8388608 { refuse("dependency with more than 8388608 bytes"); }
+            if G_TOTAL > 16777216 { refuse("dependency with more than 16777216 bytes"); }
             push(ref G_HASHES, sha_file(root + "/" + rel));
             set(ref G_DS, rel, len(G_HASHES) - 1);
           }
@@ -515,7 +688,7 @@ fn dep_scan(root: string, all: int) {
     }
     i = i + 1;
   }
-  if entries > 4096 { refuse("dependency with more than 4096 entries"); }
+  if entries > 8192 { refuse("dependency with more than 8192 entries"); }
 }
 
 fn files_from_scan() -> string {
@@ -576,6 +749,193 @@ fn lock_json(name: string, version: string, ref deps: List[Dep]) -> string {
   return out;
 }
 
+// ---------------------------------------------------------------- git deps
+// A dependency may be a git checkout instead of a local path:
+//   [dependencies.text]
+//   git = "https://example.com/seed-libs"
+//   tag = "v0.3.0"            # or rev = "<commit>"
+// resolve fetches it into src/deps/<name> (without .git) and the lock pins
+// every file hash exactly like a path dependency, so install/verify/build
+// never touch the network.
+
+fn dir_exists(p: string) -> bool {
+  let a = List[string]();
+  push(ref a, "test");
+  push(ref a, "-d");
+  push(ref a, p);
+  return status_of(a) == 0;
+}
+
+fn git_dep_names() -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i < len(G_TD_KEYS) {
+    let k = get(ref G_TD_KEYS, i);
+    let bar = index_of(k, "|", 0);
+    if bar > 0 {
+      let sec = k[0 .. bar];
+      if starts(sec, "dependencies.") {
+        let name = sec[13 .. len(sec)];
+        if !contains(ref out, name) { push(ref out, name); }
+      }
+    }
+    i = i + 1;
+  }
+  out = sort_list(ref out);
+  return out;
+}
+
+fn git_step(ref a: List[string]) -> int {
+  let o = proc_options_new();
+  let r = proc_capture(a, ref o);
+  if r.status != 0 && len(r.stderr) > 0 { eprint(r.stderr); }
+  return r.status;
+}
+
+fn git_dep_dir(project: string, name: string) -> string {
+  return project + "/src/deps/" + name;
+}
+
+fn git_fetch(project: string, name: string, force: int) {
+  let sec = "dependencies." + name;
+  let url = get_toml(sec, "git");
+  let tag = get_toml(sec, "tag");
+  let rev = get_toml(sec, "rev");
+  let package = get_toml(sec, "package");
+  let version = get_toml(sec, "version");
+  let expected_tree = "";
+  if len(package) > 0 || len(version) > 0 {
+    if len(tag) > 0 || len(rev) > 0 {
+      refuse("dependency " + name + " uses package/version index form and tag/rev at once");
+    }
+    index_resolve(project, sec, name);
+    url = G_RES_GIT;
+    rev = G_RES_REV;
+    expected_tree = G_RES_TREE;
+    tag = "";
+  }
+  if len(url) == 0 { refuse("dependency " + name + " has no git URL"); }
+  let has_tag = len(tag) > 0;
+  let has_rev = len(rev) > 0;
+  if has_tag && has_rev {
+    refuse("dependency " + name + " has both tag and rev");
+  }
+  if !has_tag && !has_rev {
+    refuse("dependency " + name + " needs a tag or a rev");
+  }
+  let refspec = tag;
+  if has_rev { refspec = rev; }
+  let dir = git_dep_dir(project, name);
+  if force == 1 && dir_exists(dir) {
+    let rm = List[string]();
+    push(ref rm, "rm");
+    push(ref rm, "-rf");
+    push(ref rm, dir);
+    if run(rm) != 0 { refuse("cannot remove " + dir); }
+  }
+  if dir_exists(dir) { return; }
+  let parent = project + "/src/deps";
+  let mk = List[string]();
+  push(ref mk, "mkdir");
+  push(ref mk, "-p");
+  push(ref mk, parent);
+  if run(mk) != 0 { refuse("cannot create " + parent); }
+
+  let init = List[string]();
+  push(ref init, "git");
+  push(ref init, "init");
+  push(ref init, "-q");
+  push(ref init, dir);
+  if git_step(ref init) != 0 { refuse("cannot init " + dir); }
+  let remote = List[string]();
+  push(ref remote, "git");
+  push(ref remote, "-C");
+  push(ref remote, dir);
+  push(ref remote, "remote");
+  push(ref remote, "add");
+  push(ref remote, "origin");
+  push(ref remote, url);
+  if git_step(ref remote) != 0 { refuse("cannot add the git remote " + url); }
+
+  let fetch = List[string]();
+  push(ref fetch, "git");
+  push(ref fetch, "-C");
+  push(ref fetch, dir);
+  push(ref fetch, "fetch");
+  push(ref fetch, "--depth");
+  push(ref fetch, "1");
+  push(ref fetch, "origin");
+  push(ref fetch, refspec);
+  let got = git_step(ref fetch);
+  if got != 0 {
+    // Some servers refuse a shallow fetch by commit; retry with history.
+    let full = List[string]();
+    push(ref full, "git");
+    push(ref full, "-C");
+    push(ref full, dir);
+    push(ref full, "fetch");
+    push(ref full, "origin");
+    push(ref full, refspec);
+    got = git_step(ref full);
+  }
+  if got != 0 {
+    refuse("cannot fetch " + name + " from " + url + " at " + refspec);
+  }
+  let co = List[string]();
+  push(ref co, "git");
+  push(ref co, "-C");
+  push(ref co, dir);
+  push(ref co, "checkout");
+  push(ref co, "-q");
+  push(ref co, "FETCH_HEAD");
+  if git_step(ref co) != 0 { refuse("cannot check out " + name); }
+  let rm2 = List[string]();
+  push(ref rm2, "rm");
+  push(ref rm2, "-rf");
+  push(ref rm2, dir + "/.git");
+  if run(rm2) != 0 { refuse("cannot remove " + dir + "/.git"); }
+  if len(expected_tree) > 0 {
+    let got = tree_digest(dir);
+    if got != expected_tree {
+      let rm3 = List[string]();
+      push(ref rm3, "rm");
+      push(ref rm3, "-rf");
+      push(ref rm3, dir);
+      run(rm3);
+      refuse("tree hash mismatch for " + name + ": index " + expected_tree +
+             ", checkout " + got);
+    }
+  }
+  out("seed deps: fetched " + name + " at " + refspec);
+}
+
+fn fetch_git_deps(project: string, only: string, force: int) {
+  parse_toml(project + "/seed.toml");
+  let names = git_dep_names();
+  let i = 0;
+  while i < len(names) {
+    let n = get(ref names, i);
+    if len(only) == 0 || only == n { git_fetch(project, n, force); }
+    i = i + 1;
+  }
+}
+
+fn scan_dep(project: string, dn: string, rel: string) -> Dep {
+  no_symlink_chain(project, rel);
+  dep_scan(project + "/" + rel, 0);
+  let files = files_from_scan();
+  let dv = "";
+  let dtoml = project + "/" + rel + "/seed.toml";
+  if file_exists(dtoml) {
+    parse_toml(dtoml);
+    dv = get_toml("package", "version");
+    if len(dv) > 0 && !is_version(dv) {
+      refuse("invalid dependency version for " + dn + ": " + dv);
+    }
+  }
+  return Dep { name: dn, path: rel, version: dv, files: files };
+}
+
 fn build_lock(project: string) -> string {
   let toml = project + "/seed.toml";
   if !file_exists(toml) { refuse("no seed.toml in " + project); }
@@ -591,25 +951,37 @@ fn build_lock(project: string) -> string {
     push(ref paths, get_toml("dependencies", get(ref names, i)));
     i = i + 1;
   }
+  let gnames = git_dep_names();
+  i = 0;
+  while i < len(gnames) {
+    let gn = get(ref gnames, i);
+    if contains(ref names, gn) {
+      refuse("dependency declared twice: " + gn);
+    }
+    if len(get_toml("dependencies." + gn, "git")) == 0 &&
+       len(get_toml("dependencies." + gn, "package")) == 0 &&
+       len(get_toml("dependencies." + gn, "version")) == 0 {
+      refuse("dependency " + gn + " has no git URL");
+    }
+    i = i + 1;
+  }
   let deps = List[Dep]();
   i = 0;
   while i < len(names) {
     let dn = get(ref names, i);
     if !is_name(dn) { refuse("invalid dependency name: " + dn); }
-    let rel = check_path(get(ref paths, i));
-    no_symlink_chain(project, rel);
-    dep_scan(project + "/" + rel, 0);
-    let files = files_from_scan();
-    let dv = "";
-    let dtoml = project + "/" + rel + "/seed.toml";
-    if file_exists(dtoml) {
-      parse_toml(dtoml);
-      dv = get_toml("package", "version");
-      if len(dv) > 0 && !is_version(dv) {
-        refuse("invalid dependency version for " + dn + ": " + dv);
-      }
+    push(ref deps, scan_dep(project, dn, check_path(get(ref paths, i))));
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(gnames) {
+    let dn = get(ref gnames, i);
+    let rel = "src/deps/" + dn;
+    if !dir_exists(project + "/" + rel) {
+      refuse("git dependency not fetched: " + dn +
+             " (run 'seed pkg resolve')");
     }
-    push(ref deps, Dep { name: dn, path: rel, version: dv, files: files });
+    push(ref deps, scan_dep(project, dn, rel));
     i = i + 1;
   }
   // sort dependencies by name
@@ -678,6 +1050,7 @@ fn count_sources_in_lock(lock: string) -> int {
 }
 
 fn cmd_resolve(project: string) {
+  fetch_git_deps(project, "", 0);
   let text = build_lock(project);
   let lock = project + "/seed.lock";
   write_canonical(text, lock);
@@ -691,6 +1064,195 @@ fn cmd_resolve(project: string) {
   let digest = sha_file(lock);
   out("seed deps: " + trim(deps) + " dependency(s), " + str(srcs) +
       " source(s), lock " + digest[0 .. 16]);
+}
+
+fn cmd_update(project: string, only: string) {
+  parse_toml(project + "/seed.toml");
+  let gnames = git_dep_names();
+  if len(gnames) == 0 {
+    out("seed deps: no git dependencies to update");
+    return;
+  }
+  if len(only) > 0 && !contains(ref gnames, only) {
+    refuse(only + " is not a git dependency (nothing to update)");
+  }
+  fetch_git_deps(project, only, 1);
+  cmd_resolve(project);
+}
+
+fn cmd_tree(project: string) {
+  let lock = project + "/seed.lock";
+  if !file_exists(lock) { refuse("no seed.lock in " + project + "; run resolve"); }
+  parse_toml(project + "/seed.toml");
+  let a = List[string]();
+  push(ref a, "jq");
+  push(ref a, "-r");
+  push(ref a, ".package.name + \" \" + .package.version");
+  push(ref a, lock);
+  out(trim(cap(a)));
+  let names = lock_names(lock);
+  let i = 0;
+  while i < len(names) {
+    let n = get(ref names, i);
+    let b = List[string]();
+    push(ref b, "jq");
+    push(ref b, "-r");
+    push(ref b, "--arg");
+    push(ref b, "n");
+    push(ref b, n);
+    push(ref b, ".dependencies[$n] | .path + \" \" + .version");
+    push(ref b, lock);
+    let line = trim(cap(b));
+    let extra = "";
+    let url = get_toml("dependencies." + n, "git");
+    if len(url) > 0 {
+      let tag = get_toml("dependencies." + n, "tag");
+      let rev = get_toml("dependencies." + n, "rev");
+      let at = tag;
+      if len(rev) > 0 { at = rev; }
+      extra = " git=" + url + "@" + at;
+    }
+    let pkg = get_toml("dependencies." + n, "package");
+    if len(pkg) > 0 {
+      extra = " index=" + pkg + "@" + get_toml("dependencies." + n, "version");
+    }
+    out("  " + n + " " + line + extra);
+    i = i + 1;
+  }
+}
+
+fn manifest_safe(v: string) -> bool {
+  if len(v) == 0 { return false; }
+  let i = 0;
+  while i < len(v) {
+    let c = byte_at(v, i);
+    if c == 34 || c == 92 || c == 10 || c == 13 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn manifest_newline(text: string) -> string {
+  if index_of(text, "\r\n", 0) >= 0 { return "\r\n"; }
+  return "\n";
+}
+
+fn manifest_insert_path(text: string, name: string, path: string) -> string {
+  let nl = manifest_newline(text);
+  let line = name + " = \"" + path + "\"";
+  let at = index_of(text, "[dependencies]", 0);
+  if at < 0 {
+    // Keep the plain table above any [dependencies.<name>] git table.
+    let sub = index_of(text, "[dependencies.", 0);
+    if sub >= 0 {
+      return text[0 .. sub] + "[dependencies]" + nl + line + nl +
+             text[sub .. len(text)];
+    }
+    return text + nl + "[dependencies]" + nl + line + nl;
+  }
+  let eol = index_of(text, nl, at);
+  if eol < 0 { return text + nl + line + nl; }
+  let cut = eol + len(nl);
+  return text[0 .. cut] + line + nl + text[cut .. len(text)];
+}
+
+fn manifest_append_index(text: string, name: string, package: string,
+                         version: string) -> string {
+  let nl = manifest_newline(text);
+  let block = nl + "[dependencies." + name + "]" + nl +
+              "package = \"" + package + "\"" + nl +
+              "version = \"" + version + "\"" + nl;
+  return text + block;
+}
+
+fn manifest_append_git(text: string, name: string, url: string,
+                       tag: string, rev: string) -> string {
+  let nl = manifest_newline(text);
+  let block = nl + "[dependencies." + name + "]" + nl +
+              "git = \"" + url + "\"" + nl;
+  if len(tag) > 0 { block = block + "tag = \"" + tag + "\"" + nl; }
+  if len(rev) > 0 { block = block + "rev = \"" + rev + "\"" + nl; }
+  return text + block;
+}
+
+fn cmd_add(project: string, ref rest: List[string]) {
+  if len(rest) < 1 {
+    refuse("usage: seed pkg add NAME --path DIR | --git URL [--tag T | --rev R] | --package ID --version RANGE");
+  }
+  let name = get(ref rest, 0);
+  if !is_name(name) { refuse("invalid dependency name: " + name); }
+  let path = "";
+  let url = "";
+  let tag = "";
+  let rev = "";
+  let package = "";
+  let version = "";
+  let i = 1;
+  while i < len(rest) {
+    let x = get(ref rest, i);
+    if x == "--path" && i + 1 < len(rest) {
+      path = get(ref rest, i + 1);
+      i = i + 2;
+    } else if x == "--git" && i + 1 < len(rest) {
+      url = get(ref rest, i + 1);
+      i = i + 2;
+    } else if x == "--tag" && i + 1 < len(rest) {
+      tag = get(ref rest, i + 1);
+      i = i + 2;
+    } else if x == "--rev" && i + 1 < len(rest) {
+      rev = get(ref rest, i + 1);
+      i = i + 2;
+    } else if x == "--package" && i + 1 < len(rest) {
+      package = get(ref rest, i + 1);
+      i = i + 2;
+    } else if x == "--version" && i + 1 < len(rest) {
+      version = get(ref rest, i + 1);
+      i = i + 2;
+    } else {
+      refuse("unknown add option: " + x);
+    }
+  }
+  let modes = 0;
+  if len(path) > 0 { modes = modes + 1; }
+  if len(url) > 0 { modes = modes + 1; }
+  if len(package) > 0 { modes = modes + 1; }
+  if modes != 1 {
+    refuse("add needs exactly one of --path, --git or --package");
+  }
+  if len(package) > 0 {
+    if len(version) == 0 { refuse("an index dependency needs --version"); }
+    if !manifest_safe(package) || !manifest_safe(version) {
+      refuse("invalid package or version");
+    }
+    if len(tag) > 0 || len(rev) > 0 { refuse("--tag/--rev do not apply to --package"); }
+  }
+  if len(url) > 0 && !manifest_safe(url) { refuse("invalid git URL"); }
+  if len(path) > 0 && !manifest_safe(path) { refuse("invalid dependency path"); }
+  if len(tag) > 0 && len(rev) > 0 { refuse("add takes tag or rev, not both"); }
+  if len(url) > 0 && len(tag) == 0 && len(rev) == 0 {
+    refuse("a git dependency needs --tag or --rev");
+  }
+  if len(path) > 0 && !dir_exists(project + "/" + path) {
+    refuse("dependency directory not found: " + path);
+  }
+  parse_toml(project + "/seed.toml");
+  if len(get_toml("dependencies", name)) > 0 ||
+     len(get_toml("dependencies." + name, "git")) > 0 ||
+     len(get_toml("dependencies." + name, "package")) > 0 {
+    refuse("dependency already declared: " + name);
+  }
+  let toml = project + "/seed.toml";
+  let text = read_file(toml);
+  if len(path) > 0 {
+    text = manifest_insert_path(text, name, path);
+  } else if len(package) > 0 {
+    text = manifest_append_index(text, name, package, version);
+  } else {
+    text = manifest_append_git(text, name, url, tag, rev);
+  }
+  write_file(toml, text);
+  out("seed deps: added " + name);
+  cmd_resolve(project);
 }
 
 fn files_from_lock(lock: string, name: string) -> string {
@@ -730,6 +1292,32 @@ fn lock_names(lock: string) -> List[string] {
     i = i + 1;
   }
   return out;
+}
+
+fn lock_drift(lock: string, current: string) -> string {
+  let old = lock_names(lock);
+  let new = lock_names(current);
+  let added = List[string]();
+  let removed = List[string]();
+  let i = 0;
+  while i < len(new) {
+    let n = get(ref new, i);
+    if !contains(ref old, n) { push(ref added, n); }
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(old) {
+    let n = get(ref old, i);
+    if !contains(ref new, n) { push(ref removed, n); }
+    i = i + 1;
+  }
+  let msg = "manifest or dependencies differ from seed.lock";
+  if len(added) > 0 { msg = msg + " (new: " + join_list(ref added, ", ") + ")"; }
+  if len(removed) > 0 { msg = msg + " (removed: " + join_list(ref removed, ", ") + ")"; }
+  if len(added) == 0 && len(removed) == 0 {
+    msg = msg + " (paths or file contents changed)";
+  }
+  return msg + "; run resolve";
 }
 
 fn tree_hash12(d: Dep) -> string {
@@ -811,7 +1399,7 @@ fn cmd_install(project: string) {
   let tmp = tmp_path("current.lock");
   write_file(tmp, current);
   if jq_canon(lock) != jq_canon(tmp) {
-    refuse("manifest or dependencies differ from seed.lock; run resolve");
+    refuse(lock_drift(lock, tmp));
   }
   let mk = List[string]();
   push(ref mk, "mkdir");
@@ -833,7 +1421,7 @@ fn cmd_verify(project: string) {
   let tmp = tmp_path("current.lock");
   write_file(tmp, current);
   if jq_canon(lock) != jq_canon(tmp) {
-    refuse("manifest or dependencies differ from seed.lock; run resolve");
+    refuse(lock_drift(lock, tmp));
   }
   let names = lock_names(lock);
   let problems = List[string]();
@@ -945,7 +1533,7 @@ fn default_store(user: int) -> string {
   return store_default(user == 1, uid);
 }
 fn usage() {
-  die2("usage: seeddeps resolve|install|install-bin|verify ...");
+  die2("usage: seeddeps resolve|install|install-bin|verify|tree|add|update ...");
 }
 
 pub fn store_main() {
@@ -989,9 +1577,8 @@ pub fn store_main() {
     } else if starts(x, "--abi=") {
       G_ABI = x[6 .. len(x)];
       i = i + 1;
-    } else if starts(x, "--") {
-      i = i + 1;
     } else {
+      // Unknown flags belong to the subcommand (add --path/--git/--tag/--rev).
       push(ref positionals, x);
       i = i + 1;
     }
@@ -1011,6 +1598,26 @@ pub fn store_main() {
   }
   if cmd == "install-bin" && len(positionals) == 2 {
     cmd_install_bin(get(ref positionals, 0), get(ref positionals, 1));
+    return;
+  }
+  if cmd == "tree" && len(positionals) == 1 {
+    cmd_tree(get(ref positionals, 0));
+    return;
+  }
+  if cmd == "add" && len(positionals) >= 2 {
+    let rest = List[string]();
+    let i = 1;
+    while i < len(positionals) {
+      push(ref rest, get(ref positionals, i));
+      i = i + 1;
+    }
+    cmd_add(get(ref positionals, 0), ref rest);
+    return;
+  }
+  if cmd == "update" && (len(positionals) == 1 || len(positionals) == 2) {
+    let only = "";
+    if len(positionals) == 2 { only = get(ref positionals, 1); }
+    cmd_update(get(ref positionals, 0), only);
     return;
   }
   usage();
