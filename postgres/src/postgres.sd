@@ -824,6 +824,20 @@ pub fn pg_exec(ref socket: file, sql: string) -> DbResult {
   return pg_query(ref socket, sql);
 }
 
+pub fn pg_query_timeout(ref socket: file, sql: string, timeout_ms: int) -> DbResult {
+  if timeout_ms > 0 {
+    match net_set_timeout(socket, timeout_ms) {
+      Result.Ok(_) => { }
+      Result.Err(message) => {
+        let failed = db_result_empty();
+        db_result_set_error(ref failed, message);
+        return failed;
+      }
+    }
+  }
+  return pg_query(ref socket, sql);
+}
+
 // pg_run sends Parse/Bind/Describe/Execute/Sync and binds every value in text
 // format. A NULL value is sent as length -1; blobs are sent as bytea text.
 pub fn pg_run(ref socket: file, sql: string, params: List[DbValue]) -> DbResult {
@@ -870,4 +884,19 @@ pub fn pg_run(ref socket: file, sql: string, params: List[DbValue]) -> DbResult 
   }
   pg_read_result(ref socket, ref result);
   return result;
+}
+
+pub fn pg_run_timeout(ref socket: file, sql: string, params: List[DbValue],
+                      timeout_ms: int) -> DbResult {
+  if timeout_ms > 0 {
+    match net_set_timeout(socket, timeout_ms) {
+      Result.Ok(_) => { }
+      Result.Err(message) => {
+        let failed = db_result_empty();
+        db_result_set_error(ref failed, message);
+        return failed;
+      }
+    }
+  }
+  return pg_run(ref socket, sql, params);
 }
