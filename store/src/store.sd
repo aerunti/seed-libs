@@ -2,6 +2,7 @@ import "../../text/src/text.sd";
 import "../../json/src/json.sd";
 import "../../toml/src/toml.sd";
 import "../../process/src/process.sd";
+import "../../ed25519/src/ed25519.sd";
 
 // store.sd - project lock/store helpers shared by the dependency and project
 // tools.
@@ -93,6 +94,7 @@ let G_RES_REV = "";
 let G_RES_VER = "";
 let G_RES_TREE = "";
 let G_INDEX_FALLBACK = "";
+let G_PUBKEY_FALLBACK = "";
 
 fn trim(s: string) -> string {
   let a = 0;
@@ -463,6 +465,46 @@ fn index_root(project: string) -> string {
   return "";
 }
 
+fn index_hex_value(c: int) -> int {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  if c >= 65 && c <= 70 { return c - 55; }
+  return 0 - 1;
+}
+
+fn index_hex_decode(text: string) -> bytes {
+  let out = Buf();
+  let bad = 0;
+  let i = 0;
+  while i + 1 < len(text) {
+    let hi = index_hex_value(byte_at(text, i));
+    let lo = index_hex_value(byte_at(text, i + 1));
+    if hi < 0 || lo < 0 { bad = 1; }
+    else { append_u8(ref out, hi * 16 + lo); }
+    i = i + 2;
+  }
+  if bad == 1 {
+    let empty = bytes("");
+    return empty;
+  }
+  let result = bytes(out);
+  return result;
+}
+
+fn index_pubkey() -> string {
+  let e = env("SEED_INDEX_PUBKEY");
+  if len(e) > 0 { return e; }
+  let p = get_toml("index", "pubkey");
+  if len(p) > 0 { return p; }
+  return G_PUBKEY_FALLBACK;
+}
+
+fn index_payload(id: string, version: string, git: string, rev: string,
+                  tree_hash: string) -> string {
+  return "seed-index-v1\n" + id + "\n" + version + "\n" + git + "\n" + rev +
+         "\n" + tree_hash + "\n";
+}
+
 fn index_resolve(project: string, sec: string, dep_name: string) {
   let root = index_root(project);
   if len(root) == 0 {
@@ -484,6 +526,8 @@ fn index_resolve(project: string, sec: string, dep_name: string) {
   let best_git = "";
   let best_rev = "";
   let best_tree = "";
+  let best_tree_field = "";
+  let best_sig = "";
   let best_parts = List[int]();
   let n = json_object_len(ref d, versions);
   let i = 0;
@@ -508,10 +552,15 @@ fn index_resolve(project: string, sec: string, dep_name: string) {
              tv < 0 || json_kind(ref d, tv) != 4 {
             refuse("index entry is incomplete for " + id + "@" + vtext);
           }
+          let sv = json_object_get(ref d, entry, "sig");
+          let sig = "";
+          if sv >= 0 && json_kind(ref d, sv) == 4 { sig = json_string(ref d, sv); }
           best = vtext;
           best_git = json_string(ref d, gv);
           best_rev = json_string(ref d, rv);
           best_tree = json_string(ref d, tv);
+          best_tree_field = best_tree;
+          best_sig = sig;
           best_parts = parts;
         }
       }
@@ -520,6 +569,19 @@ fn index_resolve(project: string, sec: string, dep_name: string) {
   }
   if len(best) == 0 {
     refuse("no version of " + id + " satisfies " + constraint);
+  }
+  let pubkey_hex = index_pubkey();
+  if len(pubkey_hex) > 0 {
+    if len(best_sig) == 0 {
+      refuse("index entry " + id + "@" + best + " has no signature");
+    }
+    let pubkey = index_hex_decode(pubkey_hex);
+    let sig = index_hex_decode(best_sig);
+    let payload = index_payload(id, best, best_git, best_rev, best_tree_field);
+    if len(pubkey) != 32 || len(sig) != 64 ||
+       !ed25519_verify(pubkey, bytes(payload), sig) {
+      refuse("invalid index signature for " + id + "@" + best);
+    }
   }
   if starts(best_tree, "sha256:") { best_tree = best_tree[7 .. len(best_tree)]; }
   G_RES_GIT = best_git;
@@ -1006,6 +1068,7 @@ fn fetch_transitive_direct(project: string) {
   let saved_vals = G_TD_VALS;
   parse_toml(project + "/seed.toml");
   let root_index = index_root(project);
+  let root_pub = index_pubkey();
   let names = git_dep_names();
   let ids = List[string]();
   let i = 0;
@@ -1016,6 +1079,7 @@ fn fetch_transitive_direct(project: string) {
   G_TD_KEYS = saved_keys;
   G_TD_VALS = saved_vals;
   G_INDEX_FALLBACK = root_index;
+  G_PUBKEY_FALLBACK = root_pub;
   i = 0;
   while i < len(names) {
     let dn = get(ref names, i);
@@ -1025,6 +1089,7 @@ fn fetch_transitive_direct(project: string) {
     i = i + 1;
   }
   G_INDEX_FALLBACK = "";
+  G_PUBKEY_FALLBACK = "";
 }
 
 fn scan_dep(project: string, dn: string, rel: string) -> Dep {
