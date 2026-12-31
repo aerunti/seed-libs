@@ -21,6 +21,9 @@ const PSYS_O_TRUNC = 512;
 const PSYS_O_CLOEXEC = 524288;
 const PSYS_MODE = 420; // 0644
 const PSYS_SYS_CLOSE = 3;
+const PSYS_SYS_READ = 0;
+const PSYS_SYS_WRITE = 1;
+const PSYS_SYS_PIPE = 22;
 
 pub fn psys_spawn_supported() -> bool {
   return true;
@@ -78,6 +81,43 @@ pub fn psys_close(fd: int) -> int {
   if fd < 0 { return 0; }
   let rc = 0;
   unsafe { rc = syscall(PSYS_SYS_CLOSE, fd, 0, 0, 0, 0, 0); }
+  return rc;
+}
+// Caller-held pipes through raw syscalls: declaring read/write as externs
+// would collide with the Seed builtins of the same name.
+pub fn psys_pipe_paths_supported() -> bool {
+  return true;
+}
+
+pub fn psys_std_handle(which: int) -> int {
+  return which;
+}
+
+pub fn psys_pipe_supported() -> bool {
+  return true;
+}
+
+pub fn psys_pipe_pair(ref read_fd: int, ref write_fd: int) -> int {
+  let fds = buffer(8);
+  let rc = 0;
+  unsafe { rc = syscall(PSYS_SYS_PIPE, bytes_ptr(fds), 0, 0, 0, 0, 0); }
+  if rc != 0 { return -1; }
+  read_fd = int(fds[0]) + int(fds[1]) * 256 + int(fds[2]) * 65536 +
+    int(fds[3]) * 16777216;
+  write_fd = int(fds[4]) + int(fds[5]) * 256 + int(fds[6]) * 65536 +
+    int(fds[7]) * 16777216;
+  return 0;
+}
+
+pub fn psys_read(fd: int, buffer: ptr u8, count: int) -> int {
+  let rc = 0;
+  unsafe { rc = syscall(PSYS_SYS_READ, fd, buffer, count, 0, 0, 0); }
+  return rc;
+}
+
+pub fn psys_write(fd: int, buffer: ptr u8, count: int) -> int {
+  let rc = 0;
+  unsafe { rc = syscall(PSYS_SYS_WRITE, fd, buffer, count, 0, 0, 0); }
   return rc;
 }
 

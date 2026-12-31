@@ -14,6 +14,11 @@ extern fn setenv(name: ptr u8, value: ptr u8, overwrite: int) -> int from "libc.
 extern fn unsetenv(name: ptr u8) -> int from "libc.so.6";
 extern fn kill(pid: int, signal: int) -> int from "libc.so.6";
 extern fn _exit(code: int) from "libc.so.6";
+extern fn sgp_pipe(fds: ptr u8) -> int from "libseed_process.so";
+extern fn sgp_read(fd: int, buffer: ptr u8, count: int) -> int
+  from "libseed_process.so";
+extern fn sgp_write(fd: int, buffer: ptr u8, count: int) -> int
+  from "libseed_process.so";
 
 // Darwin's open/openat are variadic; arm64 passes variadic tail arguments on
 // the stack, so a register-only FFI call drops the mode. Use creat (fixed
@@ -77,6 +82,44 @@ pub fn psys_close(fd: int) -> int {
   if fd < 0 { return 0; }
   let rc = 0;
   unsafe { rc = syscall(PSYS_SYS_CLOSE, fd, 0, 0, 0, 0, 0); }
+  return rc;
+}
+// Caller-held pipes through the process package's native shim: libc read,
+// write and pipe are exported as sgp_pipe/sgp_read/sgp_write so they do not
+// collide with the Seed builtins of the same names.
+pub fn psys_pipe_paths_supported() -> bool {
+  return true;
+}
+
+pub fn psys_std_handle(which: int) -> int {
+  return which;
+}
+
+pub fn psys_pipe_supported() -> bool {
+  return true;
+}
+
+pub fn psys_pipe_pair(ref read_fd: int, ref write_fd: int) -> int {
+  let fds = buffer(8);
+  let rc = 0;
+  unsafe { rc = sgp_pipe(bytes_ptr(fds)); }
+  if rc != 0 { return -1; }
+  read_fd = int(fds[0]) + int(fds[1]) * 256 + int(fds[2]) * 65536 +
+    int(fds[3]) * 16777216;
+  write_fd = int(fds[4]) + int(fds[5]) * 256 + int(fds[6]) * 65536 +
+    int(fds[7]) * 16777216;
+  return 0;
+}
+
+pub fn psys_read(fd: int, buffer: ptr u8, count: int) -> int {
+  let rc = 0;
+  unsafe { rc = sgp_read(fd, buffer, count); }
+  return rc;
+}
+
+pub fn psys_write(fd: int, buffer: ptr u8, count: int) -> int {
+  let rc = 0;
+  unsafe { rc = sgp_write(fd, buffer, count); }
   return rc;
 }
 

@@ -1,0 +1,276 @@
+// process_spawn/windows.sd - Windows process backend.
+//
+// Seed's FFI takes at most six arguments, so the Win32 calls live in
+// native/process_windows.c (libseed_process.dll). Command line, environment
+// and STARTUPINFO come from the helpers in process.sd, and process handles
+// live in a Seed-side table indexed by the returned id. Pipe reads are
+// bounded (sgp_read_timeout) so a silent child cannot hang the caller.
+
+extern fn sgp_process_create(command: ptr u8, startup: ptr u8, info: ptr u8,
+    environment: ptr u8, directory: ptr u8, flags: int)
+  from "libseed_process.dll";
+extern fn sgp_process_wait(handle: int, milliseconds: int) -> int
+  from "libseed_process.dll";
+extern fn sgp_process_exit_code(handle: int) -> int from "libseed_process.dll";
+extern fn sgp_process_terminate(handle: int, code: int) -> int
+  from "libseed_process.dll";
+extern fn sgp_handle_close(handle: int) -> int from "libseed_process.dll";
+extern fn sgp_pipe(read_end: ptr u8, write_end: ptr u8) -> int
+  from "libseed_process.dll";
+extern fn sgp_read_timeout(handle: int, buffer: ptr u8, count: int,
+    timeout_ms: int) -> int from "libseed_process.dll";
+extern fn sgp_write(handle: int, buffer: ptr u8, count: int) -> int
+  from "libseed_process.dll";
+extern fn sgp_file_open(path: ptr u8, write_mode: int) -> int
+  from "libseed_process.dll";
+extern fn sgp_standard_handle(which: int) -> int
+  from "libseed_process.dll";
+
+const PROC_WAIT_OBJECT_0 = 0;
+const PROC_WAIT_TIMEOUT = 258;
+const PROC_INFINITE = -1;
+const PROC_READ_TIMEOUT_MS = 100;
+
+let G_HANDLES = List[int]();
+
+fn proc_handle_at(id: int) -> int {
+  if id <= 0 || id > len(G_HANDLES) { return 0; }
+  return get(ref G_HANDLES, id - 1);
+}
+
+fn proc_handle_add(handle: int) -> int {
+  push(ref G_HANDLES, handle);
+  return len(G_HANDLES);
+}
+
+fn proc_win_read_u32(ref data: bytes, offset: int) -> int {
+  return int(data[offset]) + int(data[offset + 1]) * 256 +
+    int(data[offset + 2]) * 65536 + int(data[offset + 3]) * 16777216;
+}
+
+fn proc_win_read_u64(ref data: bytes, offset: int) -> int {
+  return proc_win_read_u32(ref data, offset) +
+    proc_win_read_u32(ref data, offset + 4) * 4294967296;
+}
+
+fn proc_win_exit_code(handle: int) -> int {
+  let code = 0;
+  unsafe { code = sgp_process_exit_code(handle); }
+  return code;
+}
+
+pub fn proc_spawn(args: List[string], ref o: ProcSpawnOptions)
+    -> Result[int, string] {
+  if len(args) == 0 { return Result.Err("proc_spawn: empty argv"); }
+  // shortcut: environment overrides need GetEnvironmentStringsW in the shim,
+  // add it when a caller needs env changes on Windows.
+  if len(o.env) > 0 || len(o.unset) > 0 {
+    return Result.Err("proc_spawn: environment overrides are not supported on Windows yet");
+  }
+  let command = proc_windows_command_line(args);
+  let command_wide = buffer(len(command) * 2 + 2);
+  let ignored = proc_utf16_into(command, ref command_wide);
+  let std_in = 0;
+  let std_out = 0;
+  let std_err = 0;
+  unsafe {
+    std_in = sgp_standard_handle(0);
+    std_out = sgp_standard_handle(1);
+    std_err = sgp_standard_handle(2);
+  }
+  if o.stdin_handle != 0 { std_in = o.stdin_handle; }
+  if o.stdout_handle != 0 { std_out = o.stdout_handle; }
+  if o.stderr_handle != 0 { std_err = o.stderr_handle; }
+  let opened_in = 0;
+  let opened_out = 0;
+  let opened_err = 0;
+  if len(o.stdin) > 0 {
+    let raw_path = bytes(o.stdin);
+    unsafe { opened_in = sgp_file_open(bytes_ptr(raw_path), 0); }
+    if opened_in < 0 { return Result.Err("proc_spawn: cannot open stdin"); }
+    std_in = opened_in;
+  }
+  if len(o.stdout) > 0 {
+    let raw_path = bytes(o.stdout);
+    unsafe { opened_out = sgp_file_open(bytes_ptr(raw_path), 1); }
+    if opened_out < 0 { return Result.Err("proc_spawn: cannot open stdout"); }
+    std_out = opened_out;
+  }
+  if len(o.stderr) > 0 {
+    let raw_path = bytes(o.stderr);
+    unsafe { opened_err = sgp_file_open(bytes_ptr(raw_path), 1); }
+    if opened_err < 0 { return Result.Err("proc_spawn: cannot open stderr"); }
+    std_err = opened_err;
+  }
+  let startup = buffer(104);
+  let ignored_startup = proc_windows_startup_info_into(ref startup, std_in,
+    std_out, std_err);
+  let information = buffer(24);
+  let directory = buffer(2);
+  let has_directory = false;
+  if len(o.cwd) > 0 {
+    let needed = len(o.cwd) * 2 + 2;
+    directory = buffer(needed);
+    let ignored_dir = proc_utf16_into(o.cwd, ref directory);
+    has_directory = true;
+  }
+  let flags = 0;
+  if has_directory { flags = 2; }
+  let created = 0;
+  unsafe {
+    created = sgp_process_create(bytes_ptr(command_wide), bytes_ptr(startup),
+      bytes_ptr(information), bytes_ptr(directory), bytes_ptr(directory),
+      flags);
+  }
+  if opened_in > 0 { unsafe { let ignored_close = sgp_handle_close(opened_in); } }
+  if opened_out > 0 { unsafe { let ignored_close = sgp_handle_close(opened_out); } }
+  if opened_err > 0 { unsafe { let ignored_close = sgp_handle_close(opened_err); } }
+  if created != 0 { return Result.Err("proc_spawn: CreateProcessW failed"); }
+  let process = proc_win_read_u64(ref information, 0);
+  let thread = proc_win_read_u64(ref information, 8);
+  unsafe { let ignored_thread = sgp_handle_close(thread); }
+  return Result.Ok(proc_handle_add(process));
+}
+
+pub fn proc_wait(pid: int) -> int {
+  let handle = proc_handle_at(pid);
+  if handle == 0 { return 127; }
+  let ignored = 0;
+  unsafe { ignored = sgp_process_wait(handle, PROC_INFINITE); }
+  return proc_win_exit_code(handle);
+}
+
+pub fn proc_try_wait(pid: int) -> int {
+  let handle = proc_handle_at(pid);
+  if handle == 0 { return 127; }
+  let status = 0;
+  unsafe { status = sgp_process_wait(handle, 0); }
+  if status != PROC_WAIT_OBJECT_0 { return -1; }
+  return proc_win_exit_code(handle);
+}
+
+pub fn proc_wait_timeout(pid: int, timeout_ms: int) -> int {
+  let handle = proc_handle_at(pid);
+  if handle == 0 { return 127; }
+  let status = 0;
+  unsafe { status = sgp_process_wait(handle, timeout_ms); }
+  if status != PROC_WAIT_OBJECT_0 { return -1; }
+  return proc_win_exit_code(handle);
+}
+
+pub fn proc_kill(pid: int, signal: int) -> int {
+  let handle = proc_handle_at(pid);
+  if handle == 0 { return -1; }
+  let status = 0;
+  unsafe { status = sgp_process_terminate(handle, signal); }
+  return status;
+}
+
+pub fn proc_terminate(pid: int) -> int {
+  return proc_kill(pid, 1);
+}
+
+pub fn proc_alive(pid: int) -> bool {
+  let handle = proc_handle_at(pid);
+  if handle == 0 { return false; }
+  let status = 0;
+  unsafe { status = sgp_process_wait(handle, 0); }
+  return status == PROC_WAIT_TIMEOUT;
+}
+
+// --- psys primitives -------------------------------------------------------
+// fork/exec do not apply on Windows; the ones the public API uses are
+// implemented over the native shim.
+
+pub fn psys_spawn_supported() -> bool {
+  return true;
+}
+
+pub fn psys_fork() -> int {
+  return 0 - 1;
+}
+
+pub fn psys_execv(path: ptr u8, argv: ptr u8) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_waitpid(pid: int, status: ptr u8, options: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_dup2(old_fd: int, new_fd: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_fchdir(fd: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_open_input(path: ptr u8) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_open_output(path: ptr u8) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_close(fd: int) -> int {
+  let status = 0;
+  unsafe { status = sgp_handle_close(fd); }
+  return status;
+}
+
+pub fn psys_setenv(name: ptr u8, value: ptr u8, overwrite: int) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_unsetenv(name: ptr u8) -> int {
+  return 0 - 1;
+}
+
+pub fn psys_kill(pid: int, signal: int) -> int {
+  return proc_kill(pid, signal);
+}
+
+pub fn psys_exit(code: int) {
+  exit(code);
+}
+
+pub fn psys_std_handle(which: int) -> int {
+  let handle = 0;
+  unsafe { handle = sgp_standard_handle(which); }
+  return handle;
+}
+
+pub fn psys_pipe_supported() -> bool {
+  return true;
+}
+
+pub fn psys_pipe_paths_supported() -> bool {
+  return false;
+}
+
+pub fn psys_pipe_pair(ref read_fd: int, ref write_fd: int) -> int {
+  let read_handle = buffer(8);
+  let write_handle = buffer(8);
+  let status = 0;
+  unsafe { status = sgp_pipe(bytes_ptr(read_handle), bytes_ptr(write_handle)); }
+  if status != 0 { return -1; }
+  read_fd = proc_win_read_u64(ref read_handle, 0);
+  write_fd = proc_win_read_u64(ref write_handle, 0);
+  return 0;
+}
+
+pub fn psys_read(fd: int, buffer: ptr u8, count: int) -> int {
+  let read_count = 0;
+  unsafe {
+    read_count = sgp_read_timeout(fd, buffer, count, PROC_READ_TIMEOUT_MS);
+  }
+  return read_count;
+}
+
+pub fn psys_write(fd: int, buffer: ptr u8, count: int) -> int {
+  let written = 0;
+  unsafe { written = sgp_write(fd, buffer, count); }
+  return written;
+}
