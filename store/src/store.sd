@@ -426,9 +426,39 @@ fn index_root(project: string) -> string {
   let e = env("SEED_INDEX");
   if len(e) > 0 { return e; }
   let p = get_toml("index", "path");
-  if len(p) == 0 { return ""; }
-  if starts(p, "/") { return p; }
-  return project + "/" + p;
+  if len(p) > 0 {
+    if starts(p, "/") { return p; }
+    return project + "/" + p;
+  }
+  let g = get_toml("index", "git");
+  if len(g) > 0 {
+    let dir = project + "/.seed/index";
+    if !dir_exists(dir) {
+      let cl = List[string]();
+      push(ref cl, "git");
+      push(ref cl, "clone");
+      push(ref cl, "-q");
+      push(ref cl, g);
+      push(ref cl, dir);
+      if run(cl) != 0 { refuse("cannot clone index " + g); }
+      let tag = get_toml("index", "tag");
+      let rev = get_toml("index", "rev");
+      let at = tag;
+      if len(rev) > 0 { at = rev; }
+      if len(at) > 0 {
+        let co = List[string]();
+        push(ref co, "git");
+        push(ref co, "-C");
+        push(ref co, dir);
+        push(ref co, "checkout");
+        push(ref co, "-q");
+        push(ref co, at);
+        if run(co) != 0 { refuse("cannot check out index at " + at); }
+      }
+    }
+    return dir;
+  }
+  return "";
 }
 
 fn index_resolve(project: string, sec: string, dep_name: string) {
