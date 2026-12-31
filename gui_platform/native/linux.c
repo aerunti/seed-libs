@@ -21,6 +21,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/select.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
@@ -222,10 +223,19 @@ int64_t sgp_window_fill(int64_t platform, int64_t window, int64_t rgb) {
   return 0;
 }
 
+// XSetInputFocus raises BadMatch (fatal by default) when the window is not
+// viewable yet, which happens when the app focuses a widget right after the
+// window is mapped. Skip the request until the window is viewable.
+static void sgp_set_focus_if_viewable(Display *d, Window w) {
+  XWindowAttributes attributes;
+  if (XGetWindowAttributes(d, w, &attributes) == 0) return;
+  if (attributes.map_state != IsViewable) return;
+  XSetInputFocus(d, w, RevertToPointerRoot, CurrentTime);
+}
+
 int64_t sgp_window_focus(int64_t platform, int64_t window) {
   Display *d = (Display *)(uintptr_t)platform;
-  XSetInputFocus(d, (Window)(uintptr_t)window, RevertToPointerRoot,
-                 CurrentTime);
+  sgp_set_focus_if_viewable(d, (Window)(uintptr_t)window);
   sgp_acc_node_active((int64_t)(uintptr_t)window, 1);
   XFlush(d);
   return 0;
@@ -1074,7 +1084,7 @@ int64_t sgp_dialog_run(int64_t platform, int64_t kind, const uint8_t *packed,
   XSetWMProtocols(d, dialog, &wm_delete, 1);
   XSetWindowBackground(d, dialog, 0xFFFFFF);
   XMapWindow(d, dialog);
-  XSetInputFocus(d, dialog, RevertToPointerRoot, CurrentTime);
+  sgp_set_focus_if_viewable(d, dialog);
   XFlush(d);
 
   char input[SGP_DIALOG_INPUT_MAX];
@@ -1426,7 +1436,7 @@ int64_t sgp_pick_folder(int64_t platform, const uint8_t *title,
   XSetWMProtocols(d, dialog, &wm_delete, 1);
   XSetWindowBackground(d, dialog, 0xFFFFFF);
   XMapWindow(d, dialog);
-  XSetInputFocus(d, dialog, RevertToPointerRoot, CurrentTime);
+  sgp_set_focus_if_viewable(d, dialog);
   XFlush(d);
 
   char **names = 0;
@@ -1745,4 +1755,20 @@ int64_t sgp_path_delete_allowed(const uint8_t *path_utf8) {
   if (S_ISDIR(info.st_mode) && access((const char *)path_utf8, W_OK | X_OK) != 0)
     return 0;
   return 1;
+}
+
+// POSIX waitpid under a Seed-unique name: the process library also declares
+// waitpid, and two externs of the same libc symbol cannot coexist in one
+// program.
+int sgp_exit(int code) {
+  _exit(code);
+  return 0;
+}
+
+int sgp_kill(int pid, int signal) {
+  return kill((pid_t)pid, signal);
+}
+
+int sgp_waitpid(int pid, void *status, int options) {
+  return (int)waitpid((pid_t)pid, (int *)status, options);
 }

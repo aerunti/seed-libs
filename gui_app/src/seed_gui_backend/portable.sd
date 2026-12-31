@@ -11,11 +11,13 @@ import "../../../gui_platform/src/gui_platform.sd";
 import "../../../gui_native_bridge/src/gui_native_bridge.sd";
 import "../../../text/src/text.sd";
 import "terminal_emulator.sd";
+import "accessibility.sd";
 
 // The Seed subset allows globals only from int/string literals or Lists, so
 // the persistent state is kept in List slots (one element for GuiState and
 // growth-by-index tables for native window handles).
 let G_PLATFORM = -1;
+let G_DARK = 0;
 let G_STATE = List[GuiState]();
 let G_WIN_NATIVE = List[int]();
 let G_WIDGET_NATIVE = List[int]();
@@ -70,15 +72,6 @@ let G_ED_LINK_PRIMARY = 0;
 let G_ED_LINK_SECONDARY = 0;
 
 // Platform accessibility state flags (shared with native shims).
-let A11Y_STATE_FOCUSABLE = 1;
-let A11Y_STATE_FOCUSED = 2;
-let A11Y_STATE_VISIBLE = 4;
-let A11Y_STATE_EDITABLE = 8;
-let A11Y_STATE_READONLY = 16;
-let A11Y_STATE_SELECTABLE = 32;
-let A11Y_STATE_DISABLED = 64;
-let A11Y_STATE_CHECKED = 256;
-let A11Y_STATE_CHECKABLE = 512;
 
 // Last pointer position reported by the platform, in the coordinate space of
 // the widget under the pointer.
@@ -148,14 +141,27 @@ fn linux_region_name(region: int) -> string {
   return "";
 }
 
+fn linux_theme_color(light: int, dark: int) -> int {
+  if G_DARK != 0 { return dark; }
+  return light;
+}
+
+fn linux_default_fg() -> int {
+  return linux_theme_color(0x000000, 0xD4D4D4);
+}
+
+fn linux_default_disabled_fg() -> int {
+  return linux_theme_color(0x808080, 0x6A6A6A);
+}
+
 fn linux_kind_color(kind: int) -> int {
-  if kind == GUI_PANEL { return 0xE8E8E8; }
-  if kind == GUI_BUTTON { return 0xD0D0D0; }
-  if kind == GUI_LIST { return 0xFFFFFF; }
-  if kind == GUI_TABS { return 0xE0E0E0; }
-  if kind == GUI_STATUS { return 0xF0F0F0; }
+  if kind == GUI_PANEL { return linux_theme_color(0xE8E8E8, 0x1E1E1E); }
+  if kind == GUI_BUTTON { return linux_theme_color(0xD0D0D0, 0x333333); }
+  if kind == GUI_LIST { return linux_theme_color(0xFFFFFF, 0x252526); }
+  if kind == GUI_TABS { return linux_theme_color(0xE0E0E0, 0x2D2D30); }
+  if kind == GUI_STATUS { return linux_theme_color(0xF0F0F0, 0x007ACC); }
   if kind == GUI_IMAGE { return 0x3366CC; }
-  return 0xFFFFFF;
+  return linux_theme_color(0xFFFFFF, 0x1E1E1E);
 }
 
 fn linux_disabled_color(color: int) -> int {
@@ -170,22 +176,12 @@ fn linux_disabled_color(color: int) -> int {
 fn linux_draw_text(platform: int, xid: int, x: int, y: int, text: string,
     disabled: bool) {
   if disabled {
-    linux_ignore(gui_platform_window_text_rgb(platform, xid, x, y, 0x808080,
-      text));
+    linux_ignore(gui_platform_window_text_rgb(platform, xid, x, y,
+      linux_default_disabled_fg(), text));
   } else {
-    linux_ignore(gui_platform_window_text(platform, xid, x, y, text));
+    linux_ignore(gui_platform_window_text_rgb(platform, xid, x, y,
+      linux_default_fg(), text));
   }
-}
-
-fn linux_mask_text(text: string) -> string {
-  let out = "";
-  let i = 0;
-  while i < len(text) {
-    let b = byte_at(text, i);
-    if (b & 0xC0) != 0x80 { out = out + "*"; }
-    i = i + 1;
-  }
-  return out;
 }
 
 fn linux_drop_last_char(text: string) -> string {
@@ -490,7 +486,7 @@ fn portable_draw_styled_line(platform: int, xid: int, x: int, y: int,
     if boundary <= pos { boundary = pos + 1; }
     if boundary > total { boundary = total; }
     let segment = portable_utf8_slice(line, pos, boundary);
-    let fg = 0;
+    let fg = linux_default_fg();
     let bg = -1;
     let vertical = 0;
     let styled = active >= 0;
@@ -524,7 +520,7 @@ fn portable_draw_styled_line(platform: int, xid: int, x: int, y: int,
         }
       }
     }
-    if disabled { fg = 0x808080; }
+    if disabled { fg = linux_default_disabled_fg(); }
     let width = 0;
     if styled {
       width = portable_measure_styled_text(platform, segment, family, size,
@@ -581,7 +577,10 @@ fn linux_draw_widget(platform: int, widget: int) {
           if get(ref w.selected_items, sj) == j { chosen = true; }
           sj = sj + 1;
         }
-        if chosen { line = "* " + line; }
+        if chosen {
+          linux_ignore(gui_platform_window_fill_rect(platform, xid, 0, j * 18,
+            w.width, 18, linux_theme_color(0xCCE8FF, 0x094771)));
+        }
         linux_draw_text(platform, xid, 4, 18 + j * 18, line, disabled);
         j = j + 1;
       }
@@ -605,7 +604,7 @@ fn linux_draw_widget(platform: int, widget: int) {
     return;
   }
   if w.masked || w.kind == GUI_PASSWORD {
-    linux_draw_text(platform, xid, 4, 18, linux_mask_text(w.text), disabled);
+    linux_draw_text(platform, xid, 4, 18, a11y_mask_text(w.text), disabled);
     return;
   }
   if w.kind == GUI_PANEL { return; }
@@ -658,29 +657,12 @@ fn linux_draw_widget(platform: int, widget: int) {
     return;
   }
   if len(w.text) > 0 {
-    linux_draw_text(platform, xid, 4, 18, w.text, disabled);
+    let text_width = portable_measure_text(platform, w.text);
+    let tx = (w.width - text_width) / 2;
+    if tx < 4 { tx = 4; }
+    let ty = w.height / 2 + 4;
+    linux_draw_text(platform, xid, tx, ty, w.text, disabled);
   }
-}
-
-fn portable_accessible_caret(text: string, cursor_line: int,
-    cursor_column: int) -> int {
-  let i = 0;
-  let offset = 0;
-  let line = 1;
-  let column = 1;
-  while i < len(text) {
-    if line == cursor_line && column == cursor_column { return offset; }
-    let b = byte_at(text, i);
-    if b == 10 {
-      line = line + 1;
-      column = 1;
-    } else if (b & 0xC0) != 0x80 {
-      column = column + 1;
-    }
-    if (b & 0xC0) != 0x80 { offset = offset + 1; }
-    i = i + 1;
-  }
-  return offset;
 }
 
 fn portable_sync_accessible(widget: int) {
@@ -688,151 +670,14 @@ fn portable_sync_accessible(widget: int) {
   if platform < 0 { return; }
   let s = linux_state();
   let index = widget - GUI_WIDGET_BASE;
-  if index < 0 || index >= len(s.widgets) { return; }
-  let w = get(ref s.widgets, index);
-  let xid = linux_native_at(ref G_WIDGET_NATIVE, index);
-  if xid == 0 { return; }
-  let role = "";
-  match gui_core_widget_semantic_role(ref s, widget) {
-    Result.Ok(v) => { role = v; }
-    Result.Err(_) => { return; }
+  let scroll_y = 0;
+  let scroll_x = 0;
+  if index >= 0 && index < len(s.widgets) {
+    scroll_y = portable_text_scroll_get(index);
+    scroll_x = portable_text_scroll_x_get(index);
   }
-  let label = "";
-  match gui_core_widget_semantic_label(ref s, widget) {
-    Result.Ok(v) => { label = v; }
-    Result.Err(_) => { return; }
-  }
-  let actions = 0;
-  match gui_core_widget_semantic_actions(ref s, widget) {
-    Result.Ok(v) => { actions = v; }
-    Result.Err(_) => { actions = 0; }
-  }
-  let flags = 0;
-  if (actions & GUI_SEMANTIC_ACTION_FOCUS) != 0 {
-    flags = flags | A11Y_STATE_FOCUSABLE;
-  }
-  if w.window >= 1 && w.window <= len(s.windows) {
-    let win = get(ref s.windows, w.window - 1);
-    if win.focused == widget { flags = flags | A11Y_STATE_FOCUSED; }
-  }
-  if w.visible { flags = flags | A11Y_STATE_VISIBLE; }
-  if !w.enabled { flags = flags | A11Y_STATE_DISABLED; }
-  if w.kind == GUI_TEXT || w.kind == GUI_PASSWORD {
-    if w.readonly { flags = flags | A11Y_STATE_READONLY; }
-    else { flags = flags | A11Y_STATE_EDITABLE; }
-  }
-  if w.kind == GUI_LIST || w.kind == GUI_TABS {
-    flags = flags | A11Y_STATE_SELECTABLE;
-  }
-  if w.kind == GUI_BUTTON && w.checkable {
-    flags = flags | A11Y_STATE_CHECKABLE;
-    if w.checked { flags = flags | A11Y_STATE_CHECKED; }
-  }
-  linux_ignore(gui_platform_window_accessible(platform, xid, role, label,
-    w.tooltip, w.language));
-  linux_ignore(gui_platform_window_accessible_state(platform, xid, flags,
-    actions));
-  if w.kind == GUI_TEXT || w.kind == GUI_PASSWORD {
-    let exposed = w.text;
-    if w.masked || w.kind == GUI_PASSWORD {
-      exposed = linux_mask_text(w.text);
-    }
-    let caret = portable_accessible_caret(w.text, w.cursor_line,
-      w.cursor_column);
-    linux_ignore(gui_platform_window_accessible_text(platform, xid, exposed,
-      caret));
-    let styles = "";
-    let si = 0;
-    while si < len(w.text_styles) {
-      let st = get(ref w.text_styles, si);
-      if si > 0 { styles = styles + "\n"; }
-      styles = styles + str(st.start) + "\t" + str(st.end) + "\t" +
-        st.family + "\t" + str(st.size) + "\t" + str(st.weight) + "\t" +
-        st.style + "\t" + str(st.color) + "\t" + str(st.background);
-      si = si + 1;
-    }
-    linux_ignore(gui_platform_window_accessible_styles(platform, xid, styles));
-    if w.kind == GUI_TEXT {
-      linux_ignore(gui_platform_window_accessible_scroll(platform, xid,
-        portable_text_scroll_get(index), portable_text_scroll_x_get(index)));
-    }
-  }
-  if w.kind == GUI_LIST || w.kind == GUI_TABS {
-    let selected = "";
-    let si = 0;
-    while si < len(w.selected_items) {
-      if si > 0 { selected = selected + ","; }
-      selected = selected + str(get(ref w.selected_items, si));
-      si = si + 1;
-    }
-    if len(selected) == 0 { selected = str(w.selected); }
-    let items = selected + str(rune(0));
-    let li = 0;
-    while li < len(w.items) {
-      items = items + get(ref w.items, li) + str(rune(0));
-      li = li + 1;
-    }
-    linux_ignore(gui_platform_window_accessible_items(platform, xid, items));
-  }
-  let relations = "";
-  if w.labeled_by > 0 {
-    let target_index = w.labeled_by - GUI_WIDGET_BASE;
-    if target_index >= 0 && target_index < len(s.widgets) {
-      let target_xid = linux_native_at(ref G_WIDGET_NATIVE, target_index);
-      if target_xid != 0 {
-        relations = relations + "2\t" + str(target_xid) + "\n";
-      }
-    }
-  }
-  if w.described_by > 0 {
-    let target_index = w.described_by - GUI_WIDGET_BASE;
-    if target_index >= 0 && target_index < len(s.widgets) {
-      let target_xid = linux_native_at(ref G_WIDGET_NATIVE, target_index);
-      if target_xid != 0 {
-        relations = relations + "18\t" + str(target_xid) + "\n";
-      }
-    }
-  }
-  if w.flows_to > 0 {
-    let target_index = w.flows_to - GUI_WIDGET_BASE;
-    if target_index >= 0 && target_index < len(s.widgets) {
-      let target_xid = linux_native_at(ref G_WIDGET_NATIVE, target_index);
-      if target_xid != 0 {
-        relations = relations + "10\t" + str(target_xid) + "\n";
-      }
-    }
-  }
-  if w.controller_for > 0 {
-    let target_index = w.controller_for - GUI_WIDGET_BASE;
-    if target_index >= 0 && target_index < len(s.widgets) {
-      let target_xid = linux_native_at(ref G_WIDGET_NATIVE, target_index);
-      if target_xid != 0 {
-        relations = relations + "3\t" + str(target_xid) + "\n";
-      }
-    }
-  }
-  let relation_index = 0;
-  while relation_index < len(s.widgets) {
-    let other = get(ref s.widgets, relation_index);
-    let other_xid = linux_native_at(ref G_WIDGET_NATIVE, relation_index);
-    if other_xid != 0 {
-      if other.labeled_by == widget {
-        relations = relations + "1\t" + str(other_xid) + "\n";
-      }
-      if other.described_by == widget {
-        relations = relations + "17\t" + str(other_xid) + "\n";
-      }
-      if other.flows_to == widget {
-        relations = relations + "11\t" + str(other_xid) + "\n";
-      }
-      if other.controller_for == widget {
-        relations = relations + "4\t" + str(other_xid) + "\n";
-      }
-    }
-    relation_index = relation_index + 1;
-  }
-  linux_ignore(gui_platform_window_accessible_relations(platform, xid,
-    relations));
+  accessibility_sync_widget(platform, ref s, ref G_WIDGET_NATIVE, widget,
+    scroll_y, scroll_x);
 }
 
 fn portable_sync_accessibility_window(window: int) {
@@ -1054,7 +899,13 @@ pub fn backend_window_next_event(window: int) -> Result[int, string] {
           Result.Err(_) => { new_height = 0; }
         }
         match gui_core_window_resize(ref s, changed, new_width, new_height) {
-          Result.Ok(_) => { linux_store(s); linux_sync_layout(changed); }
+          Result.Ok(_) => {
+            linux_store(s);
+            linux_sync_layout(changed);
+            // X11 blocks for events, so unlike the Windows surface there is no
+            // idle poll; report the resize as one so the app re-runs its layout.
+            return Result.Ok(GUI_EVENT_POLL);
+          }
           Result.Err(_) => { }
         }
       }
@@ -1295,6 +1146,41 @@ pub fn backend_window_next_event(window: int) -> Result[int, string] {
         Result.Err(_) => { ey = 0; }
       }
       linux_pointer_set(ex, ey);
+      // A mouse release over a list or tabs widget selects the row under the
+      // pointer and activates it, matching the accessibility path. Rows are
+      // 18 pixels tall (see linux_draw_widget).
+      if kind == 8 && target != 0 {
+        let list_index = target - GUI_WIDGET_BASE;
+        if list_index >= 0 && list_index < len(s.widgets) {
+          let lw = get(ref s.widgets, list_index);
+          if lw.enabled && lw.visible &&
+             (lw.kind == GUI_LIST || lw.kind == GUI_TABS) {
+            let item_index = ey / 18;
+            if item_index < 0 { item_index = 0; }
+            if item_index >= len(lw.items) { item_index = len(lw.items) - 1; }
+            if item_index < 0 { item_index = 0; }
+            let old = lw.selected;
+            match gui_core_list_set_selected(ref s, target, item_index) {
+              Result.Ok(_) => {
+                let changed_w = get(ref s.widgets, list_index);
+                if changed_w.selected != old {
+                  linux_ignore(gui_core_post_event(ref s, window,
+                    GUI_EVENT_LIST_SELECTION, target));
+                }
+                linux_ignore(gui_core_post_event(ref s, window,
+                  GUI_EVENT_LIST_ACTIVATE, target));
+                linux_store(s);
+                linux_sync_widget(target);
+                match gui_core_next_event(ref s, window) {
+                  Result.Ok(value) => { linux_store(s); return Result.Ok(value); }
+                  Result.Err(e) => { return Result.Err(e); }
+                }
+              }
+              Result.Err(_) => { }
+            }
+          }
+        }
+      }
       let term_index = portable_term_surface_index(target);
       if term_index >= 0 && get(ref G_TERM_SEL_ACTIVE, term_index) != 0 {
         let row = 0;
@@ -2052,6 +1938,24 @@ pub fn backend_widget_set_symbol_font(widget: int) -> Result[int, string] {
   return result;
 }
 
+pub fn backend_set_theme(theme: string) -> Result[int, string] {
+  if theme == "dark" { G_DARK = 1; }
+  else if theme == "light" { G_DARK = 0; }
+  else { return Result.Err("unknown theme: " + theme); }
+  let s = linux_state();
+  let i = 0;
+  while i < len(s.widgets) {
+    linux_sync_widget(GUI_WIDGET_BASE + i);
+    i = i + 1;
+  }
+  return Result.Ok(0);
+}
+
+pub fn backend_theme() -> string {
+  if G_DARK != 0 { return "dark"; }
+  return "light";
+}
+
 pub fn backend_widget_set_background(widget: int, color: int)
   -> Result[int, string] {
   let s = linux_state();
@@ -2137,6 +2041,14 @@ pub fn backend_widget_is_checked(widget: int) -> Result[bool, string] {
   let result = gui_core_widget_is_checked(ref s, widget);
   linux_store(s);
   return result;
+}
+
+pub fn backend_webview_load(widget: int, html: string) -> Result[int, string] {
+  return Result.Err("webview is not available on this target");
+}
+
+pub fn backend_webview_eval(widget: int, script: string) -> Result[string, string] {
+  return Result.Err("webview is not available on this target");
 }
 
 pub fn backend_widget_set_code_surface(widget: int, enabled: bool)
@@ -2787,6 +2699,10 @@ pub fn backend_test_seed_dialogs() -> bool {
 
 pub fn backend_test_dialog_answer(text: string) -> Result[int, string] {
   return Result.Err("dialog answers are not injected on this backend");
+}
+
+pub fn backend_test_provider_selection(widget: int) -> int {
+  return -1;
 }
 
 pub fn backend_test_native_widget(widget: int) -> int {
@@ -3691,86 +3607,17 @@ fn portable_ed_commit(widget: int, new_text: string) {
   linux_sync_widget(widget);
 }
 
-fn portable_ed_line_start(text: string, line: int) -> int {
-  if line < 0 { return -1; }
-  if line == 0 { return 0; }
-  let offset = 0;
-  let current = 0;
-  while current < line {
-    while offset < len(text) && byte_at(text, offset) != 10 {
-      offset = offset + 1;
-    }
-    if offset >= len(text) { return -1; }
-    offset = offset + 1;
-    current = current + 1;
-  }
-  return offset;
-}
-
-fn portable_ed_line_end(text: string, start: int) -> int {
-  let offset = start;
-  while offset < len(text) {
-    let b = byte_at(text, offset);
-    if b == 10 || b == 13 { return offset; }
-    offset = offset + 1;
-  }
-  return offset;
-}
-
 // Returns -1 when the line is missing and -2 when the column exceeds the line.
-fn portable_ed_offset_at(text: string, line: int, column: int) -> int {
-  let start = portable_ed_line_start(text, line);
-  if start < 0 { return -1; }
-  let end = portable_ed_line_end(text, start);
-  let offset = start;
-  let used = 0;
-  while used < column {
-    if offset >= end { return -2; }
-    offset = offset + 1;
-    while offset < end && (byte_at(text, offset) & 0xC0) == 0x80 {
-      offset = offset + 1;
-    }
-    used = used + 1;
-  }
-  return offset;
-}
-
-fn portable_ed_cursor_line(text: string, offset: int) -> int {
-  if offset < 0 { offset = 0; }
-  if offset > len(text) { offset = len(text); }
-  let line = 1;
-  let i = 0;
-  while i < offset {
-    if byte_at(text, i) == 10 { line = line + 1; }
-    i = i + 1;
-  }
-  return line;
-}
-
-fn portable_ed_cursor_column(text: string, offset: int) -> int {
-  if offset < 0 { offset = 0; }
-  if offset > len(text) { offset = len(text); }
-  let start = offset;
-  while start > 0 && byte_at(text, start - 1) != 10 { start = start - 1; }
-  let column = 1;
-  let i = start;
-  while i < offset {
-    if (byte_at(text, i) & 0xC0) != 0x80 { column = column + 1; }
-    i = i + 1;
-  }
-  return column;
-}
-
 fn portable_ed_cursor_offset(text: string, line: int, column: int) -> int {
   if line < 1 || column < 1 { return 0; }
-  let offset = portable_ed_offset_at(text, line - 1, column - 1);
+  let offset = gui_core_text_offset_at(text, line - 1, column - 1);
   if offset < 0 { return len(text); }
   return offset;
 }
 
 fn portable_ed_set_cursor_offset(widget: int, text: string, offset: int) {
-  let line = portable_ed_cursor_line(text, offset);
-  let column = portable_ed_cursor_column(text, offset);
+  let line = gui_core_text_line_at(text, offset);
+  let column = gui_core_text_column_at(text, offset);
   let s = linux_state();
   linux_ignore(gui_core_widget_set_cursor(ref s, widget, line, column));
   linux_store(s);
@@ -3940,39 +3787,6 @@ fn portable_ed_apply_redo(widget: int) -> Result[int, string] {
   return Result.Ok(0);
 }
 
-fn portable_ed_bracket_partner(text: string, position: int) -> int {
-  if position < 0 || position >= len(text) { return -1; }
-  let ch = byte_at(text, position);
-  let open = 0;
-  let close = 0;
-  let forward = 1;
-  if ch == 40 { open = 40; close = 41; }
-  else if ch == 91 { open = 91; close = 93; }
-  else if ch == 123 { open = 123; close = 125; }
-  else if ch == 41 { open = 40; close = 41; forward = 0; }
-  else if ch == 93 { open = 91; close = 93; forward = 0; }
-  else if ch == 125 { open = 123; close = 125; forward = 0; }
-  else { return -1; }
-  let depth = 1;
-  let step = -1;
-  let opener_delta = -1;
-  let closer_delta = 1;
-  if forward == 1 {
-    step = 1;
-    opener_delta = 1;
-    closer_delta = -1;
-  }
-  let i = position + step;
-  while i >= 0 && i < len(text) {
-    let b = byte_at(text, i);
-    if b == open { depth = depth + opener_delta; }
-    else if b == close { depth = depth + closer_delta; }
-    if depth == 0 { return i; }
-    i = i + step;
-  }
-  return -1;
-}
-
 fn portable_ed_editor_action(widget: int, action: int)
   -> Result[int, string] {
   if action < 0 || action > 3 {
@@ -3992,11 +3806,11 @@ fn portable_ed_editor_action(widget: int, action: int)
   let partner = -1;
   let first = offset - 1;
   if first >= 0 && first < len(text) {
-    let candidate = portable_ed_bracket_partner(text, first);
+    let candidate = gui_core_text_bracket_partner(text, first);
     if candidate >= 0 { origin = first; partner = candidate; }
   }
   if partner < 0 && offset >= 0 && offset < len(text) {
-    let candidate = portable_ed_bracket_partner(text, offset);
+    let candidate = gui_core_text_bracket_partner(text, offset);
     if candidate >= 0 { origin = offset; partner = candidate; }
   }
   if partner < 0 {
@@ -4160,7 +3974,7 @@ pub fn backend_widget_goto_line(widget: int, line: int)
   }
   let s = linux_state();
   let w = get(ref s.widgets, index);
-  let start = portable_ed_line_start(w.text, line - 1);
+  let start = gui_core_text_line_start(w.text, line - 1);
   if start < 0 {
     return Result.Err("Line is outside the active document");
   }
@@ -4184,7 +3998,7 @@ pub fn backend_widget_goto_position(widget: int, line: int, column: int)
   }
   let s = linux_state();
   let w = get(ref s.widgets, index);
-  let offset = portable_ed_offset_at(w.text, line - 1, column - 1);
+  let offset = gui_core_text_offset_at(w.text, line - 1, column - 1);
   if offset < 0 {
     return Result.Err("Diagnostic position is outside the active document");
   }
@@ -4214,10 +4028,10 @@ pub fn backend_widget_replace_range(widget: int, start_line: int,
   let s = linux_state();
   let w = get(ref s.widgets, index);
   let old_text = w.text;
-  let start = portable_ed_offset_at(old_text, start_line, start_column);
+  let start = gui_core_text_offset_at(old_text, start_line, start_column);
   if start == -1 { return Result.Err("LSP text edit line is outside the editor buffer"); }
   if start == -2 { return Result.Err("LSP text edit column is outside its logical document line"); }
-  let end = portable_ed_offset_at(old_text, end_line, end_column);
+  let end = gui_core_text_offset_at(old_text, end_line, end_column);
   if end == -1 { return Result.Err("LSP text edit line is outside the editor buffer"); }
   if end == -2 { return Result.Err("LSP text edit column is outside its logical document line"); }
   if start > end || end > len(old_text) {

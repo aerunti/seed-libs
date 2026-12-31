@@ -11,12 +11,12 @@ extern fn poll(fds: ptr u8, nfds: int, timeout_ms: int) -> int
 extern fn close(fd: int) -> int from "libc.so.6";
 extern fn ioctl(fd: int, request: int, argp: ptr u8) -> int
   from "libc.so.6";
-extern fn kill(pid: int, signal: int) -> int from "libc.so.6";
-extern fn waitpid(pid: int, status: ptr u8, options: int) -> int
-  from "libc.so.6";
+extern fn sgp_kill(pid: int, signal: int) -> int from "libseed_gui_linux.so.1";
+extern fn sgp_waitpid(pid: int, status: ptr u8, options: int) -> int
+  from "libseed_gui_linux.so.1";
 extern fn execvp(file: ptr u8, argv: ptr u8) -> int from "libc.so.6";
 extern fn chdir(path: ptr u8) -> int from "libc.so.6";
-extern fn _exit(code: int) -> int from "libc.so.6";
+extern fn sgp_exit(code: int) -> int from "libseed_gui_linux.so.1";
 
 let SGP_TERM_CAPACITY = 32;
 let SGP_TERM_TIOCSWINSZ = 0x5414;
@@ -250,20 +250,20 @@ fn gui_platform_terminal_start_impl(program: string, arguments: string,
           bytes_ptr(control_bytes), bytes_ptr(raw), confine_caps);
       }
       if confined != 0 {
-        unsafe { let ignored_exit = _exit(125); }
+        unsafe { let ignored_exit = sgp_exit(125); }
       }
     }
     if len(directory) > 0 {
       let changed = 0;
       unsafe { changed = chdir(bytes_ptr(dir)); }
       if changed != 0 {
-        unsafe { let ignored = _exit(126); }
+        unsafe { let ignored = sgp_exit(126); }
         return Result.Err("terminal child directory failed");
       }
     }
     unsafe {
       let ignored = execvp(bytes_ptr(raw), bytes_ptr(table));
-      let ignored_exit = _exit(127);
+      let ignored_exit = sgp_exit(127);
     }
     return Result.Err("terminal child exec failed");
   }
@@ -313,7 +313,7 @@ pub fn gui_platform_terminal_resize(session: int, columns: int, rows: int)
   unsafe { status = ioctl(fd, SGP_TERM_TIOCSWINSZ, bytes_ptr(winsize)); }
   if status != 0 { return Result.Err("terminal PTY resize failed"); }
   let pid = sgp_term_int_at(ref G_TERM_PIDS, slot);
-  unsafe { let ignored = kill(pid, SGP_TERM_SIGWINCH); }
+  unsafe { let ignored = sgp_kill(pid, SGP_TERM_SIGWINCH); }
   return Result.Ok(0);
 }
 
@@ -443,7 +443,7 @@ pub fn gui_platform_terminal_status(session: int) -> Result[int, string] {
   let pid = sgp_term_int_at(ref G_TERM_PIDS, slot);
   let raw = buffer(4);
   let waited = 0;
-  unsafe { waited = waitpid(pid, bytes_ptr(raw), 1); }
+  unsafe { waited = sgp_waitpid(pid, bytes_ptr(raw), 1); }
   if waited == 0 { return Result.Ok(-1); }
   if waited < 0 { return Result.Ok(-1); }
   let status = int(raw[0]) + int(raw[1]) * 256 +
@@ -460,10 +460,10 @@ pub fn gui_platform_terminal_close(session: int, terminate: bool)
   let pid = sgp_term_int_at(ref G_TERM_PIDS, slot);
   let known = sgp_term_int_at(ref G_TERM_EXIT, slot);
   if known < 0 {
-    unsafe { let ignored = kill(0 - pid, SGP_TERM_SIGKILL); }
+    unsafe { let ignored = sgp_kill(0 - pid, SGP_TERM_SIGKILL); }
     let raw = buffer(4);
     let waited = 0;
-    unsafe { waited = waitpid(pid, bytes_ptr(raw), 0); }
+    unsafe { waited = sgp_waitpid(pid, bytes_ptr(raw), 0); }
   }
   let fd = sgp_term_int_at(ref G_TERM_FDS, slot);
   if fd >= 0 {

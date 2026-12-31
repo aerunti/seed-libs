@@ -9,6 +9,7 @@ import "../../../gui_core/src/gui_core.sd";
 import "../../../gui_platform/src/gui_platform.sd";
 import "../../../text/src/text.sd";
 import "terminal_emulator.sd";
+import "accessibility.sd";
 
 let G_STATE = List[GuiState]();
 let G_PLATFORM = List[int]();
@@ -18,9 +19,16 @@ let G_POINTER = List[int]();
 
 // shortcut: one global undo/redo stack, enough while the editor logic moves
 // from portable.sd into a shared module; per-widget history after that.
+// Per-widget undo/redo: the owner list runs parallel to the text stack.
 let G_UNDO = List[string]();
 let G_REDO = List[string]();
+let G_UNDO_OWNER = List[int]();
+let G_REDO_OWNER = List[int]();
 let G_DIAGNOSTICS = List[string]();
+let G_WORD_WRAP = List[int]();
+let G_WEBVIEW = List[int]();
+let G_ZOOM = List[int]();
+let G_FIND = List[string]();
 fn win_widget_kind(widget: int) -> int {
   let s = win_state();
   let index = widget - GUI_WIDGET_BASE;
@@ -28,9 +36,67 @@ fn win_widget_kind(widget: int) -> int {
   return get(ref s.widgets, index).kind;
 }
 
-fn win_history_push(old_text: string) {
+fn win_remove_string(ref items: List[string], index: int) {
+  let i = index;
+  while i + 1 < len(items) {
+    set(ref items, i, get(ref items, i + 1));
+    i = i + 1;
+  }
+  pop(ref items);
+}
+
+fn win_remove_int(ref items: List[int], index: int) {
+  let i = index;
+  while i + 1 < len(items) {
+    set(ref items, i, get(ref items, i + 1));
+    i = i + 1;
+  }
+  pop(ref items);
+}
+
+fn win_history_push(owner: int, old_text: string) {
   push(ref G_UNDO, old_text);
-  while len(G_REDO) > 0 { pop(ref G_REDO); }
+  push(ref G_UNDO_OWNER, owner);
+  // A new edit invalidates that widget's redo entries only.
+  let i = len(G_REDO_OWNER) - 1;
+  while i >= 0 {
+    if get(ref G_REDO_OWNER, i) == owner {
+      win_remove_string(ref G_REDO, i);
+      win_remove_int(ref G_REDO_OWNER, i);
+    }
+    i = i - 1;
+  }
+}
+
+fn win_history_take(ref texts: List[string], ref owners: List[int],
+                    owner: int, ref value: string) -> bool {
+  let i = len(owners) - 1;
+  while i >= 0 {
+    if get(ref owners, i) == owner {
+      value = get(ref texts, i);
+      win_remove_string(ref texts, i);
+      win_remove_int(ref owners, i);
+      return true;
+    }
+    i = i - 1;
+  }
+  return false;
+}
+
+fn match_case_flag() -> bool {
+  return false;
+}
+
+fn win_text_find_reverse(text: string, query: string, before: int) -> int {
+  let best = -1;
+  let at = 0;
+  let found = win_text_find(text, query, at, match_case_flag());
+  while found >= 0 && found < before {
+    best = found;
+    at = found + 1;
+    found = win_text_find(text, query, at, match_case_flag());
+  }
+  return best;
 }
 
 fn win_lower(b: int) -> int {
@@ -82,6 +148,8 @@ fn win_offset_at(text: string, line: int, column: int) -> int {
     if byte_at(text, i) & 0xC0 != 0x80 { column_index = column_index + 1; }
     i = i + 1;
   }
+  // Stop only on a rune boundary, never inside a UTF-8 character.
+  while i < len(text) && byte_at(text, i) & 0xC0 == 0x80 { i = i + 1; }
   return i;
 }
 
@@ -172,6 +240,7 @@ fn win_create_window(title: string, width: int, height: int,
   if platform < 0 { return Result.Err("Windows GUI surface is unavailable"); }
   match gui_platform_window_create(platform, 0, 0, 0, width, height) {
     Result.Ok(native) => {
+      win_ignore(gui_platform_window_title(platform, native, title));
       let window = 0;
       let s = win_state();
       match gui_core_window_create(ref s, title, width, height) {
@@ -188,6 +257,42 @@ fn win_create_window(title: string, width: int, height: int,
   return Result.Err("Windows GUI window creation failed");
 }
 
+// Greedy word wrap by measured width (used when word wrap is on).
+fn win_wrap_text(platform: int, text: string, width: int) -> List[string] {
+  let out = List[string]();
+  let source_lines = text_lines(text);
+  let li = 0;
+  while li < len(source_lines) {
+    let line = get(ref source_lines, li);
+    let current = "";
+    let i = 0;
+    while i < len(line) {
+      let end = i;
+      while end < len(line) && byte_at(line, end) != 32 { end = end + 1; }
+      let word = line[i .. end];
+      let candidate = current;
+      if len(current) > 0 { candidate = candidate + " "; }
+      candidate = candidate + word;
+      let measured = 0;
+      match gui_platform_text_width(platform, candidate) {
+        Result.Ok(value) => { measured = value; }
+        Result.Err(_) => { measured = 0; }
+      }
+      if measured > width && len(current) > 0 {
+        push(ref out, current);
+        current = word;
+      } else {
+        current = candidate;
+      }
+      i = end;
+      while i < len(line) && byte_at(line, i) == 32 { i = i + 1; }
+    }
+    push(ref out, current);
+    li = li + 1;
+  }
+  return out;
+}
+
 fn win_sync_widget(widget: int) {
   let platform = win_platform();
   if platform < 0 { return; }
@@ -201,9 +306,29 @@ fn win_sync_widget(widget: int) {
     w.height));
   win_ignore(gui_platform_window_show(platform, native, w.visible));
   win_ignore(gui_platform_window_fill(platform, native, 0xFFFFFF));
-  if len(w.text) > 0 {
-    win_ignore(gui_platform_window_text(platform, native, 4, 4, w.text));
+  let drawn = w.text;
+  if (w.kind == GUI_TEXT || w.kind == GUI_PASSWORD) && len(w.ime_preedit) > 0 {
+    // Inline IME pre-edit at the caret (byte offset, already UTF-8 bounded).
+    let caret = win_offset_at(w.text, w.cursor_line - 1, w.cursor_column - 1);
+    if caret < 0 { caret = len(w.text); }
+    drawn = w.text[0 .. caret] + w.ime_preedit + w.text[caret .. len(w.text)];
   }
+  if len(drawn) > 0 {
+    let wrapping = 0;
+    if len(G_WORD_WRAP) > 0 { wrapping = get(ref G_WORD_WRAP, 0); }
+    if wrapping != 0 && (w.kind == GUI_TEXT || w.kind == GUI_PASSWORD) {
+      let wrapped = win_wrap_text(platform, drawn, w.width - 8);
+      let row = 0;
+      while row < len(wrapped) {
+        win_ignore(gui_platform_window_text(platform, native, 4, 4 + row * 18,
+          get(ref wrapped, row)));
+        row = row + 1;
+      }
+    } else {
+      win_ignore(gui_platform_window_text(platform, native, 4, 4, drawn));
+    }
+  }
+  accessibility_sync_widget(platform, ref s, ref G_WIDGET_NATIVE, widget, 0, 0);
   win_ignore(gui_platform_flush(platform));
 }
 
@@ -446,6 +571,24 @@ pub fn backend_window_next_event(window: int) -> Result[int, string] {
     Result.Err(error) => { return Result.Err(error); }
   }
   let reported = win_translate_event(platform, window, native_event);
+  // Mirror the native IME composition into the focused widget's pre-edit.
+  let s2 = win_state();
+  let focused = get(ref s2.windows, window - 1).focused;
+  if focused >= GUI_WIDGET_BASE {
+    let composition = "";
+    match gui_platform_win32_window_ime_composition(win_native_widget(focused)) {
+      Result.Ok(value) => { composition = value; }
+      Result.Err(_) => { }
+    }
+    if len(composition) > 0 {
+      let ignored_set = gui_core_widget_ime_set_preedit(ref s2, focused,
+        composition, len(composition));
+    } else {
+      let ignored_cancel = gui_core_widget_ime_cancel(ref s2, focused);
+    }
+    win_store(s2);
+    win_sync_widget(focused);
+  }
   if reported == 0 { return Result.Ok(GUI_EVENT_POLL); }
   return Result.Ok(reported);
 }
@@ -683,6 +826,14 @@ pub fn backend_widget_set_symbol_font(widget: int) -> Result[int, string] {
 pub fn backend_widget_set_rtf(widget: int, rtf: string) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
 }
+pub fn backend_set_theme(theme: string) -> Result[int, string] {
+  // shortcut: the neutral Windows surface paints in the native shim, which
+  // has no theme palette yet; add it with the shim's dark colors.
+  return Result.Err("themes are not available on the Windows surface yet");
+}
+pub fn backend_theme() -> string {
+  return "light";
+}
 pub fn backend_widget_set_background(widget: int, color: int) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
 }
@@ -690,7 +841,10 @@ pub fn backend_widget_set_image(widget: int, path: string) -> Result[int, string
   return Result.Err("not implemented on the Windows surface yet");
 }
 pub fn backend_widget_semantic_role(widget: int) -> Result[string, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let result = gui_core_widget_semantic_role(ref s, widget);
+  win_store(s);
+  return result;
 }
 pub fn backend_widget_set_labeled_by(widget: int, label_widget: int) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
@@ -711,22 +865,42 @@ pub fn backend_widget_set_semantic_label(widget: int, label: string) -> Result[i
   return Result.Err("not implemented on the Windows surface yet");
 }
 pub fn backend_widget_semantic_label(widget: int) -> Result[string, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let result = gui_core_widget_semantic_label(ref s, widget);
+  win_store(s);
+  return result;
 }
 pub fn backend_widget_semantic_actions(widget: int) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let result = gui_core_widget_semantic_actions(ref s, widget);
+  win_store(s);
+  return result;
 }
 pub fn backend_widget_semantic_states(widget: int) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let result = gui_core_widget_semantic_states(ref s, widget);
+  win_store(s);
+  return result;
 }
 pub fn backend_widget_focusable(widget: int) -> Result[bool, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let result = gui_core_widget_focusable(ref s, widget);
+  win_store(s);
+  return result;
 }
 pub fn backend_focus_next(window: int, current: int, reverse: bool) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  match gui_core_focus_next(ref s, window, current, reverse) {
+    Result.Ok(next) => { win_store(s); return Result.Ok(next); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("focus next failed");
 }
 pub fn backend_semantic_snapshot(window: int) -> string {
-  return "";
+  let s = win_state();
+  let result = gui_core_semantic_snapshot(ref s, window);
+  win_store(s);
+  return result;
 }
 pub fn backend_test_ime_mark(window: int, text: string, cursor: int) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
@@ -743,14 +917,25 @@ pub fn backend_test_ime_cancel(widget: int) -> Result[int, string] {
 pub fn backend_test_ime_candidate_commit(widget: int, index: int) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
 }
+pub fn backend_test_provider_selection(widget: int) -> int {
+  return gui_platform_test_provider_selection(win_native_widget(widget));
+}
+
 pub fn backend_test_native_widget(widget: int) -> int {
-  return 0;
+  return win_native_widget(widget);
 }
 pub fn backend_test_run_uia_probe(probe_path: string, widget: int,
     new_text: string) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
 }
 pub fn backend_test_accessibility_snapshot(window: int) -> string {
+  let native = win_native_window(window);
+  if window >= GUI_WIDGET_BASE { native = win_native_widget(window); }
+  if native == 0 { return ""; }
+  match gui_platform_test_accessibility_snapshot(win_platform(), native) {
+    Result.Ok(value) => { return value; }
+    Result.Err(error) => { return "error: " + error; }
+  }
   return "";
 }
 pub fn backend_test_accessibility_press(window: int, label: string) -> Result[int, string] {
@@ -760,19 +945,44 @@ pub fn backend_test_accessibility_focus(window: int, label: string) -> Result[in
   return Result.Err("not implemented on the Windows surface yet");
 }
 pub fn backend_widget_ime_set_preedit(widget: int, text: string, cursor: int) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  match gui_core_widget_ime_set_preedit(ref s, widget, text, cursor) {
+    Result.Ok(_) => { win_store(s); win_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("IME preedit failed");
 }
 pub fn backend_widget_ime_preedit(widget: int) -> Result[string, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let result = gui_core_widget_ime_preedit(ref s, widget);
+  win_store(s);
+  return result;
 }
 pub fn backend_widget_ime_cursor(widget: int) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let result = gui_core_widget_ime_cursor(ref s, widget);
+  win_store(s);
+  return result;
 }
 pub fn backend_widget_ime_commit(widget: int) -> Result[string, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  match gui_core_widget_ime_commit(ref s, widget) {
+    Result.Ok(committed) => {
+      win_store(s);
+      win_sync_widget(widget);
+      return Result.Ok(committed);
+    }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("IME commit failed");
 }
 pub fn backend_widget_ime_cancel(widget: int) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  match gui_core_widget_ime_cancel(ref s, widget) {
+    Result.Ok(_) => { win_store(s); win_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("IME cancel failed");
 }
 pub fn backend_widget_document_set_key(widget: int, key: string) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
@@ -820,10 +1030,26 @@ pub fn backend_widget_terminal_readback(widget: int) -> Result[string, string] {
   return Result.Ok(output);
 }
 pub fn backend_widget_terminal_scrollback_count(widget: int) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  return Result.Ok(t.history_count);
 }
 pub fn backend_widget_terminal_scroll(widget: int, lines: int) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let slot = portable_term_slot(widget);
+  if slot < 0 || slot >= len(G_TERMINALS) {
+    return Result.Err("widget is not a terminal surface");
+  }
+  let t = get(ref G_TERMINALS, slot);
+  t.scroll_offset = t.scroll_offset + lines;
+  if t.scroll_offset < 0 { t.scroll_offset = 0; }
+  if t.scroll_offset > t.history_count { t.scroll_offset = t.history_count; }
+  let offset = t.scroll_offset;
+  set(ref G_TERMINALS, slot, t);
+  win_sync_widget(widget);
+  return Result.Ok(offset);
 }
 pub fn backend_widget_terminal_cell_style(widget: int, row: int, column: int) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
@@ -893,17 +1119,58 @@ pub fn backend_widget_is_enabled(widget: int) -> Result[bool, string] {
   return Result.Err("not implemented on the Windows surface yet");
 }
 pub fn backend_widget_set_checkable(widget: int, checkable: bool) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  match gui_core_widget_set_checkable(ref s, widget, checkable) {
+    Result.Ok(_) => { win_store(s); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget checkable failed");
 }
 pub fn backend_widget_is_checkable(widget: int) -> Result[bool, string] {
   return Result.Err("not implemented on the Windows surface yet");
 }
 pub fn backend_widget_set_checked(widget: int, checked: bool) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  match gui_core_widget_set_checked(ref s, widget, checked) {
+    Result.Ok(_) => { win_store(s); win_sync_widget(widget); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget checked failed");
 }
 pub fn backend_widget_is_checked(widget: int) -> Result[bool, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let result = gui_core_widget_is_checked(ref s, widget);
+  win_store(s);
+  return result;
 }
+pub fn backend_webview_load(widget: int, html: string) -> Result[int, string] {
+  let native = win_native_widget(widget);
+  if native == 0 { return Result.Err("unknown widget"); }
+  let index = widget - GUI_WIDGET_BASE;
+  while len(G_WEBVIEW) <= index { push(ref G_WEBVIEW, 0); }
+  let view = get(ref G_WEBVIEW, index);
+  if view == 0 {
+    match gui_platform_webview_open(win_platform(), native) {
+      Result.Ok(value) => {
+        view = value;
+        set(ref G_WEBVIEW, index, view);
+      }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+  }
+  return gui_platform_webview_load_html(win_platform(), view, html);
+}
+
+pub fn backend_webview_eval(widget: int, script: string)
+  -> Result[string, string] {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(G_WEBVIEW) || get(ref G_WEBVIEW, index) == 0 {
+    return Result.Err("webview is not loaded");
+  }
+  return gui_platform_webview_execute_script(win_platform(),
+    get(ref G_WEBVIEW, index), script);
+}
+
 pub fn backend_widget_set_code_surface(widget: int, enabled: bool) -> Result[int, string] {
   let s = win_state();
   let index = widget - GUI_WIDGET_BASE;
@@ -918,7 +1185,12 @@ pub fn backend_widget_link_editors(primary: int, secondary: int, enabled: bool) 
   return Result.Err("not implemented on the Windows surface yet");
 }
 pub fn backend_widget_set_language(widget: int, language: string) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  match gui_core_widget_set_language(ref s, widget, language) {
+    Result.Ok(_) => { win_store(s); return Result.Ok(0); }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  return Result.Err("widget language failed");
 }
 pub fn backend_widget_set_diagnostics(widget: int, ranges: string) -> Result[int, string] {
   let s = win_state();
@@ -940,20 +1212,59 @@ pub fn backend_widget_editor_action(widget: int, action: int) -> Result[int, str
   if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
   let w = get(ref s.widgets, index);
   if action == 2 {
-    if len(G_UNDO) == 0 { return Result.Err("There is no editor action to undo"); }
-    let previous = get(ref G_UNDO, len(G_UNDO) - 1);
-    pop(ref G_UNDO);
+    let previous = "";
+    if !win_history_take(ref G_UNDO, ref G_UNDO_OWNER, widget, ref previous) {
+      return Result.Err("There is no editor action to undo");
+    }
     push(ref G_REDO, w.text);
+    push(ref G_REDO_OWNER, widget);
     match gui_core_widget_set_text(ref s, widget, previous) {
       Result.Ok(_) => { }
       Result.Err(error) => { return Result.Err(error); }
     }
   } else if action == 3 {
-    if len(G_REDO) == 0 { return Result.Err("There is no editor action to redo"); }
-    let next = get(ref G_REDO, len(G_REDO) - 1);
-    pop(ref G_REDO);
+    let next = "";
+    if !win_history_take(ref G_REDO, ref G_REDO_OWNER, widget, ref next) {
+      return Result.Err("There is no editor action to redo");
+    }
     push(ref G_UNDO, w.text);
+    push(ref G_UNDO_OWNER, widget);
     match gui_core_widget_set_text(ref s, widget, next) {
+      Result.Ok(_) => { }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+  } else if action == 0 || action == 1 {
+    if !w.code_surface {
+      return Result.Err("Editor bracket actions require a code-surface text widget");
+    }
+    let line = 1;
+    let column = 1;
+    match gui_core_widget_cursor_position(ref s, widget, 0) {
+      Result.Ok(value) => { line = value; }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+    match gui_core_widget_cursor_position(ref s, widget, 1) {
+      Result.Ok(value) => { column = value; }
+      Result.Err(error) => { return Result.Err(error); }
+    }
+    let offset = gui_core_text_offset_at(w.text, line - 1, column - 1);
+    if offset < 0 { offset = len(w.text); }
+    let partner = -1;
+    let before = offset - 1;
+    if before >= 0 && before < len(w.text) {
+      let candidate = gui_core_text_bracket_partner(w.text, before);
+      if candidate >= 0 { partner = candidate; }
+    }
+    if partner < 0 && offset >= 0 && offset < len(w.text) {
+      let candidate = gui_core_text_bracket_partner(w.text, offset);
+      if candidate >= 0 { partner = candidate; }
+    }
+    if partner < 0 {
+      return Result.Err("No matching bracket at the caret");
+    }
+    match gui_core_widget_set_cursor(ref s, widget,
+        gui_core_text_line_at(w.text, partner),
+        gui_core_text_column_at(w.text, partner)) {
       Result.Ok(_) => { }
       Result.Err(error) => { return Result.Err(error); }
     }
@@ -965,10 +1276,29 @@ pub fn backend_widget_editor_action(widget: int, action: int) -> Result[int, str
   return Result.Ok(0);
 }
 pub fn backend_widget_zoom(widget: int, delta: int) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  // shortcut: zoom is tracked per widget, but the neutral surface does not
+  // scale its font yet; native targets apply it.
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 { return Result.Err("invalid widget"); }
+  while len(G_ZOOM) <= index { push(ref G_ZOOM, 0); }
+  let value = get(ref G_ZOOM, index) + delta;
+  if value < 0 { value = 0; }
+  if value > 8 { value = 8; }
+  set(ref G_ZOOM, index, value);
+  return Result.Ok(value);
 }
 pub fn backend_editor_toggle_word_wrap() -> Result[bool, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  // shortcut: the state is tracked, but the neutral surface does not draw
+  // wrapped lines yet; the shared text layout takes over when it does.
+  let value = 0;
+  if len(G_WORD_WRAP) == 0 {
+    push(ref G_WORD_WRAP, 0);
+    value = 1;
+  } else {
+    value = 1 - get(ref G_WORD_WRAP, 0);
+  }
+  set(ref G_WORD_WRAP, 0, value);
+  return Result.Ok(value != 0);
 }
 pub fn backend_editor_set_indentation(tab_size: int, insert_spaces: int) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");
@@ -1025,7 +1355,7 @@ pub fn backend_widget_replace_range(widget: int, start_line: int, start_column: 
     Result.Ok(_) => { }
     Result.Err(error) => { return Result.Err(error); }
   }
-  win_history_push(old_text);
+  win_history_push(widget, old_text);
   win_store(s);
   win_sync_widget(widget);
   return Result.Ok(0);
@@ -1034,6 +1364,8 @@ pub fn backend_widget_find_text(widget: int, query: string, match_case: bool, wh
   let s = win_state();
   let index = widget - GUI_WIDGET_BASE;
   if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  while len(G_FIND) <= index { push(ref G_FIND, ""); }
+  set(ref G_FIND, index, query);
   let w = get(ref s.widgets, index);
   let found = win_text_find(w.text, query, 0, match_case);
   if found >= 0 {
@@ -1048,10 +1380,48 @@ pub fn backend_widget_find_text(widget: int, query: string, match_case: bool, wh
   return Result.Ok(found >= 0);
 }
 pub fn backend_widget_count_text(widget: int, query: string, match_case: bool, whole_word: bool) -> Result[int, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  let w = get(ref s.widgets, index);
+  let count = 0;
+  let position = 0;
+  let found = win_text_find(w.text, query, position, match_case);
+  while found >= 0 {
+    count = count + 1;
+    position = found + len(query);
+    found = win_text_find(w.text, query, position, match_case);
+  }
+  return Result.Ok(count);
 }
 pub fn backend_widget_find_again(widget: int, reverse: bool) -> Result[bool, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  if index >= len(G_FIND) || len(get(ref G_FIND, index)) == 0 {
+    return Result.Err("There is no previous search");
+  }
+  let query = get(ref G_FIND, index);
+  let w = get(ref s.widgets, index);
+  let current = win_offset_at(w.text, w.cursor_line - 1, w.cursor_column - 1);
+  if current < 0 { current = 0; }
+  let found = -1;
+  if reverse {
+    if current > 0 { found = win_text_find_reverse(w.text, query, current); }
+    if found < 0 { found = win_text_find_reverse(w.text, query, len(w.text)); }
+  } else {
+    found = win_text_find(w.text, query, current + len(query), match_case_flag());
+    if found < 0 { found = win_text_find(w.text, query, 0, match_case_flag()); }
+  }
+  if found < 0 { win_store(s); return Result.Ok(false); }
+  let position = List[int]();
+  win_line_column_at(w.text, found, ref position);
+  w.cursor_line = get(ref position, 0);
+  w.cursor_column = get(ref position, 1);
+  set(ref s.widgets, index, w);
+  win_store(s);
+  win_sync_widget(widget);
+  return Result.Ok(true);
 }
 pub fn backend_widget_replace_all(widget: int, query: string, replacement: string, match_case: bool, whole_word: bool) -> Result[int, string] {
   let s = win_state();
@@ -1070,7 +1440,7 @@ pub fn backend_widget_replace_all(widget: int, query: string, replacement: strin
   }
   result = result + w.text[position .. len(w.text)];
   if count > 0 {
-    win_history_push(w.text);
+    win_history_push(widget, w.text);
     match gui_core_widget_set_text(ref s, widget, result) {
       Result.Ok(_) => { }
       Result.Err(error) => { return Result.Err(error); }
@@ -1081,7 +1451,22 @@ pub fn backend_widget_replace_all(widget: int, query: string, replacement: strin
   return Result.Ok(count);
 }
 pub fn backend_widget_replace_one(widget: int, query: string, replacement: string, match_case: bool, whole_word: bool) -> Result[bool, string] {
-  return Result.Err("not implemented on the Windows surface yet");
+  let s = win_state();
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return Result.Err("invalid widget"); }
+  let w = get(ref s.widgets, index);
+  let found = win_text_find(w.text, query, 0, match_case);
+  if found < 0 { win_store(s); return Result.Ok(false); }
+  let updated = w.text[0 .. found] + replacement +
+    w.text[found + len(query) .. len(w.text)];
+  win_history_push(widget, w.text);
+  match gui_core_widget_set_text(ref s, widget, updated) {
+    Result.Ok(_) => { }
+    Result.Err(error) => { return Result.Err(error); }
+  }
+  win_store(s);
+  win_sync_widget(widget);
+  return Result.Ok(true);
 }
 pub fn backend_widget_set_password(widget: int, enabled: bool) -> Result[int, string] {
   return Result.Err("not implemented on the Windows surface yet");

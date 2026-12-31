@@ -1,0 +1,209 @@
+// accessibility.sd - maps the Seed semantic model onto the gui_platform
+// accessibility contract (AT-SPI on Linux/macOS, UIA on Windows once the
+// target implements it). Shared by every GUI backend.
+import "../../../gui_core/src/gui_core.sd";
+import "../../../gui_platform/src/gui_platform.sd";
+
+let A11Y_STATE_FOCUSABLE = 1;
+let A11Y_STATE_FOCUSED = 2;
+let A11Y_STATE_VISIBLE = 4;
+let A11Y_STATE_EDITABLE = 8;
+let A11Y_STATE_READONLY = 16;
+let A11Y_STATE_SELECTABLE = 32;
+let A11Y_STATE_DISABLED = 64;
+let A11Y_STATE_CHECKED = 256;
+let A11Y_STATE_CHECKABLE = 512;
+
+pub fn a11y_mask_text(text: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(text) {
+    let b = byte_at(text, i);
+    if (b & 0xC0) != 0x80 { out = out + "*"; }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn a11y_accessible_caret(text: string, cursor_line: int,
+    cursor_column: int) -> int {
+  let i = 0;
+  let offset = 0;
+  let line = 1;
+  let column = 1;
+  while i < len(text) {
+    if line == cursor_line && column == cursor_column { return offset; }
+    let b = byte_at(text, i);
+    if b == 10 {
+      line = line + 1;
+      column = 1;
+    } else if (b & 0xC0) != 0x80 {
+      column = column + 1;
+    }
+    if (b & 0xC0) != 0x80 { offset = offset + 1; }
+    i = i + 1;
+  }
+  return offset;
+}
+
+fn a11y_native_at(ref list: List[int], index: int) -> int {
+  if index >= 0 && index < len(list) { return get(ref list, index); }
+  return 0;
+}
+
+fn a11y_ignore(result: Result[int, string]) {
+  match result {
+    Result.Ok(_) => { }
+    Result.Err(_) => { }
+  }
+}
+
+pub fn accessibility_sync_widget(platform: int, ref s: GuiState,
+    ref natives: List[int], widget: int, scroll_y: int, scroll_x: int) {
+  let index = widget - GUI_WIDGET_BASE;
+  if index < 0 || index >= len(s.widgets) { return; }
+  let w = get(ref s.widgets, index);
+  let xid = a11y_native_at(ref natives, index);
+  if xid == 0 { return; }
+  let role = "";
+  match gui_core_widget_semantic_role(ref s, widget) {
+    Result.Ok(v) => { role = v; }
+    Result.Err(_) => { return; }
+  }
+  let label = "";
+  match gui_core_widget_semantic_label(ref s, widget) {
+    Result.Ok(v) => { label = v; }
+    Result.Err(_) => { return; }
+  }
+  let actions = 0;
+  match gui_core_widget_semantic_actions(ref s, widget) {
+    Result.Ok(v) => { actions = v; }
+    Result.Err(_) => { actions = 0; }
+  }
+  let flags = 0;
+  if (actions & GUI_SEMANTIC_ACTION_FOCUS) != 0 {
+    flags = flags | A11Y_STATE_FOCUSABLE;
+  }
+  if w.window >= 1 && w.window <= len(s.windows) {
+    let win = get(ref s.windows, w.window - 1);
+    if win.focused == widget { flags = flags | A11Y_STATE_FOCUSED; }
+  }
+  if w.visible { flags = flags | A11Y_STATE_VISIBLE; }
+  if !w.enabled { flags = flags | A11Y_STATE_DISABLED; }
+  if w.kind == GUI_TEXT || w.kind == GUI_PASSWORD {
+    if w.readonly { flags = flags | A11Y_STATE_READONLY; }
+    else { flags = flags | A11Y_STATE_EDITABLE; }
+  }
+  if w.kind == GUI_LIST || w.kind == GUI_TABS {
+    flags = flags | A11Y_STATE_SELECTABLE;
+  }
+  if w.kind == GUI_BUTTON && w.checkable {
+    flags = flags | A11Y_STATE_CHECKABLE;
+    if w.checked { flags = flags | A11Y_STATE_CHECKED; }
+  }
+  a11y_ignore(gui_platform_window_accessible(platform, xid, role, label,
+    w.tooltip, w.language));
+  a11y_ignore(gui_platform_window_accessible_state(platform, xid, flags,
+    actions));
+  if w.kind == GUI_TEXT || w.kind == GUI_PASSWORD {
+    let exposed = w.text;
+    if w.masked || w.kind == GUI_PASSWORD {
+      exposed = a11y_mask_text(w.text);
+    }
+    let caret = a11y_accessible_caret(w.text, w.cursor_line,
+      w.cursor_column);
+    a11y_ignore(gui_platform_window_accessible_text(platform, xid, exposed,
+      caret));
+    let styles = "";
+    let si = 0;
+    while si < len(w.text_styles) {
+      let st = get(ref w.text_styles, si);
+      if si > 0 { styles = styles + "\n"; }
+      styles = styles + str(st.start) + "\t" + str(st.end) + "\t" +
+        st.family + "\t" + str(st.size) + "\t" + str(st.weight) + "\t" +
+        st.style + "\t" + str(st.color) + "\t" + str(st.background);
+      si = si + 1;
+    }
+    a11y_ignore(gui_platform_window_accessible_styles(platform, xid, styles));
+    if w.kind == GUI_TEXT {
+      a11y_ignore(gui_platform_window_accessible_scroll(platform, xid,
+        scroll_y, scroll_x));
+    }
+  }
+  if w.kind == GUI_LIST || w.kind == GUI_TABS {
+    let selected = "";
+    let si = 0;
+    while si < len(w.selected_items) {
+      if si > 0 { selected = selected + ","; }
+      selected = selected + str(get(ref w.selected_items, si));
+      si = si + 1;
+    }
+    if len(selected) == 0 { selected = str(w.selected); }
+    let items = selected + str(rune(0));
+    let li = 0;
+    while li < len(w.items) {
+      items = items + get(ref w.items, li) + str(rune(0));
+      li = li + 1;
+    }
+    a11y_ignore(gui_platform_window_accessible_items(platform, xid, items));
+  }
+  let relations = "";
+  if w.labeled_by > 0 {
+    let target_index = w.labeled_by - GUI_WIDGET_BASE;
+    if target_index >= 0 && target_index < len(s.widgets) {
+      let target_xid = a11y_native_at(ref natives, target_index);
+      if target_xid != 0 {
+        relations = relations + "2\t" + str(target_xid) + "\n";
+      }
+    }
+  }
+  if w.described_by > 0 {
+    let target_index = w.described_by - GUI_WIDGET_BASE;
+    if target_index >= 0 && target_index < len(s.widgets) {
+      let target_xid = a11y_native_at(ref natives, target_index);
+      if target_xid != 0 {
+        relations = relations + "18\t" + str(target_xid) + "\n";
+      }
+    }
+  }
+  if w.flows_to > 0 {
+    let target_index = w.flows_to - GUI_WIDGET_BASE;
+    if target_index >= 0 && target_index < len(s.widgets) {
+      let target_xid = a11y_native_at(ref natives, target_index);
+      if target_xid != 0 {
+        relations = relations + "10\t" + str(target_xid) + "\n";
+      }
+    }
+  }
+  if w.controller_for > 0 {
+    let target_index = w.controller_for - GUI_WIDGET_BASE;
+    if target_index >= 0 && target_index < len(s.widgets) {
+      let target_xid = a11y_native_at(ref natives, target_index);
+      if target_xid != 0 {
+        relations = relations + "3\t" + str(target_xid) + "\n";
+      }
+    }
+  }
+  let relation_index = 0;
+  while relation_index < len(s.widgets) {
+    let other = get(ref s.widgets, relation_index);
+    let other_xid = a11y_native_at(ref natives, relation_index);
+    if other_xid != 0 {
+      if other.labeled_by == widget {
+        relations = relations + "1\t" + str(other_xid) + "\n";
+      }
+      if other.described_by == widget {
+        relations = relations + "17\t" + str(other_xid) + "\n";
+      }
+      if other.flows_to == widget {
+        relations = relations + "11\t" + str(other_xid) + "\n";
+      }
+      if other.controller_for == widget {
+        relations = relations + "4\t" + str(other_xid) + "\n";
+      }
+    }
+    relation_index = relation_index + 1;
+  }
+  a11y_ignore(gui_platform_window_accessible_relations(platform, xid,
+    relations));
+}

@@ -715,6 +715,36 @@ extern fn sgp_window_destroy(platform: int, window: int)
   -> int from "libseed_gui_windows.dll";
 extern fn sgp_window_show(platform: int, window: int, visible: int)
   -> int from "libseed_gui_windows.dll";
+extern fn sgp_webview_open(parent: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_webview_load_html(html: ptr u8, length: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_webview_execute_script(script: ptr u8, length: int,
+    output: ptr u8, capacity: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_test_find_window(title: ptr u8) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_window_ime_composition(window: int, output: ptr u8,
+    capacity: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_test_dump_descendants(parent: int, output: ptr u8,
+    capacity: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_test_inspect_window(window: int, output: ptr u8,
+    capacity: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_test_first_child(parent: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_test_find_accessible_child(parent: int, role: ptr u8) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_test_find_uia_descendant(window: int, control_type: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_test_provider_selection(window: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_test_accessibility_selection(window: int) -> int
+  from "libseed_gui_windows.dll";
+extern fn sgp_test_accessibility_snapshot(window: int, output: ptr u8,
+    capacity: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_accessible(window: int, role: ptr u8, role_length: int,
+    label: ptr u8, label_length: int) -> int from "libseed_gui_windows.dll";
+extern fn sgp_window_accessible_state(window: int, flags: int,
+    actions: int) -> int from "libseed_gui_windows.dll";
 extern fn sgp_window_client_extent(window: int) -> int
   from "libseed_gui_windows.dll";
 extern fn sgp_window_move(platform: int, window: int, x: int, y: int,
@@ -1060,11 +1090,22 @@ pub fn gui_platform_dialog_quick_open(platform: int, title: string, prompt: stri
 pub fn gui_platform_window_accessible(platform: int, window: int,
     role: string, label: string, description: string, language: string)
   -> Result[int, string] {
+  let role_bytes = gui_platform_win_bytes(role);
+  let label_bytes = gui_platform_win_bytes(label);
+  let status = 0;
+  unsafe {
+    status = sgp_window_accessible(window, bytes_ptr(role_bytes),
+      len(role), bytes_ptr(label_bytes), len(label));
+  }
+  if status != 0 { return Result.Err("Windows GUI accessibility update failed"); }
   return Result.Ok(0);
 }
 
 pub fn gui_platform_window_accessible_state(platform: int, window: int,
     flags: int, actions: int) -> Result[int, string] {
+  let status = 0;
+  unsafe { status = sgp_window_accessible_state(window, flags, actions); }
+  if status != 0 { return Result.Err("Windows GUI accessibility state failed"); }
   return Result.Ok(0);
 }
 pub fn gui_platform_window_accessible_text(platform: int, window: int,
@@ -1113,9 +1154,114 @@ pub fn gui_platform_test_ime_mark(platform: int, window: int, text: string,
   return Result.Err("IME mark test hook is macOS-only");
 }
 
+// Cross-process UIA diagnostics: find a top-level window by title, find a
+// descendant by accessible role, and select/read its text selection.
+// WebView2 platform view over the neutral Windows backend.
+pub fn gui_platform_webview_open(platform: int, parent: int)
+  -> Result[int, string] {
+  let view = 0;
+  unsafe { view = sgp_webview_open(parent); }
+  if view < 0 { return Result.Err("WebView2 could not start (" + str(view) + ")"); }
+  return Result.Ok(view);
+}
+
+pub fn gui_platform_webview_load_html(platform: int, view: int, html: string)
+  -> Result[int, string] {
+  let raw = bytes(html);
+  let status = 0;
+  unsafe { status = sgp_webview_load_html(bytes_ptr(raw), len(raw)); }
+  if status != 0 { return Result.Err("WebView2 navigation failed"); }
+  return Result.Ok(0);
+}
+
+pub fn gui_platform_webview_execute_script(platform: int, view: int,
+    script: string) -> Result[string, string] {
+  let raw = bytes(script);
+  let out = buffer(1024);
+  let length = 0;
+  unsafe {
+    length = sgp_webview_execute_script(bytes_ptr(raw), len(raw),
+      bytes_ptr(out), len(out));
+  }
+  if length < 0 { return Result.Err("WebView2 script failed (" + str(length) + ")"); }
+  return Result.Ok(string_from_bytes(out, length));
+}
+
+pub fn gui_platform_test_find_window(title: string) -> int {
+  let raw = bytes(title + str(rune(0)));
+  let found = 0;
+  unsafe { found = sgp_test_find_window(bytes_ptr(raw)); }
+  return found;
+}
+
+// Current IME composition of a widget window as UTF-8 ("" when absent).
+pub fn gui_platform_win32_window_ime_composition(window: int)
+  -> Result[string, string] {
+  let out = buffer(512);
+  let length = 0;
+  unsafe { length = sgp_window_ime_composition(window, bytes_ptr(out), len(out)); }
+  if length < 0 { return Result.Err("Windows IME composition query failed"); }
+  return Result.Ok(string_from_bytes(out, length));
+}
+
+pub fn gui_platform_test_dump_descendants(parent: int) -> string {
+  let out = buffer(2048);
+  let length = 0;
+  unsafe { length = sgp_test_dump_descendants(parent, bytes_ptr(out), len(out)); }
+  if length < 0 { return "dump-error"; }
+  return string_from_bytes(out, length);
+}
+
+pub fn gui_platform_test_inspect_window(window: int) -> string {
+  let out = buffer(512);
+  let length = 0;
+  unsafe { length = sgp_test_inspect_window(window, bytes_ptr(out), len(out)); }
+  if length < 0 { return "inspect-error"; }
+  return string_from_bytes(out, length);
+}
+
+pub fn gui_platform_test_first_child(parent: int) -> int {
+  let child = 0;
+  unsafe { child = sgp_test_first_child(parent); }
+  return child;
+}
+
+pub fn gui_platform_test_find_accessible_child(parent: int, role: string)
+  -> int {
+  let raw = bytes(role + str(rune(0)));
+  let found = 0;
+  unsafe { found = sgp_test_find_accessible_child(parent, bytes_ptr(raw)); }
+  return found;
+}
+
+pub fn gui_platform_test_find_uia_descendant(window: int,
+    control_type: int) -> int {
+  let found = 0;
+  unsafe { found = sgp_test_find_uia_descendant(window, control_type); }
+  return found;
+}
+
+pub fn gui_platform_test_provider_selection(window: int) -> int {
+  let count = 0;
+  unsafe { count = sgp_test_provider_selection(window); }
+  return count;
+}
+
+pub fn gui_platform_test_accessibility_selection(window: int) -> int {
+  let count = 0;
+  unsafe { count = sgp_test_accessibility_selection(window); }
+  return count;
+}
+
 pub fn gui_platform_test_accessibility_snapshot(platform: int, window: int)
   -> Result[string, string] {
-  return Result.Ok("");
+  let out = buffer(1024);
+  let length = 0;
+  unsafe {
+    length = sgp_test_accessibility_snapshot(window, bytes_ptr(out), len(out));
+  }
+  if length < 0 { return Result.Err("Windows UIA probe failed (" + str(length) + ")"); }
+  return Result.Ok(string_from_bytes(out, length));
 }
 
 pub fn gui_platform_test_accessibility_press(platform: int, window: int,

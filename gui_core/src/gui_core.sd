@@ -905,6 +905,111 @@ pub fn gui_core_widget_set_cursor(ref s: GuiState, widget: int, line: int,
   return Result.Ok(0);
 }
 
+// Text navigation shared by the GUI backends. Lines and columns are
+// 0-based here; the cursor API above uses 1-based ones.
+pub fn gui_core_text_line_start(text: string, line: int) -> int {
+  if line < 0 { return -1; }
+  if line == 0 { return 0; }
+  let offset = 0;
+  let current = 0;
+  while current < line {
+    while offset < len(text) && byte_at(text, offset) != 10 {
+      offset = offset + 1;
+    }
+    if offset >= len(text) { return -1; }
+    offset = offset + 1;
+    current = current + 1;
+  }
+  return offset;
+}
+
+pub fn gui_core_text_line_end(text: string, start: int) -> int {
+  let offset = start;
+  while offset < len(text) {
+    let b = byte_at(text, offset);
+    if b == 10 || b == 13 { return offset; }
+    offset = offset + 1;
+  }
+  return offset;
+}
+
+pub fn gui_core_text_offset_at(text: string, line: int, column: int) -> int {
+  let start = gui_core_text_line_start(text, line);
+  if start < 0 { return -1; }
+  let end = gui_core_text_line_end(text, start);
+  let offset = start;
+  let used = 0;
+  while used < column {
+    if offset >= end { return -2; }
+    offset = offset + 1;
+    while offset < end && (byte_at(text, offset) & 0xC0) == 0x80 {
+      offset = offset + 1;
+    }
+    used = used + 1;
+  }
+  return offset;
+}
+
+pub fn gui_core_text_line_at(text: string, offset: int) -> int {
+  if offset < 0 { offset = 0; }
+  if offset > len(text) { offset = len(text); }
+  let line = 1;
+  let i = 0;
+  while i < offset {
+    if byte_at(text, i) == 10 { line = line + 1; }
+    i = i + 1;
+  }
+  return line;
+}
+
+pub fn gui_core_text_column_at(text: string, offset: int) -> int {
+  if offset < 0 { offset = 0; }
+  if offset > len(text) { offset = len(text); }
+  let start = offset;
+  while start > 0 && byte_at(text, start - 1) != 10 { start = start - 1; }
+  let column = 1;
+  let i = start;
+  while i < offset {
+    if (byte_at(text, i) & 0xC0) != 0x80 { column = column + 1; }
+    i = i + 1;
+  }
+  return column;
+}
+
+pub fn gui_core_text_bracket_partner(text: string, position: int) -> int {
+  if position < 0 || position >= len(text) { return -1; }
+  let ch = byte_at(text, position);
+  let open = 0;
+  let close = 0;
+  let forward = 1;
+  if ch == 40 { open = 40; close = 41; }
+  else if ch == 91 { open = 91; close = 93; }
+  else if ch == 123 { open = 123; close = 125; }
+  else if ch == 41 { open = 40; close = 41; forward = 0; }
+  else if ch == 93 { open = 91; close = 93; forward = 0; }
+  else if ch == 125 { open = 123; close = 125; forward = 0; }
+  else { return -1; }
+  let depth = 1;
+  let step = -1;
+  let opener_delta = -1;
+  let closer_delta = 1;
+  if forward == 1 {
+    step = 1;
+    opener_delta = 1;
+    closer_delta = -1;
+  }
+  let i = position + step;
+  while i >= 0 && i < len(text) {
+    let b = byte_at(text, i);
+    if b == open { depth = depth + opener_delta; }
+    else if b == close { depth = depth + closer_delta; }
+    if depth == 0 { return i; }
+    i = i + step;
+  }
+  return -1;
+}
+
+
 pub fn gui_core_widget_role(kind: int) -> string {
   if kind == GUI_BUTTON { return "button"; }
   if kind == GUI_TEXT { return "textbox"; }
